@@ -1,4 +1,14 @@
 import { defineConfig } from 'vitest/config';
+import fs from 'node:fs';
+import os from 'node:os';
+
+// Windows can give the runner an 8.3 profile path. Git reports the long one, so make
+// the fixtures, their subprocesses and the merge checks agree before workers start.
+if (process.platform === 'win32') {
+  const tmp = fs.realpathSync.native(os.tmpdir());
+  process.env.TEMP = tmp;
+  process.env.TMP = tmp;
+}
 
 export default defineConfig({
   test: {

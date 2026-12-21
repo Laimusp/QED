@@ -186,7 +186,10 @@ describe('merge check environment (T-238)', () => {
     expect(bareSession.LANG).toBe('ru_RU.UTF-8');
     if (WIN) {
       expect(bareBoard.says).toBe('FAKE-BASH');
-      expect(bareSession.az).toBe('capitals');
+      // Git Bash builds differ in their collation for ru_RU. Require a real Git Bash
+      // here and check the normalized [a-z] behavior of both merge checks below.
+      expect(bareSession.says).toMatch(/^\d+\.\d+/);
+      expect(bareSession.bash).toMatch(/[\\/]bash\.exe$/i);
     }
 
     const cfg = { checks: [`"${process.execPath}" probe.cjs`], link: [], timeout_sec: 120 };

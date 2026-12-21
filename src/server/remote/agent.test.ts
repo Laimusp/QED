@@ -929,7 +929,11 @@ describe('the scripts end to end', () => {
   it.skipIf(!BASH)('bash (as on a Mac): install, connect, files, a command, a refusal, revocation', async () => {
     const b = await board();
     const home = path.join(b.home, 'дом-mac');
-    const agentDir = path.join(home, '.qed-agent');
+    // Git's native Windows curl can lose non-ASCII arguments on an English machine.
+    // Keep its config next to the test CA. The desktop, folders and files still use Cyrillic.
+    const caDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-ca-'));
+    tmpDirs.push(caDir);
+    const agentDir = path.join(process.platform === 'win32' ? caDir : home, '.qed-agent');
     fs.mkdirSync(path.join(home, 'Desktop'), { recursive: true });
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -946,8 +950,6 @@ describe('the scripts end to end', () => {
     expect(install.code).toBe(0);
     // the test's certificate is the agent's to trust (curl reads its own config)
     // (schannel of Git's curl reads a path in its config as the system's code page: the file goes to a Latin path)
-    const caDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-ca-'));
-    tmpDirs.push(caDir);
     const ca = path.join(caDir, 'ca.pem');
     fs.writeFileSync(ca, CERT);
     // pin qed.localhost to 127.0.0.1 without proxy: Windows queries external/router DNS for *.localhost,
@@ -956,6 +958,26 @@ describe('the scripts end to end', () => {
       path.join(agentDir, 'curl.cfg'),
       `header = "Host: qed.localhost"\ncacert = "${fwd(ca)}"\nresolve = "qed.localhost:${b.port}:127.0.0.1"\nnoproxy = "qed.localhost"\n${process.platform === 'win32' ? 'ssl-no-revoke\n' : ''}`,
     );
+    if (process.platform === 'win32') {
+      // Enter the Unicode destination via Bash, passing only the ASCII part-file name
+      // to native curl. Same executable, TLS settings, bytes and destination as on macOS.
+      env.BASH_ENV = fwd(path.join(caDir, 'git-bash.sh'));
+      fs.writeFileSync(env.BASH_ENV, [
+        'curl() (',
+        '  args=()',
+        '  while [ "$#" -gt 0 ]; do',
+        '    if [[ "$1" == -o && "$2" == */.qed-*.qedpart ]]; then',
+        '      cd -- "${2%/*}" || exit 1',
+        '      args+=(-o "${2##*/}"); shift 2',
+        '    else',
+        '      args+=("$1"); shift',
+        '    fi',
+        '  done',
+        '  command curl "${args[@]}"',
+        ')',
+        '',
+      ].join('\n'), 'utf8');
+    }
     const agent = spawn(BASH!, [fwd(path.join(agentDir, 'agent.sh'))], { env, windowsHide: true, stdio: 'ignore' });
     children.push(agent);
     try {

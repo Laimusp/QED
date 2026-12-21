@@ -356,7 +356,9 @@ describe('T-116: leftovers of removed worktrees', SLOW, () => {
     guardWorktreesDir(main);
     const g = git(['rev-parse', '--show-toplevel'], inside);
     expect(g.code).not.toBe(0);
-    expect(g.stderr).toMatch(/not a git repository/);
+    // Both diagnostics mean Git stopped at the guard. New Git names the invalid gitfile.
+    expect(g.stdout.trim()).toBe('');
+    expect(g.stderr).toMatch(/not a git repository|gitfile does not point to a valid repository/i);
     // the main checkout and a real worktree are as they were; the stop is never listed or committed
     expect(git(['status', '--porcelain', '--untracked-files=all', '--ignored'], main).stdout).not.toMatch(/wt\/\.git/);
     const wt2 = addWorktree(main, 'T-002');
