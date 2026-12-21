@@ -1,0 +1,3574 @@
+/*
+ * The chat of a session (T-053, ui/design/chat.md). Tokens only, the rules of §«Правила» hold: one accent (send, approve,
+ * focus), status colours only as small marks and the bar of attention, the quiet colours of roles («Глина», T-157:
+ * headings, markers, code, the person's block, the ring «идёт», a call's icon) only on their roles, nothing under 13 px,
+ * targets ≥ 32 (40–44 under a finger), motion 120–200 ms on opacity/transform only. The face — Golos Text 430
+ * (--font-chat), the board outside the chat stays on Segoe UI. Edges (ui/design/volume.md): the chat lies on the canvas, so its blocks are
+ * raised (`--bg-chat` + `--raise`) — a sunk block is not seen on near-black; rows inside a block part by seams.
+ * Loaded after app.css (main.tsx); the phone's rules are here too — `.chat.phone` / `.chat.touch` come from the
+ * component's props, the width of the chat itself from its container (`@container chat`).
+ */
+
+/* ---------- frame ------------------------------------------------------------------------------------------------- */
+.chat {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-0);
+  overflow: hidden;
+  container: chat / size;
+  /* the chat's face (T-157): Golos Text 430 — read for minutes, a stroke thicker than the board's Segoe 400. Everything in
+     the chat inherits it, its menus and buttons too; mono keeps its own 400 (each mono rule below says so) */
+  font-family: var(--font-chat);
+  font-weight: var(--fw-chat);
+}
+/* the board's components inside the chat take its weights: a label 500 → 520, plain 400 → 430 (`primary` keeps 600) */
+.chat .btn:not(.primary),
+.chat .linklike:not(.dim),
+.chat .menu .item .main > span:first-child {
+  font-weight: var(--fw-chat-label);
+}
+.chat .linklike.dim {
+  font-weight: var(--fw-chat);
+}
+.chat-main {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* the scrolling box is the entries' offsetParent (Scroller.tsx measures them against it) */
+.chat-scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+  /* the gutter on both sides: the column stays on the axis of the field below it (with a classic scrollbar it stood
+     half a scrollbar to the left of the field) */
+  scrollbar-gutter: stable both-edges;
+}
+/* one reading column, centred: the text, the cards and the field share its edges — the eye goes straight down */
+.chat-col {
+  max-width: var(--chat-col);
+  min-height: 100%;
+  margin: 0 auto;
+  padding: 20px 24px 16px;
+  display: flex;
+  flex-direction: column;
+}
+.chat-list {
+  flex: none;
+}
+/* an entry off screen is not laid out (1500 of them scroll freely); `auto` remembers its last real height. Paint is
+   contained, so nothing of an entry reaches outside it — rows that light up wider carry their own room. The clip stands
+   4 px out: a focused control keeps its 2 px ring at 2 px whole. Never `content-visibility` by focus (`:focus-within`):
+   a press on the entry's text takes the focus off its button, the entry turns back to `auto` in the middle of that press,
+   and Chrome's page dies with STATUS_BREAKPOINT (T-168: «Показать всё», then a click on the message) */
+.ce {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+  overflow-clip-margin: 4px;
+}
+/* Claude's question and plan are always laid out — the feed measures a waiting card to show its top (Scroller
+   `focusId`), and there are few of them */
+.ce:is(.question, .plan) {
+  content-visibility: visible;
+}
+/* the entry the menu of the right button is open on (T-212, ui/design/chat-rewind.md): lit, as a card under its menu —
+   the fill runs 4 px past its edges, inside the entry's clip */
+.ce.ctx {
+  border-radius: var(--r-sm);
+  background: var(--fill-1);
+  box-shadow: 0 0 0 4px var(--fill-1);
+}
+.chat-bottom {
+  flex: none;
+  position: relative;
+  width: 100%;
+  max-width: var(--chat-col);
+  margin: 0 auto;
+  padding: 4px 24px 16px;
+}
+
+/* ---------- dropping photos (T-322) ------------------------------------------------------------------------------- */
+/* Keep open menus (normally 40) below the drop target, above the feed controls (3). An agent's own chat is layer 6. */
+.chat.dropping > .chat-bottom,
+.chat.dropping > .ctx-menu {
+  z-index: 4;
+}
+.chat-drop {
+  --drop-ink: var(--accent);
+  --drop-fill: var(--accent-dim);
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  user-select: none;
+  display: flex;
+  padding: var(--sp-4);
+  opacity: 0;
+  visibility: hidden;
+}
+/* The brief photo target alone softens the chat behind it. No filter on the resting chat. */
+.chat-drop.on {
+  visibility: visible;
+  opacity: 1;
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+.chat-drop::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--bg-0);
+  opacity: 0.54;
+}
+.chat-drop[data-status='invalid'] {
+  --drop-ink: var(--err);
+  --drop-fill: var(--err-dim);
+}
+.chat-drop:is([data-status='limit'], [data-status='blocked']) {
+  --drop-ink: var(--warn);
+  --drop-fill: var(--warn-dim);
+}
+.chat-drop-frame.confirmed {
+  --drop-ink: var(--ok);
+  --drop-fill: var(--ok-dim);
+}
+.chat-drop-frame {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-4);
+}
+.chat-drop-frame::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--ring);
+  border-radius: var(--r-xl);
+}
+.chat-drop[data-status='invalid'] .chat-drop-frame::before {
+  border-color: var(--err-line);
+}
+.chat-drop:is([data-status='limit'], [data-status='blocked']) .chat-drop-frame::before,
+.chat-drop-frame.confirmed::before {
+  border-color: var(--drop-ink);
+  opacity: 0.55;
+}
+.chat-drop.near .chat-drop-frame::before {
+  border-color: var(--accent);
+  opacity: 0.85;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.chat-drop-card {
+  isolation: isolate;
+  width: min(100%, 28em);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: var(--sp-6);
+  border-radius: var(--r-xl);
+  background: var(--bg-float);
+  box-shadow: var(--shadow-float);
+  text-align: center;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+.chat-drop-icon {
+  position: relative;
+  flex: none;
+  width: 4em;
+  aspect-ratio: 1;
+  border-radius: var(--r-lg);
+  background: var(--bg-float);
+  color: var(--drop-ink);
+}
+/* A second print behind the first. The title already says how many will fit. */
+.chat-drop-icon.stack::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: -4px 4px 4px -4px;
+  border: 1px solid var(--ring);
+  border-radius: inherit;
+  background: var(--accent-faint);
+}
+.chat-drop-icon .ic {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 20%;
+  border-radius: inherit;
+  background: var(--drop-fill);
+  box-shadow: var(--raise);
+}
+.chat-drop.near .chat-drop-icon .ic {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+.chat-drop-title {
+  font-size: var(--fs-17);
+  font-weight: 600;
+  line-height: var(--lh-tight);
+}
+.chat-drop-sub {
+  margin-top: var(--sp-1);
+  color: var(--fg-1);
+}
+.chat-drop[data-status='partial'] .chat-drop-sub {
+  color: var(--warn);
+}
+
+@container chat (max-width: 560px) or (max-height: 340px) {
+  .chat-drop {
+    padding: var(--sp-2);
+  }
+  .chat-drop-frame {
+    padding: var(--sp-3);
+  }
+  .chat-drop-card {
+    gap: var(--sp-3);
+    padding: var(--sp-4);
+    border-radius: var(--r-lg);
+  }
+  .chat-drop-icon {
+    width: var(--ctl-xl);
+    border-radius: var(--r-md);
+  }
+  .chat-drop-title {
+    font-size: var(--fs-15);
+  }
+  .chat-drop-sub {
+    font-size: var(--fs-13);
+  }
+}
+/* On small phones both hints take two lines, so passing over the field does not move the card. */
+@container chat (max-width: 340px) and (min-height: 341px) {
+  .chat-drop-sub {
+    max-width: 16em;
+    margin-inline: auto;
+  }
+}
+@container chat (max-height: 340px) {
+  .chat-drop-card {
+    flex-direction: row;
+    text-align: left;
+  }
+}
+
+/* Delaying visibility only on exit keeps the last message until the fade ends. Reduced motion skips all movement. */
+@media (prefers-reduced-motion: no-preference) {
+  .chat-drop {
+    transition:
+      opacity var(--t-base) var(--ease),
+      backdrop-filter var(--t-base) var(--ease),
+      visibility 0s var(--t-base);
+  }
+  .chat-drop.on {
+    transition-delay: 0s;
+  }
+  .chat-drop-card {
+    transform: translateY(6px) scale(0.98);
+    transition: transform var(--t-base) var(--ease);
+  }
+  .chat-drop.on .chat-drop-card {
+    transform: none;
+  }
+  .chat-drop-frame::before {
+    transition:
+      opacity var(--t-base) var(--ease),
+      border-color var(--t-base) var(--ease),
+      box-shadow var(--t-base) var(--ease);
+  }
+  .chat-drop-icon.stack::before {
+    transform: rotate(-9deg);
+  }
+  .chat-drop-icon .ic {
+    transition:
+      background-color var(--t-base) var(--ease),
+      color var(--t-base) var(--ease);
+  }
+  .chat-drop-frame.confirmed .ic {
+    animation: toast-mark-in var(--t-base) var(--ease);
+  }
+}
+
+/* ---------- empty, the start, older pages, «Claude работает» ------------------------------------------------------- */
+.chat-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px 8px;
+  color: var(--fg-2);
+  font-size: var(--fs-14);
+  text-align: center;
+}
+.chat-empty.col {
+  flex-direction: column;
+  gap: 12px;
+}
+.cs {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 0 0 24px;
+  text-align: center;
+}
+.cs-who {
+  color: var(--fg-1);
+  font-weight: var(--fw-chat-label);
+  overflow-wrap: anywhere;
+}
+.cs-when,
+.cs.quiet {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+.chat-older {
+  display: flex;
+  justify-content: center;
+  padding: 0 0 16px;
+}
+.chat-older-wait {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--target);
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+/* on the grid of the call rows above it (an icon slot of 16, a gap of 10): the word stands under «Команда» */
+.cw {
+  display: grid;
+  grid-template-columns: 16px auto auto;
+  column-gap: 10px;
+  justify-content: start;
+  align-items: center;
+  min-height: 24px;
+  margin-top: 16px;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+.cw > :first-child {
+  justify-self: center;
+}
+/* nothing runs: the line keeps its place unseen (WorkingLine) */
+.cw.idle {
+  visibility: hidden;
+}
+/* the width of «Claude работает»: the time does not jump 16 px on «работает» ↔ «пишет» */
+.cw-word {
+  min-width: 7.7em;
+  font-weight: var(--fw-chat-label);
+}
+.cw-time {
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+}
+/* a turning ring: «идёт». Transform only; under reduced motion it stands (the ring still reads as «in progress») */
+.spin {
+  animation: chat-spin 0.9s linear infinite;
+}
+@keyframes chat-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- the person: a calm block at the right; a command — a mono mark -------------------------------------- */
+.cu {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+/* about 80 characters at any size of the text (a wide dock sets it a step larger) */
+.cu-bubble {
+  max-width: min(85%, 40em);
+  padding: 9px 14px 10px;
+  border-radius: var(--r-xl);
+  background: var(--chat-bubble); /* warm, «Глина» (T-157): the person's words are told from Claude's by place and ground */
+  color: var(--fg-0);
+  font-size: var(--fs-15);
+  line-height: var(--lh);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* a long paste stands at twelve lines; «Показать всё» under it */
+.cu-bubble.folded {
+  max-height: calc(12 * 1.5em + 19px);
+  overflow: hidden;
+}
+.cu-cmd {
+  display: inline-flex;
+  align-items: center;
+  max-width: 85%;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--fill-1);
+  color: var(--fg-1);
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+  overflow-wrap: anywhere;
+}
+.cu-note {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  text-align: right;
+}
+/* thumbnails of pictures attached to a sent or outgoing message (T-329): right-aligned row of 72, same frame as task pictures */
+.cu-thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: min(85%, 40em);
+}
+.cu-thumb {
+  flex: none;
+  width: 72px;
+  height: 72px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-1);
+  color: var(--fg-2);
+  overflow: hidden;
+  cursor: zoom-in;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: box-shadow var(--t-fast) var(--ease);
+}
+.cu-thumb:hover {
+  box-shadow: var(--raise-hover);
+}
+.cu-thumb:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.cu-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+/* «▣ 2 картинки» under the words; a message of pictures only — the same words in its block, fg-1 */
+.cu-pics {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  vertical-align: bottom;
+}
+.cu-bubble.only-pics {
+  color: var(--fg-1);
+  font-size: var(--fs-14);
+}
+/* not in the journal yet (sent from here a moment ago) or waiting in Claude Code's queue: the same block, dimmed */
+.cu.queued :is(.cu-bubble, .cu-cmd, .cu-thumbs),
+.cu.local:not(.failed) :is(.cu-bubble, .cu-cmd, .cu-thumbs) {
+  opacity: 0.55;
+}
+.cu-more {
+  margin: -4px 0;
+}
+/* in an agent's conversation the «user» lines are Claude's words to the agent: its task, at the left, quietly */
+.cu.task {
+  align-items: stretch;
+}
+.cu.task .cu-bubble {
+  max-width: none;
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--raise);
+  color: var(--fg-1);
+  font-size: var(--fs-14);
+}
+.cu-task-k {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+.cu.task .cu-more {
+  align-self: flex-start;
+}
+.cu-fail {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  max-width: 100%;
+  font-size: var(--fs-13);
+}
+.cu-fail .dot8 {
+  margin-right: -4px;
+}
+.cu-why {
+  color: var(--err);
+}
+.cu-fail .linklike {
+  font-size: var(--fs-13);
+}
+
+/* ---------- Claude's text (ChatMarkdown) ---------------------------------------------------------------------------- */
+.cmd {
+  font-size: var(--fs-15);
+  line-height: var(--lh-prose);
+  color: var(--fg-prose);
+  overflow-wrap: anywhere;
+}
+.cmd :where(p, ul, ol, h1, h2, h3, h4, blockquote, pre, table, hr) {
+  margin: 0;
+}
+.cmd > * + *,
+.cmd :is(.cmd-sub, blockquote) > * + * {
+  margin-top: 12px;
+}
+.cmd .ln {
+  display: block;
+}
+/* headings peach, h4 a step quieter (fg-1) — a role colour, not a state (DESIGN §«Правила» п.7) */
+.cmd :is(h1, h2, h3, h4) {
+  color: var(--chat-head);
+  font-weight: 600;
+  line-height: var(--lh-tight);
+}
+.cmd :is(h1, h2) {
+  font-size: var(--fs-17);
+}
+.cmd :is(h3, h4) {
+  font-size: var(--fs-15);
+}
+.cmd h4 {
+  color: var(--fg-1);
+}
+.cmd > * + :is(h1, h2) {
+  margin-top: 24px;
+}
+.cmd > * + :is(h3, h4) {
+  margin-top: 20px;
+}
+.cmd > :is(h1, h2, h3, h4) + * {
+  margin-top: 8px;
+}
+.cmd b {
+  color: var(--fg-0);
+  font-weight: 600;
+}
+.cmd s {
+  color: var(--fg-2);
+}
+.cmd a {
+  color: var(--accent);
+}
+.cmd .linklike {
+  font-weight: var(--fw-chat-label);
+}
+/* a link reads as one by a quiet underline too, not by its colour alone; under the pointer the line takes the colour */
+.cmd a,
+.cmd .linklike {
+  text-decoration: underline 1px var(--accent-line);
+  text-underline-offset: 3px;
+}
+.cmd a:hover,
+.cmd .linklike:hover {
+  text-decoration-color: currentColor;
+}
+/* code in a line: mono, warm sand on a faint terracotta fill («Глина», T-157) — told from the words by its colour, not by
+   being brighter (a brighter one shouted over them); the micro radius of .kbd — a 20 px mark rounded by 8 reads as a
+   pill; a mark broken by a line keeps its ends */
+.cmd code {
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: var(--chat-code-bg);
+  color: var(--chat-code);
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+/* a file Claude links (`[app.ts](src/app.ts#L42)`): its name, the path in the tooltip */
+.cmd .cmd-path {
+  text-decoration: underline dotted var(--fg-2);
+  text-underline-offset: 3px;
+  cursor: help;
+}
+.cmd ul,
+.cmd ol {
+  padding-left: 24px;
+}
+.cmd li + li {
+  margin-top: 4px;
+}
+.cmd li::marker {
+  color: var(--chat-mark);
+}
+.cmd ol > li::marker {
+  font-variant-numeric: tabular-nums;
+}
+.cmd .cmd-sub {
+  margin-top: 4px;
+}
+.cmd ul.checks {
+  list-style: none;
+  padding-left: 0;
+}
+.cmd li.check {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+.cmd li.check .box {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 4px;
+  border: 1px solid var(--mark-line);
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-0);
+}
+.cmd li.check.done {
+  color: var(--fg-2);
+}
+.cmd blockquote {
+  padding: 2px 0 2px 14px;
+  border-left: 3px solid var(--chat-quote);
+  color: var(--fg-1);
+}
+/* a rule in Claude's text: the quiet light line of the guide — a dark seam is not seen on the canvas (ΔL* 1) */
+.cmd > hr,
+.cmd-sub > hr {
+  border: 0;
+  border-top: 1px solid var(--guide-line);
+  margin-block: 20px;
+}
+/* a code block: mono on its own raised plate, its own sideways scroll — a long line never widens the screen; a head of
+   32 holds the language and «Скопировать», so the button never lies over the code */
+.cmd-code {
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat-code);
+  box-shadow: var(--raise);
+  overflow: hidden;
+}
+.cmd-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: var(--ctl-sm);
+  padding: 0 0 0 16px;
+  border-bottom: 1px solid var(--line);
+  box-shadow: var(--seam-hi);
+}
+.cmd-lang {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+}
+.cmd-code pre {
+  padding: 10px 16px 12px;
+  color: var(--term-fg);
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+  line-height: 1.55;
+  white-space: pre;
+  overflow-x: auto;
+  overflow-wrap: normal;
+  tab-size: 2;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+/* the syntax of a block (components/chat/highlight.ts): five warm roles, comments quiet in italics — the rest stays
+   --term-fg. No bold: the weight of mono is the same everywhere */
+.cmd-code .sx-kw {
+  color: var(--sx-kw);
+}
+.cmd-code .sx-str {
+  color: var(--sx-str);
+}
+.cmd-code .sx-num {
+  color: var(--sx-num);
+}
+.cmd-code .sx-fn {
+  color: var(--sx-fn);
+}
+.cmd-code .sx-type {
+  color: var(--sx-type);
+}
+.cmd-code .sx-com {
+  color: var(--fg-2);
+  font-style: italic;
+}
+/* the hover is a rounded plate inside the 32 px target, as every other hover (a square ran into the block's corner) */
+.cmd-copy {
+  flex: none;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  padding: 2px;
+  border-radius: var(--r-md);
+  background-clip: content-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-2);
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.cmd-copy:hover {
+  background: var(--bg-3);
+  color: var(--fg-0);
+}
+.cmd-copy:focus-visible {
+  outline-offset: -2px;
+}
+/* a table: its own sideways scroll, cells wrap at words (not at every letter) */
+.cmd-table {
+  overflow-x: auto;
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--raise);
+  overflow-wrap: break-word;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.cmd-table:focus-visible {
+  outline-offset: -2px;
+}
+.cmd-table table {
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-14);
+  line-height: 1.45;
+}
+.cmd-table :is(th, td) {
+  padding: 8px 14px;
+  text-align: left;
+  vertical-align: top;
+}
+.cmd-table th {
+  background: var(--chat-th-bg);
+  border-bottom: 1px solid var(--line);
+  color: var(--chat-head);
+  font-size: var(--fs-13);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.cmd-table tr + tr td {
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+}
+.cmd-table td {
+  min-width: 96px;
+}
+/* in a card and an agent's result: a step smaller */
+.cmd.small {
+  font-size: var(--fs-14);
+  line-height: 1.55;
+}
+.cmd.small > * + * {
+  margin-top: 10px;
+}
+.cmd.small :is(h1, h2) {
+  font-size: var(--fs-15);
+}
+.cmd.small :is(h3, h4) {
+  font-size: var(--fs-14);
+}
+
+/* ---------- tool calls: quiet rows of 32 ---------------------------------------------------------------------------- */
+/* the row lights up 8 px past the text column on each side: the entry carries that room (its paint is contained) */
+.ce.tool {
+  margin-inline: -8px;
+}
+.ct-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: var(--target);
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  text-align: left;
+  transition: background var(--t-fast) var(--ease);
+}
+button.ct-row:hover {
+  background: var(--fill-1);
+}
+.ct-row:focus-visible {
+  outline-offset: -2px;
+}
+.ct-row.static {
+  cursor: default;
+}
+.ct-ic {
+  color: var(--fg-2);
+}
+/* the icon takes the quiet colour of its kind (Tools.tsx `toolKind`); the word next to it stays fg-1 — the colour tells
+   the kinds apart in a long run of calls without flickering through the words */
+.ct-ic.k-read {
+  color: var(--kind-read);
+}
+.ct-ic.k-search {
+  color: var(--kind-search);
+}
+.ct-ic.k-cmd {
+  color: var(--kind-cmd);
+}
+.ct-ic.k-edit {
+  color: var(--kind-edit);
+}
+.ct-ic.k-web {
+  color: var(--kind-web);
+}
+.ct-label {
+  flex: none;
+  font-weight: var(--fw-chat-label);
+  color: var(--fg-1);
+}
+.ct-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+}
+/* what a call works on, when it is words (a search, a task, a message) — the face of the text: mono is for code */
+.ct-title.words {
+  font-family: var(--font-chat);
+  font-weight: var(--fw-chat);
+  font-size: var(--fs-13);
+}
+button.ct-row:hover .ct-title,
+.ct.open .ct-title,
+.ct-row:has(.ct-tail .spin) .ct-title {
+  color: var(--fg-1);
+}
+.ct-tail {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+}
+.ct-tail:empty {
+  display: none;
+}
+/* the turning ring «идёт» — of a call, «Claude пишет» and «Агенты» — is Claude's terracotta */
+.ct-tail .spin,
+.cw .spin {
+  color: var(--chat-mark);
+}
+.ct-stat {
+  display: inline-flex;
+  gap: 6px;
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+}
+.ct-stat .add {
+  color: var(--ok);
+}
+.ct-stat .del {
+  color: var(--err);
+}
+/* what a call did: under its words (8 + 16 + 10), mono on the first surface, high outputs scroll inside */
+.ct-details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 8px 10px 34px;
+}
+.ct-pre {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: var(--bg-chat-code);
+  box-shadow: var(--raise);
+  color: var(--fg-1);
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.ct-result.err .ct-pre {
+  border-color: var(--err-line);
+}
+.ct-k {
+  margin-bottom: 4px;
+  color: var(--err);
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+.ct-empty {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+/* the edit as lines: «было» on err-dim, «стало» on ok-dim, the sign in a gutter, unchanged lines quiet */
+.ct-diff {
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: var(--bg-chat-code);
+  box-shadow: var(--raise);
+  overflow: hidden;
+}
+.ct-diff-body {
+  max-height: 360px;
+  overflow: auto;
+  padding: 6px 0;
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+  line-height: 1.55;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.dl {
+  display: flex;
+  padding-right: 12px;
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dl .g {
+  flex: none;
+  width: 28px;
+  text-align: center;
+  user-select: none;
+}
+.dl .t {
+  flex: 1;
+  min-width: 0;
+}
+.dl.del {
+  background: var(--err-dim);
+  color: var(--fg-0);
+}
+.dl.del .g {
+  color: var(--err);
+}
+.dl.add {
+  background: var(--ok-dim);
+  color: var(--fg-0);
+}
+.dl.add .g {
+  color: var(--ok);
+}
+.dl.fold {
+  padding: 2px 12px 2px 28px;
+  font-family: var(--font-chat);
+  font-weight: var(--fw-chat);
+  font-size: var(--fs-13);
+}
+.ct-more {
+  display: block;
+  width: 100%;
+  min-height: var(--target);
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-weight: var(--fw-chat-label);
+  transition: background var(--t-fast) var(--ease);
+}
+.ct-more:hover {
+  background: var(--fill-1);
+}
+/* a group: «6 действий · Чтение, Поиск, Команда» or what runs now; opened — its rows along a guide line */
+.cg-chev {
+  transition: transform var(--t-fast) var(--ease);
+}
+.cg.open .cg-chev {
+  transform: rotate(90deg);
+}
+.cg-n {
+  flex: none;
+  font-weight: var(--fw-chat-label);
+  color: var(--fg-1);
+}
+.cg-what {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+.cg-labels {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cg-now {
+  flex: none;
+  color: var(--fg-2);
+}
+.cg-what .ct-label {
+  color: var(--fg-1);
+}
+.cg-err {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--err);
+}
+/* the guide stays a light line, the quietest one: a seam is not seen on the canvas, and the rows hang off it */
+.cg-list {
+  margin: 0 0 4px 16px;
+  border-left: 1px solid var(--guide-line);
+}
+
+/* ---------- agents ---------------------------------------------------------------------------------------------------- */
+/* a light card: an agent is a worker of its own, more than a call */
+.ca {
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--raise);
+}
+.ca-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-height: 56px;
+  padding: 9px 14px 9px 12px;
+  border-radius: inherit;
+  text-align: left;
+  transition: background var(--t-fast) var(--ease);
+}
+/* fill-1, as the rows of calls: bg-2 over the card's bg-1 was a step not seen */
+.ca-row:hover {
+  background: var(--fill-1);
+}
+/* agents started one after another: one card, a row each */
+.ca-group {
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--raise);
+  overflow: hidden;
+}
+.ca.flat {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.ca.flat + .ca.flat {
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+}
+.ca.flat .ca-row,
+.ca.flat.open .ca-row {
+  border-radius: 0;
+}
+.ca.open .ca-row {
+  border-radius: var(--r-lg) var(--r-lg) 0 0;
+}
+.ca-row:focus-visible {
+  outline-offset: -2px;
+}
+.ca-glyph {
+  flex: none;
+  width: 16px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-1);
+}
+/* an agent's ring and check are Claude's terracotta, as its type in the line under it; a stopped one stays quiet, a
+   failed one keeps the red dot (a state) */
+.ag-glyph.spin,
+.ag-glyph.done,
+.ag-type {
+  color: var(--chat-mark);
+}
+.ag-glyph.stopped {
+  color: var(--fg-2);
+}
+.ag-glyph.dotwrap {
+  display: inline-flex;
+}
+.ca-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ca-desc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-0);
+  font-weight: var(--fw-chat-label);
+  line-height: 22px;
+}
+.ca-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+.ca-last {
+  color: var(--fg-1);
+}
+.ca-time {
+  flex: none;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  line-height: 22px;
+  font-variant-numeric: tabular-nums;
+}
+.ca-open {
+  flex: none;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-2);
+}
+.ca-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px 14px 38px;
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+}
+.ca-result {
+  width: 100%;
+  max-height: 320px;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.ca-none {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+/* the list over the field: rows of 52, working ones first */
+.menu.chat-agents {
+  top: auto;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  min-width: 0;
+  max-width: none;
+  max-height: min(440px, calc(100cqh - 150px));
+  display: flex;
+  flex-direction: column;
+  animation-name: pop-in-up;
+}
+.al-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 10px 8px;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+.al-count {
+  color: var(--fg-2);
+  font-weight: var(--fw-chat);
+}
+.al-list {
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.menu .item.al-row {
+  align-items: flex-start;
+  min-height: 52px;
+}
+.al-desc,
+.al-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.al-time {
+  flex: none;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  line-height: 21px;
+  font-variant-numeric: tabular-nums;
+}
+/* an agent's conversation: a layer over the chat, its own head */
+.menu.chat-layer {
+  position: absolute;
+  inset: 0;
+  min-width: 0;
+  max-width: none;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--bg-0);
+  box-shadow: none;
+  z-index: 6;
+  animation: layer-in var(--t-base) var(--ease);
+}
+@keyframes layer-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+.cl-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  max-width: var(--chat-col);
+  min-height: 52px;
+  margin: 0 auto;
+  padding: 6px 24px 6px 16px;
+  border-bottom: 1px solid var(--line);
+  box-shadow: var(--seam-hi);
+}
+.chat.phone .cl-head {
+  padding: 6px 16px 6px 8px;
+}
+.cl-back {
+  flex: none;
+  padding: 0 10px 0 6px;
+  gap: 6px;
+}
+.cl-glyph {
+  flex: none;
+  width: 16px;
+  display: inline-flex;
+  justify-content: center;
+  color: var(--fg-1);
+}
+.cl-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.cl-desc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-0);
+  font-weight: 600;
+  line-height: var(--lh-tight);
+}
+.cl-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+.cl-live {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+.cl-chat {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.cl-chat[hidden] {
+  display: none;
+}
+.cl-chat > .chat,
+.cl-live > .chat {
+  flex: 1;
+  min-height: 0;
+}
+.cl-term {
+  position: absolute;
+  inset: 0;
+  background: var(--bg-0);
+}
+
+/* ---------- Claude asks: the question and the plan --------------------------------------------------------------- */
+/* the card's padding is named: its sticky row of buttons runs to the card's edges by the same amounts */
+.cc {
+  --cc-t: 14px;
+  --cc-r: 16px;
+  --cc-b: 16px;
+  --cc-l: 18px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: var(--cc-t) var(--cc-r) var(--cc-b) var(--cc-l);
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--raise);
+}
+/* it waits for the person: the bar of attention, as on a card of the board (§«Правила» п.6) */
+.cc.ask::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--warn);
+  animation: bar-in var(--t-slow) var(--ease);
+}
+/* decided: quieter — the plate a step darker (bg-1), closer to the canvas; still raised, so it keeps its edge */
+.cc.done {
+  --cc-t: 12px;
+  --cc-b: 12px;
+  --cc-l: 16px;
+  gap: 8px;
+  background: var(--bg-1);
+}
+.cc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cc-kind {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+.cc-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+/* a waiting card: its row of buttons sticks to the bottom of the feed — the top of a tall card (the question itself)
+   and its buttons are seen together at any height of the dock; it runs edge to edge of the card, over its bar */
+.cc.ask .cc-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  margin: 4px calc(-1 * var(--cc-r)) calc(-1 * var(--cc-b)) calc(-1 * var(--cc-l));
+  padding: 10px var(--cc-r) 14px var(--cc-l);
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+  background: var(--bg-chat); /* the card's own: stuck at the feed's bottom, what scrolls under it is not seen */
+}
+/* the row is square, the card's own corners cut it at the card's end; stuck at the edge of the feed it ends square —
+   a rounded one showed the bar of the card in its corner. clip, not hidden: hidden would make the card the row's
+   scroller and the row would stop sticking */
+.cc.ask {
+  overflow: clip;
+}
+.cc-note {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+.cc.term .cc-actions .btn {
+  margin-left: auto;
+}
+.cc.ask.term.told::before {
+  display: none;
+}
+.cq-term {
+  margin-left: auto;
+}
+.cq-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: -2px 0 2px;
+}
+.cq-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--ctl-sm);
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  font-weight: var(--fw-chat-label);
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.cq-step:hover {
+  color: var(--fg-0);
+}
+.cq-step.on {
+  background: var(--fill-2);
+  color: var(--fg-0);
+}
+.cq-q {
+  color: var(--fg-0);
+  font-size: var(--fs-15);
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.cq-hint {
+  margin-top: -6px;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+.cq-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cq-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  min-height: var(--ctl-xl);
+  padding: 10px 14px 10px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: var(--bg-2);
+  box-shadow: var(--raise);
+  text-align: left;
+  transition:
+    background var(--t-fast) var(--ease),
+    border-color var(--t-fast) var(--ease);
+}
+.cq-opt:hover {
+  background: var(--bg-3);
+}
+/* chosen: a step of the background and a brighter edge — not the accent (it is the «Ответить» of this card) */
+.cq-opt.on {
+  background: var(--fill-2);
+  border-color: var(--fg-2);
+}
+.cq-mark {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border: 1px solid var(--mark-line);
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    border-color var(--t-fast) var(--ease),
+    background var(--t-fast) var(--ease);
+}
+.cq-mark.box {
+  border-radius: 5px;
+}
+.cq-opt.on .cq-mark {
+  border-color: var(--fg-0);
+}
+.cq-opt.on .cq-mark.box {
+  background: var(--fg-0);
+  color: var(--bg-1);
+}
+/* own words typed in the main field: a chosen row of their own, the pencil instead of the mark */
+.cq-mark.own,
+.cq-opt.on .cq-mark.own {
+  border: 0;
+  color: var(--fg-1);
+}
+.cq-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fg-0);
+}
+.cq-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cq-label {
+  color: var(--fg-0);
+  font-weight: var(--fw-chat-label);
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.cq-desc {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  overflow-wrap: anywhere;
+}
+.cq-pair + .cq-pair {
+  margin-top: 4px;
+}
+.cq-was {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  overflow-wrap: anywhere;
+}
+.cq-ans {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--fg-0);
+  font-weight: var(--fw-chat-label);
+  overflow-wrap: anywhere;
+}
+.cq-ans .ic {
+  margin-top: 2px;
+  color: var(--fg-2);
+}
+/* declined: a fact, not an answer — one step quieter */
+.cq-ans.declined {
+  color: var(--fg-1);
+}
+/* the plan: a long one stands at its first screen; «Показать весь план» under a line (no fading — §«Правила» п.1) */
+.cp-text.folded {
+  max-height: 300px;
+  overflow: hidden;
+}
+.cp-more {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--target);
+  margin-top: -10px;
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+  background: var(--bg-chat);
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-weight: var(--fw-chat-label);
+  transition: color var(--t-fast) var(--ease);
+}
+.cc.done .cp-more {
+  background: var(--bg-1);
+}
+.cp-more:hover {
+  color: var(--fg-0);
+}
+.cp-more .ic {
+  transition: transform var(--t-fast) var(--ease);
+}
+.cp-more.on .ic {
+  transform: rotate(180deg);
+}
+.cp-outcome {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cp-outcome .ic {
+  color: var(--fg-2);
+}
+.cp-word {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg-0);
+  font-weight: var(--fw-chat-label);
+}
+/* never answered (the session is over): a fact, not a decision — one step quieter */
+.cp-word.quiet {
+  color: var(--fg-1);
+}
+.cp-outcome .linklike {
+  flex: none;
+  white-space: nowrap;
+}
+.cp-feedback {
+  padding-left: 24px;
+  color: var(--fg-1);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- lines between messages ------------------------------------------------------------------------------- */
+.cn.divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  text-align: center;
+}
+.cn.divider::before,
+.cn.divider::after {
+  content: '';
+  flex: 1;
+  min-width: 24px;
+  height: 1px;
+  background: var(--guide-line); /* a border of the history on the canvas: a dark seam would not be seen */
+}
+.cn.divider span {
+  max-width: 80%;
+  text-wrap: balance;
+}
+.cn.quiet {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+.cn.quiet .ic {
+  margin-top: 2px;
+}
+.cn.error {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 14px 10px 12px;
+  border: 1px solid var(--err-line);
+  border-radius: var(--r-lg);
+  background: var(--err-dim);
+  color: var(--fg-0);
+  overflow-wrap: anywhere;
+}
+.cn.error .ic {
+  margin-top: 2px;
+  color: var(--err);
+}
+.cn.command {
+  margin: 0;
+  max-height: 320px;
+  overflow: auto;
+  padding: 10px 14px;
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--raise);
+  color: var(--fg-1);
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- «Новые сообщения ↓» ------------------------------------------------------------------------------------ */
+.chat-pill,
+.chat-down {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 12px;
+  margin: 0 auto;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  background: var(--bg-float);
+  box-shadow: var(--shadow-float);
+  color: var(--fg-0);
+  animation: pop-in-up var(--t-base) var(--ease);
+  transition: background var(--t-fast) var(--ease);
+}
+.chat-pill {
+  width: fit-content;
+  height: var(--ctl-sm);
+  padding: 0 12px 0 14px;
+  border-radius: var(--r-full);
+  font-size: var(--fs-13);
+  font-weight: var(--fw-chat-label);
+}
+/* «к последнему» stands at the right edge of the column (in the middle it covered what is read); a wide chat puts it
+   outside the column — over the column it covered the times, «+8 −3» and «1 ошибка» of the rows (below) */
+.chat-down {
+  left: auto;
+  right: max(16px, calc((100% - var(--chat-col)) / 2 + 16px));
+  width: var(--ctl);
+  height: var(--ctl);
+  margin: 0;
+  border-radius: var(--r-full);
+  color: var(--fg-1);
+}
+.chat-pill:hover,
+.chat-down:hover {
+  background: var(--bg-float-hover);
+  color: var(--fg-0);
+}
+
+/* ---------- the field ------------------------------------------------------------------------------------------------ */
+/* the field floats over the end of the feed (ui/design/volume.md): the surface of a window and its shadow. It holds the focus
+   nearly always (a computer opens the chat with it): an accent frame would stand on the screen for good and argue with
+   «Отправить» (one accent, §«Правила» п.7) — the caret shows the focus */
+.cmp {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid transparent;
+  border-radius: var(--r-xl);
+  background: var(--bg-2);
+  box-shadow: var(--shadow-float);
+  transition:
+    background var(--t-fast) var(--ease),
+    box-shadow var(--t-fast) var(--ease);
+}
+.cmp:hover:not(:focus-within) {
+  background: var(--bg-2-hover);
+}
+/* the focus: a brighter top edge and a faint ring — a state; typing back after a click on the board, it shows the
+   field takes the text (§«Правила» п.5) */
+.cmp:focus-within {
+  box-shadow: var(--shadow-float-focus);
+}
+.cmp-field {
+  display: block;
+  width: 100%;
+  min-height: 40px;
+  max-height: calc(24px * 8 + 16px);
+  padding: 12px 16px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--fg-0);
+  font-size: var(--fs-15);
+  line-height: 24px;
+  resize: none;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+/* the card shows the focus: the field draws no ring of its own */
+.cmp-field:focus-visible {
+  outline: none;
+}
+.cmp-field:disabled {
+  cursor: default;
+}
+.cmp.off .cmp-field::placeholder {
+  color: var(--fg-2);
+}
+/* pictures pasted into the field (T-064): thumbnails 56 above the text, at its left edge; «×» in the corner on hover */
+.cmp-shots {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px 0;
+}
+.cmp-shot {
+  position: relative;
+  flex: none;
+  width: 56px;
+  height: 56px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-1);
+  transition: box-shadow var(--t-fast) var(--ease);
+}
+.cmp-shot:hover {
+  box-shadow: var(--raise-hover);
+}
+.cmp-shot-open {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: calc(var(--r-md) - 1px);
+  background: transparent;
+  overflow: hidden;
+  cursor: zoom-in;
+}
+.cmp-shot-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.cmp-shot img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: calc(var(--r-md) - 1px);
+}
+/* a target of 32 over the corner; the mark itself — a disc of 22 */
+.cmp-shot-x {
+  position: absolute;
+  top: -10px;
+  right: -10px;
+  z-index: 1;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity var(--t-fast) var(--ease);
+}
+.cmp-shot-x > span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid transparent;
+  border-radius: var(--r-full);
+  background: var(--bg-3);
+  box-shadow: var(--raise);
+  color: var(--fg-1);
+  transition:
+    color var(--t-fast) var(--ease),
+    background var(--t-fast) var(--ease);
+}
+.cmp-shot:hover .cmp-shot-x,
+.cmp-shot-x:focus-visible {
+  opacity: 1;
+}
+.cmp-shot-x:hover > span {
+  background: var(--bg-float-hover);
+  color: var(--fg-0);
+}
+.cmp-shot-x:focus-visible {
+  outline: none;
+}
+.cmp-shot-x:focus-visible > span {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.cmp-shots-why {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+/* stashed draft (T-285, ui/design/chat-stash.md): quiet strip at the top of the composer card; concentric radius r-sm (16 - 8) */
+.cmp-stash {
+  display: flex;
+  align-items: center;
+  margin: 8px 8px 0;
+  border-radius: var(--r-sm);
+  background: var(--fill-1);
+  min-width: 0;
+}
+.cmp-stash-main {
+  flex: 1;
+  min-width: 0;
+  height: var(--ctl-sm);
+  padding: 0 8px 0 10px;
+  border-radius: var(--r-sm);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  text-align: left;
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.cmp-stash-main:hover {
+  background: var(--fill-2);
+  color: var(--fg-0);
+}
+.cmp-stash-main > .ic {
+  flex: none;
+  color: var(--fg-2);
+}
+.cmp-stash-main:hover > .ic {
+  color: var(--fg-1);
+}
+.cmp-stash-k {
+  flex: none;
+  font-weight: var(--fw-chat-label);
+  color: var(--fg-1);
+  white-space: nowrap;
+}
+.cmp-stash-main:hover .cmp-stash-k {
+  color: var(--fg-0);
+}
+.cmp-stash-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+.cmp-stash-main:hover .cmp-stash-text {
+  color: var(--fg-1);
+}
+.cmp-stash-key {
+  flex: none;
+  color: var(--fg-2);
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+  white-space: nowrap;
+}
+.cmp-stash-x {
+  flex: none;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  border-radius: var(--r-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-2);
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.cmp-stash-x:hover {
+  background: var(--fill-2);
+  color: var(--fg-0);
+}
+/* idle-asleep status strip at top of composer (T-312): calm, same concentric radius as .cmp-stash */
+.cmp-sleep {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 8px 0;
+  padding: 4px 6px 4px 10px;
+  border-radius: var(--r-sm);
+  background: var(--fill-1);
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  min-width: 0;
+}
+.cmp-sleep-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cmp-sleep > .btn {
+  flex: none;
+}
+.cmp-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 8px 8px 6px;
+}
+/* static: the commands menu is placed against the whole field (.cmp), over it — not over the text being typed */
+.cmp-tools > .menu-wrap {
+  position: static;
+  min-width: 0;
+}
+.cmp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  height: var(--ctl-sm);
+  padding: 0 6px 0 10px;
+  border-radius: var(--r-md);
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-weight: var(--fw-chat-label);
+  white-space: nowrap;
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.cmp-chip:hover,
+.cmp-chip.on {
+  background: var(--fill-2);
+  color: var(--fg-0);
+}
+.cmp-chip .ic {
+  color: var(--fg-2);
+}
+.cmp-chip.agents {
+  padding-right: 10px;
+  flex: none;
+}
+.cmp-chip.agents.live {
+  color: var(--fg-0);
+}
+.cmp-chip.agents .spin {
+  color: var(--chat-mark);
+}
+.cmp-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cmp-short {
+  display: none;
+}
+.cmp-mode {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--fg-2);
+  font-weight: var(--fw-chat);
+}
+.cmp-mode::before {
+  content: '·';
+  margin-right: 6px;
+}
+/* the money of a session on a provider's profile (T-134, ui/design/providers.md §«Деньги сессии в чате»): a quiet fact after the
+   model's chip, not a button — «$0.0071 · из кэша 96 %»; prices not all known — the words in fg-1 */
+.cmp-money {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
+}
+.cmp-money .cmp-sum {
+  color: var(--fg-1);
+  font-weight: var(--fw-chat-label);
+}
+.cmp-money.unknown .cmp-sum {
+  font-weight: var(--fw-chat);
+}
+.cmp-money .cmp-cached::before {
+  content: '·';
+  margin-right: 6px;
+}
+.cmp-gap {
+  flex: 1;
+}
+.cmp-btn {
+  flex: none;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-md);
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.cmp-btn.stop {
+  background: var(--fill-2);
+  color: var(--fg-0);
+}
+.cmp-btn.stop:hover {
+  background: var(--fill-3);
+}
+/* the Esc is on its way: a spinner until the server answers (T-099) — a press meanwhile sends nothing more */
+.cmp-btn.stop.wait,
+.cmp-btn.stop.wait:hover {
+  background: var(--fill-2);
+  color: var(--fg-1);
+  cursor: default;
+}
+/* «Отправить»: quiet while there is nothing to send, the accent when there is — the one main action of the chat */
+.cmp-btn.send {
+  background: var(--fill-1);
+  color: var(--fg-2);
+  cursor: default;
+}
+.cmp-btn.send.ready {
+  background: var(--accent);
+  color: var(--accent-fg);
+  cursor: pointer;
+}
+.cmp-btn.send.ready:hover {
+  background: var(--accent-hover);
+}
+.cmp-btn.send.ready:active {
+  background: var(--accent-active);
+}
+/* the microphone (T-105, ui/design/voice.md): the icon alone — no fill, no frame (the owner asked for it so); hover lightens it */
+.cmp-btn.mic {
+  background: transparent;
+  color: var(--fg-2);
+}
+.cmp-btn.mic:hover {
+  color: var(--fg-0);
+}
+.cmp-btn.mic:active {
+  color: var(--fg-1);
+}
+/* the bar in place of the field while it records and OpenRouter listens: × · the wave · the time · ■ · ↑ */
+.cmp-voice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 56px;
+  padding: 0 8px 0 10px;
+}
+.vb-wave {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  color: var(--fg-1);
+}
+.vb-time {
+  flex: none;
+  min-width: 36px;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+.cmp-btn.vb-x {
+  background: var(--fill-1);
+  color: var(--fg-1);
+}
+.cmp-btn.vb-x:hover {
+  background: var(--fill-2);
+  color: var(--fg-0);
+}
+/* ■: the recording goes on — the accent's ring (a state, §«Правила» п.2); the words go into the field */
+.cmp-btn.vb-stop {
+  background: var(--fill-1);
+  color: var(--fg-0);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.cmp-btn.vb-stop:hover {
+  background: var(--fill-2);
+}
+.cmp-voice.busy .cmp-btn.vb-stop {
+  box-shadow: none;
+  color: var(--fg-1);
+}
+.cmp-voice .cmp-btn[aria-disabled='true'] {
+  cursor: default;
+}
+/* why the last recording did not turn into words: a line over the field, what to do — a link at its end */
+.cmp-voice-why {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  column-gap: 12px;
+  padding: 8px 8px 0 16px;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+.vw-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.vw-x {
+  flex: none;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-md);
+  color: var(--fg-2);
+}
+.vw-x:hover {
+  background: var(--fill-2);
+  color: var(--fg-0);
+}
+/* the commands menu opens upwards from its chip */
+.menu.cmp-menu {
+  top: auto;
+  bottom: calc(100% + 8px);
+  left: 0;
+  min-width: 300px;
+  max-width: min(360px, calc(100cqw - 32px));
+  animation-name: pop-in-up;
+}
+.cm-scroll {
+  max-height: min(380px, calc(100cqh - 220px));
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.menu .item.cm-back {
+  min-height: 40px;
+  color: var(--fg-1);
+}
+.menu .item.cm-back > .ic {
+  color: var(--fg-1);
+}
+.menu .item.cm-pick {
+  min-height: 40px;
+}
+.menu .item.cm-pick.current .main > span:first-child {
+  color: var(--fg-0);
+}
+.menu .item.cm-pick .check {
+  color: var(--fg-0);
+}
+.cm-note {
+  padding: 8px 10px;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+.cm-note.err {
+  color: var(--err);
+}
+/* the model profiles (T-081) stand apart from Claude Code's models under them: a faint dashed line, nothing louder */
+.cm-own-sep {
+  margin: 4px 10px;
+  border-top: 1px dashed var(--dash-line);
+  opacity: 0.55;
+}
+/* the «/» list (T-078, ui/design/chat.md §«Команды после «/»»): over the whole field, as the agents list — Claude Code's commands for what
+   follows the slash; a row — «/name», its other names and what goes after it, under them its words in one line */
+.menu.chat-slash {
+  top: auto;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  min-width: 0;
+  max-width: none;
+  max-height: min(400px, calc(100cqh - 150px));
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+  animation-name: pop-in-up;
+}
+.menu .item.sl-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  min-height: 48px;
+}
+.sl-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.sl-name {
+  flex: none;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-0);
+  font-family: var(--mono);
+  font-size: var(--fs-mono);
+  font-weight: 500;
+}
+.sl-alias,
+.sl-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+}
+.sl-alias {
+  flex: 0 1 auto;
+}
+.sl-hint {
+  flex: 1 1 0;
+}
+.sl-desc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+/* the rewind of the conversation (T-078, ui/design/chat.md §«Откат разговора»): over the whole field, as the «/» list — the person's
+   messages, the newest at the bottom; then the confirmation with its buttons */
+.menu.chat-rewind {
+  top: auto;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  min-width: 0;
+  max-width: none;
+  display: flex;
+  flex-direction: column;
+  max-height: min(420px, calc(100cqh - 150px));
+  animation-name: pop-in-up;
+}
+.rw-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px 8px;
+  color: var(--fg-0);
+  font-weight: var(--fw-chat-label);
+}
+.rw-sub {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  font-weight: var(--fw-chat);
+}
+.rw-list {
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.menu .item.rw-row {
+  min-height: 40px;
+}
+.rw-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rw-text.cmd,
+.rw-quote.cmd {
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+}
+.rw-time {
+  flex: none;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+}
+.rw-quote {
+  margin: 0 10px;
+  padding: 8px 12px;
+  border-radius: var(--r-sm);
+  background: var(--fill-1);
+  color: var(--fg-0);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.rw-note {
+  padding: 8px 10px 0;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+.rw-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 10px 6px;
+}
+/* the session takes no messages: one line why, in the place of the field */
+.cmp-block {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-height: 56px;
+  padding: 10px 10px 10px 18px;
+  border: 1px solid transparent;
+  border-radius: var(--r-xl);
+  background: var(--bg-chat);
+  box-shadow: var(--raise);
+}
+.cmp-block.attention::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--warn);
+}
+.cmp-why {
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  flex-direction: column;
+}
+.cmp-why-main {
+  color: var(--fg-0);
+  font-weight: var(--fw-chat-label);
+}
+.cmp-why-sub {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+/* a permission Claude Code asks (T-095): what for, the call in full below, «Разрешить» / «Запретить» under it */
+.cmp-block.perm {
+  align-items: flex-start;
+}
+.cmp-block.perm > .st-warn {
+  margin-top: 2px;
+}
+.cmp-perm-title {
+  margin-left: 8px;
+  color: var(--fg-0);
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+  overflow-wrap: anywhere;
+}
+.cmp-perm-detail {
+  flex: 1 0 100%;
+  margin: 0;
+  max-height: 160px;
+  overflow: auto;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: var(--bg-chat-code);
+  box-shadow: var(--raise);
+  color: var(--fg-1);
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.cmp-perm-actions {
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cmp-perm-term {
+  margin-left: auto;
+}
+.chat.touch .cmp-perm-actions .btn {
+  height: var(--ctl-lg);
+}
+.chat.touch .cmp-perm-term {
+  min-height: var(--ctl-lg);
+}
+/* the session is over: what happened and what next, in the place of the field; a crash — the bar of --err */
+.cmp-block.end {
+  padding-left: 18px;
+}
+.cmp-block.crashed::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--err);
+}
+.cmp-end-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+/* ---------- «Обычный · Суть · СДВГ» (T-223, ui/design/answer-style.md): the style of answers of the tab on screen ---------- */
+.style-switch button {
+  padding: 0 10px;
+}
+.style-switch button:disabled {
+  color: var(--fg-2);
+  cursor: default;
+}
+.style-switch button.on:disabled {
+  color: var(--fg-1);
+}
+/* the field's menu on the phone: the words over the segment, the segment the menu's width, 40 for a finger */
+.cm-style {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px 10px;
+}
+.cm-style-label {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+.cm-style .style-switch {
+  height: var(--ctl-lg);
+  width: 100%;
+}
+.cm-style .style-switch button {
+  flex: 1;
+  justify-content: center;
+}
+
+/* ---------- «Чат | Терминал» in the dock's strip ---------------------------------------------------------------- */
+.view-switch button {
+  gap: 6px;
+  padding: 0 10px;
+}
+.view-switch button .ic {
+  color: inherit;
+}
+/* the PC bar (T-093, T-097, ui/design/dock-bar.md): 32 high and raised (`.seg`: --bg-ctl + --raise), as the other groups of the
+   bar; a segment takes the whole height (the target stays 32), the shown one is the raised pill of «Доска / Граф» 2 px
+   inside — a transparent border of 2, the background clipped to the padding box (state colours via
+   `background-color`: the shorthand would reset the clip) */
+.dock-tabs .right .view-switch,
+.dock-tabs .right .style-switch {
+  height: var(--ctl-sm);
+  padding: 0;
+  gap: 0;
+  border: 0;
+}
+.dock-tabs .right .view-switch button,
+.dock-tabs .right .style-switch button {
+  border: 2px solid transparent;
+  border-radius: var(--r-md);
+  background-clip: padding-box;
+  padding: 0 8px;
+}
+.dock-tabs .right .view-switch button:not(.on):hover,
+.dock-tabs .right .view-switch button:not(.on).is-hover,
+.dock-tabs .right .style-switch button:not(.on):not(:disabled):hover,
+.dock-tabs .right .style-switch button:not(.on):not(:disabled).is-hover {
+  background-color: var(--fill-1);
+}
+.dock-tabs .right .view-switch button.on,
+.dock-tabs .right .style-switch button.on {
+  background-color: var(--bg-3);
+  box-shadow: var(--edge-hi);
+}
+/* the phone: one button «the other view», 44 × 40 */
+.view-switch.compact {
+  width: 44px;
+  height: var(--ctl-lg);
+  color: var(--fg-0);
+}
+/* the strip measures itself: a tight one keeps the switch's icons only (the words — in the tooltip) */
+.dock-tabs {
+  container: docktabs / inline-size;
+}
+@container docktabs (max-width: 1180px) {
+  .view-switch:not(.compact) button {
+    width: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+  .view-switch:not(.compact) .vs-word {
+    display: none;
+  }
+  /* the PC bar's switch is 32 high: its icon segments are 32 squares, as the other cells of the bar */
+  .dock-tabs .right .view-switch button {
+    width: var(--ctl-sm);
+    padding: 0;
+  }
+}
+
+/* ---------- over the terminal: the question or the plan waits in the chat ------------------------------------------- */
+.term-ask {
+  position: absolute;
+  top: 12px;
+  left: 0;
+  right: 0;
+  z-index: 10;
+  width: min(720px, calc(100% - 24px));
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 8px 8px 18px;
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background: var(--bg-float);
+  box-shadow: var(--shadow-float);
+  animation: pop-in var(--t-base) var(--ease);
+}
+.term-ask::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--warn);
+}
+.ta-glyph {
+  flex: none;
+}
+.ta-text {
+  flex: 1;
+  min-width: 160px;
+  display: flex;
+  flex-direction: column;
+}
+.ta-main {
+  color: var(--fg-0);
+  font-weight: 500;
+}
+.ta-sub {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+.ta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* ---------- a narrow chat (a phone, a narrow window): the field keeps its words, the mode goes ----------------- */
+/* a wide chat: «↓» outside the column, right of it */
+@container chat (min-width: 880px) {
+  .chat-down {
+    right: calc((100% - var(--chat-col)) / 2 - 44px);
+  }
+}
+
+/* a wide dock (a computer's screen): a wider column and the whole chat a step larger — the type scale of the board one
+   step up, so the line of text stays ≈ 110 characters while the column takes more of the screen; the values are the
+   scale's own (13 → 14, 14 → 15 …), written out: a token defined by a token redefined here would chain to the end.
+   Up to 1360 px nothing changes — a MacBook, a narrow dock, the phone */
+@container chat (min-width: 1360px) {
+  .chat-main,
+  .chat-bottom,
+  .chat-drop,
+  .menu.chat-layer {
+    --chat-col: var(--chat-col-l);
+    --fs-13: 14px;
+    --fs-14: 15px;
+    --fs-15: 16px;
+    --fs-17: 18px;
+    --fs-mono: 14px;
+    /* the body sets 14 px once (app.css): what inherits it inside the chat takes the step too */
+    font-size: var(--fs-14);
+  }
+}
+@container chat (min-width: 1800px) {
+  .chat-main,
+  .chat-bottom,
+  .chat-drop,
+  .menu.chat-layer {
+    --chat-col: var(--chat-col-xl);
+    --fs-15: 17px;
+    --fs-17: 19px;
+  }
+}
+
+@container chat (max-width: 560px) {
+  .cmp-mode,
+  .cmp-money .cmp-cached,
+  .cmp-stash-key {
+    display: none;
+  }
+  /* a table on a phone: columns as narrow as their words, code in a cell wraps instead of pushing the table wider */
+  .cmd-table td {
+    min-width: 0;
+  }
+  .cmd-table code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .cmp-chip .cmp-long {
+    display: none;
+  }
+  .cmp-chip .cmp-short {
+    display: inline;
+  }
+  /* an agent's last step is the point of its row: two lines rather than «…» */
+  .ca-meta,
+  .al-sub {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    white-space: normal;
+  }
+  .cu-bubble,
+  .cu-thumbs {
+    max-width: 88%;
+  }
+  .cu-thumb {
+    width: 64px;
+    height: 64px;
+  }
+  .cc {
+    --cc-t: 12px;
+    --cc-r: 14px;
+    --cc-b: 14px;
+    --cc-l: 16px;
+  }
+}
+
+/* ---------- files Claude named (T-206, ui/design/chat-files.md): a row of buttons under its text ---------------------- */
+.cf-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+/* files Claude sent (SendUserFile, T-221): under the call's row, from where its title starts (8 + icon 16 + gap 10) */
+.ct > .cf-row {
+  margin: 4px 0 8px;
+  padding-left: 34px;
+}
+/* a card of the chat (as an agent's): the face 40, the name over «Таблица · 24 КБ»; a press — the whole card */
+.cf {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  max-width: min(100%, 320px);
+  height: 56px;
+  padding: 8px 16px 8px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--raise);
+  color: var(--fg-0);
+  font: inherit;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition: box-shadow var(--t-fast) var(--ease);
+}
+.cf:hover {
+  box-shadow: var(--raise-hover);
+}
+.cf:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.cf[aria-busy] {
+  cursor: progress;
+}
+/* the icon of its kind in the quiet colour of the calls (reading, a command, a page…); a picture covers it */
+.cf-face {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--r-sm);
+  background: var(--fill-1);
+  color: var(--fg-1);
+  overflow: hidden;
+}
+.cf-face img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.cf-face.k-image {
+  color: var(--kind-edit);
+}
+.cf-face:is(.k-video, .k-audio) {
+  color: var(--kind-search);
+}
+.cf-face.k-table {
+  color: var(--kind-cmd);
+}
+.cf-face:is(.k-doc, .k-pdf, .k-file) {
+  color: var(--kind-read);
+}
+.cf-face.k-page {
+  color: var(--kind-web);
+}
+.cf-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+/* the ellipsis takes the stem, the extension stays seen */
+.cf-name {
+  display: flex;
+  min-width: 0;
+  font-size: var(--fs-14);
+  font-weight: var(--fw-chat-label);
+  line-height: var(--lh-tight);
+}
+.cf-stem {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cf-ext {
+  flex: none;
+  white-space: nowrap;
+}
+.cf-meta {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  line-height: var(--lh-tight);
+  white-space: nowrap;
+}
+.cf:hover .cf-meta {
+  color: var(--fg-1);
+}
+/* over the chat (the picture window of a task, app.css .pic-view): the name in the head, «Скачать», the file on the stage */
+.fv-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-0);
+  font-size: var(--fs-14);
+}
+.file-view .pv-count {
+  flex: none;
+  white-space: nowrap;
+}
+.file-view .pv-meta {
+  flex: none;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.file-view.touch .pv-meta {
+  margin-left: 4px;
+}
+.file-view .fv-save {
+  flex: none;
+  gap: 6px;
+  color: var(--fg-1);
+}
+.file-view .fv-save:hover {
+  color: var(--fg-0);
+}
+/* «Сохранить» with unsaved edits: the accent button keeps its own dark letters */
+.file-view .fv-save.primary,
+.file-view .fv-save.primary:hover {
+  color: var(--accent-fg);
+}
+/* a finger: «Скачать» is its icon, a target of 40, as the arrows and × beside it */
+.file-view.touch .fv-save {
+  width: var(--ctl-lg);
+  height: var(--ctl-lg);
+  padding: 0;
+  justify-content: center;
+  background: var(--bg-float);
+  box-shadow: var(--raise);
+}
+.file-view.touch .fv-save-word {
+  display: none;
+}
+.file-view.touch .fv-save.primary {
+  background: var(--accent);
+}
+/* a tool that stays on («Запрос» of a base, «Перенос» of a text): a pressed plate, as a chosen segment */
+.file-view .fv-save[aria-pressed='true'] {
+  background: var(--fill-1);
+  color: var(--fg-0);
+}
+/* a tool of a word only («Текст», «Запрос»): the same plate of 40, as wide as its word */
+.file-view.touch .fv-save:has(> .fv-tool-word) {
+  width: auto;
+  padding: 0 12px;
+  white-space: nowrap;
+}
+.file-view.touch .pv-head {
+  gap: 4px;
+  padding-left: 16px;
+}
+.fv-video {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: var(--r-md);
+  background: #000;
+  box-shadow: var(--shadow-float);
+}
+.fv-audio {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  width: min(440px, 100%);
+  padding: 32px 24px 24px;
+  border-radius: var(--r-xl);
+  background: var(--bg-float);
+  box-shadow: var(--shadow-float);
+  color: var(--kind-search);
+}
+.fv-audio-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-0);
+  font-size: var(--fs-15);
+}
+.fv-audio audio {
+  width: 100%;
+}
+.fv-wait,
+.fv-fail {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-1);
+  font-size: var(--fs-14);
+}
+.fv-fail {
+  flex-direction: column;
+  gap: 16px;
+  max-width: 420px;
+  padding: 24px;
+  border-radius: var(--r-lg);
+  background: var(--bg-float);
+  box-shadow: var(--shadow-float);
+  text-align: center;
+}
+/* a csv as a table: the card of a table in Claude's text, bigger — the head stays on top, the cells scroll both ways */
+.fv-table {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+}
+.fv-table-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+.fv-table table {
+  width: max-content;
+  border-collapse: separate;
+  border-spacing: 0;
+  color: var(--fg-prose);
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+}
+.fv-table th {
+  position: sticky;
+  top: 0;
+  padding: 8px 12px;
+  background: var(--chat-th-bg);
+  color: var(--chat-head);
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+/* the table is as wide as its cells (a narrow screen scrolls it sideways, «/orders?page=1» stays whole); a long cell wraps past 22em */
+.fv-table td {
+  padding: 6px 12px;
+  border-top: 1px solid var(--line);
+  vertical-align: top;
+}
+.fv-cell {
+  max-width: 22em;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+.fv-more {
+  flex: none;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+/* an HTML page inside the chat viewer (T-299): fills the stage cleanly on PC/MacBook and edge-to-edge on touch phones */
+.fv-page {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: var(--r-md);
+  background: #fff;
+  color-scheme: light;
+  box-shadow: var(--shadow-float);
+}
+.file-view.touch.fv-page-mode .pv-stage {
+  padding: 0;
+}
+.file-view.touch .fv-page {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* ---------- the viewer of a file (T-309, ui/design/chat-files.md §«Просмотрщик»): zoom, the stage's buttons, a document filling the stage ---------- */
+/* the page itself never pinch-zooms over the viewer: a stage zooms the file (a picture — `none`, its own pan) */
+.file-view {
+  touch-action: pan-x pan-y;
+}
+.fv-tools {
+  display: contents;
+}
+.fv-tools .btn {
+  flex: none;
+  gap: 6px;
+}
+.fv-zoom {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-md);
+  background: var(--bg-float);
+  box-shadow: var(--raise);
+}
+.fv-zoom .btn {
+  height: 32px;
+  color: var(--fg-1);
+}
+.fv-zoom .btn.icon {
+  width: 32px;
+}
+.fv-zoom .btn:hover {
+  color: var(--fg-0);
+}
+.fv-zoom-pct {
+  min-width: 64px;
+  justify-content: center;
+  padding: 0 6px;
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+}
+/* a document, a sheet, a text, a base: a solid window (the board does not show through its buttons), the file fills the stage (no centring, its own scroll) */
+.file-view.fv-doc-mode {
+  background: var(--bg-0);
+}
+.file-view.fv-doc-mode .pv-stage {
+  align-items: stretch;
+  justify-content: stretch;
+}
+.fv-fill {
+  position: absolute;
+  inset: 0 16px 16px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.file-view.touch .fv-fill {
+  inset: 0;
+}
+.file-view.touch.fv-doc-mode .pv-stage {
+  padding: 0;
+}
+/* the scroller of a document: two fingers zoom it (useDocZoom), one scrolls it natively */
+.fv-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-x pan-y;
+}
+/* a picture: the whole stage is its own — no browser pan or pinch, every gesture zooms or moves it (ImageStage) */
+.fv-img {
+  position: absolute;
+  inset: 0 16px 16px;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.file-view.touch .fv-img {
+  inset: 0;
+}
+.fv-img.zoomed {
+  cursor: grab;
+}
+.fv-img.zoomed:active {
+  cursor: grabbing;
+}
+.pv-stage .fv-img img {
+  position: absolute;
+  left: 0;
+  top: 0;
+  max-width: none;
+  max-height: none;
+  transform-origin: 0 0;
+  will-change: transform;
+  border-radius: 0;
+}
+/* a line over a stage: saved, why not, the start of a large file shown */
+.fv-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-float);
+  box-shadow: var(--raise);
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+.fv-bar.err {
+  color: var(--err);
+}
+.file-view.touch .fv-bar {
+  margin: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.fv-tool-word {
+  font-size: var(--fs-13);
+}
+/* a text or code: the card of a code block of the chat, the whole stage */
+.fv-text-scroll {
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--shadow-float);
+  color: var(--term-fg);
+  font-family: var(--mono);
+  font-size: var(--fs-mono);
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.file-view.touch .fv-text-scroll {
+  border-radius: 0;
+  box-shadow: none;
+}
+.fv-text-zoom {
+  min-width: max-content;
+  min-height: 100%;
+}
+.fv-code {
+  display: flex;
+  align-items: flex-start;
+  line-height: 1.55;
+}
+.fv-code pre {
+  margin: 0;
+  font: inherit;
+}
+.fv-gutter {
+  position: sticky;
+  left: 0;
+  flex: none;
+  padding: 12px 12px 12px 16px;
+  border-right: 1px solid var(--line);
+  background: var(--bg-chat);
+  color: var(--fg-2);
+  text-align: right;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.fv-src {
+  padding: 12px 16px;
+  white-space: pre;
+  tab-size: 4;
+}
+/* wrapped text and a note reflow to the width, but never narrower than a phone's column: zoomed in far, the lines stay
+   whole and the page scrolls sideways (a pinch is a magnifier, not «one word a line») */
+.fv-text-zoom:has(.fv-code.wrap),
+.fv-text-zoom:has(.fv-md) {
+  min-width: 300px;
+}
+.fv-code.wrap .fv-src {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.fv-text-scroll .sx-kw {
+  color: var(--sx-kw);
+}
+.fv-text-scroll .sx-str {
+  color: var(--sx-str);
+}
+.fv-text-scroll .sx-num {
+  color: var(--sx-num);
+}
+.fv-text-scroll .sx-fn {
+  color: var(--sx-fn);
+}
+.fv-text-scroll .sx-type {
+  color: var(--sx-type);
+}
+.fv-text-scroll .sx-com {
+  color: var(--fg-2);
+  font-style: italic;
+}
+/* a note drawn as in the chat, a column for reading */
+.fv-md {
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 20px 24px 32px;
+  font-family: var(--font-chat);
+}
+.file-view.touch .fv-md {
+  padding: 16px;
+}
+/* editing: the field takes the stage and scrolls itself */
+.fv-text-scroll.editing {
+  display: flex;
+  overflow: hidden;
+}
+.fv-text-scroll.editing .fv-text-zoom {
+  flex: 1 1 auto;
+  display: flex;
+  min-width: 0;
+}
+.fv-text-area {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  padding: 12px 16px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--term-fg);
+  font: inherit;
+  line-height: 1.55;
+  tab-size: 4;
+  caret-color: var(--fg-0);
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+
+/* a SQLite base: the table to choose and the page of rows over the grid, «Запрос» under them */
+.fv-db-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  margin-bottom: 8px;
+}
+.file-view.touch .fv-db-head {
+  margin: 0;
+  padding: 4px 12px;
+}
+.fv-db-tables {
+  min-width: 0;
+  max-width: min(360px, 60vw);
+  height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--bg-float);
+  box-shadow: var(--raise);
+  color: var(--fg-0);
+  font: inherit;
+  font-size: var(--fs-14);
+}
+.fv-db-pages {
+  display: inline-flex;
+  gap: 2px;
+}
+.fv-db-ask {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.file-view.touch .fv-db-ask {
+  padding: 0 12px 8px;
+}
+.fv-db-sql {
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: var(--r-md);
+  outline: none;
+  resize: vertical;
+  background: var(--bg-chat);
+  box-shadow: var(--shadow-float);
+  color: var(--term-fg);
+  font-family: var(--mono);
+  font-size: var(--fs-mono);
+  line-height: 1.5;
+}
+.fv-db-ask-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fv-db-scroll {
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--shadow-float);
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.file-view.touch .fv-db-scroll {
+  border-radius: 0;
+  box-shadow: none;
+}
+.fv-db-zoom {
+  width: max-content;
+  min-width: 100%;
+}
+.fv-db-grid {
+  border-collapse: separate;
+  border-spacing: 0;
+  color: var(--fg-prose);
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+}
+.fv-db-grid th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 8px 12px;
+  background: var(--chat-th-bg);
+  color: var(--chat-head);
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+.fv-db-grid td {
+  max-width: 28em;
+  padding: 6px 12px;
+  border-top: 1px solid var(--line);
+  vertical-align: top;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.fv-db-grid .fv-db-num {
+  text-align: right;
+  white-space: nowrap;
+}
+.fv-db-grid .fv-db-null {
+  color: var(--fg-2);
+  font-style: italic;
+}
+.fv-db-grid .fv-db-n {
+  position: sticky;
+  left: 0;
+  background: var(--bg-chat);
+  color: var(--fg-2);
+  text-align: right;
+}
+.fv-db-grid th.fv-db-n {
+  z-index: 2;
+  background: var(--chat-th-bg);
+}
+.fv-db-empty {
+  padding: 24px;
+}
+
+.fv-note {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+.fv-err {
+  color: var(--err);
+  font-size: var(--fs-13);
+}
+
+/* ---------- the phone: the chat takes the screen; what stands at the bottom edge keeps 16 px to it (ui/design/phone.md §«Вёрстка телефона») -------- */
+.chat.phone .chat-col {
+  padding: 16px 16px 12px;
+}
+/* 16 px today (the page has no `viewport-fit=cover`, the insets are 0 — ui/design/phone.md §«Вёрстка телефона»); the insets win if they ever come */
+.chat.phone .chat-bottom {
+  padding: 4px max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+.chat.phone .menu.cmp-menu {
+  max-width: calc(100cqw - 32px);
+}
+/* a file a row of its own: the name is read whole more often than not */
+.chat.phone .cf {
+  flex: 1 1 100%;
+  max-width: 100%;
+}
+
+/* ---------- a finger: targets of 40–44, presses answer with a step of the background, no hover -------------------- */
+.chat.touch .ct-row {
+  min-height: 40px;
+}
+.chat.touch .menu .item.sl-row {
+  min-height: 52px;
+}
+.chat.touch .menu .item.rw-row {
+  min-height: 48px;
+}
+.chat.touch .ca-row {
+  min-height: 60px;
+}
+.chat.touch .cq-opt {
+  min-height: 48px;
+}
+.chat.touch :is(.cmp-btn, .cmp-chip, .cmp-stash-main, .cmp-stash-x) {
+  height: var(--ctl-lg);
+}
+.chat.touch :is(.cmp-btn, .cmp-stash-x) {
+  width: var(--ctl-lg);
+}
+/* no hover for a finger: «×» of a picture is always there, its target 40 */
+.chat.touch .cmp-shot-x {
+  opacity: 1;
+  top: -14px;
+  right: -14px;
+  width: var(--ctl-lg);
+  height: var(--ctl-lg);
+}
+.chat.touch .cmd-code-head {
+  height: var(--ctl-lg);
+}
+.chat.touch .cmd-copy {
+  width: var(--ctl-xl);
+  height: var(--ctl-lg);
+}
+.chat.touch .cq-step {
+  height: var(--ctl-lg);
+  padding: 0 14px;
+}
+.chat.touch .cq-term {
+  min-height: var(--ctl-lg);
+  margin: -4px 0;
+}
+.chat.touch .chat-down {
+  width: var(--ctl-lg);
+  height: var(--ctl-lg);
+}
+/* a press is a step of the background for any pointer, not only a finger (§«Правила» п.5) */
+.chat :is(button.ct-row, .cq-opt, .cp-more, .ca-row):active {
+  background: var(--fill-2);
+}
+@media (hover: none) {
+  .chat button.ct-row:hover,
+  .chat .cmp-stash-main:hover,
+  .chat .cmp-stash-x:hover {
+    background: transparent;
+  }
+  .chat .cq-opt:not(.on):hover {
+    background: var(--bg-2);
+  }
+  .chat .ca-row:hover {
+    background: transparent;
+  }
+  .chat .cmp:hover:not(:focus-within) {
+    background: var(--bg-2);
+  }
+}
+/* Safari on iPhone zooms the page into a field with text under 16 px */
+@supports (-webkit-touch-callout: none) {
+  .chat.touch .cmp-field {
+    font-size: var(--fs-17);
+  }
+}
+/* the phone's strip over the open terminals: the switch at its right end, icons only, 40 for a finger */
+@media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
+  .dock-tabs .view-switch {
+    flex: none;
+    margin: 0 12px 0 8px;
+  }
+  .term-ask {
+    top: 8px;
+    width: calc(100% - 16px);
+  }
+}
+
+/* a finger on the phone's strip: the «×» of the shown plate is 40 wide and as tall as the plate (40 with its edge) */
+@media (pointer: coarse) {
+  .dock-tabs .tab.on .x {
+    width: var(--ctl-lg);
+    height: 38px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spin,
+  .menu.chat-layer,
+  .chat-pill,
+  .chat-down,
+  .term-ask,
+  .cc.ask::before {
+    animation: none;
+  }
+}
+
+/* the second opinion of the task over the field (T-072, ui/design/other-models.md §«Второе мнение»): the models' rows say, nothing to open */
+.menu .item.rv-row {
+  cursor: default;
+  min-height: var(--ctl-xl);
+  align-items: center;
+}
+.menu .item.rv-row:hover {
+  background: none;
+}
+.rv-state {
+  margin-left: 4px;
+  color: var(--fg-1);
+  font-weight: var(--fw-chat);
+}
+.chat-review .rv-note {
+  padding: 4px 10px 8px;
+  color: var(--warn);
+  font-size: var(--fs-13);
+}
+.chat-review .rv-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 4px 2px;
+  margin-top: 4px;
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+}
+
+/* T-293 (ui/design/roles.md §«Бейдж роли»): the role a live subagent was called by — a chip in Claude's terracotta before
+   its description, on the plaque, in the list of agents and in the head of its live chat */
+.chip.ag-role {
+  height: 22px;
+  margin-right: 8px;
+  padding: 0 7px;
+  background: var(--chat-code-bg);
+  color: var(--chat-mark);
+  vertical-align: 1px;
+}

@@ -1,0 +1,68 @@
+/**
+ * HTTP of the voice input (T-105, SPEC §«HTTP/WS API» «Голосовой ввод»): `GET|PATCH /api/voice`, `POST /api/voice/check`,
+ * `GET /api/voice/models`, `POST /api/voice/transcribe`; `GET /api/voice?warm=1` also opens the way to the recognition
+ * (T-195). No project needed: the key and the model belong to the person.
+ * Devices may dictate. The HTTP device gate reserves changes and network checks for the PC.
+ */
+import { ROUTES, VOICE_ID_RE, type VoiceCheckRequest, type VoiceUpdate } from '../../shared/api.js';
+import { HttpError } from '../app.js';
+import { VoiceRefusal, type VoiceService } from './service.js';
+
+export interface VoiceRequest {
+  method: string;
+  path: string;
+  /** the JSON body of PATCH / POST ({} when empty); the bytes of the recording for `transcribe` */
+  body?: unknown;
+  /** Content-Type of the request (the recording's kind) */
+  type?: string;
+  /** `?id=` of `transcribe`: the board's name of the recording (T-166) */
+  id?: string | null;
+  /** `GET /api/voice?warm=1`: the microphone is pressed — the way to the recognition is opened meanwhile (T-195) */
+  warm?: boolean;
+}
+
+/** true — one of these routes (http.ts reads the body and calls `voiceRoute`). */
+export function isVoicePath(p: string): boolean {
+  return p === ROUTES.voice || p.startsWith(`${ROUTES.voice}/`);
+}
+
+const asObject = (v: unknown): Record<string, unknown> => {
+  if (v == null) return {};
+  if (typeof v !== 'object' || Array.isArray(v)) throw new HttpError(400, { error: 'тело должно быть JSON-объектом' });
+  return v as Record<string, unknown>;
+};
+
+export async function voiceRoute(voice: VoiceService, r: VoiceRequest): Promise<{ status: number; body: unknown }> {
+  try {
+    return await route(voice, r);
+  } catch (e) {
+    if (e instanceof VoiceRefusal) throw new HttpError(e.status, { error: e.message });
+    throw e;
+  }
+}
+
+async function route(voice: VoiceService, { method, path: p, body, type, id, warm }: VoiceRequest): Promise<{ status: number; body: unknown }> {
+  if (p === ROUTES.voice) {
+    if (method === 'GET') {
+      if (warm) void voice.warm();
+      return { status: 200, body: voice.status() };
+    }
+    if (method === 'PATCH') return { status: 200, body: voice.update(asObject(body) as VoiceUpdate) };
+    throw new HttpError(405, { error: 'только GET или PATCH' });
+  }
+  if (p === ROUTES.voiceCheck) {
+    if (method !== 'POST') throw new HttpError(405, { error: 'только POST' });
+    return { status: 200, body: await voice.check(asObject(body) as VoiceCheckRequest) };
+  }
+  if (p === ROUTES.voiceModels) {
+    if (method !== 'GET') throw new HttpError(405, { error: 'только GET' });
+    return { status: 200, body: await voice.models() };
+  }
+  if (p === ROUTES.voiceTranscribe) {
+    if (method !== 'POST') throw new HttpError(405, { error: 'только POST' });
+    if (!Buffer.isBuffer(body)) throw new HttpError(400, { error: 'тело — сама запись' });
+    if (id != null && !VOICE_ID_RE.test(id)) throw new HttpError(400, { error: 'id записи: 8–64 латинских букв, цифр, «-» или «_»' });
+    return { status: 200, body: await voice.transcribe(body, type, id) };
+  }
+  throw new HttpError(404, { error: `маршрут ${method} ${p} не найден` });
+}

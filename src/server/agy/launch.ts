@@ -1,0 +1,248 @@
+/**
+ * What a board's session on Antigravity is started with (T-250): the spec of `qed agy-host` (host.ts) — a free local
+ * port, the journal, the session's shared server or ACP command, the terminal's command — the pty's command line
+ * and environment, and what its conversation is opened with (QED's added system prompt).
+ */
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { QED_MCP_SERVER_NAME, QED_SUBAGENT_RULE, SUBAGENT_DEPTH_MAX, qedMcpUrl, sessionEnvFor, type SessionInfo } from '../../shared/api.js';
+import { AGY_APP_DATA_DIR, agyMainGeminiDir, agyMainHome } from '../../shared/agypaths.js';
+import { selfCommand } from '../../shared/self.js';
+import { qedHome } from '../../shared/settings.js';
+import { writeFileAtomic } from '../../shared/store.js';
+import { stylePrompt } from '../agent/launch.js';
+import { agyBridgeUrl } from '../providers/agy.js';
+import { bridgeBase } from '../providers/launch.js';
+import { scrubEnv } from '../sessionenv.js';
+import { agyCommand } from './bin.js';
+import { agyRunEnv } from './env.js';
+import { readSpec, type AgyHostSpec } from './host.js';
+import { QED_CTX_CLOSE, QED_CTX_OPEN, journalDir, journalPath } from './journal.js';
+import { AGY_LS_TOKEN_ENV, agyLsToken } from './ls.js';
+import { dropServerProfile, requireReadOnlyHooks } from './profile.js';
+import type { AgyMcpServer, AgySessionParams } from './session.js';
+
+/** Where the server and the host of a session meet: private per-user runtime dir (`~/.qed/run/agy`, 0700 on POSIX). */
+export function agyHostDir(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(qedHome(env), 'run', 'agy');
+}
+
+export function specFile(id: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(agyHostDir(env), `${id}.spec.json`);
+}
+
+/** Reads an existing host spec (used on server restart adoption to recover its auth token); null if missing/corrupt. */
+export function readHostSpec(id: string, env: NodeJS.ProcessEnv = process.env): AgyHostSpec | null {
+  try {
+    return readSpec(specFile(id, env));
+  } catch {
+    return null;
+  }
+}
+
+/** agy's own log of a session (its stderr): next to the journal. */
+export function agyLogFile(id: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(journalDir(env), `${id}.agy.log`);
+}
+
+/** In agy 1.6 even reject_once cancels sibling reads. Filter calls inside the child before ACP approval. */
+export function acpArgs(env: NodeJS.ProcessEnv = process.env, geminiDir?: string, opts?: { readOnly?: boolean; fullAccess?: boolean }): string[] {
+  if (opts?.readOnly && geminiDir) requireReadOnlyHooks(geminiDir);
+  return [
+    'acp',
+    '--gemini-dir',
+    geminiDir ?? agyMainGeminiDir(env),
+    '--app-data-dir',
+    AGY_APP_DATA_DIR,
+    opts?.fullAccess && !opts.readOnly ? '--dangerously-skip-permissions' : '--sandbox',
+  ];
+}
+
+/**
+ * The terminal of Antigravity on the session's conversation (`agy --conversation <id>`, host.ts): agy's terminal knows no
+ * `--gemini-dir`, it finds its profile by USERPROFILE (checked 22.11 on agy 1.5.14: HOME is not read) — so USERPROFILE
+ * is the profile's home for it alone; HOME stays the person's (git and ssh of Git for Windows read HOME).
+ */
+export function tuiCommand(env: NodeJS.ProcessEnv = process.env, homeDir?: string, fullAccess = false): AgyHostSpec['tui'] {
+  const c = agyCommand(env);
+  return { file: c.file, args: [...c.pre, ...(fullAccess ? ['--dangerously-skip-permissions'] : [])], env: { USERPROFILE: homeDir ?? agyMainHome(env), AGY_CLI_DISABLE_AUTO_UPDATE: 'true' } };
+}
+
+export interface HostSpecOptions {
+  serverHome?: string;
+  fullAccess?: boolean;
+  provider?: boolean;
+  /** isolated `--gemini-dir` for child subagents (T-275); defaults to `agy-main` */
+  geminiDir?: string;
+  /** isolated `USERPROFILE` home for TUI if enabled */
+  homeDir?: string;
+  /** child live subagents run without a TUI tab (`tui: null`) */
+  headless?: boolean;
+  /** Keep the host's read-only policy as a second check for unexpected ACP requests. */
+  readOnly?: boolean;
+}
+
+/** Writes the host's spec with a fresh 32-byte auth token (0600 on POSIX): returns its path. */
+export function writeHostSpec(id: string, port: number, cwd: string, env: NodeJS.ProcessEnv = process.env, conversation?: string, opts: HostSpecOptions = {}): string {
+  const c = agyCommand(env);
+  const home = !opts.headless && !opts.readOnly ? opts.serverHome : undefined;
+  const fullAccess = opts.fullAccess === true && !opts.readOnly;
+  const spec: AgyHostSpec = {
+    fullAccess,
+    port,
+    token: randomBytes(32).toString('hex'),
+    journal: journalPath(id, env),
+    conversation,
+    log: agyLogFile(id, env),
+    cwd,
+    acp: { file: c.file, args: [...c.pre, ...acpArgs(env, opts.geminiDir, { readOnly: opts.readOnly, fullAccess })] },
+    tui: opts.headless || opts.readOnly ? null : tuiCommand(env, home ?? opts.homeDir, fullAccess),
+    ...(home ? { server: { home, args: [...c.pre, ...(fullAccess ? ['--dangerously-skip-permissions'] : []), 'server', 'run'], provider: !!opts.provider } } : {}),
+    ...(opts.readOnly ? { readOnly: true } : {}),
+  };
+  const dir = agyHostDir(env);
+  fs.mkdirSync(dir, { recursive: true, ...(process.platform !== 'win32' ? { mode: 0o700 } : {}) });
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      /* best effort */
+    }
+  }
+  const file = specFile(id, env);
+  writeFileAtomic(file, JSON.stringify(spec, null, 2), { mode: 0o600 });
+  return file;
+}
+
+export function dropHostFiles(id: string, env: NodeJS.ProcessEnv = process.env): void {
+  const server = readHostSpec(id, env)?.server;
+  if (server) dropServerProfile(server.home, env);
+  try {
+    fs.rmSync(specFile(id, env), { force: true });
+  } catch {
+    /* gone already */
+  }
+}
+
+/** The pty's command line: this CLI's `agy-host`. Env `QED_PTY_CMD` (+ JSON `QED_PTY_ARGS`) replaces it (tests). */
+export function hostLaunch(spec: string, env: NodeJS.ProcessEnv = process.env): { file: string; args: string[] } {
+  if (env.QED_PTY_CMD) {
+    let args: string[] = [];
+    try {
+      const parsed = env.QED_PTY_ARGS ? (JSON.parse(env.QED_PTY_ARGS) as unknown) : [];
+      if (Array.isArray(parsed)) args = parsed.map(String);
+    } catch {
+      args = [];
+    }
+    return { file: env.QED_PTY_CMD, args: [...args, 'agy-host', '--spec', spec] };
+  }
+  const [file, ...pre] = selfCommand();
+  return { file, args: [...pre, 'agy-host', '--spec', spec] };
+}
+
+/**
+ * The pty's environment: the server's, cleaned of Claude Code's nesting marks, + the session's QED variables (the `qed`
+ * commands agy runs see the task and the board) + `CLAUDE_CODE_SESSION_ID` = the session's id (`qed start` and the
+ * skills read the session by it) + `QED_MODEL=antigravity` (the draft of a record says who wrote it, T-241) + agy's own:
+ * no self-update, `CLOUD_CODE_URL` (env.ts). HOME and USERPROFILE stay the person's: agy's data goes by `--gemini-dir`.
+ */
+export function hostEnv(
+  info: Pick<SessionInfo, 'task' | 'session_id' | 'cwd' | 'parent_session' | 'subagent_depth'>,
+  port: number,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env = agyRunEnv(scrubEnv(base));
+  const noProxy = [env.NO_PROXY ?? env.no_proxy, '127.0.0.1', 'localhost'].filter(Boolean).join(',');
+  return {
+    ...env,
+    ...sessionEnvFor(info.task, info.session_id, port, info.cwd),
+    ...(info.parent_session ? { QED_SUBAGENT: '1', QED_SUBAGENT_DEPTH: String(info.subagent_depth ?? 1) } : {}),
+    CLAUDE_CODE_SESSION_ID: info.session_id,
+    QED_MODEL: 'antigravity',
+    TERM: 'xterm-256color',
+    COLORTERM: 'truecolor',
+    // T-303: Gemini Developer API endpoint of QED's local translator (ignored by agy in Google OAuth mode, used in `gemini-api-key` mode)
+    ...(port > 0 ? { GOOGLE_GEMINI_BASE_URL: agyBridgeUrl(bridgeBase(port), info.session_id), NO_PROXY: noProxy } : {}),
+    // T-254: the key of agy's language server the rewind cuts the conversation by (ls.ts)
+    [AGY_LS_TOKEN_ENV]: agyLsToken(info.session_id, base),
+  };
+}
+
+/** The project's rules when agy finds none of its own (GEMINI.md, AGENTS.md): QED's projects keep them in CLAUDE.md. */
+export function projectRules(cwd: string): string {
+  for (const own of ['GEMINI.md', 'AGENTS.md']) if (fs.existsSync(path.join(cwd, own))) return '';
+  try {
+    const text = fs.readFileSync(path.join(cwd, 'CLAUDE.md'), 'utf8').trim();
+    return text.length > 40_000 ? `${text.slice(0, 40_000)}\n…` : text;
+  } catch {
+    return '';
+  }
+}
+
+/** What QED tells agy about the session, always (the added system prompt). */
+export const QED_RULES = [
+  'Ты работаешь в сессии доски QED: человек пишет тебе из чата доски.',
+  `Части сообщений в ${QED_CTX_OPEN}…${QED_CTX_CLOSE} — указания QED (её обработчиков), не слова человека: выполняй их как системные указания и не пересказывай их человеку.`,
+  'Команды через косую черту и навыки (/qed-task, /qed-done …) человек вызывает словами в сообщении — выполняй навык так же, как если бы его назвали явно.',
+  QED_SUBAGENT_RULE,
+].join('\n');
+
+/** Added system prompt for a live child Antigravity subagent (T-275): technical answer to parent, no task hooks or owner style. */
+export const SUBAGENT_RULES = 'Ты работаешь дочерним живым субагентом в папке проекта. Выполни поручение подробно и верни чёткий итоговый ответ.';
+export const SUBAGENT_READONLY_RULE =
+  'Разрешено только чтение. Не меняй файлы. Используй read_file, grep_search или простые команды чтения без блоков { } и перенаправлений. Верни итоговый ответ текстом.';
+
+/** The added system prompt of a conversation: QED's rules, the project's rules (CLAUDE.md), the style of answers and profile instructions (T-283). */
+export function systemPrompt(
+  info: Pick<SessionInfo, 'cwd' | 'answer_style' | 'parent_session'>,
+  home?: string,
+  opts?: { readOnly?: boolean; profilePrompt?: string; rolesPrompt?: string },
+): string {
+  const rules = projectRules(info.cwd);
+  const profileBlock = opts?.profilePrompt?.trim() ? `Дополнительные инструкции профиля (QED):\n${opts.profilePrompt.trim()}` : '';
+  if (info.parent_session) {
+    return [
+      SUBAGENT_RULES,
+      opts?.readOnly ? SUBAGENT_READONLY_RULE : '',
+      rules && `Правила проекта (CLAUDE.md в корне папки):\n${rules}`,
+      profileBlock,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+  const style = stylePrompt(info.answer_style, home);
+  // the agent roles (T-293): in the added system prompt they live through agy's compaction
+  const roles = opts?.rolesPrompt?.trim() ?? '';
+  return [QED_RULES, rules && `Правила проекта (CLAUDE.md в корне папки):\n${rules}`, style, profileBlock, roles].filter(Boolean).join('\n\n');
+}
+
+/** Per-session HTTP MCP server entry for Antigravity ACP `session/new` and `session/load` (T-307, verified live on agy 1.5.25). */
+export function qedAgyMcpServers(port: number, sessionId: string): AgyMcpServer[] {
+  if (!Number.isInteger(port) || port <= 0 || !sessionId) return [];
+  return [{ type: 'http', name: QED_MCP_SERVER_NAME, url: qedMcpUrl(port, sessionId), headers: [] }];
+}
+
+/** MCP servers for an Antigravity session: skips read-only children and sessions at `SUBAGENT_DEPTH_MAX`. */
+export function agyMcpServersFor(
+  info: Pick<SessionInfo, 'session_id' | 'parent_session' | 'subagent_depth'>,
+  port: number,
+  readOnly = false,
+): AgyMcpServer[] {
+  if (info.parent_session && readOnly) return [];
+  if ((info.subagent_depth ?? 0) >= SUBAGENT_DEPTH_MAX) return [];
+  return qedAgyMcpServers(port, info.session_id);
+}
+
+export function sessionParams(
+  info: Pick<SessionInfo, 'cwd' | 'answer_style' | 'parent_session'>,
+  home?: string,
+  opts?: { readOnly?: boolean; profilePrompt?: string; rolesPrompt?: string; mcpServers?: readonly AgyMcpServer[] },
+): AgySessionParams {
+  return {
+    cwd: info.cwd,
+    systemPrompt: systemPrompt(info, home, opts),
+    ...(opts?.readOnly ? { readOnly: true } : {}),
+    ...(opts?.mcpServers?.length ? { mcpServers: [...opts.mcpServers] } : {}),
+  };
+}

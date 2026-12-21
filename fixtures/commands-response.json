@@ -1,0 +1,91 @@
+[
+  {
+    "name": "qed-task",
+    "description": "Старт и заведение задач QED в проекте с папкой .qed/. Активируй, когда пользователь (или первое сообщение сессии) пишет «/task T-NNN», «/qed-task T-NNN», «/task» без id, «/task new \"&lt;текст&gt;\"», «возьми задачу T-NNN», «начни T-NNN», «новая задача …», «заведи задачу/задачи …», «вынеси в задачи», «подтяни анализ про …», «это анализ» / «это не анализ». Протокол — qed start → опоры из контекста сессии прочитать целиком, нужных кандидатов открыть → карточка без описания — попросить описать и записать через qed describe → сводка с оценкой сложности → работа; задача-анализ («вид: анализ») — без правок кода, выводы сразу в .qed/analysis/T-NNN.md, в конце — предложить задачу реализации; субагенты и новые задачи — только с согласия, задачи — qed new --stdin, проект ради них не изучать; вид меняет qed kind, «опирается на» — qed use / qed unuse; уточнения — qed describe --append / qed note. НЕ активируй на «/done» / «закрой задачу» (это навык qed-done) и на вопросы о задачах без просьбы действовать. (user)",
+    "argumentHint": ""
+  },
+  {
+    "name": "deep-research",
+    "description": "Deep research harness — fan-out web searches, fetch sources, adversarially verify claims, synthesize a cited report. (dynamic workflow)",
+    "argumentHint": "",
+    "builtin": true
+  },
+  {
+    "name": "code-review",
+    "description": "Review the current diff, or a PR number/branch/path target, for correctness bugs (plus reuse/simplification/efficiency cleanups where the model's recipe covers them) at the effort level given first, before any target (low|medium|high|xhigh|max: from few high-confidence findings to many, some uncertain; ultra: deep multi-agent review in the cloud); with no level given, it reuses the level you typed last. Pass --comment to post findings as inline PR comments, or --fix to apply them to the working tree after the review. Pass --max-findings <n> to report up to n findings, or --max-findings all for every finding. The choice stays until you pass --max-findings default. For ultra on a GitHub.com PR target, --post asks to post the finished review’s findings to the PR as a single comment from the user’s GitHub account (not a review; the launch dialog still confirms in interactive sessions, while non-interactive mode posts on the flag alone) and --no-post hides that option.",
+    "argumentHint": "[low|medium|high|xhigh|max|ultra] [--fix] [--comment] [<pr#>|<branch>|<path>] [--max-findings <n>|all]",
+    "aliases": [
+      "review"
+    ],
+    "builtin": true
+  },
+  {
+    "name": "clear",
+    "description": "Start a new session with empty context; previous session stays on disk (resumable with /resume)",
+    "argumentHint": "[name]",
+    "aliases": [
+      "reset",
+      "new"
+    ],
+    "builtin": true
+  },
+  {
+    "name": "compact",
+    "description": "Free up context by summarizing the conversation so far",
+    "argumentHint": "<optional custom summarization instructions>",
+    "builtin": true
+  },
+  {
+    "name": "model",
+    "description": "Set the AI model for Claude Code",
+    "argumentHint": "<model>",
+    "builtin": true
+  },
+  {
+    "name": "usage",
+    "description": "Show session cost, plan usage, and what's contributing to your limits",
+    "argumentHint": "",
+    "aliases": [
+      "cost",
+      "stats"
+    ],
+    "builtin": true
+  },
+  {
+    "name": "__remote-workflow",
+    "description": "Run the workflow script delivered in this session environment (server-launched sessions only)",
+    "argumentHint": "",
+    "builtin": true
+  },
+  {
+    "name": "agents",
+    "description": "(removed) Ask Claude to create/manage subagents, or edit .claude/agents/",
+    "argumentHint": "",
+    "builtin": true
+  },
+  {
+    "name": "extra-usage",
+    "description": "Renamed to /usage-credits",
+    "argumentHint": "",
+    "builtin": true
+  },
+  {
+    "name": "heapdump",
+    "description": "Dump the JS heap to the Desktop; on Linux with no Desktop folder, the home directory",
+    "argumentHint": "",
+    "builtin": true
+  },
+  {
+    "name": "docs",
+    "description": "docs (editable docs people share and comment on; the default for any document, named as a doc or not: a document, report, proposal, resume, cover letter, letter, contract, policy, form, template, worksheet, essay, handbook, guide, how-to, cheat sheet, SOP or other writing to keep, share, collaborate on, send, submit, print or sign; a doc exports to Word, PDF, Markdown or Google Docs, so needing a file to send, attach, upload, submit or print is no reason to pick Word, and a file nobody asked for is a doc, not Word; a plan, comparison, summary or notes asked in chat stays in chat; a pasted claude.ai artifact link may be a doc: check with docs tools first; Word or another file format named, tracked changes wanted, or a .docx to change or use as a template → that format's skill): making one → if no docs-connector instructions are in context, call its `guide` (topic.instructions) first; then create the doc (headings only, no body) before any search, file read or plan, even with files attached. (claude.ai sync)",
+    "argumentHint": "",
+    "aliases": [
+      "anthropic-skills:docs"
+    ]
+  },
+  {
+    "name": "anthropic-skills:deep-research",
+    "description": "Use this skill when the user's prompt requires (1) researching a topic across multiple sources, comparing options or alternatives, analyzing trends or history, understanding markets or industries, or reviewing literature or studies and (2) synthesizing that research into a comprehensive, narrative report. If you're planning to search the web or internal knowledge bases, consider using this skill. This skill coordinates research subagents, so use it only when you have a tool for spawning subagents (the Agent or Task tool); otherwise, research the question directly. (claude.ai sync)",
+    "argumentHint": ""
+  }
+]

@@ -1,0 +1,8 @@
+# HTTPS принимает QED. Укажи свои пути к сертификату и ключу вне проекта.
+# 127.0.0.1 доступен только на этом компьютере. Для сети укажи IP нужного интерфейса.
+mode: byo-tls
+host: 127.0.0.1
+listen: 42443
+public_url: https://board.example.org:42443
+cert: 'C:\QED-TLS\cert.pem'
+key: 'C:\QED-TLS\key.pem'

@@ -1,0 +1,151 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R 10 0 R 12 0 R] /Count 5 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 724 >>
+stream
+BT /F1 20 Tf 64 715 Td (GET /orders - sample 1) Tj /F1 13 Tf 32 TL
+(Page    First request    With cache    Saved) '
+() '
+(   1           180 ms          3 ms    177 ms) '
+(   2           217 ms          4 ms    213 ms) '
+(   3           254 ms          5 ms    249 ms) '
+(   4           201 ms          6 ms    195 ms) '
+(   5           238 ms          3 ms    235 ms) '
+(   6           185 ms          4 ms    181 ms) '
+(   7           222 ms          5 ms    217 ms) '
+(   8           259 ms          6 ms    253 ms) '
+(   9           206 ms          3 ms    203 ms) '
+(  10           243 ms          4 ms    239 ms) '
+(  11           190 ms          5 ms    185 ms) '
+(  12           227 ms          6 ms    221 ms) '
+ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 724 >>
+stream
+BT /F1 20 Tf 64 715 Td (GET /orders - sample 2) Tj /F1 13 Tf 32 TL
+(Page    First request    With cache    Saved) '
+() '
+(  13           264 ms          3 ms    261 ms) '
+(  14           211 ms          4 ms    207 ms) '
+(  15           248 ms          5 ms    243 ms) '
+(  16           195 ms          6 ms    189 ms) '
+(  17           232 ms          3 ms    229 ms) '
+(  18           269 ms          4 ms    265 ms) '
+(  19           216 ms          5 ms    211 ms) '
+(  20           253 ms          6 ms    247 ms) '
+(  21           200 ms          3 ms    197 ms) '
+(  22           237 ms          4 ms    233 ms) '
+(  23           184 ms          5 ms    179 ms) '
+(  24           221 ms          6 ms    215 ms) '
+ET
+endstream
+endobj
+8 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 9 0 R >>
+endobj
+9 0 obj
+<< /Length 724 >>
+stream
+BT /F1 20 Tf 64 715 Td (GET /orders - sample 3) Tj /F1 13 Tf 32 TL
+(Page    First request    With cache    Saved) '
+() '
+(  25           258 ms          3 ms    255 ms) '
+(  26           205 ms          4 ms    201 ms) '
+(  27           242 ms          5 ms    237 ms) '
+(  28           189 ms          6 ms    183 ms) '
+(  29           226 ms          3 ms    223 ms) '
+(  30           263 ms          4 ms    259 ms) '
+(  31           210 ms          5 ms    205 ms) '
+(  32           247 ms          6 ms    241 ms) '
+(  33           194 ms          3 ms    191 ms) '
+(  34           231 ms          4 ms    227 ms) '
+(  35           268 ms          5 ms    263 ms) '
+(  36           215 ms          6 ms    209 ms) '
+ET
+endstream
+endobj
+10 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 11 0 R >>
+endobj
+11 0 obj
+<< /Length 724 >>
+stream
+BT /F1 20 Tf 64 715 Td (GET /orders - sample 4) Tj /F1 13 Tf 32 TL
+(Page    First request    With cache    Saved) '
+() '
+(  37           252 ms          3 ms    249 ms) '
+(  38           199 ms          4 ms    195 ms) '
+(  39           236 ms          5 ms    231 ms) '
+(  40           183 ms          6 ms    177 ms) '
+(  41           220 ms          3 ms    217 ms) '
+(  42           257 ms          4 ms    253 ms) '
+(  43           204 ms          5 ms    199 ms) '
+(  44           241 ms          6 ms    235 ms) '
+(  45           188 ms          3 ms    185 ms) '
+(  46           225 ms          4 ms    221 ms) '
+(  47           262 ms          5 ms    257 ms) '
+(  48           209 ms          6 ms    203 ms) '
+ET
+endstream
+endobj
+12 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 13 0 R >>
+endobj
+13 0 obj
+<< /Length 724 >>
+stream
+BT /F1 20 Tf 64 715 Td (GET /orders - sample 5) Tj /F1 13 Tf 32 TL
+(Page    First request    With cache    Saved) '
+() '
+(  49           246 ms          3 ms    243 ms) '
+(  50           193 ms          4 ms    189 ms) '
+(  51           230 ms          5 ms    225 ms) '
+(  52           267 ms          6 ms    261 ms) '
+(  53           214 ms          3 ms    211 ms) '
+(  54           251 ms          4 ms    247 ms) '
+(  55           198 ms          5 ms    193 ms) '
+(  56           235 ms          6 ms    229 ms) '
+(  57           182 ms          3 ms    179 ms) '
+(  58           219 ms          4 ms    215 ms) '
+(  59           256 ms          5 ms    251 ms) '
+(  60           203 ms          6 ms    197 ms) '
+ET
+endstream
+endobj
+xref
+0 14
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000141 00000 n 
+0000000209 00000 n 
+0000000335 00000 n 
+0000001109 00000 n 
+0000001235 00000 n 
+0000002009 00000 n 
+0000002135 00000 n 
+0000002909 00000 n 
+0000003037 00000 n 
+0000003812 00000 n 
+0000003940 00000 n 
+trailer
+<< /Size 14 /Root 1 0 R >>
+startxref
+4715
+%%EOF

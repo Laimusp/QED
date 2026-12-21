@@ -1,0 +1,321 @@
+/*
+ * QED design tokens v2 — the only place colours and sizes are defined. See ui/DESIGN.md.
+ * Phase 2: this IS tokens.css (the v1 values are in DESIGN.md §«Токены», old → new).
+ *
+ * Why these numbers (short): the v1 UI read as "thin, small, sharp" — 12–13 px text, 28 px controls,
+ * 0.08-alpha hairlines, 6 px radii. v2 moved every scale one step up. Light lines at any alpha still drew the UI as a
+ * drawing (T-084): since T-088 an edge is depth — light on the top edge, a dark ring, a short shadow («Лёгкий объём»);
+ * a seam is a dark line. Widths stay integers: browsers snap border widths to whole device pixels (csswg-drafts #3720).
+ */
+
+/* Cascadia Mono for devices without it (Android, Mac): the official variable woff2 of Microsoft, v2407.24, unchanged
+   (OFL 1.1 — ../fonts/OFL.txt), Latin, Cyrillic, box drawing and Claude Code's ❯ ● → in one font. Second in --mono:
+   the PC keeps its installed Cascadia Mono. Without it Android drew «Courier New» as the thin Cutive Mono with no
+   Cyrillic (ui/design/phone.md §«Терминал на сенсорном экране»). */
+@font-face {
+  font-family: 'Cascadia Mono Web';
+  src: url('../fonts/CascadiaMono.woff2') format('woff2');
+  font-weight: 200 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* Segoe UI sits low in its line (T-091): ascent 1.08 em against descent 0.25 em, and the browser centres the line,
+   not the letters → a word in a chip or a button drew 2–2.5 px below centre. This face lends the line its metrics and
+   draws nothing visible: it holds the space alone (the first font of the list that has U+0020 sets the line's ascent
+   and descent), every letter still comes from Segoe UI Variable Text. Ascent − descent = (cap height + x-height) / 2 →
+   a lowercase word and a capital sit within 0.05 em of centre; the sum stays 1.33 em. local() → only where Segoe UI
+   Variable is installed (Windows 11); elsewhere the face fails and the next family draws as before. Its space must be
+   the Text instance's: optical sizing is off on body (app.css), or the space takes the size's opsz and is up to
+   0.5 px wider. --font-display keeps Segoe as it is: a local Display face gives its space opsz 10.5, not 36 */
+@font-face {
+  font-family: 'QED Line';
+  src: local('Segoe UI Variable Text');
+  font-weight: 100 900;
+  ascent-override: 96.51%;
+  descent-override: 36.5%;
+  line-gap-override: 0%;
+  unicode-range: U+20;
+}
+
+/* Golos Text — the chat's face only (T-157, «Глина» of T-154; --font-chat): the official variable font of the Golos Text
+   project, v2.004 from google/fonts, packed into woff2 unchanged (OFL 1.1 — ../fonts/OFL-GolosText.txt), Latin and
+   Cyrillic, weight 400–900. Its 430 draws a stroke 19 % thicker than Segoe UI 400, and the same on a PC and a phone (the
+   phone drew Roboto). The line's room is set as 'QED Line' sets Segoe's (T-091): ascent − descent = (cap height .70 +
+   x-height .53) / 2 and the sum 1.33 em, as the board's — with its own .98 / .22 a word in a chip or a button of the
+   chat sat ~1 px below the centre */
+@font-face {
+  font-family: 'Golos Text';
+  src: url('../fonts/GolosText.woff2') format('woff2');
+  font-weight: 400 900;
+  font-style: normal;
+  font-display: swap;
+  ascent-override: 97.25%;
+  descent-override: 35.75%;
+  line-gap-override: 0%;
+}
+
+:root {
+  color-scheme: dark;
+
+  /* ---- surfaces: 3 steps + hover step. Canvas → chrome → raised. --------------------------------
+     «Тёплый графит» (T-090 → T-092): the canvas is graphite, not near-black — over #0b0b0c a card was 3.3× brighter
+     than the canvas and a window 5.6× (now 1.9× / 3.1×), and the dark ring and shadow of the depth (--raise) were half
+     as visible; greys are warm (OKLCH hue ≈ 80°, as Claude's own app and Claude Code's orange), not lilac (286°) ---- */
+  --bg-0: #161513; /* app canvas, terminal */
+  --bg-1: #1b1917; /* header, column background, side panel, dock bar */
+  --bg-2: #22201e; /* cards, menus' rows, windows — raised (the edge is light and shadow, not a line — T-088) */
+  --bg-3: #2c2a26; /* hover / active row — one visible step above bg-2 */
+  --bg-float: #2c2a26; /* what floats over the board: menus, the limits cards, toasts — lighter than the cards under them */
+  --bg-float-hover: #363430; /* a floating button under the pointer («к последнему» of the chat): bg-3 is its own surface */
+  --bg-ctl: #262421; /* a raised control: a secondary button, the segmented control, the limits button, a select */
+  --bg-ctl-hover: #2d2a27; /* its hover: the same step as a card's (bg-2 → bg-3); bg-3 was half of it over bg-ctl */
+  /* on a floating layer (bg-float) the controls go one step up: below its surface a button read as a hole, and its
+     hover (bg-3 = bg-float) melted into the layer (app.css: .menu, .term-ask, .remote-card) */
+  --bg-float-ctl: #32302c;
+  --bg-float-ctl-hover: #3a3834;
+  --bg-2-hover: #262421; /* a bg-2 surface under the pointer that is not a button: the chat's field */
+  /* a field (search, the task field, inputs): a step ABOVE the near-black strip it lies on — darker than that is not
+     seen; the depth comes from its inner shadow (--sink) */
+  --bg-field: #201e1c;
+  --bg-field-hover: #24221f;
+  --bg-sunk: rgba(0, 0, 0, 0.14); /* a group inside a window: a model in the limits card, a section of the settings */
+  /* the chat lies on the canvas: there everything is raised — a sunk block is not seen on near-black */
+  --bg-chat: #1f1d1b; /* cards of the chat: agents, Claude's question, a table, the agent's task */
+  --bg-chat-code: #1a1917; /* code and outputs in the chat */
+
+  /* translucent fills: sit on any surface and survive a hover step underneath (chips, kbd, code) */
+  --fill-1: rgba(255, 255, 255, 0.06);
+  --fill-2: rgba(255, 255, 255, 0.1);
+  --fill-3: rgba(255, 255, 255, 0.2); /* a step over fill-2: «Остановить» of the chat under the pointer */
+
+  /* ---- edges: «Лёгкий объём» (T-088, ui/design/volume.md). No light line around a block: what is raised has light on its top
+     edge, a dark ring and a short shadow; what is sunk — an inner shadow; a seam is a dark line with light under it ---- */
+  --line: rgba(0, 0, 0, 0.4); /* a seam: darker than the surface (bars, panel heads, rows of a window) */
+  --line-strong: rgba(0, 0, 0, 0.5); /* a darker seam: the separator in the header */
+  --edge-hi: inset 0 1px 0 rgba(255, 255, 255, 0.04); /* light on the top edge, inside — not a line */
+  --seam-hi: 0 1px 0 rgba(255, 255, 255, 0.025); /* light right under a seam, outside the box that has it at its bottom */
+  --row-hi: inset 0 1px 0 rgba(255, 255, 255, 0.025); /* light on the top edge of a row that starts with a seam */
+  /* raised: a card, a button, a field's plate in the chat — the top edge, a dark ring, a near shadow and a short one */
+  --raise: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 0 0 1px rgba(0, 0, 0, 0.4), 0 1px 2px rgba(0, 0, 0, 0.25),
+    0 2px 6px -3px rgba(0, 0, 0, 0.3);
+  --raise-hover: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 0 0 1px rgba(0, 0, 0, 0.4), 0 2px 4px rgba(0, 0, 0, 0.3),
+    0 8px 18px -8px rgba(0, 0, 0, 0.5);
+  /* the outside of --raise / --raise-hover alone: under the double line of a selected or a closed card */
+  --raise-outer: 0 0 0 1px rgba(0, 0, 0, 0.4), 0 2px 6px -3px rgba(0, 0, 0, 0.3);
+  --raise-outer-hover: 0 0 0 1px rgba(0, 0, 0, 0.4), 0 8px 18px -8px rgba(0, 0, 0, 0.5);
+  /* a solid fill (the primary button, the solid dangerous one): its own brighter top edge */
+  --raise-solid: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 0 0 1px rgba(0, 0, 0, 0.35), 0 1px 4px -1px rgba(0, 0, 0, 0.4);
+  --press: inset 0 1px 2px rgba(0, 0, 0, 0.3), 0 0 0 1px rgba(0, 0, 0, 0.4); /* a raised control pressed: it goes down */
+  /* a cell of a raised group pressed (the terminal bar, T-097): the inner part of --press alone — its ring would lie on
+     the plate's edge and draw a dark line between the cells */
+  --press-in: inset 0 1px 2px rgba(0, 0, 0, 0.3);
+  --sink: inset 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 0 0 1px rgba(0, 0, 0, 0.28), 0 1px 0 rgba(255, 255, 255, 0.02);
+  /* an icon button at rest: a plate barely seen — it reads as a button, not as a stray glyph */
+  --ghost-plate: rgba(255, 255, 255, 0.03);
+  --ghost-edge: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 0 0 1px rgba(0, 0, 0, 0.3);
+  /* marks that are an outline by nature keep a light one: a radio, a checkbox, a dashed empty place, a quote */
+  --mark-line: rgba(255, 255, 255, 0.34);
+  --dash-line: rgba(255, 255, 255, 0.24);
+  /* the quietest light line: the guide of a group's rows in the chat, a rule and a divider on the chat's canvas — a dark
+     seam is not seen on near-black */
+  --guide-line: rgba(255, 255, 255, 0.06);
+
+  /* ---- their own colours (they took the lines' ones before T-088) ------------------------------------------------ */
+  --scroll-thumb: rgba(255, 255, 255, 0.2);
+  --graph-line: rgba(255, 255, 255, 0.12); /* a plate's frame, a link */
+  --graph-line-strong: rgba(255, 255, 255, 0.2); /* a task in work, a plate under the pointer, «входит в» */
+
+  /* ---- text: 3 steps ------------------------------------------------------------------------------ */
+  --fg-0: #ebe9e6; /* primary */
+  --fg-1: #aba69f; /* secondary: meta, ids, labels — 6.7:1 on bg-2 */
+  --fg-2: #85817a; /* tertiary: placeholders, hints — 4.2:1 on bg-2 */
+
+  /* ---- one accent --------------------------------------------------------------------------------- */
+  --accent: #58a6ff;
+  --accent-hover: #6db2ff;
+  --accent-active: #4a98f0;
+  --accent-dim: rgba(88, 166, 255, 0.16); /* selection background, accent chips */
+  --accent-faint: rgba(88, 166, 255, 0.08); /* large areas: the drop slot, the hovered drop column (dim at card size reads as a blue block) */
+  --accent-dim-hover: rgba(88, 166, 255, 0.24); /* a blue plate under the pointer: «Обновить до X» (ui/design/update.md) */
+  --accent-fg: #161513; /* text on the primary button */
+  --ring: rgba(88, 166, 255, 0.55); /* focus ring colour (2 px, solid, no blur) */
+
+  /* ---- statuses: matte (T-056). The Primer dark ones stood at the edge of sRGB (84–94 % of the possible chroma) and
+     glared over bg-0…bg-2; here the same lightness at chroma 0.10–0.12 (OKLCH), so every role keeps its contrast.
+     ok leans to emerald (h 146 → 162): under deuteranopia ok and err no longer merge (ΔE00 3.1 → 10.2) ------------ */
+  --ok: #69bb94;
+  --warn: #d7a955;
+  --err: #d7786d;
+  --info: #58a6ff;
+  --ok-dim: rgba(105, 187, 148, 0.14);
+  --warn-dim: rgba(215, 169, 85, 0.14);
+  --err-dim: rgba(215, 120, 109, 0.12);
+  --err-line: rgba(215, 120, 109, 0.45); /* the frame of an error block (DESIGN §«Правила» п.11) */
+  /* the fill of a solid dangerous button: white words on it 5.4:1 (on --err they would be 3.1:1) */
+  --err-solid: #ad4c42;
+  --err-solid-hover: #b7554a;
+
+  /* ---- what a disputed point stands on (T-177, ui/design/conflict-basis.md): matte like the statuses, OKLCH L 0.70–0.77,
+     C 0.105–0.125. Fact — raspberry oklch(0.70 0.125 4), 5.7:1 on bg-2; guess — ochre oklch(0.77 0.105 78), 7.8:1;
+     the owner's choice — the grey of secondary text: the colour carries the weight, only a fact is loud ------------- */
+  --basis-fact: #de7b95;
+  --basis-fact-dim: rgba(222, 123, 149, 0.15);
+  --basis-guess: #d9ac63;
+  --basis-guess-dim: rgba(217, 172, 99, 0.14);
+  --basis-choice: var(--fg-1);
+  --basis-choice-dot: var(--fg-2);
+  --basis-choice-line: rgba(255, 255, 255, 0.07);
+
+  /* ---- shape: concentric scale — the bigger the box, the bigger the radius ----------------------- */
+  --r-sm: 8px; /* chips, kbd, menu items, inline code */
+  --r-md: 10px; /* buttons, inputs, tabs, segmented control */
+  --r-lg: 12px; /* cards, menus, toasts, task field, code blocks */
+  --r-xl: 16px; /* floating panel (< 1100 px), dialogs, repo picker box */
+  --r-full: 999px; /* pills (status chips in the panel header) */
+
+  /* ---- depth: one soft shadow family. float = menus, windows, the overlay panel; notice = toasts ------------------
+     A shadow alone is lost on the dark screen: the light top edge and the dark ring draw the edge, the shadows — depth */
+  --shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(0, 0, 0, 0.55), 0 2px 4px rgba(0, 0, 0, 0.3),
+    0 20px 48px -14px rgba(0, 0, 0, 0.7);
+  /* the chat's field with the focus: a brighter top edge and a faint light ring round the dark one — a state, not a
+     frame; the accent stays «Отправить»'s (one accent, DESIGN §«Правила» п.7) */
+  --shadow-float-focus: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 0 0 1px rgba(0, 0, 0, 0.55),
+    0 0 0 2px rgba(255, 255, 255, 0.06), 0 2px 4px rgba(0, 0, 0, 0.3), 0 20px 48px -14px rgba(0, 0, 0, 0.7);
+  --shadow-side: -10px 0 24px -14px rgba(0, 0, 0, 0.55), inset 1px 0 0 rgba(255, 255, 255, 0.02); /* the side panel */
+  /* a toast (ui/design/notifications.md): light on its top edge (inside, not a line), a dark ring that cuts it out of a grey board,
+     a near shadow and a far one — a shadow alone is lost on the dark screen */
+  --shadow-notice: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 0 0 1px rgba(0, 0, 0, 0.45), 0 2px 4px rgba(0, 0, 0, 0.25),
+    0 14px 32px -10px rgba(0, 0, 0, 0.7);
+  /* the dim behind a modal window (settings): a plain shade — no blur, no glass */
+  --scrim: rgba(0, 0, 0, 0.5);
+  /* behind a picture of a task opened whole (T-094): the picture is the one thing on screen */
+  --scrim-strong: rgba(0, 0, 0, 0.92);
+
+  /* ---- type ---------------------------------------------------------------------------------------- */
+  --font: 'QED Line', 'Segoe UI Variable Text', 'Segoe UI', Inter, system-ui, -apple-system, sans-serif;
+  --font-display: 'Segoe UI Variable Display', 'Segoe UI Variable Text', 'Segoe UI', Inter, system-ui, sans-serif;
+  --mono: 'Cascadia Mono', 'Cascadia Mono Web', 'JetBrains Mono', Consolas, monospace;
+  --fs-13: 13px; /* secondary: meta, ids, chips, hints (floor — nothing smaller) */
+  --fs-14: 14px; /* base UI text, buttons, inputs */
+  --fs-15: 15px; /* card title, task field */
+  --fs-17: 17px; /* panel title */
+  --fs-20: 20px; /* section titles, empty-screen subtitle */
+  --fs-24: 24px; /* brand on the empty screen */
+  --fs-mono: 13px; /* ids, paths */
+  --fs-term: 14px; /* xterm */
+  --fs-code: 32px; /* the pairing code on the PC and in the device's field (ui/design/devices.md) */
+  --lh: 1.5; /* body */
+  --lh-tight: 1.35; /* titles, chips, dense rows */
+  --lh-term: 1.45; /* xterm lineHeight */
+  /* the chat of a session (ui/design/chat.md): Claude's text is read for minutes — 15 / 1.6, one step quieter than fg-0,
+     so bold labels, headings and the person's own words stand out of it. The column: 712 px of text ≈ 100 characters
+     of it (7.1 px each); a wide dock widens it and sets the whole chat a step larger, so the line stays ≈ 110
+     characters — a longer one loses the start of the next line (chat.css, @container chat) */
+  --fg-prose: #d4d0cb; /* «Глина» (T-157): a shade quieter next to the warm colours of the roles */
+  --lh-prose: 1.6;
+  /* the chat's face (T-157): Golos Text, then the board's own list — until the file loads (swap) the chat draws in Segoe.
+     Its weights: text 430 (the board's 400), labels, names and «Claude пишет» 520 (the board's 500), bold stays 600;
+     mono keeps 400 — Cascadia Mono Web is variable and would take the text's 430 on a phone */
+  --font-chat: 'Golos Text', 'QED Line', 'Segoe UI Variable Text', 'Segoe UI', Inter, system-ui, -apple-system, sans-serif;
+  --fw-chat: 430;
+  --fw-chat-label: 520;
+  --chat-col: 760px;
+  --chat-col-l: 880px; /* a dock from 1360 px: text 16 px, ≈ 109 characters */
+  --chat-col-xl: 960px; /* a dock from 1800 px: text 17 px, ≈ 113 characters */
+  /* the quiet underline of a link in Claude's text: the accent alone is 1.7:1 to the words around it (WCAG 1.4.1) */
+  --accent-line: rgba(88, 166, 255, 0.45);
+
+  /* ---- the chat's quiet role colours («Глина», T-154 → T-157, ui/design/chat.md §«Шрифт и цвета ролей»): Claude's warm
+     peach and terracotta next to the warm graphite, in the place of greys. They call to no action and tell no state
+     (DESIGN §«Правила» п.7): the accent stays the one colour of an action, the statuses the only colours of a state.
+     Every text role ≥ 6.3:1 on its ground ---- */
+  --chat-head: #f1c7ac; /* headings h1–h3 and the table's head: 11.7:1 on bg-0, 9.8:1 on --chat-th-bg */
+  --chat-mark: #df8d6d; /* list markers, the turning ring «идёт», an agent's glyph and its type: 7.1:1 on bg-0, 6.3 on bg-2 */
+  --chat-code: #e9c39e; /* code in a line, on --chat-code-bg: 9.6:1 */
+  --chat-code-bg: rgba(223, 141, 109, 0.1);
+  --chat-quote: rgba(223, 141, 109, 0.55); /* the bar of a quote */
+  --chat-bubble: #342620; /* the person's message: fg-0 on it 12.0:1 */
+  --chat-th-bg: #2f231e; /* the table's head */
+  /* a call's icon by its kind (reading, searching, a command, an edit, a page); its word stays fg-1, other kinds fg-2 */
+  --kind-read: #7fb2d6;
+  --kind-search: #b2a1d4;
+  --kind-cmd: #8dc096;
+  --kind-edit: #d9b47b;
+  --kind-web: #7abfbf;
+  /* a code block's syntax (components/chat/highlight.ts): keywords, strings, numbers, functions, types; comments are
+     fg-2 in italics, the rest --term-fg */
+  --sx-kw: #e69373;
+  --sx-str: #9dc494;
+  --sx-num: #dcb87a;
+  --sx-fn: #e8c8a4;
+  --sx-type: #90bfd7;
+
+  /* ---- spacing scale (4-based) -------------------------------------------------------------------- */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  /* ---- sizes --------------------------------------------------------------------------------------- */
+  --target: 32px; /* minimum click target (WCAG 2.5.8 is 24; mouse-only user → 32) */
+  --ctl-sm: 32px; /* small button / small icon button */
+  --ctl: 36px; /* button, icon button, segmented, search */
+  --ctl-lg: 40px; /* text input, primary action in the panel */
+  --ctl-xl: 44px; /* task field, list rows (records, relations, menu items with two lines) */
+  --ctl-code: 56px; /* the pairing code field on the device (ui/design/devices.md) */
+  --chip: 24px; /* tag chip */
+  --chip-lg: 28px; /* status chip */
+  --icon: 20px; /* toolbar icon */
+  --icon-sm: 16px; /* icon inside cards, chips, tabs */
+  --dot: 12px; /* session indicator */
+  --header-h: 52px;
+  --colhead-h: 40px;
+  --dockbar-h: 40px; /* dock tab bar between its seams (the one under it adds 1): tabs fill it, controls of 32 stand 4 from each seam */
+  --panel-w: 400px;
+  --col-min: 260px;
+  --card-pad-y: 14px;
+  --card-pad-x: 16px;
+  --card-gap: 8px;
+
+  /* ---- motion: ease-out, short; drag has no transition (see .dragging). JS reads these too
+     (lib/motion.ts → Web Animations), so reduced motion below switches off the FLIP/flights as well ------- */
+  --t-fast: 120ms;
+  --t-base: 160ms;
+  --t-slow: 200ms;
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+  /* ---- terminal palette (xterm theme reads these). The colours are v1's; bg, fg and black follow the surfaces
+     (T-092: the terminal is the canvas, black is a card) ---------------------------------------------------------- */
+  --term-bg: #161513;
+  --term-fg: #d8d4cf;
+  --term-cursor: #ededed;
+  --term-selection: rgba(88, 166, 255, 0.28);
+  --term-black: #22201e;
+  --term-red: #f47067;
+  --term-green: #57ab5a;
+  --term-yellow: #c69026;
+  --term-blue: #539bf5;
+  --term-magenta: #b083f0;
+  --term-cyan: #39c5cf;
+  --term-white: #909399;
+  --term-bright-black: #636e7b;
+  --term-bright-red: #ff938a;
+  --term-bright-green: #6bc46d;
+  --term-bright-yellow: #daaa3f;
+  --term-bright-blue: #6cb6ff;
+  --term-bright-magenta: #dcbdfb;
+  --term-bright-cyan: #56d4dd;
+  --term-bright-white: #ededed;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --t-fast: 0ms;
+    --t-base: 0ms;
+    --t-slow: 0ms;
+  }
+}

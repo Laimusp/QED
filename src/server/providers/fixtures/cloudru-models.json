@@ -1,0 +1,316 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "context_length": 1000000,
+   "function_calling": true,
+   "id": "anthropic/claude-opus-4.8",
+   "max_model_len": 1000000,
+   "metadata": {
+    "cache_read_tokens_cost": 85.4,
+    "cache_write_1h_tokens_cost": 1708,
+    "cache_write_5m_tokens_cost": 1067.5,
+    "cache_write_tokens_cost": 1067.5,
+    "company": "anthropic",
+    "endpoints": [
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/v1/messages",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/v1/messages"
+     },
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/v1/chat/completions"
+     }
+    ],
+    "generated_tokens_cost": 4270,
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "is_billable": true,
+    "name": "Claude Opus 4.8",
+    "oss": false,
+    "output_modalities": [
+     "text"
+    ],
+    "prompt_tokens_cost": 854,
+    "provider": "external",
+    "task_type": [
+     "universal"
+    ],
+    "type": "llm",
+    "web_search_cost": 1708
+   },
+   "object": "model",
+   "owned_by": "Anthropic",
+   "structure_output": true
+  },
+  {
+   "context_length": 131072,
+   "function_calling": true,
+   "id": "openai/gpt-oss-120b",
+   "max_model_len": 131072,
+   "metadata": {
+    "company": "openai",
+    "endpoints": [
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/v1/chat/completions"
+     },
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/v1/completions",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/v1/completions"
+     },
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/v1/messages",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/v1/messages"
+     },
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/tokenize",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/tokenize"
+     }
+    ],
+    "generated_tokens_cost": 61,
+    "input_modalities": [
+     "text"
+    ],
+    "is_billable": true,
+    "name": "gpt-oss-120b",
+    "oss": true,
+    "output_modalities": [
+     "text"
+    ],
+    "prompt_tokens_cost": 15.86,
+    "provider": "cloud.ru",
+    "task_type": [
+     "universal"
+    ],
+    "type": "llm"
+   },
+   "object": "model",
+   "owned_by": "OpenAI",
+   "reasoning": true,
+   "reasoning_optional": false,
+   "structure_output": true
+  },
+  {
+   "context_length": 1048576,
+   "function_calling": true,
+   "id": "deepseek-ai/DeepSeek-V4-Pro",
+   "max_model_len": 1048576,
+   "metadata": {
+    "company": "deepseek-ai",
+    "endpoints": [
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/v1/chat/completions"
+     },
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/v1/completions",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/v1/completions"
+     },
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/tokenize",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/tokenize"
+     }
+    ],
+    "generated_tokens_cost": 732,
+    "input_modalities": [
+     "text"
+    ],
+    "is_billable": true,
+    "name": "DeepSeek-V4-Pro",
+    "oss": true,
+    "output_modalities": [
+     "text"
+    ],
+    "prompt_tokens_cost": 183,
+    "provider": "cloud.ru",
+    "task_type": [
+     "analysis"
+    ],
+    "type": "llm"
+   },
+   "object": "model",
+   "owned_by": "deepseek-ai",
+   "reasoning": true,
+   "structure_output": true
+  },
+  {
+   "context_length": 524288,
+   "function_calling": true,
+   "id": "MiniMaxAI/MiniMax-M3",
+   "max_model_len": 524288,
+   "metadata": {
+    "company": "MiniMaxAI",
+    "endpoints": [
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/v1/chat/completions"
+     },
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/v1/completions",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/v1/completions"
+     },
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/tokenize",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/tokenize"
+     }
+    ],
+    "generated_tokens_cost": 1008.8546,
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "is_billable": true,
+    "name": "MiniMax-M3",
+    "oss": true,
+    "output_modalities": [
+     "text"
+    ],
+    "prompt_tokens_cost": 240.218,
+    "provider": "cloud.ru",
+    "task_type": [
+     "code"
+    ],
+    "type": "llm"
+   },
+   "object": "model",
+   "owned_by": "MiniMaxAI",
+   "reasoning": true,
+   "reasoning_optional": true,
+   "structure_output": true
+  },
+  {
+   "context_length": 262144,
+   "function_calling": true,
+   "id": "ai-sage/GigaChat3.5-432B-A28B-Reasoning",
+   "max_model_len": 262144,
+   "metadata": {
+    "company": "ai-sage",
+    "endpoints": [
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/v1/chat/completions"
+     },
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/v1/completions",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/v1/completions"
+     },
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/tokenize",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/tokenize"
+     }
+    ],
+    "generated_tokens_cost": 288.6,
+    "input_modalities": [
+     "text"
+    ],
+    "is_billable": true,
+    "name": "GigaChat3.5-432B-A28B-Reasoning",
+    "oss": true,
+    "output_modalities": [
+     "text"
+    ],
+    "prompt_tokens_cost": 96.22,
+    "provider": "cloud.ru",
+    "task_type": [
+     "universal"
+    ],
+    "type": "llm"
+   },
+   "object": "model",
+   "owned_by": "ai-sage",
+   "reasoning": true,
+   "structure_output": true
+  },
+  {
+   "context_length": 8192,
+   "embedding_dimension": 1024,
+   "id": "ai-sage/Giga-Embeddings-instruct-3B",
+   "max_model_len": 8192,
+   "metadata": {
+    "company": "ai-sage",
+    "endpoints": [
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/v1/embeddings",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/v1/embeddings"
+     },
+     {
+      "host": "foundation-models.api.cloud.ru",
+      "method": "POST",
+      "path": "/tokenize",
+      "scheme": "HTTPS",
+      "uri": "https://foundation-models.api.cloud.ru/tokenize"
+     }
+    ],
+    "generated_tokens_cost": 0,
+    "input_modalities": [
+     "text"
+    ],
+    "is_billable": true,
+    "name": "Giga-Embeddings-instruct-3B",
+    "oss": true,
+    "output_modalities": [
+     "embedding"
+    ],
+    "prompt_tokens_cost": 32.22,
+    "provider": "cloud.ru",
+    "task_type": [
+     "documents"
+    ],
+    "type": "embedder"
+   },
+   "object": "model",
+   "owned_by": "ai-sage"
+  }
+ ]
+}

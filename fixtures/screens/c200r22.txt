@@ -1,0 +1,23 @@
+# c200r22 cols=200 rows=22 t=33296ms type=alternate baseY=0 viewportY=0 length=22 cursor=(2,15) appCursor=false
+01|❯ This is a terminal UI test; do not read or edit any files. Do exactly two things, then stop: (1) Call the Agent tool with subagent_type general-purpose, description size test wait,                  
+02|  run_in_background true, and a prompt telling the agent: call the Bash tool six times, strictly one after another (never in parallel), each time with timeout 120000 and exactly this command: node -e 
+03|  'setTimeout(()=>{},110000)' ; do nothing else; then reply ok. (2) Call the Bash tool with run_in_background true and the command sleep 607. Do not wait for either of them. Reply with the single     
+04|  word started.                                                                                                                                                                                         
+05|
+06|● Agent(size test wait)
+07|  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)
+08|
+09|  Ran 1 shell command
+10|
+11|● started
+12|
+13|✻ Waiting for 1 background agent to finish
+14|
+15|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+16|❯ 
+17|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+18|
+19|  ⏵⏵ bypass permissions on · 1 shell · ← 2 agents
+20|
+21|  ● main
+22|  ◯ general-purpose  size test wait                                                                                                                                               28s · ↓ 42.8k tokens  

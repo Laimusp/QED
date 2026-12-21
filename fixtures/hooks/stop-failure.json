@@ -1,0 +1,10 @@
+{
+  "session_id": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+  "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--repo\\1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d.jsonl",
+  "cwd": "C:\\repo",
+  "permission_mode": "default",
+  "hook_event_name": "StopFailure",
+  "error": "rate_limit",
+  "error_details": "429 Too Many Requests",
+  "last_assistant_message": "You've hit your session limit · resets 6:20pm (UTC)"
+}

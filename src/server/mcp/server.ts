@@ -1,0 +1,910 @@
+/**
+ * Built-in stateless Streamable HTTP MCP bridge for QED board sessions (`/mcp?session=<id>`, T-307, D-2026-12-07-T305):
+ * exposes `call_agent`, `start_agent`, `wait_agent`, and `list_agents` directly on top of `SubagentManager` (`App.subagents`),
+ * so Claude Code, Codex, and Antigravity sessions all call live inter-environment subagents without shell wrappers.
+ *
+ * Stateless design: no server-side MCP session table that vanishes on QED server restarts — live Claude Code, Codex, and
+ * Antigravity sessions keep calling `/mcp?session=<id>` seamlessly after a server restart.
+ * Long-running `call_agent` / `wait_agent` calls stream SSE (`text/event-stream`) keepalive comments + progress updates
+ * when the client accepts SSE (all three environments do), preventing HTTP header/idle timeouts on 10–60 min runs.
+ */
+import fs from 'node:fs';
+import type http from 'node:http';
+import path from 'node:path';
+import {
+  CHAT_SESSION_HEADER,
+  QED_MCP_SERVER_NAME,
+  SUBAGENT_PROMPT_MAX,
+  agentOf,
+  isSubagentProgram,
+  type AgyModel,
+  type CodexModel,
+  type ModelOption,
+  type SubagentProgram,
+  type SubagentWaitResponse,
+} from '../../shared/api.js';
+import { AGENT_LABEL, ROLE_ACCESS_LABEL, ROLE_CALL_LABEL, ROLE_TRIGGER_LABEL } from '../../shared/labels.js';
+import { roleWhere } from '../../shared/roles.js';
+import { SESSION_ID_RE } from '../../shared/schema.js';
+import { providerNameOf, readProfiles, readRoles } from '../../shared/settings.js';
+import {
+  AGENT_MODES,
+  AGENT_TIMEOUT_MAX_MIN,
+  AGENT_TIMEOUT_MIN,
+  agentChoices,
+  agentProfileChoices,
+  choiceLine,
+  tokensLine,
+} from '../agentrun.js';
+import { HttpError, packageVersion, type App } from '../app.js';
+import { readHostSpec } from '../agy/launch.js';
+import { WAIT_SLICE_DEFAULT_MS } from '../subagent.js';
+
+const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
+/** Interval for SSE keepalive comments / progress heartbeats during long `call_agent` / `wait_agent` waits. */
+export const MCP_SSE_KEEPALIVE_MS = 15_000;
+/**
+ * Safe single-call wait ceiling for Antigravity callers without an elevated `timeoutSeconds` in `mcp_config.json`
+ * (agy defaults to 3m0s): return a non-error progress reply before that cutoff so the caller calls `wait_agent` again (T-337).
+ */
+export const AGY_MCP_WAIT_CAP_MS = 150_000;
+const AGY_MCP_DEFAULT_TIMEOUT_SEC = 180;
+const AGY_MCP_TIMEOUT_MARGIN_SEC = 30;
+
+interface JsonRpcRequest {
+  jsonrpc?: unknown;
+  id?: string | number | null;
+  method?: unknown;
+  params?: unknown;
+}
+
+interface JsonRpcResponse {
+  jsonrpc: '2.0';
+  id: string | number;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+interface McpToolResult {
+  content: Array<{ type: 'text'; text: string }>;
+  isError?: boolean;
+}
+
+interface McpToolDef {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  annotations: {
+    readOnlyHint: boolean;
+    destructiveHint: boolean;
+    idempotentHint: boolean;
+    openWorldHint: boolean;
+  };
+}
+
+export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
+  {
+    name: 'call_agent',
+    description:
+      'Запустить живого дочернего субагента QED (Claude Code, Codex или Antigravity) с кликабельной плашкой и живым чатом на доске и дождаться его итогового ответа. Для длинных параллельных запусков используй start_agent + wait_agent.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Самодостаточный текст задачи для субагента (UTF-8, до 500 000 символов). Взаимоисключающе с prompt_file.' },
+        prompt_file: { type: 'string', description: 'Путь к UTF-8 файлу с текстом задачи (относительно рабочей папки или абсолютный). Взаимоисключающе с prompt.' },
+        agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Среда субагента: claude, codex или antigravity. Не указывай вместе с role.' },
+        model: { type: 'string', description: 'Идентификатор или название модели/профиля из list_agents. Не указывай вместе с role.' },
+        provider: { type: 'string', description: 'Идентификатор провайдера QED (когда модель принадлежит провайдеру).' },
+        role: { type: 'string', description: 'Название или id роли из настроек доски («Роли агентов»): сама выбирает среду, модель, глубину и права.' },
+        desc: { type: 'string', description: 'Короткое описание работы для плашки субагента в чате родителя.' },
+        effort: { type: 'string', description: 'Глубина размышлений: low, medium, high, xhigh, max (у Codex и провайдеров ещё none, off, minimal).' },
+        mode: {
+          type: 'string',
+          enum: [...AGENT_MODES],
+          description:
+            'Права задаются в настройках доски. Режим plan — только чтение во всех трёх средах (без правки файлов и без утверждения плана).',
+        },
+        resume: { type: 'string', description: 'UUID дочернего разговора. Режим чтения сохраняется даже после остановки.' },
+        no_prompt: { type: 'boolean', description: 'Использовать только модель профиля без его системных инструкций.' },
+        cwd: { type: 'string', description: 'Рабочая папка субагента (по умолчанию папка родительской сессии).' },
+        timeout_minutes: { type: 'number', description: `Сколько минут ждать ответа (по умолчанию ${AGENT_TIMEOUT_MIN}, максимум ${AGENT_TIMEOUT_MAX_MIN}).` },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'start_agent',
+    description:
+      'Запустить живого дочернего субагента QED асинхронно: сразу создаёт кликабельную плашку живого чата и возвращает session_id. Удобно для параллельного запуска нескольких агентов с последующим wait_agent.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Самодостаточный текст задачи для субагента (UTF-8, до 500 000 символов). Взаимоисключающе с prompt_file.' },
+        prompt_file: { type: 'string', description: 'Путь к UTF-8 файлу с текстом задачи. Взаимоисключающе с prompt.' },
+        agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Среда субагента: claude, codex или antigravity. Не указывай вместе с role.' },
+        model: { type: 'string', description: 'Идентификатор или название модели/профиля из list_agents. Не указывай вместе с role.' },
+        provider: { type: 'string', description: 'Идентификатор провайдера QED.' },
+        role: { type: 'string', description: 'Название или id роли из настроек доски («Роли агентов»).' },
+        desc: { type: 'string', description: 'Короткое описание работы для плашки субагента в чате родителя.' },
+        effort: { type: 'string', description: 'Глубина размышлений: low, medium, high, xhigh, max (у Codex и провайдеров ещё none, off, minimal).' },
+        mode: {
+          type: 'string',
+          enum: [...AGENT_MODES],
+          description:
+            'Права задаются в настройках доски. Режим plan — только чтение во всех трёх средах (без правки файлов и без утверждения плана).',
+        },
+        resume: { type: 'string', description: 'UUID дочернего разговора. Режим чтения сохраняется даже после остановки.' },
+        no_prompt: { type: 'boolean', description: 'Использовать только модель профиля без его системных инструкций.' },
+        cwd: { type: 'string', description: 'Рабочая папка субагента (по умолчанию папка родительской сессии).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'wait_agent',
+    description:
+      'Дождаться окончания живого субагента, запущенного через start_agent (или прерванного ожидания call_agent), либо проверить его текущий статус без ожидания (non_blocking: true).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: 'UUID разговора субагента из start_agent или call_agent.' },
+        timeout_minutes: { type: 'number', description: `Сколько минут ждать (по умолчанию ${AGENT_TIMEOUT_MIN}, максимум ${AGENT_TIMEOUT_MAX_MIN}).` },
+        non_blocking: { type: 'boolean', description: 'Если true — сразу вернуть текущий статус и последний шаг без ожидания.' },
+      },
+      required: ['session_id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'list_agents',
+    description: 'Показать доступные роли из настроек доски, профили и модели Claude Code, Codex и Antigravity для call_agent / start_agent.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Показать список только для указанной среды (необязательно).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'close_chat',
+    description:
+      'Закрыть этот обычный чат (без задачи) после конца текущего хода — только когда пользователь сам явно попросил закрыть чат (например, после создания и запуска задачи). Вызывай в самом конце работы, когда все запрошенные действия выполнены и проверены; после вызова напиши короткий итог без вопросов и закончи ответ. В сессии задачи и у дочернего субагента инструмент не работает.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+];
+
+const SERVER_INSTRUCTIONS =
+  'Единый MCP-мост доски QED: call_agent и start_agent открывают живой дочерний чат с кликабельной плашкой (модели и роли — list_agents, параллельная работа — start_agent + wait_agent, продолжить — resume); close_chat закрывает текущий обычный чат без задачи по явной просьбе пользователя после конца хода.';
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+function okTool(text: string): McpToolResult {
+  return { content: [{ type: 'text', text }] };
+}
+
+function errTool(text: string): McpToolResult {
+  return { content: [{ type: 'text', text }], isError: true };
+}
+
+function httpErrorText(e: HttpError): string {
+  const b = e.body as { error?: unknown; details?: unknown };
+  const details = Array.isArray(b.details) ? b.details.filter((d): d is string => typeof d === 'string' && !!d.trim()) : [];
+  if (details.length) return details.join('\n');
+  return typeof b.error === 'string' && b.error.trim() ? b.error.trim() : `ошибка (HTTP ${e.status})`;
+}
+
+/** Extracts the parent call's exact `tool_use_id` from MCP `_meta` (Claude Code `claudecode/toolUseId`, Codex `callId`). */
+export function extractMcpToolUseId(params: Record<string, unknown>): string | undefined {
+  const meta = isObj(params._meta) ? params._meta : null;
+  if (!meta) return undefined;
+  for (const key of ['claudecode/toolUseId', 'callId', 'toolUseId', 'tool_use_id']) {
+    const v = meta[key];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return undefined;
+}
+
+function extractProgressToken(params: Record<string, unknown>): string | number | undefined {
+  const meta = isObj(params._meta) ? params._meta : null;
+  if (!meta) return undefined;
+  const pt = meta.progressToken;
+  return typeof pt === 'string' || typeof pt === 'number' ? pt : undefined;
+}
+
+function acceptsSse(req: http.IncomingMessage): boolean {
+  const accept = req.headers.accept;
+  const raw = Array.isArray(accept) ? accept.join(',') : (accept ?? '');
+  return /\btext\/event-stream\b/i.test(raw);
+}
+
+function codexChoiceLine(m: CodexModel): string {
+  const where = m.provider ? `${m.provider_name ?? m.provider}, ${m.value}` : m.value;
+  return `${m.value} «${m.name}»${where !== m.name ? ` — ${where}` : ''}`;
+}
+
+function agyChoiceLine(m: AgyModel): string {
+  const where = m.provider ? `${m.provider_name ?? m.provider}, ${m.id}` : '';
+  const levels = m.efforts.length ? `уровни: ${m.efforts.join(', ')}` : '';
+  const tail = [where, levels].filter(Boolean).join(' · ');
+  return `${m.id} «${m.name}»${tail ? ` — ${tail}` : ''}`;
+}
+
+const AGY_PROBLEM_TEXT: Record<string, string> = {
+  'no-agy': 'Antigravity не найден',
+  'no-login': 'не выполнен вход в Antigravity',
+  timeout: 'Antigravity не ответил вовремя',
+  failed: 'не удалось получить список',
+};
+
+const KIND_TITLE = {
+  profile: 'Профили Claude Code (модель и, если есть, свои инструкции)',
+  provider: 'Модели провайдеров для Claude Code (без инструкций)',
+  claude: 'Модели Claude Code по подписке (без инструкций)',
+} as const;
+
+export interface QedMcpOptions {
+  /** Override SSE keepalive interval (ms, tests). */
+  keepaliveMs?: number;
+  /** Override long-poll wait slice (ms, tests). */
+  waitSliceMs?: number;
+  /** Override Antigravity single-call wait cap (ms, tests). */
+  agyWaitCapMs?: number;
+}
+
+export class QedMcpBridge {
+  private readonly keepaliveMs: number;
+  private readonly waitSliceMs: number;
+  private readonly agyWaitCapMs?: number;
+
+  constructor(
+    private readonly app: App,
+    opts: QedMcpOptions = {},
+  ) {
+    this.keepaliveMs = opts.keepaliveMs ?? MCP_SSE_KEEPALIVE_MS;
+    this.waitSliceMs = opts.waitSliceMs ?? WAIT_SLICE_DEFAULT_MS;
+    this.agyWaitCapMs = opts.agyWaitCapMs;
+  }
+
+  /** Handles `POST /mcp`, `GET /mcp`, `DELETE /mcp` (PC-only, loopback checked by `http.ts`). */
+  async handle(req: http.IncomingMessage, res: http.ServerResponse, url: URL, rawBody?: Buffer): Promise<void> {
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (method === 'GET') {
+      res.writeHead(405, { Allow: 'POST, DELETE', 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'используй POST /mcp' }));
+      return;
+    }
+    if (method === 'DELETE') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (method !== 'POST') {
+      res.writeHead(405, { Allow: 'POST, DELETE', 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'только POST или DELETE' }));
+      return;
+    }
+
+    const sessionParam = url.searchParams.get('session')?.trim() || '';
+    const headerRaw = req.headers[CHAT_SESSION_HEADER.toLowerCase()];
+    const headerSession = typeof headerRaw === 'string' ? headerRaw.trim() : '';
+    const parentRaw = sessionParam || headerSession;
+
+    let parsed: unknown;
+    try {
+      const text = rawBody ? rawBody.toString('utf8') : '';
+      parsed = text.trim() ? JSON.parse(text) : null;
+    } catch {
+      this.sendJsonRpc(res, 400, { jsonrpc: '2.0', id: 0, error: { code: -32700, message: 'Parse error: некорректный JSON' } });
+      return;
+    }
+
+    if (Array.isArray(parsed)) {
+      if (!parsed.length) {
+        this.sendJsonRpc(res, 400, { jsonrpc: '2.0', id: 0, error: { code: -32600, message: 'Invalid Request: пустой пакет' } });
+        return;
+      }
+      const replies: JsonRpcResponse[] = [];
+      for (const item of parsed) {
+        const reply = await this.dispatchMessage(item, parentRaw, req, res);
+        if (reply) replies.push(reply);
+      }
+      if (!replies.length) {
+        if (!res.writableEnded && !res.destroyed) {
+          res.writeHead(202);
+          res.end();
+        }
+        return;
+      }
+      this.sendJsonRpc(res, 200, replies);
+      return;
+    }
+
+    if (!isObj(parsed)) {
+      this.sendJsonRpc(res, 400, { jsonrpc: '2.0', id: 0, error: { code: -32600, message: 'Invalid Request: ожидался JSON-объект' } });
+      return;
+    }
+
+    // Streamable HTTP SSE mode for long-running single `tools/call` (`call_agent` / blocking `wait_agent`)
+    if (this.shouldStreamSse(parsed, req)) {
+      await this.handleStreamingToolCall(parsed, parentRaw, req, res);
+      return;
+    }
+
+    const reply = await this.dispatchMessage(parsed, parentRaw, req, res);
+    if (!reply) {
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(202);
+        res.end();
+      }
+      return;
+    }
+    this.sendJsonRpc(res, 200, reply);
+  }
+
+  private shouldStreamSse(msg: Record<string, unknown>, req: http.IncomingMessage): boolean {
+    if (!acceptsSse(req)) return false;
+    if (msg.id === undefined || msg.id === null) return false;
+    if (msg.method !== 'tools/call') return false;
+    const params = isObj(msg.params) ? msg.params : null;
+    const name = typeof params?.name === 'string' ? params.name : '';
+    if (name === 'call_agent') return true;
+    if (name === 'wait_agent') {
+      const args = isObj(params?.arguments) ? params.arguments : {};
+      return args.non_blocking !== true;
+    }
+    return false;
+  }
+
+  private async handleStreamingToolCall(
+    msg: Record<string, unknown>,
+    parentRaw: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const id = msg.id as string | number;
+    const params = isObj(msg.params) ? msg.params : {};
+    const progressToken = extractProgressToken(params);
+
+    req.setTimeout(0);
+    res.setTimeout(0);
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    res.flushHeaders?.();
+    res.write(': connected\n\n');
+
+    let progressSeq = 0;
+    const sendProgress = (message?: string) => {
+      if (res.writableEnded || res.destroyed) return;
+      if (progressToken !== undefined) {
+        progressSeq++;
+        const note = {
+          jsonrpc: '2.0',
+          method: 'notifications/progress',
+          params: { progressToken, progress: progressSeq, ...(message ? { message } : {}) },
+        };
+        res.write(`event: message\ndata: ${JSON.stringify(note)}\n\n`);
+      } else {
+        res.write(': keepalive\n\n');
+      }
+    };
+
+    const keepalive = setInterval(() => sendProgress(), this.keepaliveMs);
+    keepalive.unref?.();
+
+    try {
+      const reply = await this.dispatchMessage(msg, parentRaw, req, res, sendProgress);
+      if (reply && !res.writableEnded && !res.destroyed) {
+        res.write(`event: message\ndata: ${JSON.stringify(reply)}\n\n`);
+        res.end();
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    } catch (e) {
+      if (!res.writableEnded && !res.destroyed) {
+        const errResp: JsonRpcResponse = {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32603, message: (e as Error).message || 'внутренняя ошибка MCP' },
+        };
+        res.write(`event: message\ndata: ${JSON.stringify(errResp)}\n\n`);
+        res.end();
+      }
+    } finally {
+      clearInterval(keepalive);
+    }
+  }
+
+  private async dispatchMessage(
+    raw: unknown,
+    parentRaw: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    onProgress?: (msg?: string) => void,
+  ): Promise<JsonRpcResponse | null> {
+    if (!isObj(raw)) return null;
+    const msg = raw as JsonRpcRequest;
+    const hasId = msg.id !== undefined && msg.id !== null && (typeof msg.id === 'string' || typeof msg.id === 'number');
+    const method = typeof msg.method === 'string' ? msg.method : '';
+    // JSON-RPC notifications have no `id` and require no response
+    if (!hasId) return null;
+    const id = msg.id as string | number;
+    if (!method) {
+      return { jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid Request: нет method' } };
+    }
+    const params = isObj(msg.params) ? msg.params : {};
+
+    switch (method) {
+      case 'initialize': {
+        const clientVersion = typeof params.protocolVersion === 'string' && params.protocolVersion.trim() ? params.protocolVersion.trim() : DEFAULT_PROTOCOL_VERSION;
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: clientVersion,
+            capabilities: { tools: {} },
+            serverInfo: {
+              name: QED_MCP_SERVER_NAME,
+              title: 'QED Board Subagents',
+              version: packageVersion() || '0.1.0',
+            },
+            instructions: SERVER_INSTRUCTIONS,
+          },
+        };
+      }
+      case 'ping':
+        return { jsonrpc: '2.0', id, result: {} };
+      case 'tools/list': {
+        const sid = parentRaw ? this.app.sessions.resolve(parentRaw) : '';
+        const info = sid ? this.app.sessions.get(sid) : undefined;
+        if (sid && this.app.subagents.isReadOnly(sid)) return { jsonrpc: '2.0', id, result: { tools: [] } };
+        const hideClose = !!info && (!!info.task || !!info.parent_session);
+        const tools = hideClose ? QED_MCP_TOOL_DEFS.filter((t) => t.name !== 'close_chat') : QED_MCP_TOOL_DEFS;
+        return { jsonrpc: '2.0', id, result: { tools } };
+      }
+      case 'resources/list':
+        return { jsonrpc: '2.0', id, result: { resources: [] } };
+      case 'resources/templates/list':
+        return { jsonrpc: '2.0', id, result: { resourceTemplates: [] } };
+      case 'prompts/list':
+        return { jsonrpc: '2.0', id, result: { prompts: [] } };
+      case 'tools/call': {
+        const toolResult = await this.callTool(params, parentRaw, req, res, onProgress);
+        return { jsonrpc: '2.0', id, result: toolResult };
+      }
+      default:
+        return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
+    }
+  }
+
+  private async callTool(
+    params: Record<string, unknown>,
+    parentRaw: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    onProgress?: (msg?: string) => void,
+  ): Promise<McpToolResult> {
+    if (parentRaw && this.app.subagents.isReadOnly(parentRaw)) return errTool('В режиме чтения инструменты MCP недоступны.');
+    const name = typeof params.name === 'string' ? params.name.trim() : '';
+    const args = isObj(params.arguments) ? params.arguments : {};
+    switch (name) {
+      case 'list_agents':
+        return this.toolListAgents(args);
+      case 'start_agent':
+        return this.toolStartOrCall(args, params, parentRaw, req, res, true, onProgress);
+      case 'call_agent':
+        return this.toolStartOrCall(args, params, parentRaw, req, res, false, onProgress);
+      case 'wait_agent':
+        return this.toolWaitAgent(args, parentRaw, req, res, onProgress);
+      case 'close_chat':
+        return this.toolCloseChat(parentRaw);
+      default:
+        return errTool(`неизвестный инструмент «${name}» → доступны: call_agent, start_agent, wait_agent, list_agents, close_chat`);
+    }
+  }
+
+  private async toolListAgents(args: Record<string, unknown>): Promise<McpToolResult> {
+    let wantAgent: SubagentProgram | undefined;
+    if (args.agent !== undefined && args.agent !== null && args.agent !== '') {
+      if (!isSubagentProgram(args.agent)) {
+        return errTool(`среда «${String(args.agent)}» не поддерживается → укажи claude, codex или antigravity`);
+      }
+      wantAgent = args.agent;
+    }
+    const sf = this.app.settingsFile;
+    const roles = readRoles(sf);
+    const profilesAll = readProfiles(sf);
+    const providerName = providerNameOf(sf);
+    const showClaude = !wantAgent || wantAgent === 'claude';
+    const showCodex = !wantAgent || wantAgent === 'codex';
+    const showAgy = !wantAgent || wantAgent === 'antigravity';
+
+    const [claudeRes, codexRes, agyRes] = await Promise.all([
+      showClaude
+        ? this.app.models.get().catch(() => ({ models: this.app.models.known() ?? ([] as ModelOption[]), problem: undefined }))
+        : Promise.resolve({ models: [] as ModelOption[], problem: undefined }),
+      showCodex ? this.app.codexModelList().catch(() => ({ models: [] as CodexModel[], problem: undefined })) : Promise.resolve({ models: [] as CodexModel[], problem: undefined }),
+      showAgy ? this.app.agyModelList().catch(() => ({ models: [] as AgyModel[], problem: undefined })) : Promise.resolve({ models: [] as AgyModel[], problem: undefined }),
+    ]);
+
+    const choices = showClaude ? agentChoices(sf, claudeRes.models.length ? claudeRes.models : null) : [];
+    const codexProfiles = showCodex ? agentProfileChoices(sf, 'codex') : [];
+    const agyProfiles = showAgy ? agentProfileChoices(sf, 'antigravity') : [];
+
+    const lines: string[] = [];
+    const enabledRoles = roles.filter((r) => r.enabled);
+    if (enabledRoles.length) {
+      lines.push(
+        'Роли из настроек доски (поле role):',
+        ...enabledRoles.map(
+          (r) =>
+            `  «${r.name}» — ${[ROLE_TRIGGER_LABEL[r.trigger], ROLE_CALL_LABEL[r.call], ROLE_ACCESS_LABEL[r.access], roleWhere(r, profilesAll, providerName)].join(' · ')}`,
+        ),
+      );
+    }
+    if (showClaude) {
+      for (const kind of ['profile', 'provider', 'claude'] as const) {
+        const of = choices.filter((c) => c.kind === kind);
+        if (!of.length) continue;
+        lines.push(`${KIND_TITLE[kind]}:`, ...of.map((c) => `  ${choiceLine(c)}`));
+      }
+      if (!claudeRes.models.length && claudeRes.problem) lines.push(`модели Claude Code не прочитаны: ${claudeRes.problem}`);
+    }
+    if (codexProfiles.length) {
+      lines.push('Профили Codex (agent: "codex"):', ...codexProfiles.map((c) => `  ${choiceLine(c)}`));
+    }
+    if (showCodex) {
+      if (codexRes.models.length) {
+        lines.push('Модели Codex (agent: "codex"):', ...codexRes.models.map((m) => `  ${codexChoiceLine(m)}`));
+      } else if (wantAgent === 'codex' && !codexProfiles.length) {
+        lines.push(`модели Codex не прочитаны${codexRes.problem ? `: ${codexRes.problem}` : ''}`);
+      }
+    }
+    if (agyProfiles.length) {
+      lines.push('Профили Antigravity (agent: "antigravity"):', ...agyProfiles.map((c) => `  ${choiceLine(c)}`));
+    }
+    if (showAgy) {
+      if (agyRes.models.length) {
+        lines.push('Модели Antigravity (agent: "antigravity"):', ...agyRes.models.map((m) => `  ${agyChoiceLine(m)}`));
+      } else if (wantAgent === 'antigravity' && !agyProfiles.length) {
+        const p = agyRes.problem ? (AGY_PROBLEM_TEXT[agyRes.problem] ?? agyRes.problem) : '';
+        lines.push(`модели Antigravity не прочитаны${p ? `: ${p}` : ''}`);
+      }
+    }
+    if (!lines.length) lines.push('выбирать не из чего: нет ни профилей, ни провайдеров, ни списка моделей');
+    return okTool(lines.join('\n'));
+  }
+
+  private toolCloseChat(parentRaw: string): McpToolResult {
+    const parent = this.resolveParent(parentRaw);
+    if ('error' in parent) return errTool(parent.error);
+    try {
+      this.app.requestCloseChat(parent.parentId);
+    } catch (e) {
+      if (e instanceof HttpError) return errTool(httpErrorText(e));
+      return errTool((e as Error).message || 'не удалось закрыть чат');
+    }
+    return okTool(
+      'Закрытие этого чата запланировано: доска закроет его сразу после конца твоего ответа. Напиши пользователю короткий итог без вопросов и строки «Тебе: …» и закончи ответ.',
+    );
+  }
+
+  private resolveParent(parentRaw: string): { parentId: string; cwd: string } | { error: string } {
+    if (!parentRaw) return { error: 'родительская сессия не передана в MCP-мост (?session=<id>)' };
+    const parentId = this.app.sessions.resolve(parentRaw);
+    const info = this.app.sessions.get(parentId);
+    if (!info) return { error: 'родительская сессия не найдена — возможно, уже закрыта' };
+    return { parentId, cwd: info.cwd };
+  }
+
+  private resolvePrompt(args: Record<string, unknown>, baseCwd: string): { prompt: string } | { error: string } {
+    const hasPrompt = typeof args.prompt === 'string' && args.prompt.trim().length > 0;
+    const hasFile = typeof args.prompt_file === 'string' && args.prompt_file.trim().length > 0;
+    if (hasPrompt && hasFile) return { error: 'укажи одно: prompt или prompt_file' };
+    if (!hasPrompt && !hasFile) return { error: 'задача субагента пустая → передай текст в поле prompt или путь в prompt_file' };
+    if (hasFile) {
+      const target = path.isAbsolute(args.prompt_file as string)
+        ? path.resolve(args.prompt_file as string)
+        : path.resolve(typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : baseCwd, (args.prompt_file as string).trim());
+      let raw: string;
+      try {
+        raw = fs.readFileSync(target, 'utf8').replace(/^\uFEFF/, '');
+      } catch (e) {
+        return { error: `не удалось прочитать prompt_file «${target}»: ${(e as Error).message}` };
+      }
+      if (!raw.trim()) return { error: `файл задачи «${target}» пустой` };
+      if (raw.length > SUBAGENT_PROMPT_MAX) return { error: `задача субагента длиннее ${SUBAGENT_PROMPT_MAX} символов` };
+      return { prompt: raw.trim() };
+    }
+    const text = (args.prompt as string).trim();
+    if (text.length > SUBAGENT_PROMPT_MAX) return { error: `задача субагента длиннее ${SUBAGENT_PROMPT_MAX} символов` };
+    return { prompt: text };
+  }
+
+  private parseTimeoutMinutes(v: unknown): { minutes: number } | { error: string } {
+    if (v === undefined || v === null || v === '') return { minutes: AGENT_TIMEOUT_MIN };
+    const n = typeof v === 'number' ? v : Number(v);
+    if (!Number.isFinite(n) || n <= 0 || n > AGENT_TIMEOUT_MAX_MIN) {
+      return { error: `timeout_minutes должен быть числом от 1 до ${AGENT_TIMEOUT_MAX_MIN}` };
+    }
+    return { minutes: n };
+  }
+
+  private async toolStartOrCall(
+    args: Record<string, unknown>,
+    params: Record<string, unknown>,
+    parentRaw: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    detach: boolean,
+    onProgress?: (msg?: string) => void,
+  ): Promise<McpToolResult> {
+    const parent = this.resolveParent(parentRaw);
+    if ('error' in parent) return errTool(parent.error);
+
+    const promptRes = this.resolvePrompt(args, parent.cwd);
+    if ('error' in promptRes) return errTool(promptRes.error);
+
+    let timeoutMs = AGENT_TIMEOUT_MIN * 60_000;
+    if (!detach) {
+      const t = this.parseTimeoutMinutes(args.timeout_minutes);
+      if ('error' in t) return errTool(t.error);
+      timeoutMs = t.minutes * 60_000;
+    }
+
+    const toolName = detach ? 'start_agent' : 'call_agent';
+    const explicitToolUseId = extractMcpToolUseId(params);
+    const toolUseId = explicitToolUseId ?? this.app.chat.findUnboundMcpTool(parent.parentId, toolName, args);
+
+    const payload: Record<string, unknown> = {
+      parent_session: parent.parentId,
+      prompt: promptRes.prompt,
+      detach,
+      ...(args.agent !== undefined ? { agent: args.agent } : {}),
+      ...(args.model !== undefined ? { model: args.model } : {}),
+      ...(args.provider !== undefined ? { provider: args.provider } : {}),
+      ...(args.role !== undefined ? { role: args.role } : {}),
+      ...(args.desc !== undefined ? { desc: args.desc } : {}),
+      ...(args.effort !== undefined ? { effort: args.effort } : {}),
+      ...(args.mode !== undefined ? { mode: args.mode } : {}),
+      ...(args.resume !== undefined ? { resume: args.resume } : {}),
+      ...(args.no_prompt === true ? { no_prompt: true } : {}),
+      ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
+      ...(toolUseId ? { tool_use_id: toolUseId } : {}),
+    };
+
+    let started;
+    try {
+      started = await this.app.subagents.start(payload);
+    } catch (e) {
+      if (e instanceof HttpError) return errTool(httpErrorText(e));
+      return errTool((e as Error).message || 'не удалось запустить субагента');
+    }
+
+    const childId = started.body.session_id;
+    const modelInfo = [AGENT_LABEL[started.body.agent], started.body.model, started.body.role ? `роль «${started.body.role}»` : ''].filter(Boolean).join(', ');
+    if (detach) {
+      return okTool(
+        [
+          `Субагент запущен в фоне (${modelInfo}).`,
+          `session_id: ${childId}`,
+          `Для ожидания результата вызови wait_agent с session_id="${childId}".`,
+        ].join('\n'),
+      );
+    }
+
+    onProgress?.(`субагент запущен (${modelInfo})`);
+    return this.waitForChild(childId, parent.parentId, timeoutMs, req, res, true, onProgress);
+  }
+
+  private async toolWaitAgent(
+    args: Record<string, unknown>,
+    parentRaw: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    onProgress?: (msg?: string) => void,
+  ): Promise<McpToolResult> {
+    const parent = this.resolveParent(parentRaw);
+    if ('error' in parent) return errTool(parent.error);
+
+    const rawId = typeof args.session_id === 'string' ? args.session_id.trim().toLowerCase() : '';
+    if (!SESSION_ID_RE.test(rawId)) return errTool('session_id должен быть UUID разговора субагента из start_agent или call_agent');
+
+    const owner = this.app.subagents.parentOf(rawId);
+    if (owner && owner !== parent.parentId) {
+      return errTool('этот субагент принадлежит другой родительской сессии');
+    }
+
+    if (args.non_blocking === true) {
+      try {
+        const st = this.app.subagents.statusOrPersisted(rawId, parent.parentId);
+        return this.formatWaitResult(st, true);
+      } catch (e) {
+        if (e instanceof HttpError) return errTool(httpErrorText(e));
+        return errTool((e as Error).message || 'субагент не найден');
+      }
+    }
+
+    const t = this.parseTimeoutMinutes(args.timeout_minutes);
+    if ('error' in t) return errTool(t.error);
+
+    // If the child is no longer in live RAM runs (e.g. finished before server restart), return persisted result directly
+    if (!this.app.subagents.hasRun(rawId)) {
+      try {
+        const st = this.app.subagents.statusOrPersisted(rawId, parent.parentId);
+        return this.formatWaitResult(st, false);
+      } catch (e) {
+        if (e instanceof HttpError) return errTool(httpErrorText(e));
+        return errTool((e as Error).message || 'субагент не найден');
+      }
+    }
+
+    return this.waitForChild(rawId, parent.parentId, t.minutes * 60_000, req, res, false, onProgress);
+  }
+
+  /**
+   * Returns the maximum safe wait duration (ms) for a single MCP call from `parentId`, or `null` if no client-side cap applies.
+   * For Antigravity sessions whose `mcp_config.json` sets `timeoutSeconds > 180` (e.g. `7200`), caps 30 s below that value;
+   * for legacy ACP / child / pre-upgrade sessions without `timeoutSeconds`, caps at `AGY_MCP_WAIT_CAP_MS` (2.5 min < 3m0s).
+   */
+  private agyWaitLimitMs(parentId: string): number | null {
+    const info = this.app.sessions.get(parentId);
+    if (!info || agentOf(info) !== 'antigravity') return null;
+    if (this.agyWaitCapMs !== undefined) return this.agyWaitCapMs;
+    const home = readHostSpec(parentId)?.server?.home;
+    if (home) {
+      try {
+        const cfg = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')) as {
+          mcpServers?: Record<string, { timeoutSeconds?: unknown }>;
+        };
+        const t = cfg?.mcpServers?.[QED_MCP_SERVER_NAME]?.timeoutSeconds;
+        if (typeof t === 'number' && Number.isFinite(t)) {
+          if (t < 0) return null;
+          if (t > AGY_MCP_DEFAULT_TIMEOUT_SEC) {
+            return Math.max(AGY_MCP_WAIT_CAP_MS, (t - AGY_MCP_TIMEOUT_MARGIN_SEC) * 1_000);
+          }
+        }
+      } catch {
+        /* missing or unreadable mcp_config.json → fall back to safe cap below agy's 3m0s default */
+      }
+    }
+    return AGY_MCP_WAIT_CAP_MS;
+  }
+
+  private async waitForChild(
+    childId: string,
+    parentId: string,
+    timeoutMs: number,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    syncCall: boolean,
+    onProgress?: (msg?: string) => void,
+  ): Promise<McpToolResult> {
+    req.setTimeout(0);
+    res.setTimeout(0);
+    const clientCapMs = this.agyWaitLimitMs(parentId);
+    const cappedByClient = clientCapMs !== null && clientCapMs < timeoutMs;
+    const effectiveMs = cappedByClient ? clientCapMs : timeoutMs;
+    const deadline = Date.now() + effectiveMs;
+    let aborted = false;
+    let activeStop: (() => void) | null = null;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        aborted = true;
+        activeStop?.();
+      }
+    };
+    res.once('close', onClose);
+
+    let last: SubagentWaitResponse | null = null;
+    try {
+      for (;;) {
+        if (aborted) break;
+        const left = deadline - Date.now();
+        if (left <= 0) {
+          if (cappedByClient) {
+            const cur = last ?? this.app.subagents.statusOrPersisted(childId, parentId);
+            return this.formatWaitResult(cur, true, true);
+          }
+          const mins = Math.max(1, Math.round(timeoutMs / 60_000));
+          return errTool(
+            `субагент не ответил за ${mins} мин, но продолжает работу (session_id: ${childId}; продолжить ожидание — wait_agent с session_id="${childId}")`,
+          );
+        }
+        const slice = Math.min(this.waitSliceMs, left);
+        try {
+          last = await this.app.subagents.wait(childId, slice, (stop) => {
+            activeStop = stop;
+            if (aborted) stop();
+          });
+        } catch (e) {
+          if (e instanceof HttpError) return errTool(httpErrorText(e));
+          return errTool((e as Error).message || 'ошибка ожидания субагента');
+        } finally {
+          activeStop = null;
+        }
+        if (last.status !== 'running') break;
+        if (onProgress && !aborted) {
+          const snap = this.app.chat.liveAgentOf(this.app.subagents.parentOf(childId) ?? '', childId);
+          onProgress(snap?.last ? `${snap.steps} ш.: ${snap.last}` : undefined);
+        }
+      }
+    } finally {
+      res.off('close', onClose);
+    }
+
+    if (aborted) {
+      // T-306 invariant: on a synchronous call disconnect, cancel ONLY an unstarted silent launch (`!startedSeen`); never kill a working child.
+      if (syncCall) this.app.subagents.onSyncWaitAborted(childId);
+      return errTool(`ожидание субагента прервано (session_id: ${childId})`);
+    }
+    if (!last) return errTool(`субагент не дал ответа (session_id: ${childId})`);
+    return this.formatWaitResult(last, false);
+  }
+
+  private formatWaitResult(last: SubagentWaitResponse, nonBlocking: boolean, continueHint = false): McpToolResult {
+    const secs = last.duration_ms != null ? `${Math.round(last.duration_ms / 1000)} с` : '';
+    const tok = last.usage && Object.keys(last.usage).length ? tokensLine(last.usage) : '';
+    const meta = [
+      `session_id=${last.session_id}`,
+      `agent=${last.agent}`,
+      last.model ? `model=${last.model}` : '',
+      tok,
+      secs,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    if (last.status === 'running') {
+      const parent = this.app.subagents.parentOf(last.session_id);
+      const live = parent ? this.app.chat.liveAgentOf(parent, last.session_id) : undefined;
+      const progress = live ? `шагов: ${live.steps}${live.last ? `, последний шаг: ${live.last}` : ''}` : '';
+      return okTool(
+        [
+          `Субагент ещё работает (${meta}${progress ? ` · ${progress}` : ''}).`,
+          continueHint
+            ? `Для продолжения ожидания вызови wait_agent с session_id="${last.session_id}" — окно одного вызова MCP подошло к пределу, субагент продолжает работу.`
+            : nonBlocking
+              ? `Для ожидания вызови wait_agent с session_id="${last.session_id}".`
+              : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      );
+    }
+    if (last.status === 'interrupted') {
+      return okTool(
+        `Субагент остановлен пользователем (session_id=${last.session_id}). Не перезапускай его без просьбы пользователя.\n[QED subagent: ${meta}]`,
+      );
+    }
+    if (last.status === 'failed' || last.status === 'stopped') {
+      return errTool(`субагент (${AGENT_LABEL[last.agent]}) не дал ответа: ${last.error || last.status} (session_id=${last.session_id})`);
+    }
+    const body = last.result?.trim() ? last.result.trim() : '(пустой ответ)';
+    return okTool(`${body}\n\n[QED subagent: ${meta}]`);
+  }
+
+  private sendJsonRpc(res: http.ServerResponse, status: number, payload: unknown): void {
+    if (res.writableEnded || res.destroyed) return;
+    const body = JSON.stringify(payload);
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body),
+    });
+    res.end(body);
+  }
+}

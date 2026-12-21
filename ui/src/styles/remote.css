@@ -1,0 +1,475 @@
+/*
+ * The access from other devices (T-034, ui/design/devices.md): the pairing screen of a device, the section «Доступ с других
+ * устройств» and its pairing window on the PC, the cards over the board. Tokens only (the pairing code and its field —
+ * `--fs-code` / `--ctl-code` of tokens.css).
+ * This file comes BEFORE app.css (App → Settings → RemoteSection imports it): a rule that changes what app.css sets
+ * needs a stronger selector (`.picker.pair-page …`, `.modal-body.pair-body`), not a later place.
+ */
+
+/* ---------- a check's state: a dot 8 px (the words next to it say the same) ---------------------------------------- */
+.rdot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--fg-2);
+}
+.rdot.ok {
+  background: var(--ok);
+}
+.rdot.warn {
+  background: var(--warn);
+}
+.rdot.fail {
+  background: var(--err);
+}
+/* being checked or done now: a ring — the dot is not filled yet */
+.rdot.wait {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px var(--fg-1);
+}
+.rdot.off {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--fg-2);
+}
+/* a label with a dot in a settings row */
+.remote-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* ---------- the section on the PC ------------------------------------------------------------------------------- */
+/* a line to copy (the CAA value, the line for the Mac's Terminal): monospace, wraps anywhere, selected whole */
+.remote-code {
+  display: block;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--fill-1);
+  color: var(--fg-0);
+  font-family: var(--mono);
+  font-size: var(--fs-mono);
+  line-height: var(--lh-tight);
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: all;
+}
+.remote-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.remote-key .input {
+  flex: 1 1 240px;
+  width: auto;
+}
+/* the notifications switch where it cannot be used (no support, blocked, busy) */
+.remote-seg-off {
+  opacity: 0.45;
+}
+.remote-seg-off button {
+  cursor: default;
+}
+
+/* ---------- the mini-agent (T-314): its row under a device, its window -------------------------------------------- */
+/* the agent's row under its device on the PC: set in, it belongs to the device above */
+.remote-head.agent-sub {
+  padding-left: 16px;
+  color: var(--fg-1);
+}
+.modal-body.agent-body {
+  gap: 12px;
+}
+.agent-what {
+  margin: 0;
+  color: var(--fg-1);
+}
+.agent-os {
+  align-self: flex-start;
+}
+.agent-cmd {
+  margin-top: 0;
+}
+.agent-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.agent-steps {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.agent-done {
+  margin: 0;
+  color: var(--ok);
+}
+.agent-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.agent-state-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* ---------- the pairing window (PC) ----------------------------------------------------------------------------- */
+.modal-body.pair-body {
+  gap: 16px;
+}
+.pair-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 24px;
+}
+/* the one light patch of the interface: a camera reads a QR only dark on light */
+.qr {
+  flex: none;
+  display: block;
+  clip-path: inset(0 round var(--r-lg));
+}
+.qr-bg {
+  fill: var(--fg-0);
+}
+.qr-m {
+  fill: var(--bg-0);
+}
+.pair-how {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pair-step {
+  line-height: var(--lh-tight);
+}
+.pair-host {
+  font-family: var(--mono);
+  font-size: var(--fs-mono);
+  font-weight: 600;
+  color: var(--fg-0);
+  white-space: nowrap;
+}
+.pair-code {
+  font-family: var(--mono);
+  font-size: var(--fs-code);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  line-height: 1.2;
+  color: var(--fg-0);
+  margin: 4px 0 0;
+  user-select: all;
+}
+.pair-left {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+}
+.pair-fail {
+  color: var(--warn);
+  font-size: var(--fs-13);
+}
+.pair-wait {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-1);
+}
+.pair-done {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+}
+.pair-done-title,
+.pair-note-title {
+  font-family: var(--font-display);
+  font-size: var(--fs-17);
+  font-weight: 600;
+  line-height: var(--lh-tight);
+}
+.pair-done-sub,
+.pair-note-text {
+  color: var(--fg-1);
+}
+.pair-note {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pair-note.err .pair-note-text {
+  color: var(--err);
+  white-space: pre-line;
+}
+.pair-note-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* ---------- the requests: «<имя> хочет подключиться» + «Разрешить» / «Отклонить» --------------------------------- */
+.pair-reqs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+.pair-req {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 12px 14px;
+  border-radius: var(--r-lg);
+  background: var(--fill-1);
+}
+.pair-req-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  line-height: var(--lh-tight);
+}
+.pair-req-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.pair-req-sub {
+  display: block;
+  margin-top: 2px;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+/* the claim's check digits: the device shows the same («На ПК должно быть: 4821») */
+.pair-req-check {
+  flex: none;
+  font-family: var(--mono);
+  font-size: var(--fs-24);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  line-height: 1.2;
+  color: var(--fg-0);
+}
+.pair-req-rule {
+  color: var(--fg-0);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  line-height: var(--lh-tight);
+}
+.pair-req-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
+.pair-req-note {
+  color: var(--warn);
+  font-size: var(--fs-13);
+}
+.pair-req-err {
+  color: var(--err);
+  font-size: var(--fs-13);
+  white-space: pre-line;
+}
+
+/* ---------- the pairing screen of a device ---------------------------------------------------------------------- */
+/* scrolls itself (the page does not: body overflow hidden), so the phone's keyboard never hides «Привязать»; the box sits
+   in the middle while it fits and starts at the top once it does not (auto margins never go negative) */
+.picker.pair-page {
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+.pair-page .pair-box {
+  margin: auto;
+}
+.picker.pair-page .lead {
+  margin-top: -4px;
+}
+.pair-reason {
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--warn-dim);
+  color: var(--fg-0);
+  line-height: var(--lh-tight);
+}
+.pair-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: var(--r-lg);
+  border: 1px solid transparent; /* the size stays */
+  background: var(--bg-sunk); /* a group sunk into the box (ui/design/volume.md) */
+  box-shadow: var(--sink);
+}
+.pair-tip-title {
+  font-weight: 600;
+}
+.pair-tip-text {
+  color: var(--fg-1);
+  line-height: var(--lh-tight);
+}
+.pair-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pair-label {
+  margin-top: 6px;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+.pair-label:first-child {
+  margin-top: 0;
+}
+.input.pair-code-input {
+  height: var(--ctl-code);
+  font-family: var(--mono);
+  font-size: calc(var(--fs-code) - 4px);
+  font-weight: 600;
+  letter-spacing: 0.2em;
+  text-align: center;
+}
+.input.pair-code-input::placeholder {
+  letter-spacing: 0.2em;
+}
+.pair-field-hint {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  line-height: var(--lh-tight);
+}
+.pair-form .btn.big {
+  margin-top: 10px;
+}
+.pair-err {
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--err-line);
+  background: var(--err-dim);
+  color: var(--fg-0);
+  line-height: var(--lh-tight);
+  white-space: pre-line;
+}
+/* «На ПК должно быть: 4821» — the digits the PC shows by this device's request */
+.pair-check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  padding: 12px 14px;
+  border-radius: var(--r-lg);
+  border: 1px solid transparent; /* the size stays */
+  background: var(--bg-sunk); /* a group sunk into the box (ui/design/volume.md) */
+  box-shadow: var(--sink);
+}
+.pair-check-label {
+  color: var(--fg-1);
+}
+.pair-check-digits {
+  font-family: var(--mono);
+  font-size: var(--fs-code);
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  line-height: 1.2;
+  color: var(--fg-0);
+}
+.pair-device {
+  color: var(--fg-1);
+}
+.pair-device-name {
+  color: var(--fg-0);
+  font-weight: 600;
+}
+.pair-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-1);
+}
+.pair-install {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pair-problem {
+  color: var(--fg-2);
+  font-family: var(--mono);
+  font-size: var(--fs-mono);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .picker.pair-page {
+    padding: 16px;
+  }
+  .picker.pair-page .pair-box {
+    padding: 20px;
+  }
+}
+
+/* ---------- cards over the board: a pairing request (PC), the notifications offer (device) ------------------------ */
+.remote-card {
+  position: fixed;
+  top: calc(var(--header-h) + 12px);
+  left: 50%;
+  translate: -50% 0;
+  z-index: 90; /* under the toasts (100) */
+  width: min(460px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--r-lg);
+  border: 1px solid transparent;
+  background: var(--bg-float);
+  box-shadow: var(--shadow-float);
+  animation: remote-card-in var(--t-slow) var(--ease);
+}
+@keyframes remote-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+.remote-card .pair-req {
+  padding: 0;
+  background: none;
+}
+/* the card is narrow: the words take the line, the buttons go under them */
+.remote-card .pair-req-text {
+  flex-basis: 100%;
+}
+.remote-card-title {
+  font-size: var(--fs-15);
+  font-weight: 600;
+  line-height: var(--lh-tight);
+}
+.remote-card-sub {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  line-height: var(--lh-tight);
+}
+.remote-card-err {
+  color: var(--err);
+  font-size: var(--fs-13);
+  white-space: pre-line;
+}
+.remote-card-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

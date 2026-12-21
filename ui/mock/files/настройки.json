@@ -1,0 +1,6 @@
+{
+  "ttl": 30,
+  "enabled": true,
+  "routes": ["/orders", "/clients"],
+  "note": "Кэш ответов API"
+}

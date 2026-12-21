@@ -1,0 +1,21 @@
+{
+  "id": "/",
+  "name": "QED",
+  "short_name": "QED",
+  "description": "Доска задач и сессии агентов",
+  "lang": "ru",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "launch_handler": { "client_mode": "focus-existing" },
+  "background_color": "#161513",
+  "theme_color": "#1b1917",
+  "icons": [
+    { "src": "/icon-16.png?v=2c261cc9679c", "sizes": "16x16", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-32.png?v=eeabddf2306c", "sizes": "32x32", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-48.png?v=2af5ba1e932e", "sizes": "48x48", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-192.png?v=77c84f3f389e", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png?v=b57955741aab", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-maskable-512.png?v=50f2f225c663", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

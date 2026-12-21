@@ -1,0 +1,452 @@
+import fs from 'node:fs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import WebSocket from 'ws';
+import { AgyClient } from './client.js';
+import { AgyHost, journalCopy, readSpec, tuiModelArgs, type AgyHostOptions, type AgyHostSpec } from './host.js';
+import { CONVERSATION_BUSY, parseEntries, type AgyEntry } from './journal.js';
+
+const FAKE = path.resolve(__dirname, '../../../fixtures/helpers/fake-agy-acp.mjs');
+const TEST_TOKEN = 'a'.repeat(64);
+
+async function port(): Promise<number> {
+  return new Promise((resolve) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => {
+      const a = s.address();
+      s.close(() => resolve(typeof a === 'object' && a ? a.port : 0));
+    });
+  });
+}
+
+const until = async (ok: () => boolean, ms = 10_000) => {
+  const end = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > end) throw new Error('не дождались');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+
+describe('qed agy-host', () => {
+  const dirs: string[] = [];
+  const hosts: AgyHost[] = [];
+  const clients: AgyClient[] = [];
+  afterEach(async () => {
+    for (const c of clients.splice(0)) c.close();
+    const gone = hosts.splice(0).map((h) => {
+      h.stop(0);
+      return h.exited();
+    });
+    // agy must be gone before its folder goes (Windows: a file it holds cannot be removed)
+    await Promise.all(gone);
+    for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  async function start(opts: { tuiMs?: string; hostOpts?: AgyHostOptions; readOnly?: boolean; fullAccess?: boolean } = {}): Promise<{ host: AgyHost; spec: AgyHostSpec; dir: string }> {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-agyhost-'));
+    dirs.push(dir);
+    process.env.FAKE_AGY_STATE = path.join(dir, 'state');
+    const spec: AgyHostSpec = {
+      port: await port(),
+      token: TEST_TOKEN,
+      journal: path.join(dir, 'j.jsonl'),
+      log: path.join(dir, 'agy.log'),
+      cwd: dir,
+      acp: { file: process.execPath, args: [FAKE, 'acp'] },
+      tui: { file: process.execPath, args: [FAKE], env: { FAKE_AGY_TUI_MS: opts.tuiMs ?? '50' } },
+      fullAccess: opts.fullAccess,
+      ...(opts.readOnly ? { readOnly: true } : {}),
+    };
+    const host = new AgyHost(spec, { isTuiBusy: async () => false, tuiPollMs: 20, ...opts.hostOpts });
+    hosts.push(host);
+    void host.run();
+    return { host, spec, dir };
+  }
+
+  async function connect(spec: AgyHostSpec, since = 0): Promise<{ c: AgyClient; seen: AgyEntry[] }> {
+    let c: AgyClient | null = null;
+    for (let i = 0; i < 100 && !c; i++) {
+      try {
+        c = await AgyClient.connect(`ws://127.0.0.1:${spec.port}`, spec.token, 2_000);
+      } catch {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+    if (!c) throw new Error('нет связи');
+    clients.push(c);
+    const seen: AgyEntry[] = [];
+    c.on('entry', (e) => seen.push(e));
+    await c.attach(since);
+    return { c, seen };
+  }
+
+  it.each([false, true])('relays ACP, journals decisions and grants elevated access only when fullAccess=%s', async fullAccess => {
+    const { spec } = await start({ fullAccess });
+    const answer = fullAccess ? 'allow' : 'deny';
+    const { c, seen } = await connect(spec);
+    await c.request('initialize', { protocolVersion: 1 });
+    const s = await c.request<{ sessionId: string }>('session/new', { cwd: '.', mcpServers: [] });
+    expect(s.sessionId).toMatch(/^[0-9a-f-]{36}$/);
+    const r = await c.request<{ stopReason: string }>('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'perm: go' }] });
+    expect(r.stopReason).toBe('end_turn');
+    await until(() => seen.some((e) => JSON.stringify(e.m).includes('permission:' + answer)));
+    const journal = parseEntries(fs.readFileSync(spec.journal, 'utf8')).entries;
+    expect(journal.map((e) => e.s)).toEqual(journal.map((_, i) => i + 1));
+    expect(journal.some((e) => e.d === 'h' && JSON.stringify(e.m).includes('"optionId":"' + answer + '"'))).toBe(true);
+    expect(journal.some((e) => e.d === 'c' && e.m.method === 'session/prompt')).toBe(true);
+  });
+
+  it('a server connecting again gets the lines after what it saw, then the live ones', async () => {
+    const { spec } = await start();
+    const first = await connect(spec);
+    await first.c.request('initialize', {});
+    const s = await first.c.request<{ sessionId: string }>('session/new', { cwd: '.', mcpServers: [] });
+    await first.c.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'hello' }] });
+    const seenBefore = Math.max(...first.seen.map((e) => e.s));
+    first.c.close();
+    const again = await connect(spec, 2);
+    expect(again.seen[0].s).toBe(3);
+    expect(Math.max(...again.seen.map((e) => e.s))).toBeGreaterThanOrEqual(seenBefore);
+    await again.c.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'more' }] });
+    await until(() => again.seen.some((e) => JSON.stringify(e.m).includes('ok: more')));
+  });
+
+  it('other host processes refuse a busy journal or known conversation before launching ACP', async () => {
+    const { host, spec, dir } = await start();
+    const { c, seen } = await connect(spec);
+    await c.request('initialize', {});
+    const { sessionId } = await c.request<{ sessionId: string }>('session/new', { cwd: dir });
+    await until(() => seen.some((e) => e.m.method === 'session/update'));
+    const original = fs.readFileSync(spec.journal, 'utf8');
+    const marker = path.join(dir, 'second-acp');
+    const launch = { file: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`] };
+    const other = path.join(dir, 'other.jsonl');
+    const file = path.join(dir, 'second.json');
+    const root = path.resolve(__dirname, '../../..');
+    const attempt = (journal: string, conversation?: string) => {
+      fs.writeFileSync(file, JSON.stringify({ ...spec, acp: launch, journal, conversation }));
+      return promisify(execFile)(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'agy-host', '--spec', file],
+        { cwd: root, windowsHide: true, encoding: 'utf8', timeout: 20_000 });
+    };
+    await expect(attempt(spec.journal)).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining('журнал Antigravity уже открыт') });
+    await expect(attempt(other, sessionId)).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining('разговор Antigravity уже открыт') });
+    expect(fs.existsSync(marker)).toBe(false);
+    expect(fs.existsSync(other)).toBe(false);
+    expect(fs.readFileSync(spec.journal, 'utf8')).toBe(original);
+    c.close();
+    host.stop(0);
+    await host.exited();
+    await attempt(other, sessionId);
+    expect(fs.existsSync(marker)).toBe(true);
+  }, 60_000);
+
+  it('refuses load and resume on other journals while the owner holds the conversation in its terminal', async () => {
+    const owner = await start({ tuiMs: '60000' });
+    const first = await connect(owner.spec);
+    await first.c.request('initialize', {});
+    const params = await first.c.request<{ sessionId: string }>('session/new', { cwd: owner.dir });
+    const opened = owner.host.openTui();
+    await until(() => owner.host.tuiOpen);
+    const other = await start();
+    const { c } = await connect(other.spec);
+    await c.request('initialize', {});
+    for (const method of ['session/load', 'session/resume'])
+      await expect(c.request(method, params)).rejects.toMatchObject({ code: CONVERSATION_BUSY });
+    const { entries } = parseEntries(fs.readFileSync(other.spec.journal, 'utf8'));
+    expect(entries.filter((e) => e.d === 'c' && ['session/load', 'session/resume'].includes(String(e.m.method)))).toEqual([]);
+    owner.host.stop(0);
+    await opened;
+  });
+
+  it('the terminal takes the conversation by turns: a prompt during open TUI closes TUI, reloads history, restores model, and delivers', async () => {
+    const { host, spec } = await start({ tuiMs: '60000' });
+    const { c, seen } = await connect(spec);
+    await c.request('initialize', {});
+    const s = await c.request<{ sessionId: string }>('session/new', { cwd: '.', mcpServers: [] });
+    await c.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'hello' }] });
+    await c.request('session/set_model', { sessionId: s.sessionId, modelId: 'gemini-3.8-flash-low' });
+    expect(host.tuiProblem()).toBeNull();
+    const opened = host.openTui();
+    await until(() => host.tuiOpen);
+    // a message while the terminal is open: the host closes the terminal itself, reloads the conversation, then sends it
+    const fromChat = c.request<{ stopReason: string }>('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'right away' }] });
+    await opened;
+    expect(host.tuiOpen).toBe(false);
+    expect((await fromChat).stopReason).toBe('end_turn');
+    const at = (pred: (e: AgyEntry) => boolean) => seen.findIndex(pred);
+    await until(() => seen.some((e) => e.d === 'e' && e.m.ev === 'tui-ready' && e.m.ok === true));
+    expect(at((e) => e.d === 'c' && JSON.stringify(e.m).includes('right away'))).toBeGreaterThan(at((e) => e.d === 'h' && e.m.method === 'session/load'));
+    const loadId = () => seen.find((e) => e.d === 'h' && e.m.method === 'session/load')?.m.id;
+    await until(() => loadId() !== undefined && seen.some((e) => e.d === 'a' && e.m.id === loadId() && e.m.result !== undefined) && seen.some((e) => e.d === 'h' && e.m.method === 'session/set_model'));
+    const methods = seen.filter((e) => e.d === 'h' && typeof e.m.method === 'string').map((e) => e.m.method);
+    // a new agy after the terminal: the old one kept the conversation in memory (live 22.11)
+    expect(methods).toEqual(['session/close', 'initialize', 'session/load', 'session/set_model']);
+    expect(seen.filter((e) => e.d === 'e' && e.m.ev === 'start')).toHaveLength(2);
+    expect(seen.filter((e) => e.d === 'e' && e.m.ev === 'tui').map((e) => e.m.open)).toEqual([true, false]);
+    // the history came back with the load (before its answer): the prompt of before replayed
+    expect(seen.some((e) => e.d === 'a' && JSON.stringify(e.m).includes('user_message_chunk') && JSON.stringify(e.m).includes('hello'))).toBe(true);
+    // the chat writes again
+    await c.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'after' }] });
+  });
+
+  it('a model change and a prompt sent together while the terminal is open run in order after the terminal closes (T-258)', async () => {
+    const { host, spec } = await start({ tuiMs: '60000' });
+    const { c, seen } = await connect(spec);
+    await c.request('initialize', {});
+    const s = await c.request<{ sessionId: string }>('session/new', { cwd: '.', mcpServers: [] });
+    const opened = host.openTui();
+    await until(() => host.tuiOpen);
+    const setModel = c.request('session/set_model', { sessionId: s.sessionId, modelId: 'gemini-3.8-flash-low' });
+    const prompt = c.request<{ stopReason: string }>('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'with model' }] });
+    await opened;
+    await setModel;
+    expect((await prompt).stopReason).toBe('end_turn');
+    const at = (pred: (e: AgyEntry) => boolean) => seen.findIndex(pred);
+    const loadAt = at((e) => e.d === 'h' && e.m.method === 'session/load');
+    const setAt = at((e) => e.d === 'c' && e.m.method === 'session/set_model');
+    const promptAt = at((e) => e.d === 'c' && JSON.stringify(e.m).includes('with model'));
+    expect(setAt).toBeGreaterThan(loadAt);
+    expect(promptAt).toBeGreaterThan(setAt);
+  });
+
+  it('T-259: close-tui waits while a TUI turn is running, and switching back to terminal cancels pending close', async () => {
+    let busy = true;
+    let polls = 0;
+    const { host, spec } = await start({
+      tuiMs: '60000',
+      hostOpts: {
+        tuiPollMs: 30,
+        isTuiBusy: async () => {
+          polls++;
+          return busy;
+        },
+      },
+    });
+    const { c } = await connect(spec);
+    await c.request('initialize', {});
+    const s = await c.request<{ sessionId: string }>('session/new', { cwd: '.', mcpServers: [] });
+    c.openTerminal();
+    await until(() => host.tuiOpen);
+    // user leaves terminal while TUI turn runs → TUI stays open
+    c.closeTerminal();
+    await until(() => polls >= 2);
+    expect(host.tuiOpen).toBe(true);
+    // user switches back to terminal → pending close is cancelled even when turn finishes
+    c.openTerminal();
+    // let the WS `{ qed: 'tui' }` frame reach the host before marking TUI idle
+    await new Promise((r) => setTimeout(r, 80));
+    const pollsAfterCancel = polls;
+    busy = false;
+    await new Promise((r) => setTimeout(r, 120));
+    expect(polls).toBe(pollsAfterCancel);
+    expect(host.tuiOpen).toBe(true);
+    // now a message from chat closes the idle TUI and delivers
+    const res = await c.request<{ stopReason: string }>('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'after tui' }] });
+    expect(res.stopReason).toBe('end_turn');
+    expect(host.tuiOpen).toBe(false);
+  });
+
+  it('leaving immediately after Enter holds an accepted input through submission and an unavailable language server', async () => {
+    let status: boolean | null = false;
+    let polls = 0;
+    const { host, spec, dir } = await start({
+      tuiMs: '60000',
+      hostOpts: { isTuiBusy: async () => { polls++; return status; } },
+    });
+    const { c, seen } = await connect(spec);
+    const { sessionId } = await c.request<{ sessionId: string }>('session/new', { cwd: dir });
+    c.openTerminal();
+    await until(() => host.tuiOpen);
+    const log = path.join(dir, fs.readdirSync(dir).find((n) => n.endsWith('.tui'))!);
+    fs.appendFileSync(log, 'I1123 19:37:05.123456     128 input_loop.go:104] HandleUserInput called with text: вопрос\n');
+    c.closeTerminal();
+    await until(() => polls >= 4);
+    expect(host.tuiOpen).toBe(true);
+    status = null;
+    fs.appendFileSync(log, 'I1123 19:37:10.123456     128 latency_breakdown.go:168] SEND_USER_CASCADE_MESSAGE_LATENCY status:OK\n');
+    const now = polls;
+    await until(() => polls >= now + 3);
+    expect(host.tuiOpen).toBe(true);
+    status = false;
+    await until(() => seen.some((e) => e.m.ev === 'tui-ready' && e.m.ok === true));
+    expect(fs.existsSync(log)).toBe(false);
+    expect(host.sessionId).toBe(sessionId);
+    expect(seen.filter((e) => e.m.ev === 'tui').map((e) => e.m.open)).toEqual([true, false]);
+  });
+
+  it('a manual exit stays closed and a quick return cancels an opening before the native process takes ownership', async () => {
+    const { host, spec, dir } = await start();
+    const { c, seen } = await connect(spec);
+    await c.request('session/new', { cwd: dir });
+    c.openTerminal();
+    c.closeTerminal();
+    await until(() => seen.some((e) => e.m.ev === 'tui-ready'));
+    expect(seen.filter((e) => e.m.ev === 'tui')).toEqual([]);
+    expect(seen.filter((e) => e.m.ev === 'start')).toHaveLength(1);
+    c.openTerminal();
+    await until(() => seen.filter((e) => e.m.ev === 'tui-ready').length === 2);
+    await c.request('session/list', {});
+    expect(host.tuiOpen).toBe(false);
+    expect(seen.filter((e) => e.m.ev === 'tui').map((e) => e.m.open)).toEqual([true, false]);
+    expect(seen.filter((e) => e.m.method === 'session/close')).toHaveLength(2);
+  });
+
+  it('a failed reload refuses the queued prompt and retries the original conversation on the next send', async () => {
+    const { host, spec, dir } = await start({ tuiMs: '60000' });
+    const { c, seen } = await connect(spec);
+    const { sessionId } = await c.request<{ sessionId: string }>('session/new', { cwd: dir });
+    c.openTerminal();
+    await until(() => host.tuiOpen);
+    const state = path.join(dir, 'state', sessionId + '.json');
+    const saved = fs.readFileSync(state);
+    fs.unlinkSync(state);
+    const prompt = { sessionId, prompt: [{ type: 'text', text: 'ещё раз' }] };
+    await expect(c.request('session/prompt', prompt)).rejects.toThrow(/not found/);
+    expect(seen.some((e) => e.d === 'c' && e.m.method === 'session/prompt')).toBe(false);
+    fs.writeFileSync(state, saved);
+    await expect(c.request('session/prompt', prompt)).resolves.toMatchObject({ stopReason: 'end_turn' });
+    expect(seen.filter((e) => e.d === 'c' && e.m.method === 'session/prompt')).toHaveLength(1);
+    expect(seen.filter((e) => e.m.ev === 'tui-ready').map((e) => e.m.ok)).toEqual([false, true]);
+  });
+
+  it('the terminal does not open while a turn runs', async () => {
+    const { host, spec } = await start();
+    const { c } = await connect(spec);
+    await c.request('initialize', {});
+    const s = await c.request<{ sessionId: string }>('session/new', { cwd: '.', mcpServers: [] });
+    void c.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'slow: wait' }] }).catch(() => undefined);
+    await until(() => host.busy());
+    expect(host.tuiProblem()).toMatch(/работает/);
+    c.notify('session/cancel', { sessionId: s.sessionId });
+    await until(() => !host.busy());
+  });
+
+  it('the terminal’s model: the family and its level', () => {
+    expect(tuiModelArgs({ id: 'gemini-3.8-flash-low', family: '', level: '' })).toEqual(['--model', 'gemini-3.8-flash', '--effort', 'low']);
+    expect(tuiModelArgs({ id: 'gpt-oss-120b', family: '', level: '' })).toEqual(['--model', 'gpt-oss-120b']);
+    expect(tuiModelArgs({ id: '', family: 'gemini-4-neon', level: 'xhigh' })).toEqual(['--model', 'gemini-4-neon', '--effort', 'xhigh']);
+  });
+
+  it('journalCopy leaves the data of pictures out and redacts authenticate _meta.apiKey (T-303)', () => {
+    const m = { jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { prompt: [{ type: 'text', text: 'a' }, { type: 'image', mimeType: 'image/png', data: 'AAAA' }] } };
+    expect(journalCopy(m)).toEqual({ ...m, params: { prompt: [{ type: 'text', text: 'a' }, { type: 'image', mimeType: 'image/png', data: '', bytes: 3 }] } });
+    const auth = { jsonrpc: '2.0', id: 2, method: 'authenticate', params: { methodId: 'gemini-api-key', _meta: { apiKey: 'bridge-secret-123', other: 1 } } };
+    const copy = journalCopy(auth);
+    expect(JSON.stringify(copy)).not.toContain('bridge-secret-123');
+    expect(copy).toEqual({ jsonrpc: '2.0', id: 2, method: 'authenticate', params: { methodId: 'gemini-api-key', _meta: { apiKey: '[redacted]', other: 1 } } });
+  });
+
+  it('T-279 K2: rejects missing/wrong token (401) and any Origin header (403) without dropping active client; readSpec requires token', async () => {
+    const { spec, dir } = await start();
+    const { c } = await connect(spec);
+    let closed = false;
+    c.on('close', () => {
+      closed = true;
+    });
+    await c.request('initialize', { protocolVersion: 1 });
+    const s = await c.request<{ sessionId: string }>('session/new', { cwd: '.', mcpServers: [] });
+
+    const attempt = (headers: Record<string, string>) =>
+      new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${spec.port}`, { headers });
+        ws.once('open', () => {
+          ws.close();
+          resolve(200);
+        });
+        ws.once('unexpected-response', (_req, res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        ws.once('error', (e) => {
+          if (!/Unexpected server response/.test(e.message)) reject(e);
+        });
+      });
+
+    expect(await attempt({})).toBe(401);
+    expect(await attempt({ Authorization: `Bearer ${'b'.repeat(64)}` })).toBe(401);
+    expect(await attempt({ Authorization: `Bearer ${spec.token}`, Origin: 'http://evil.example' })).toBe(403);
+    expect(await attempt({ Authorization: `Bearer ${spec.token}`, Origin: 'null' })).toBe(403);
+
+    // An authenticated probe that does NOT send `attach` must not disconnect the active client either
+    const probe = await AgyClient.connect(`ws://127.0.0.1:${spec.port}`, spec.token, 2_000);
+    probe.close();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(closed).toBe(false);
+    expect(c.isOpen()).toBe(true);
+    const r = await c.request<{ stopReason: string }>('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'still alive' }] });
+    expect(r.stopReason).toBe('end_turn');
+
+    const badSpec = path.join(dir, 'no-token.json');
+    const { token: _gone, ...withoutToken } = spec;
+    fs.writeFileSync(badSpec, JSON.stringify(withoutToken));
+    expect(() => readSpec(badSpec)).toThrow(/нет токена/);
+  });
+
+  it('T-279 H1 / T-306: readOnly host allows safe reads & read-only git commands via allow_once and denies mutating/unknown commands via reject_once (not reject_always)', async () => {
+    const { spec } = await start({ readOnly: true });
+    const { c, seen } = await connect(spec);
+    await c.request('initialize', { protocolVersion: 1 });
+    const s = await c.request<{ sessionId: string }>('session/new', { cwd: '.', mcpServers: [] });
+    // Unknown run_command without CommandLine fails closed
+    const r = await c.request<{ stopReason: string }>('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'perm: go' }] });
+    expect(r.stopReason).toBe('end_turn');
+    await until(() => seen.some((e) => JSON.stringify(e.m).includes('permission:deny')));
+    expect(seen.some((e) => JSON.stringify(e.m).includes('permission:allow'))).toBe(false);
+
+    // Safe read_file tool is allowed with allow_once (never allow_always)
+    seen.length = 0;
+    await c.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'perm: read' }] });
+    await until(() => seen.some((e) => JSON.stringify(e.m).includes('permission:allow_once')));
+    expect(seen.some((e) => JSON.stringify(e.m).includes('permission:allow_always'))).toBe(false);
+
+    // Safe read-only git command is allowed with allow_once
+    seen.length = 0;
+    await c.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'perm: git' }] });
+    await until(() => seen.some((e) => JSON.stringify(e.m).includes('permission:allow_once')));
+
+    // Last-resort ACP denial if a mutating command reaches the host despite PreToolUse.
+    seen.length = 0;
+    await c.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'perm: write' }] });
+    await until(() => seen.some((e) => JSON.stringify(e.m).includes('permission:reject_once')));
+    expect(seen.some((e) => JSON.stringify(e.m).includes('permission:reject_always'))).toBe(false);
+  });
+
+  it('T-326 (В8): writeNote reports ok: false and skips WS broadcast when journal append fails (ENOSPC)', async () => {
+    const { spec } = await start();
+    const { c, seen } = await connect(spec);
+    await c.request('initialize', { protocolVersion: 1 });
+    await c.request<{ sessionId: string }>('session/new', { cwd: '.', mcpServers: [] });
+    const beforeSeen = seen.length;
+    const beforeJournal = fs.readFileSync(spec.journal, 'utf8');
+
+    const origAppend = fs.appendFileSync.bind(fs);
+    const spy = vi.spyOn(fs, 'appendFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, data: string | Uint8Array, options?: fs.WriteFileOptions) => {
+      if (typeof file === 'string' && path.resolve(file) === path.resolve(spec.journal)) {
+        const err = Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+        throw err;
+      }
+      return origAppend(file, data, options);
+    }) as typeof fs.appendFileSync);
+    try {
+      const ack = await c.writeNote('важная заметка о файле', { keep: true });
+      expect(ack.ok).toBe(false);
+      expect(ack.error).toContain('ENOSPC');
+    } finally {
+      spy.mockRestore();
+    }
+
+    // Wait a tick and verify unpersisted note was NOT broadcast over WS and NOT written to disk
+    await new Promise((r) => setTimeout(r, 80));
+    expect(seen.slice(beforeSeen).some((e) => e.d === 'e' && e.m.ev === 'note')).toBe(false);
+    expect(fs.readFileSync(spec.journal, 'utf8')).toBe(beforeJournal);
+
+    // Once disk space recovers, writeNote succeeds with ok: true and persists to disk
+    const okAck = await c.writeNote('заметка после восстановления', { keep: true });
+    expect(okAck).toEqual({ ok: true });
+    expect(fs.readFileSync(spec.journal, 'utf8')).toContain('заметка после восстановления');
+  });
+});

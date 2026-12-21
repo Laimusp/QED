@@ -1,0 +1,34 @@
+# QED config (SPEC §5). Правится человеком; модель менять его не должна.
+classes:
+  class1:
+    - pyproject.toml
+    - package.json
+    - package-lock.json
+    - "requirements*.txt"
+    - go.mod
+    - Cargo.toml
+    - "**/migrations/**"
+    - "**/schema*"
+    - "**/*.proto"
+    - "**/openapi*"
+    - "**/config/**"
+    - "*.toml"
+    - "*.yaml"
+    - "*.yml"
+    - ".env*"
+    - "**/auth*"
+    - "**/auth*/**"
+    - "**/security*"
+    - "**/security*/**"
+    - "**/api/**"
+  ignore:
+    - ".qed/**"
+ai:
+  model: ""
+  effort: max
+  link_timeout_sec: 240
+parallel:
+  mode: worktree
+limits:
+  related_records: 10
+  related_chars: 9000

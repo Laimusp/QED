@@ -1,0 +1,14 @@
+{
+  "session_id": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+  "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--repo\\1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d.jsonl",
+  "cwd": "C:\\repo",
+  "permission_mode": "default",
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "Запустил двух субагентов: ищут, где считается TTL, и гоняют тесты. Жду их ответов.",
+  "background_tasks": [
+    { "id": "ada00000000500002", "type": "subagent", "status": "running", "description": "Где считается TTL", "agent_type": "Explore" },
+    { "id": "bevjos72y", "type": "shell", "status": "running", "description": "Прогон тестов", "command": "npm test" }
+  ],
+  "session_crons": []
+}

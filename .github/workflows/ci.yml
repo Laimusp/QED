@@ -1,0 +1,30 @@
+name: Проверка QED
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Проверка публичного коммита
+        run: node scripts/publish.mjs --check --public-tree
+      - run: npm ci --include=dev --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm exec -- tsc -p ui/tsconfig.json --noEmit
+      - run: npm test -- --maxWorkers=2
+      - run: npm exec -- vitest run --config ui/vitest.config.ts --maxWorkers=2
+      - run: npm run build

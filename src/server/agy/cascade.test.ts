@@ -1,0 +1,804 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SessionInfo } from '../../shared/api.js';
+import { AGY_APP_DATA_DIR, agyMainData } from '../../shared/agypaths.js';
+import { freePort } from '../agent/launch.js';
+import { AgyChat, AgyConversation } from './chat.js';
+import { AgyHost, type AgyHostSpec } from './host.js';
+import { readJournal } from './journal.js';
+import { AgySession, type AgyApp } from './session.js';
+import { AGY_LS_TOKEN_ENV, SERVICE, agyLsToken, connectFrames, type AgyStep } from './ls.js';
+import { AGY_QED_MCP_TIMEOUT_SEC, dropServerProfile, prepareServerProfile, pruneServerProfiles } from './profile.js';
+import { CascadeModels, cascadeSettings } from './cascade-config.js';
+import { rewindAgy } from './rewind.js';
+import { CascadeRoute } from './cascade-route.js';
+import { approval, questionResponse, StepJournal } from './cascade-steps.js';
+import { supportsSharedServer } from './bin.js';
+
+function frame(value: unknown, flag = 0): Buffer {
+  const b = Buffer.from(JSON.stringify(value));
+  const h = Buffer.alloc(5);
+  h[0] = flag;
+  h.writeUInt32BE(b.length, 1);
+  return Buffer.concat([h, b]);
+}
+
+async function unpack(...parts: Buffer[]) {
+  const rows = [];
+  for await (const row of connectFrames((async function* () { yield* parts; })())) rows.push(row);
+  return rows;
+}
+
+async function listen(s: http.Server) {
+  await new Promise<void>(resolve => s.listen(0, '127.0.0.1', resolve));
+  return (s.address() as { port: number }).port;
+}
+
+async function read(req: http.IncomingMessage) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
+const check = (assertion: () => void) => vi.waitFor(assertion, { timeout: 12_000, interval: 25 });
+const dirs: string[] = [];
+function tmp() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-cascade-'));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
+});
+
+describe('agy server run', () => {
+  it('only explicit full access enables command auto-execution and unrestricted grants', () => {
+    const safe = cascadeSettings(process.cwd(), 'model', '').cascadeConfig.plannerConfig;
+    expect(safe.toolConfig.runCommand.enableTerminalSandbox).toBe(true);
+    expect(safe.toolConfig.runCommand.autoCommandConfig.autoExecutionPolicy).toBe('CASCADE_COMMANDS_AUTO_EXECUTION_OFF');
+    expect(safe.toolConfig.permissionConfig).toEqual({ enterpriseConfig: { enforceWorkspaceValidation: true } });
+    expect(safe.declarativeMixinConfig.postToolHooks).toEqual([]);
+    const full = cascadeSettings(process.cwd(), 'model', '', true).cascadeConfig.plannerConfig;
+    expect(full.toolConfig.runCommand.enableTerminalSandbox).toBe(false);
+    expect(full.toolConfig.runCommand.autoCommandConfig.autoExecutionPolicy).toBe('CASCADE_COMMANDS_AUTO_EXECUTION_EAGER');
+    expect(full.toolConfig.permissionConfig.defaultGrants?.allow).toContain('unsandboxed(*)');
+  });
+
+  it('only uses the shared daemon for 1.6+, leaves child ACP fakes alone', async () => {
+    const version = (v: string, fake = false) => supportsSharedServer({
+      file: process.execPath, pre: ['-e', 'console.log(' + JSON.stringify(v) + ')', '--'], fake,
+    });
+    expect(await version('agy version 1.5.25')).toBe(false);
+    expect(await version('agy version 1.6.0')).toBe(true);
+    expect(await version('v2.0.0')).toBe(true);
+    expect(await version('1.6.0', true)).toBe(false);
+    const log = vi.fn();
+    expect(await supportsSharedServer({ file: path.join(tmp(), 'missing'), pre: [], fake: false }, log)).toBe(false);
+    expect(log).toHaveBeenCalledOnce();
+    const catalog = new CascadeModels({
+      clientModelConfigs: ['test-low', 'test-high', 'bare'].map(modelId => ({ modelId, modelOrAlias: { model: modelId } })),
+      defaultOverrideModelConfig: { modelOrAlias: { model: 'test-high' } },
+    });
+    catalog.choose('test-low');
+    catalog.choose('test');
+    expect(catalog.current).toBe('test-high');
+    catalog.choose('bare');
+    catalog.configure({ configId: 'thought_level', value: 'high' });
+    expect(catalog.current).toBe('bare');
+  });
+
+  it('separates daemon locks and MCP identities but keeps history and skills after either exit', async () => {
+    const dir = tmp();
+    const env = { QED_HOME: dir };
+    const opts = { cwd: dir, env, ownerGemini: path.join(dir, 'absent'), qedSkills: path.join(dir, 'skills'), log: vi.fn() };
+    fs.mkdirSync(path.join(opts.qedSkills, 'proof'), { recursive: true });
+    fs.writeFileSync(path.join(opts.qedSkills, 'proof', 'SKILL.md'), '---\nname: proof\ndescription: test\n---\nBody');
+    const [a, b] = await Promise.all(['one', 'two'].map(id => prepareServerProfile(id, 1234, opts)));
+    try {
+      expect(a).not.toBe(b);
+      for (const [home, id] of [[a, 'one'], [b, 'two']]) {
+        const mcp = JSON.parse(fs.readFileSync(path.join(home, '.gemini/config/mcp_config.json'), 'utf8'));
+        expect(mcp.mcpServers.qed.serverUrl).toBe('http://127.0.0.1:1234/mcp?session=' + id);
+        expect(mcp.mcpServers.qed.timeoutSeconds).toBe(AGY_QED_MCP_TIMEOUT_SEC);
+        fs.mkdirSync(path.join(home, '.gemini', AGY_APP_DATA_DIR, 'daemon'));
+      }
+      const history = path.join(AGY_APP_DATA_DIR, 'conversations', 'proof.pb');
+      fs.writeFileSync(path.join(a, '.gemini', history), 'history');
+      const later = Date.now() + 600_000;
+      const descriptor = path.join(a, '.gemini', AGY_APP_DATA_DIR, 'daemon', 'cli-server.json');
+      fs.writeFileSync(descriptor, JSON.stringify({ pid: process.pid }));
+      pruneServerProfiles(new Set(['two']), env, later);
+      expect(fs.existsSync(a)).toBe(true);
+      fs.unlinkSync(descriptor);
+      pruneServerProfiles(new Set(['two']), env, later);
+      expect(fs.existsSync(a)).toBe(false);
+      expect(fs.readFileSync(path.join(b, '.gemini', history), 'utf8')).toBe('history');
+      expect(fs.existsSync(path.join(b, '.gemini/config/skills/proof/SKILL.md'))).toBe(true);
+      dropServerProfile(dir, env);
+      expect(fs.existsSync(agyMainData(env))).toBe(true);
+    } finally {
+      dropServerProfile(a, env);
+      dropServerProfile(b, env);
+    }
+  });
+
+  it('decodes fragmented Connect frames including split UTF-8 and bounds the frame size', async () => {
+    const a = { update: { conversationId: 'первый' } };
+    const b = { update: { conversationId: 'другой' } };
+    const bytes = Buffer.concat([frame(a), frame(b), frame({}, 2)]);
+    expect(await unpack(bytes)).toEqual([a, b]);
+    expect(await unpack(...Array.from(bytes, c => Buffer.from([c])))).toEqual([a, b]);
+    await expect(unpack(bytes.subarray(0, 7))).rejects.toThrow(/оборвался/);
+    await expect(unpack(Buffer.from([0, 255, 255, 255, 255]))).rejects.toThrow(/формат/);
+    await expect(unpack(frame({}, 1))).rejects.toThrow(/формат/);
+    await expect(unpack(frame({ error: { message: 'lost' } }, 2))).rejects.toThrow('lost');
+  });
+
+  it('maps cumulative snapshots once, preserves corrected text, tool identity, usage and multi-select choices', () => {
+    const rows: unknown[] = [];
+    const j = new StepJournal(r => rows.push(r));
+    for (const response of ['a', 'abc', 'abc', 'fixed']) {
+      j.apply(1, { plannerResponse: { response, thinking: response }, metadata: { modelUsage: { inputTokens: 9 } } }, false);
+    }
+    const meta = { toolCall: { id: 'tool', name: 'invoke_subagent', argumentsJson: '{"role":"investigator"}' } };
+    j.apply(2, { metadata: meta }, false);
+    j.apply(2, { metadata: meta, status: 'CORTEX_STEP_STATUS_DONE' }, false);
+    expect(rows).toMatchObject([
+      { content: { text: 'a' } }, { content: { text: 'a' } },
+      { delta: true, content: { text: 'bc' } }, { content: { text: 'bc' } },
+      { replace: true, content: { text: 'fixed' } }, { replace: true, content: { text: 'fixed' } },
+      { sessionUpdate: 'tool_call', rawInput: { role: 'investigator' } },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'tool', status: 'completed' },
+    ]);
+    expect(j.takeUsage().inputTokens).toBe(9);
+    expect(j.takeUsage().inputTokens).toBe(0);
+    expect(approval({ requestedInteraction: { runCommand: {} } })).toEqual({ runCommand: { confirm: true } });
+    expect(approval({ requestedInteraction: { askQuestion: {} } })).toBeNull();
+    const question = { question: 'pick', options: [{ id: '1', text: 'a' }, { id: '2', text: 'b' }], isMultiSelect: true };
+    expect(questionResponse([question], { pick: 'a, b' })).toMatchObject({ responses: [{ selectedOptionIds: ['1', '2'] }] });
+    expect(questionResponse([question], { pick: 'a, custom' })).toMatchObject({ responses: [{ writeInResponse: 'a, custom' }] });
+    question.options.push({ id: '3', text: 'a, b' });
+    expect(questionResponse([question], { pick: 'a, b' })).toMatchObject({ responses: [{ selectedOptionIds: ['3'] }] });
+    j.apply(3, { metadata: { toolCall: { id: 'test', name: 'run_command' } }, status: 'CORTEX_STEP_STATUS_FAILED',
+      runCommand: { combinedOutput: { full: 'output' } } }, false);
+    expect(rows.at(-1)).toMatchObject({ status: 'failed', rawOutput: { output: 'output' } });
+    j.apply(4, { metadata: { toolCall: { id: 'plan', name: 'update_steps', argumentsJson: '{"steps":[{"title":"go","status":"done"}]}' } },
+      status: 'CORTEX_STEP_STATUS_DONE' }, false);
+    expect(rows.at(-1)).toMatchObject({ sessionUpdate: 'plan', entries: [{ content: 'go', status: 'completed' }] });
+  });
+
+  it('updates the correct indexed text and thought across steering, late edits, self turns and replay', () => {
+    const chat = new AgyConversation({ cwd: tmp(), files: () => [] });
+    let s = 0;
+    const put = (d: 'h' | 'a', m: Record<string, unknown>) => chat.apply({ s: ++s, t: 1, d, m }, []);
+    const emit = (update: Record<string, unknown>) => put('a', { method: 'session/update', params: { sessionId: 'a', update } });
+    const j = new StepJournal(emit);
+    put('h', { method: 'session/new', id: 'open' });
+    put('a', { id: 'open', result: { sessionId: 'a' } });
+    const prompt = (id: string) => put('h', { method: 'session/prompt', id, params: { shared: true, prompt: [{ type: 'text', text: id }] } });
+    prompt('start');
+    j.apply(1, { plannerResponse: { response: 'A', thinking: 'one' } }, false);
+    prompt('steer');
+    j.apply(1, { plannerResponse: { response: 'AB', thinking: 'one two' } }, false);
+    j.apply(3, { plannerResponse: { response: 'next', thinking: 'second' } }, false);
+    put('a', { id: 'start', result: {} });
+    put('a', { id: 'steer', result: {} });
+    j.apply(1, { plannerResponse: { modifiedResponse: 'edited', thinking: 'corrected' } }, false, true);
+    j.apply(4, { plannerResponse: { response: 'wake' }, metadata: { modelUsage: { inputTokens: 7 } } }, false);
+    emit({ sessionUpdate: 'usage_update', usage: j.takeUsage() });
+    expect(chat.usage()?.antigravity.input).toBe(7);
+    expect(chat.items().filter(i => i.kind === 'text').map(t => [t.text, !!t.live])).toEqual([['edited', false], ['next', false], ['wake', false]]);
+    expect(chat.items().filter(i => i.kind === 'tool').map(t => t.detail)).toEqual(['corrected', 'second']);
+    put('h', { method: 'session/load', id: 'replay', params: { sessionId: 'a' } });
+    const replay = new StepJournal(emit);
+    for (let i = 0; i < 2; i++) replay.apply(i, { userInput: { media: [{ mimeType: 'image/png' }] } }, true);
+    put('a', { id: 'replay', result: {} });
+    expect(chat.items().filter(i => i.kind === 'user').map(u => u.images)).toEqual([1, 1]);
+  });
+
+  it('authenticates terminal RPC separately and restores the shell environment only on sends', async () => {
+    const messages: Buffer[] = [];
+    const peer = http.createServer(async (req, res) => {
+      messages.push(await read(req));
+      res.end('ok');
+    });
+    const env = { CLOUD_CODE_URL: 'http://localhost:10345', USERPROFILE: 'real-home', [AGY_LS_TOKEN_ENV]: 'secret' };
+    const route = new CascadeRoute(env, 'bridge-token', async () => '', false, () => false);
+    const before = vi.fn(async () => {});
+    try {
+      const base = (await route.listen()).split('/').slice(0, 3).join('/') + '/' + SERVICE + '/';
+      route.terminal(await listen(peer), 'secret', before);
+      const headers = { 'x-codeium-csrf-token': 'secret', 'content-type': 'application/proto' };
+      const send = base + 'SendUserCascadeMessage';
+      const input = { method: 'POST', headers, body: 'native bytes' };
+      expect((await fetch(send, { ...input, headers: {} })).status).toBe(403);
+      expect((await fetch(send, { ...input, headers: { ...headers, origin: 'https://other.invalid' } })).status).toBe(403);
+      expect(await (await fetch(base + 'Heartbeat', input)).text()).toBe('ok');
+      expect(await (await fetch(send, input)).text()).toBe('ok');
+      expect(before).toHaveBeenCalledOnce();
+      expect(messages[0].toString()).toBe('native bytes');
+      const body = messages[1].toString();
+      expect(body.startsWith('native bytes')).toBe(true);
+      expect(body).toContain('real-home');
+      expect(body).toContain(env.CLOUD_CODE_URL);
+      expect(body).not.toContain('secret');
+      expect(body).not.toContain('bridge-token');
+    } finally {
+      route.close();
+      peer.closeAllConnections();
+      peer.close();
+    }
+  });
+
+  it('sends generation only to the selected provider, keeps OAuth headers off the bridge and refuses cross-origin access', async () => {
+    const received: Array<{ url: string; headers: http.IncomingHttpHeaders; body: string }> = [];
+    const mock = http.createServer(async (req, res) => {
+      received.push({ url: req.url!, headers: req.headers, body: (await read(req)).toString() });
+      if (req.url?.endsWith(':countTokens')) return res.end('{"totalTokens":15}');
+      if (req.url?.endsWith(':generateContent')) return res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '60' }).end('{}');
+      if (req.url?.startsWith('/bridge/')) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write('data: {"can');
+        res.end('didates":[]}\n\ndata: [DONE]\n\n');
+      } else res.end('{}');
+    });
+    const base = 'http://127.0.0.1:' + await listen(mock);
+    const route = new CascadeRoute({ CLOUD_CODE_URL: base + '/geo', GOOGLE_GEMINI_BASE_URL: base + '/bridge/' },
+      'local-token', async (id, index) => id === 'here' && index === 4 ? 'terminal rules' : '', true, id => id === 'here');
+    try {
+      const url = await route.listen();
+      const request = { labels: { cascade_id: 'here', last_step_index: '4' }, contents: ['private'] };
+      const body = JSON.stringify({ request, model: 'test', requestType: 'agent' });
+      const endpoint = url + '/v1internal:streamGenerateContent?alt=sse';
+      const opts = { method: 'POST', headers: { authorization: 'Bearer google' }, body };
+      expect((await fetch(endpoint, { ...opts, headers: { origin: 'https://other.invalid' } })).status).toBe(403);
+      expect((await fetch(endpoint, { ...opts, body: body.replace('here', 'other') })).status).toBe(403);
+      await fetch(url + '/v1internal:recordTelemetry', opts);
+      expect(received).toHaveLength(0);
+      expect(await (await fetch(endpoint, opts)).text()).toBe('data: {"response":{"candidates":[]}}\n\n');
+      expect(received[0].url).toBe('/bridge/v1beta/models/test:streamGenerateContent?alt=sse');
+      expect(received[0].headers.authorization).toBeUndefined();
+      expect(received[0].headers['x-goog-api-key']).toBe('local-token');
+      expect(JSON.parse(received[0].body)).toMatchObject({ ...request, systemInstruction: { parts: [{ text: 'terminal rules' }] } });
+      const cnt = await fetch(url + '/v1internal:COUNTtokens/', opts);
+      expect(await cnt.json()).toEqual({ totalTokens: 15 });
+      const error = await fetch(url + '/v1internal:generateContent', opts);
+      expect(error.status).toBe(429);
+      expect(error.headers.get('retry-after')).toBe('60');
+      expect(error.headers.get('content-type')).toBe('application/json');
+      received.splice(1);
+      route.provider = false;
+      await fetch(endpoint, opts);
+      expect(received[1].url).toBe('/geo/v1internal:streamGenerateContent?alt=sse');
+      expect(received[1].headers.authorization).toBe('Bearer google');
+      expect(received[1].body).toContain('terminal rules');
+      expect(received[1].body).not.toContain('local-token');
+    } finally {
+      route.close();
+      mock.closeAllConnections();
+      mock.close();
+    }
+  });
+
+  async function openHost(root: string) {
+    const dir = tmp();
+    const id = randomUUID();
+    vi.stubEnv('QED_HOME', root);
+    vi.stubEnv('QED_SESSION', '');
+    vi.stubEnv(AGY_LS_TOKEN_ENV, agyLsToken(id));
+    let sid = randomUUID();
+    let failAnswer = false;
+    let failLoads = 0;
+    let noEcho = false;
+    let failedSteer = false;
+    const rpc: Array<{ method: string; args: Record<string, unknown> }> = [];
+    let stream: http.ServerResponse | undefined;
+    let running = false;
+    const steps: AgyStep[] = [];
+    const select = (index?: number) => ({
+      conversationId: sid, trajectoryId: 'tr',
+      status: running ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE',
+      mainTrajectoryUpdate: { stepsUpdate: {
+        ...(index === undefined ? { steps } : { steps: [steps[index]], indices: [index] }), totalLength: steps.length,
+      } },
+    });
+    function update(index: number, step: AgyStep) {
+      steps[index] = step.userInput ? { type: 'CORTEX_STEP_TYPE_USER_INPUT', ...step } :
+        step.plannerResponse ? { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', ...step } : step;
+      stream?.write(frame({ update: select(index) }));
+    }
+    const server = http.createServer(async (req, res) => {
+      if (req.headers['x-codeium-csrf-token'] !== agyLsToken(id)) return res.writeHead(403).end();
+      const method = req.url!.split('/').pop()!;
+      const body = await read(req);
+      const subscribe = method === 'StreamAgentStateUpdates';
+      const args = JSON.parse(body.subarray(subscribe ? 5 : 0).toString());
+      rpc.push({ method, args });
+      if (subscribe) {
+        stream = res;
+        res.writeHead(200, { 'Content-Type': 'application/connect+json' });
+        res.write(frame({ update: select() }));
+        return;
+      }
+      let reply = {};
+      if (method === 'StartCascade') {
+        if (steps.length) { sid = randomUUID(); steps.length = 0; }
+        reply = { cascadeId: sid };
+      }
+      if (method === 'RevertToCascadeStep') steps.splice(Number(args.stepIndex) + 1);
+      if (method === 'GetCascadeTrajectory' && failLoads > 0) {
+        failLoads--;
+        return res.writeHead(503).end('offline');
+      }
+      if (method === 'HandleCascadeUserInteraction' && failAnswer) return res.writeHead(400).end('retry');
+      if (method === 'GetCascadeModelConfigData') reply = { clientModelConfigs: ['low', 'high'].map(level => ({
+        modelId: 'gemini-4-neon-' + level, modelOrAlias: { model: 'M_' + level },
+      })) };
+      if (method === 'GetCascadeTrajectory') reply = { status: select().status, trajectory: { trajectoryId: 'tr', steps } };
+      if (method === 'SendUserCascadeMessage') {
+        if (noEcho) return res.end('{}');
+        if (failedSteer) {
+          running = false;
+          update(steps.length, { plannerResponse: { response: 'final before error' } });
+          return res.writeHead(503).end('rejected');
+        }
+        running = true;
+        update(steps.length, { userInput: { items: args.items, clientMessageId: args.clientMessageId } });
+        update(steps.length, { plannerResponse: { response: 'half' } });
+      }
+      if (method === 'CancelCascadeInvocation') {
+        running = false;
+        update(steps.length, { status: 'CORTEX_STEP_STATUS_CANCELED' });
+      }
+      res.end(JSON.stringify(reply));
+    });
+    const port = await listen(server);
+    const daemon = path.join(dir, '.gemini', AGY_APP_DATA_DIR, 'daemon');
+    fs.mkdirSync(daemon, { recursive: true });
+    const stay = 'setInterval(() => {}, 60000);';
+    // Tiny child processes stand in for agy.exe. The HTTP peer above controls precisely when each frame arrives.
+    const start = "require('node:fs').writeFileSync(" + JSON.stringify(path.join(daemon, 'cli-server.json')) +
+      ',JSON.stringify({pid:process.pid,port:' + port + ',csrfToken:process.env.' + AGY_LS_TOKEN_ENV + '}));' + stay;
+    const terminal = "require('node:fs').writeFileSync('tui.json', JSON.stringify(process.argv));" + stay;
+    const spec: AgyHostSpec = {
+      cwd: dir, journal: path.join(dir, 'journal'), log: path.join(dir, 'log'), token: 'a'.repeat(64), port: await freePort('Antigravity'),
+      acp: { file: process.execPath, args: ['--invalid'] },
+      server: { home: dir, args: ['-e', start], provider: false },
+      tui: { file: process.execPath, args: ['-e', terminal, '--'], env: {} },
+    };
+    let host = new AgyHost(spec);
+    let stopped = host.run();
+    const info = { session_id: id, cwd: dir, state: 'starting' } as SessionInfo;
+    const stops: unknown[] = [];
+    const stopPayloads: Array<Record<string, unknown>> = [];
+    const app: AgyApp = {
+      log: vi.fn(), version: 'test', info: () => info, changed: vi.fn(), live: () => true,
+      markIdle: vi.fn(), port: () => 0, sleepHold: () => null, limitHit: async () => undefined,
+      hookEnv: () => ({}), sessionParams: () => ({ cwd: dir, systemPrompt: 'system rules' }),
+      runHook: async (event, p) => {
+        if (event === 'stop') {
+          stops.push(p.last_assistant_message);
+          stopPayloads.push(p);
+        }
+        return { context: event === 'session-start' ? 'session rules' : '', block: null };
+      },
+    };
+    const chat = new AgyChat({ file: 'agy:' + id, cwd: dir, journal: spec.journal, pollMs: 30, onOps: vi.fn(), files: () => [] });
+    const connect = () => {
+      const session = new AgySession(app, id, spec.port, { token: spec.token, bridgeToken: 'bridge' });
+      session.bindChat(chat);
+      return session;
+    };
+    let s = connect();
+    // Keep only the journal and the saved trajectory. A new holder has a new CascadeEngine.
+    const restart = async () => {
+      s.close();
+      host.stop(0);
+      await stopped;
+      stream = undefined;
+      running = false;
+      spec.port = await freePort('Antigravity');
+      spec.conversation = sid;
+      host = new AgyHost(spec);
+      stopped = host.run();
+      s = connect();
+      return s;
+    };
+    const sends = () => rpc.filter(r => r.method === 'SendUserCascadeMessage');
+    const close = async () => {
+      s.close();
+      chat.stop();
+      host.stop(0);
+      server.closeAllConnections();
+      server.close();
+      await stopped;
+    };
+    try {
+      await chat.start();
+      expect(await s.waitReady(12_000)).toBe(true);
+      await s.connect();
+      await s.begin(app.sessionParams(info), {});
+      expect(s.sharedServer()?.port).toBe(port);
+      await check(() => expect(stream).toBeDefined());
+      return {
+        dir, steps, rpc, sends, select, update, spec, info, stops, stopPayloads, chat, connect, restart, close,
+        get s() { return s; }, get host() { return host; },
+        get stream() { return stream; }, get sid() { return sid; },
+        set running(value: boolean) { running = value; }, set failLoads(n: number) { failLoads = n; },
+        set failAnswer(value: boolean) { failAnswer = value; }, set noEcho(value: boolean) { noEcho = value; },
+        set failedSteer(value: boolean) { failedSteer = value; },
+      };
+    } catch (e) { await close(); throw e; }
+  }
+
+  it.each([false, true])('reopens the same journal on wake and delivers queued input once (mid-turn: %s)', async (interrupted) => {
+    const t = await openHost(tmp());
+    try {
+      const { sid, dir, chat, spec, rpc, stops } = t;
+      await t.s.send('first', []);
+      await check(() => expect(chat.items()).toContainEqual(expect.objectContaining({ text: 'half' })));
+      if (!interrupted) {
+        t.running = false;
+        t.update(1, { plannerResponse: { response: 'finished' } });
+        await check(() => expect(stops).toEqual(['finished']));
+      }
+      const before = [...stops];
+      const s = await t.restart();
+      const queued = s.send('wake', []);
+      await s.launch({ cwd: dir }, { conversation: sid });
+      await queued;
+      expect(s.sessionId).toBe(sid);
+      expect(rpc.filter(r => r.method === 'StartCascade')).toHaveLength(1);
+      expect(rpc.filter(r => r.method === 'GetCascadeModelConfigData')).toHaveLength(2);
+      await check(() => expect(t.steps).toHaveLength(4));
+      await check(() => expect(t.stream).toBeDefined());
+      const entries = readJournal(spec.journal).entries;
+      expect(entries.filter(e => e.m.ev === 'start')).toHaveLength(2);
+      expect(entries.some(e => e.m.ev === 'exit')).toBe(false);
+      expect(t.sends()).toHaveLength(2);
+      expect(t.sends()[1].args.cascadeId).toBe(sid);
+      t.running = false;
+      t.update(3, { plannerResponse: { response: 'awake' } });
+      await check(() => expect(stops).toEqual([...before, 'awake']));
+      await chat.readNow();
+      expect(s.isWorking()).toBe(false);
+      expect(chat.conversation().pending.size).toBe(0);
+      expect(chat.items().filter(i => i.kind === 'user').map(u => u.text)).toEqual(['first', 'wake']);
+      expect(chat.items().some(i => i.kind === 'note' && i.note === 'error')).toBe(false);
+    } finally { await t.close(); }
+  });
+
+  it('rejoins a live holder after a restart without taking unacknowledged stops from the dead process', async () => {
+    const t = await openHost(tmp());
+    try {
+      await t.s.send('first', []);
+      await check(() => expect(t.steps).toHaveLength(2));
+      t.s.close();
+      t.running = false;
+      t.update(1, { plannerResponse: { response: 'old' } });
+      await check(() => expect(t.host.busy()).toBe(false));
+      const s = await t.restart();
+      await s.launch({ cwd: t.dir }, { conversation: t.sid });
+      s.close();
+      const adopted = t.connect();
+      try {
+        await adopted.attach();
+        expect(adopted.sessionId).toBe(t.sid);
+        expect(t.stops).toEqual([]);
+        expect(t.rpc.filter(r => r.method === 'GetCascadeModelConfigData')).toHaveLength(2);
+      } finally { adopted.close(); }
+    } finally { await t.close(); }
+  });
+
+  it('keeps the load failure visible and refuses queued and later input on the empty server', async () => {
+    const t = await openHost(tmp());
+    try {
+      const s = await t.restart();
+      t.failLoads = 1;
+      const queued = s.send('early', []);
+      await expect(s.launch({ cwd: t.dir }, { conversation: t.sid })).rejects.toThrow(/503.*offline/);
+      await expect(queued).rejects.toThrow(/503.*offline/);
+      expect(s.sessionId).toBeNull();
+      expect(s.acceptsInput()).toBe(false);
+      expect(s.client?.isOpen()).toBeFalsy();
+      await expect(s.send('later', [])).rejects.toThrow(/503.*offline/);
+      await t.chat.readNow();
+      expect(t.chat.items()).toContainEqual(expect.objectContaining({ note: 'error', text: expect.stringMatching(/503.*offline/) }));
+      expect(readJournal(t.spec.journal).entries.some(e => e.m.method === 'session/prompt')).toBe(false);
+      expect(t.info.agy_session).toBe(t.sid);
+    } finally { await t.close(); }
+  });
+
+  it('distinguishes a missing connection, an unopened conversation and a changed one', async () => {
+    const t = await openHost(tmp());
+    try {
+      const s = await t.restart();
+      expect(await s.waitReady(12_000)).toBe(true);
+      await s.connect();
+      const c = s.client!;
+      const stale = () => c.request('qed/context', { sessionId: 'stale' });
+      await expect(stale()).rejects.toThrow(/подключись/);
+      await c.request('initialize', {});
+      await expect(stale()).rejects.toThrow(/ещё не открыт/);
+      await c.request('session/load', { sessionId: t.sid });
+      await expect(stale()).rejects.toThrow(/уже сменился/);
+    } finally { await t.close(); }
+  });
+
+  it('keeps concurrent hosts isolated while the terminal and chat steer an active turn', async () => {
+    const root = tmp();
+    const a = await openHost(root);
+    try {
+      const b = await openHost(root);
+      try {
+        expect(a.sid).not.toBe(b.sid);
+        expect(a.s.sharedServer()?.port).not.toBe(b.s.sharedServer()?.port);
+        await Promise.all([a.s.send('first', []), b.s.send('second', [])]);
+        await check(() => expect([a.steps.length, b.steps.length]).toEqual([2, 2]));
+        const ack = vi.spyOn(a.s.client!, 'finishStop').mockResolvedValueOnce({ ok: false, error: 'ack lost' });
+        a.update(2, { userInput: {} });
+        a.update(2, { userInput: { items: [{ text: 'steer' }] } });
+        a.update(1, { plannerResponse: { response: 'half extended' } });
+        a.running = false;
+        a.update(3, { plannerResponse: { response: 'last block' } });
+        await check(() => expect(a.stops).toEqual(['last block']));
+        await a.chat.readNow();
+        expect(a.chat.items().filter(i => i.kind === 'text').map(t => t.text)).toEqual(['half extended', 'last block']);
+        expect(b.s.isWorking()).toBe(true);
+        await b.s.send('more', []);
+        await check(() => expect(b.sends()).toHaveLength(2));
+        b.running = false;
+        b.update(3, { plannerResponse: { response: 'other' } });
+        await check(() => expect(b.stops).toEqual(['other']));
+        expect(a.sends()).toHaveLength(1);
+        await check(() => expect(ack).toHaveBeenCalledTimes(2));
+        expect(a.stops).toEqual(['last block']);
+        await b.chat.readNow();
+        expect(b.chat.items().filter(i => i.kind === 'user').map(u => u.text)).toEqual(['second', 'more']);
+      } finally { await b.close(); }
+    } finally { await a.close(); }
+  }, 45_000);
+
+  it('keeps one turn across terminal and board reconnects and journals native input, answers and cancellation', async () => {
+    const test = await openHost(tmp());
+    const { dir, steps, rpc, host, sends, select, update, spec, info, stops, chat, connect } = test;
+    let s = test.s;
+    try {
+      await s.restyle('obsolete rule');
+      await s.restyle('style rules');
+      const pic = path.join(dir, 'blue.png');
+      fs.writeFileSync(pic, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
+      await s.send('chat', [pic]);
+      await check(() => expect(chat.items()).toContainEqual(expect.objectContaining({ kind: 'text', text: 'half' })));
+      expect(sends()[0].args).toMatchObject({
+        items: [{ text: 'chat' }], media: [{ mimeType: 'image/png', inlineData: expect.any(String) }],
+        cascadeConfig: { plannerConfig: { planModel: 'M_low' } },
+      });
+      for (const rule of ['system rules', 'session rules', 'style rules']) expect(JSON.stringify(sends())).toContain(rule);
+      expect(JSON.stringify(sends())).not.toContain('obsolete rule');
+      s.terminalAttached();
+      await check(() => expect(fs.existsSync(path.join(dir, 'tui.json'))).toBe(true));
+      expect(JSON.parse(fs.readFileSync(path.join(dir, 'tui.json'), 'utf8')).slice(-3)).toEqual(['--server', '--conversation', test.sid]);
+      expect(host.busy()).toBe(true);
+      s.terminalDetached();
+      await check(() => expect(host.tuiOpen).toBe(false));
+      expect(s.isWorking()).toBe(true);
+      s.terminalAttached();
+      await check(() => expect(host.tuiOpen).toBe(true));
+      await expect(s.changeSelection(info, { provider: 'new' })).rejects.toThrow(/между ходами/);
+      expect(info.agy_provider).toBeUndefined();
+      s.close();
+      s = connect();
+      await s.attach();
+      expect(s.isWorking()).toBe(true);
+      const old = test.stream!;
+      old.end();
+      await check(() => expect(test.stream).not.toBe(old));
+      test.running = false;
+      update(1, { plannerResponse: { response: 'half and rest' }, status: 'CORTEX_STEP_STATUS_DONE' });
+      await check(() => expect(stops).toEqual(['half and rest']));
+      expect(sends()).toHaveLength(1);
+      expect(rpc.filter(r => r.method === 'StartCascade')).toHaveLength(1);
+      test.running = true;
+      update(2, { userInput: { items: [{ text: 'terminal' }], userConfig: { plannerConfig: { planModel: 'M_high' } } } });
+      const question = { metadata: { toolCall: { id: 'q', name: 'ask_question' } },
+        askQuestion: { questions: [{ question: 'pick', options: [{ id: 'A', text: 'red' }, { id: 'B', text: 'blue' }] }] } };
+      update(3, { ...question, status: 'CORTEX_STEP_STATUS_WAITING' });
+      await check(() => expect(chat.conversation().openAsk()?.ask).toBe('agy-ask:q'));
+      expect(s.hasOpenAsk()).toBe(true);
+      expect(info.agy_effort).toBe('high');
+      expect(s.toTerminal('agy-ask:q')).toBe(true);
+      s.close();
+      info.state = 'starting';
+      s = connect();
+      await s.attach();
+      expect(info.state).toBe('waiting');
+      expect(info.last_ask).toBe('pick');
+      test.failAnswer = true;
+      await expect(s.answer('agy-ask:q', { pick: 'blue' })).rejects.toThrow(/не передан/);
+      expect(s.hasOpenAsk()).toBe(true);
+      test.failAnswer = false;
+      const answering = s.answer('agy-ask:q', { pick: 'blue' });
+      await expect(s.answer('agy-ask:q', { pick: 'blue' })).rejects.toThrow(/отправляется/);
+      expect(await answering).toBe(true);
+      await check(() => expect(info.state).toBe('running'));
+      await check(() => expect(rpc.find(r => r.method === 'HandleCascadeUserInteraction')?.args).toMatchObject({
+        interaction: { stepIndex: 3, trajectoryId: 'tr', askQuestion: { responses: [{ selectedOptionIds: ['B'] }] } },
+      }));
+      update(3, { ...question, status: 'CORTEX_STEP_STATUS_DONE' });
+      await s.interrupt();
+      await check(() => expect(stops).toEqual(['half and rest', '']));
+      await check(() => expect(fs.readFileSync(spec.journal, 'utf8').match(/"handledStop"/g)).toHaveLength(2));
+      await chat.readNow();
+      expect(chat.items().filter(i => i.kind === 'user').map(i => i.text)).toEqual(['chat', 'terminal']);
+      s.close();
+      s = connect();
+      await s.attach();
+      expect(s.isWorking()).toBe(false);
+      await s.changeSelection(info, { provider: 'new', model: 'custom' });
+      expect(stops).toHaveLength(2);
+      expect(host.tuiOpen).toBe(true);
+
+      // A whole terminal turn, including IDLE, happened without a board. Replay must claim Stop once.
+      s.close();
+      test.running = true;
+      update(5, {});
+      update(5, { userInput: { items: [{ text: 'while away' }], userConfig: { plannerConfig: { planModel: 'M_low' } } } });
+      test.running = false;
+      update(6, { plannerResponse: { response: 'offline' } });
+      test.running = true;
+      update(7, { userInput: { items: [{ text: 'still away' }] } });
+      test.running = false;
+      update(8, { plannerResponse: { response: 'second offline' } });
+      await check(() => expect(fs.readFileSync(spec.journal, 'utf8')).toContain('second offline'));
+      s = connect();
+      await s.attach();
+      await check(() => expect(stops).toEqual(['half and rest', '', 'offline', 'second offline']));
+      expect(info.agy_effort).toBe('low');
+      expect(info.agy_model).toBe('custom');
+      s.close();
+      s = connect();
+      await s.attach();
+      await s.changeSelection(info, { provider: null });
+      expect(stops).toHaveLength(4);
+      await chat.readNow();
+      expect(chat.items().filter(i => i.kind === 'user').map(i => i.text)).toEqual(['chat', 'terminal', 'while away', 'still away']);
+
+      // A replacement branch can be the same length and its first frame sparse.
+      steps.splice(7);
+      steps.push({ type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { items: [{ text: 'new branch' }] } },
+        { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', plannerResponse: { response: 'branch reply' } });
+      test.stream!.write(frame({ update: select(7) }));
+      await check(() => expect(stops.at(-1)).toBe('branch reply'));
+      await chat.readNow();
+      expect(chat.items().some(i => i.kind === 'user' && i.text === 'still away')).toBe(false);
+      const target = chat.items().find(i => i.kind === 'user' && i.text === 'new branch')!;
+      await rewindAgy(s, target.id, false);
+      expect(rpc.filter(r => r.method === 'RevertToCascadeStep')).toHaveLength(1);
+      expect(chat.items().some(i => i.kind === 'user' && i.text === 'new branch')).toBe(false);
+
+      // A TUI turn starts in the gap between the close and load of a rewind.
+      await s.reloadAround(async () => {
+        test.running = true;
+        steps.push({ userInput: { items: [{ text: 'race' }] } }, { plannerResponse: { response: 'part' } });
+      });
+      await check(() => expect(s.isWorking()).toBe(true));
+      await check(() => expect(chat.items()).toContainEqual(expect.objectContaining({ text: 'part' })));
+      test.running = false;
+      update(steps.length - 1, { plannerResponse: { response: 'part two' } });
+      await check(() => expect(stops.at(-1)).toBe('part two'));
+      expect(chat.items().filter(i => i.kind === 'user' && i.text === 'race')).toHaveLength(1);
+
+      // Even if both load attempts fail, keep following the native terminal.
+      const lastStream = test.stream;
+      await expect(s.reloadAround(async () => { test.failLoads = Infinity; })).rejects.toThrow();
+      test.failLoads = 0;
+      await check(() => expect(test.stream).not.toBe(lastStream));
+      test.running = true;
+      update(steps.length, { userInput: { items: [{ text: 'terminal again' }] } });
+      const ask = (id: string) => ({ ...question, metadata: { toolCall: { id, name: 'ask_question' } } });
+      update(steps.length, { ...ask('native'), status: 'CORTEX_STEP_STATUS_WAITING' });
+      await check(() => expect(s.toTerminal('agy-ask:native')).toBe(true));
+      update(steps.length - 1, { ...ask('native'), status: 'CORTEX_STEP_STATUS_DONE' });
+      await check(() => expect(info.state).toBe('running'));
+      expect(info.last_ask).toBeUndefined();
+      update(steps.length, { ...ask('other'), status: 'CORTEX_STEP_STATUS_WAITING' });
+      await check(() => expect(s.heldQuestion()).toBe('pick'));
+      await s.send('custom answer', []);
+      expect(rpc.filter(r => r.method === 'HandleCascadeUserInteraction').at(-1)?.args).toMatchObject({
+        interaction: { askQuestion: { responses: [{ writeInResponse: 'custom answer' }] } },
+      });
+      expect(sends()).toHaveLength(1);
+      update(steps.length - 1, { ...ask('other'), status: 'CORTEX_STEP_STATUS_DONE' });
+      test.running = false;
+      update(steps.length, { plannerResponse: { response: 'next answer' } });
+      await check(() => expect(stops.at(-1)).toBe('next answer'));
+
+      test.noEcho = true;
+      await s.send('/noecho', []);
+      await check(() => expect(sends()).toHaveLength(2));
+      await check(() => expect(s.isWorking()).toBe(false));
+      test.noEcho = false;
+      test.running = true;
+      update(steps.length, { userInput: { items: [{ text: 'terminal steering' }] } });
+      await check(() => expect(s.isWorking()).toBe(true));
+      test.failedSteer = true;
+      await s.send('failed steer', []);
+      await check(() => expect(stops.at(-1)).toBe('final before error'));
+      expect(s.isWorking()).toBe(false);
+      const previous = test.sid;
+      await s.send('/new', []);
+      expect(test.sid).not.toBe(previous);
+      await check(() => expect(JSON.parse(fs.readFileSync(path.join(dir, 'tui.json'), 'utf8')).at(-1)).toBe(test.sid));
+    } finally {
+      s.close();
+      await test.close();
+    }
+  }, 45_000);
+
+  it('T-337: mid-turn step cancellation (manage_task kill) does not return cancelled or wipe live background commands, while explicit/TUI cancel still cancels', async () => {
+    const t = await openHost(tmp());
+    try {
+      // 1) Mid-turn step cancel (manage_task kill) followed by a later plannerResponse DONE and 2 live background commands
+      await t.s.send('run jobs', []);
+      await check(() => expect(t.steps).toHaveLength(2));
+      const killedMeta = { toolCall: { id: 'cmd_killed', name: 'run_command', argumentsJson: '{"CommandLine":"sleep 60"}' } };
+      t.update(2, { metadata: killedMeta, status: 'CORTEX_STEP_STATUS_RUNNING' });
+      t.update(2, { metadata: killedMeta, status: 'CORTEX_STEP_STATUS_CANCELED' });
+      t.update(3, { metadata: { toolCall: { id: 'kill_call', name: 'manage_task', argumentsJson: '{"Action":"kill"}' } }, status: 'CORTEX_STEP_STATUS_DONE' });
+      t.update(4, { plannerResponse: { response: 'Запустил фоновые задачи.' }, status: 'CORTEX_STEP_STATUS_DONE' });
+      const bg1 = { toolCall: { id: 'cmd_bg_1', name: 'run_command', argumentsJson: '{"CommandLine":"node wait1.js"}' } };
+      const bg2 = { toolCall: { id: 'cmd_bg_2', name: 'run_command', argumentsJson: '{"CommandLine":"node wait2.js"}' } };
+      t.update(5, { metadata: bg1, status: 'CORTEX_STEP_STATUS_RUNNING' });
+      t.update(6, { metadata: bg2, status: 'CORTEX_STEP_STATUS_RUNNING' });
+      // Out-of-order late cancel frame for the earlier step index (2 < plannerDoneStep 4) must still not poison the turn
+      t.update(2, { metadata: killedMeta, status: 'CORTEX_STEP_STATUS_CANCELED' });
+      t.running = false;
+      t.update(6, { metadata: bg2, status: 'CORTEX_STEP_STATUS_RUNNING' });
+
+      await check(() => expect(t.stopPayloads).toHaveLength(1));
+      expect(t.stopPayloads[0]).toMatchObject({
+        last_assistant_message: 'Запустил фоновые задачи.',
+        stop_hook_active: false,
+      });
+      const bgTasks = t.stopPayloads[0].background_tasks as Array<{ id: string }>;
+      expect(bgTasks.map((x) => x.id).sort()).toEqual(['cmd_bg_1', 'cmd_bg_2']);
+      const promptReplies1 = readJournal(t.spec.journal).entries.filter((e) => e.d === 'a' && e.m.result && typeof (e.m.result as { stopReason?: unknown }).stopReason === 'string');
+      expect((promptReplies1.at(-1)?.m.result as { stopReason: string }).stopReason).toBe('end_turn');
+      await t.chat.readNow();
+      expect(t.chat.items().some((i) => i.kind === 'note' && /Остановлено/.test(i.text))).toBe(false);
+
+      // 2) Native TUI cancel (step cancelled at index >= last plannerResponse DONE): stopReason is cancelled,
+      //    but because no QED session/cancel was sent, still-running earlier background commands stay tracked
+      t.running = true;
+      t.update(7, { userInput: { items: [{ text: 'tui work' }] } });
+      t.update(8, { plannerResponse: { response: 'working' }, status: 'CORTEX_STEP_STATUS_DONE' });
+      const tuiCmd = { toolCall: { id: 'cmd_tui', name: 'run_command', argumentsJson: '{"CommandLine":"node tui.js"}' } };
+      t.update(9, { metadata: tuiCmd, status: 'CORTEX_STEP_STATUS_RUNNING' });
+      t.running = false;
+      t.update(9, { metadata: tuiCmd, status: 'CORTEX_STEP_STATUS_CANCELED' });
+
+      await check(() => expect(t.stopPayloads).toHaveLength(2));
+      const promptReplies2 = readJournal(t.spec.journal).entries.filter((e) => e.d === 'a' && e.m.result && typeof (e.m.result as { stopReason?: unknown }).stopReason === 'string');
+      expect((promptReplies2.at(-1)?.m.result as { stopReason: string }).stopReason).toBe('cancelled');
+      expect((t.stopPayloads[1].background_tasks as Array<{ id: string }>).map((x) => x.id).sort()).toEqual(['cmd_bg_1', 'cmd_bg_2']);
+
+      // 3) Explicit QED Esc (`s.interrupt()` → `session/cancel` with killBackgroundTasks: true) DOES clear background tasks
+      await t.s.send('stop all', []);
+      await check(() => expect(t.s.isWorking()).toBe(true));
+      await t.s.interrupt();
+      await check(() => expect(t.stopPayloads).toHaveLength(3));
+      const promptReplies3 = readJournal(t.spec.journal).entries.filter((e) => e.d === 'a' && e.m.result && typeof (e.m.result as { stopReason?: unknown }).stopReason === 'string');
+      expect((promptReplies3.at(-1)?.m.result as { stopReason: string }).stopReason).toBe('cancelled');
+      expect(t.stopPayloads[2].background_tasks).toEqual([]);
+    } finally {
+      await t.close();
+    }
+  }, 30_000);
+});

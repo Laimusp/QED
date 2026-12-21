@@ -1,0 +1,2020 @@
+/**
+ * Live inter-environment subagents (T-274, T-275, D-2026-11-23-T269):
+ * Child live sessions for Claude Code, Codex and Antigravity spawned through the board server (`POST /api/sessions/subagent`),
+ * tracked in memory, projected into the parent session's `ChatHub` as live `ChatAgent` + `ChatAgentItem` cards,
+ * isolated from tabs/cards/PastChats/Stop blocks, and cascade-closed with their parent.
+ */
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  AGY_EFFORTS,
+  SUBAGENT_DEPTH_MAX,
+  SUBAGENT_PER_PARENT_MAX,
+  SUBAGENT_PROMPT_MAX,
+  agentOf,
+  claudeResumeArgs,
+  isAgyEffort,
+  isCodexEffort,
+  isEffortLevel,
+  isModelValue,
+  isProfileLevel,
+  isSubagentProgram,
+  isThinkLevel,
+  profileAgent,
+  profileCodexEffort,
+  profileUsesBackgroundPrompt,
+  providerModelProfileId,
+  type AgentRole,
+  type AgyEffort,
+  type AgyModel,
+  type ChatAgent,
+  type ChatAgentState,
+  type ChatItem,
+  type ChatUsage,
+  type CodexEffort,
+  type CodexModel,
+  type CreateSubagentRequest,
+  type HookEvent,
+  type ModelProfile,
+  type ProfileLevel,
+  type RoleCallEntry,
+  type RoleCallStatus,
+  type SessionInfo,
+  type SubagentProgram,
+  type SubagentStartResponse,
+  type SubagentStatus,
+  type SubagentWaitResponse,
+  type ThinkLevel,
+} from '../shared/api.js';
+import { AGENT_LABEL, modelLabel, oneLine, profileLevelLabel, shorten } from '../shared/labels.js';
+import { LIMITS, SESSION_ID_RE, nowIso } from '../shared/schema.js';
+import { appendRoleCall, roleLogNextTo } from '../shared/rolelog.js';
+import { findRole, roleSameAsSession, roleTarget, roleWhere, type SessionChoice } from '../shared/roles.js';
+import { profileFile, profilesDir, providerNameOf, readProfiles, readProviderModelProfiles, readRoles } from '../shared/settings.js';
+import { writeFileAtomic } from '../shared/store.js';
+import { AGENT_MODES, childPermissionMode, agentChoices, agentProfileChoices, pickChoice, type AgentChoice } from './agentrun.js';
+import { agyProfileText, type AgyDriver } from './agy/driver.js';
+import { agyChoiceProblem, agyModelOf, agySplitChoice, splitAgyLevel } from './agy/models.js';
+import type { AgyTurnOutcome } from './agy/session.js';
+import { HttpError, type App } from './app.js';
+import { promptShown } from './chat/window.js';
+import { codexProfileText } from './codex/driver.js';
+import type { CodexTurnOutcome } from './codex/session.js';
+import { isLiveState } from './graph.js';
+import { DEFAULT_COLS, DEFAULT_ROWS, profileEnv, spawnPty, subagentClaudeSettings } from './sessions.js';
+import type { ProfileEnv } from './sessionenv.js';
+import { launchAgentUnavailable, readSettings } from './settings.js';
+import { cwdIsWorktree, loadTask } from './state.js';
+import { SubagentStore, type PersistedSubagent } from './subagent-store.js';
+
+/** Default long-poll slice for `GET /api/sessions/subagent/:id/wait` (ms). */
+export const WAIT_SLICE_DEFAULT_MS = 25_000;
+/** Max long-poll slice per HTTP request (ms): keeps sockets fresh on long subagent runs. */
+export const WAIT_SLICE_MAX_MS = 60_000;
+/** How long a Claude Code child may stay silent (no SessionStart hook and no journal) before failing (T-302). */
+export const CLAUDE_START_TIMEOUT_MS = 60_000;
+/** How long `finishClaudeTurn` polls the transcript for `stop_hook_summary` to detect a third-party Stop block (T-302). */
+export const STOP_SETTLE_MAX_MS = 5_000;
+const STOP_POLL_MS = 50;
+/** Grace period after a synchronous `/wait?sync=1` client drops its socket before cancelling an orphaned child (T-302). */
+export const ABORT_CANCEL_GRACE_MS = 3_000;
+/** Max wait for Claude Code's TUI input box (`promptShown`) after `SessionStart` before pasting the initial prompt (T-302). */
+const PROMPT_READY_WAIT_MS = 5_000;
+const PROMPT_SETTLE_MS = 100;
+/** Tail chunk size scanned in a transcript to locate the latest assistant message (bytes). */
+const STOP_TAIL_BYTES = 64 * 1024;
+/** Max characters of a subagent description shown on the plaque. */
+const DESC_MAX = 160;
+/** Max characters of a final answer projected into `ChatAgent.result`. */
+const AGENT_RESULT_MAX = 100_000;
+
+/** Configurable timings for unit tests (`SubagentManager.setTimings`). */
+export interface SubagentTimings {
+  startTimeoutMs: number;
+  stopSettleMaxMs: number;
+  stopPollMs: number;
+  abortCancelGraceMs: number;
+  promptReadyWaitMs: number;
+  promptSettleMs: number;
+}
+
+/** Claude Code's `~/.claude.json` config path (honors `CLAUDE_CONFIG_DIR` and test isolation `QED_CLAUDE_HOME`). */
+export function claudeConfigFile(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.CLAUDE_CONFIG_DIR) return path.join(path.resolve(env.CLAUDE_CONFIG_DIR), '.claude.json');
+  if (env.QED_CLAUDE_HOME) return path.join(path.dirname(path.resolve(env.QED_CLAUDE_HOME)), '.claude.json');
+  return path.join(os.homedir(), '.claude.json');
+}
+
+/** Normalized `projects` key Claude Code stores in `~/.claude.json` (forward slashes + uppercase Windows drive). */
+export function claudeProjectKey(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  if (process.platform !== 'win32') return resolved;
+  return resolved.replace(/\\/g, '/').replace(/^([a-z]):/, (_, d: string) => `${d.toUpperCase()}:`);
+}
+
+/**
+ * Ensures `projects[cwd].hasTrustDialogAccepted = true` in `~/.claude.json` before spawning a child Claude Code
+ * (T-302): otherwise Claude Code blocks indefinitely on its interactive TUI folder-trust prompt in a new git folder.
+ * Returns true if the file was updated, false if already trusted or unreadable.
+ */
+export function ensureClaudeTrust(cwd: string, env: NodeJS.ProcessEnv = process.env, log?: (line: string) => void): boolean {
+  const file = claudeConfigFile(env);
+  const key = claudeProjectKey(cwd);
+  let data: Record<string, unknown> = {};
+  if (fs.existsSync(file)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        log?.(`доверие папке Claude Code: ${file} не JSON-объект — пропущено`);
+        return false;
+      }
+      data = parsed as Record<string, unknown>;
+    } catch (e) {
+      log?.(`доверие папке Claude Code: ${file} не прочитан (${(e as Error).message}) — пропущено`);
+      return false;
+    }
+  }
+  const projectsRaw = data.projects;
+  const projects: Record<string, unknown> =
+    projectsRaw && typeof projectsRaw === 'object' && !Array.isArray(projectsRaw) ? { ...(projectsRaw as Record<string, unknown>) } : {};
+  const existing = projects[key];
+  const entry: Record<string, unknown> =
+    existing && typeof existing === 'object' && !Array.isArray(existing) ? { ...(existing as Record<string, unknown>) } : {};
+  if (entry.hasTrustDialogAccepted === true) return false;
+  entry.hasTrustDialogAccepted = true;
+  projects[key] = entry;
+  data.projects = projects;
+  try {
+    writeFileAtomic(file, JSON.stringify(data, null, 2));
+    return true;
+  } catch (e) {
+    log?.(`доверие папке Claude Code: ${file} не записан (${(e as Error).message})`);
+    return false;
+  }
+}
+
+/**
+ * Byte offset in a Claude Code `.jsonl` transcript right after the latest `assistant` message (or start of the last
+ * 64 KB chunk when none is present): everything written after it belongs to the current Stop event (T-302).
+ */
+export function stopScanOffset(file: string): number {
+  let fd: number | undefined;
+  try {
+    const size = fs.statSync(file).size;
+    if (size === 0) return 0;
+    const start = Math.max(0, size - STOP_TAIL_BYTES);
+    const len = size - start;
+    const buf = Buffer.allocUnsafe(len);
+    fd = fs.openSync(file, 'r');
+    const read = fs.readSync(fd, buf, 0, len, start);
+    const slice = buf.subarray(0, read);
+    let lineStart = start > 0 ? slice.indexOf(0x0a) + 1 : 0;
+    if (start > 0 && lineStart === 0) return size;
+    let lastAssistantEnd = -1;
+    let pos = lineStart;
+    while (pos < slice.length) {
+      const nl = slice.indexOf(0x0a, pos);
+      const end = nl === -1 ? slice.length : nl;
+      const raw = slice.subarray(pos, end).toString('utf8').trim();
+      const nextPos = nl === -1 ? slice.length : nl + 1;
+      if (raw.startsWith('{') && raw.includes('"assistant"')) {
+        try {
+          const o = JSON.parse(raw) as { type?: unknown };
+          if (o.type === 'assistant') lastAssistantEnd = start + nextPos;
+        } catch {
+          /* ignore partial line */
+        }
+      }
+      pos = nextPos;
+    }
+    return lastAssistantEnd >= 0 ? lastAssistantEnd : start + lineStart;
+  } catch {
+    return 0;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+/**
+ * Inspects JSONL lines written at/after `scanFrom` in a Claude Code transcript to tell whether a third-party Stop hook
+ * blocked Stop (`'blocked'`), all Stop hooks allowed stopping (`'done'`),
+ * or Claude Code has not written `stop_hook_summary` yet (`'pending'`).
+ */
+export function inspectStopTranscript(file: string, scanFrom: number): 'blocked' | 'done' | 'pending' {
+  let fd: number | undefined;
+  try {
+    const size = fs.statSync(file).size;
+    if (size <= scanFrom) return 'pending';
+    const len = Math.min(size - scanFrom, 256 * 1024);
+    const buf = Buffer.allocUnsafe(len);
+    fd = fs.openSync(file, 'r');
+    const read = fs.readSync(fd, buf, 0, len, scanFrom);
+    const text = buf.subarray(0, read).toString('utf8');
+    let blocked = false;
+    let summaryDone = false;
+    for (const line of text.split(/\r?\n/)) {
+      const raw = line.trim();
+      if (!raw.startsWith('{')) continue;
+      let o: Record<string, unknown>;
+      try {
+        o = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (o.type === 'attachment' && o.attachment && typeof o.attachment === 'object') {
+        const a = o.attachment as Record<string, unknown>;
+        if (a.type === 'hook_blocking_error') {
+          const ev = typeof a.hookEvent === 'string' ? a.hookEvent : typeof a.hookName === 'string' ? a.hookName : '';
+          if (!ev || ev === 'Stop') blocked = true;
+        }
+      } else if (o.type === 'user') {
+        const msg = o.message && typeof o.message === 'object' ? (o.message as Record<string, unknown>) : null;
+        const content = msg?.content;
+        if (typeof content === 'string' && content.startsWith('Stop hook feedback:')) {
+          blocked = true;
+        } else if (Array.isArray(content)) {
+          for (const b of content) {
+            if (b && typeof b === 'object' && typeof (b as { text?: unknown }).text === 'string' && (b as { text: string }).text.startsWith('Stop hook feedback:')) {
+              blocked = true;
+            }
+          }
+        }
+      } else if (o.type === 'assistant') {
+        // Claude Code already produced a follow-up assistant turn after the stopped assistant message
+        blocked = true;
+      } else if (o.type === 'system' && o.subtype === 'stop_hook_summary') {
+        const errs = Array.isArray(o.hookErrors) ? o.hookErrors.filter((x): x is string => typeof x === 'string' && !!x.trim()) : [];
+        const failed = Array.isArray(o.failedHookErrorIndexes) ? o.failedHookErrorIndexes.length : 0;
+        if (errs.length > failed && o.preventedContinuation !== true) blocked = true;
+        else summaryDone = true;
+      }
+    }
+    if (blocked) return 'blocked';
+    if (summaryDone) return 'done';
+    return 'pending';
+  } catch {
+    return 'pending';
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export { subagentClaudeSettings } from './sessions.js';
+
+interface SubagentRun {
+  id: string;
+  parent: string;
+  agent: SubagentProgram;
+  description: string;
+  modelLabel: string;
+  choiceName?: string;
+  instructions: boolean;
+  background: boolean;
+  /** T-313: true when child runs in read-only (`mode: 'plan'`) mode */
+  readOnly: boolean;
+  startedIso: string;
+  startedMs: number;
+  endedIso?: string;
+  endedMs?: number;
+  status: SubagentStatus;
+  result: string;
+  error?: string;
+  usage?: ChatUsage;
+  steps: number;
+  last?: string;
+  /** Number of items in child chat when the current turn started (fallback answer extraction). */
+  turnItemFloor: number;
+  waiters: Set<() => void>;
+  /** T-293: the role the current turn was called by; its end goes into the journal of the roles once */
+  role?: RoleCallInfo;
+  /** T-302: initial prompt queued for delivery via `sendChat` once Claude Code fires `SessionStart` (never passed in argv) */
+  pendingPrompt?: string;
+  /** T-302: whether Claude Code has shown signs of life (`SessionStart` / any hook / journal output) */
+  startedSeen: boolean;
+  /** T-302: silent-start watchdog timer for Claude Code children */
+  startTimer?: NodeJS.Timeout;
+  /** T-302: generation counter invalidating stale async Stop-settle polls */
+  stopSeq: number;
+  /** T-302: grace timer after a synchronous `/wait?sync=1` client drops mid-request */
+  abortCancelTimer?: NodeJS.Timeout;
+  /** T-306 / T-307: bound parent `tool_use` id(s) and driven-agent conversation ids */
+  toolUse?: string;
+  toolUses: Set<string>;
+  persistedCodexThread?: string;
+  persistedAgySession?: string;
+}
+
+/** A call by a role (T-293): what its line in `~/.qed/roles-log.jsonl` says. */
+interface RoleCallInfo {
+  id: string;
+  name: string;
+  mode: 'plan' | 'edit';
+  reason: string;
+  project: string;
+  task: string | null;
+  taskTitle?: string;
+  /** the turn's end was written */
+  logged: boolean;
+}
+
+/** How long a role's call waits for its agent's limits before it goes on without the check. */
+const ROLE_QUOTA_WAIT_MS = 3000;
+
+function defaultDesc(prompt: string): string {
+  const first = oneLine(prompt);
+  return first ? shorten(first, DESC_MAX) : 'Субагент';
+}
+
+function agentStateOf(status: SubagentStatus): ChatAgentState {
+  switch (status) {
+    case 'running':
+      return 'running';
+    case 'done':
+      return 'done';
+    case 'failed':
+      return 'failed';
+    case 'interrupted':
+    case 'stopped':
+      return 'stopped';
+  }
+}
+
+function lastStepOf(items: readonly ChatItem[]): { steps: number; last?: string } {
+  let steps = 0;
+  let last: string | undefined;
+  for (const it of items) {
+    if (it.kind === 'tool') {
+      steps++;
+      if (it.title) last = shorten(oneLine(it.title), 120);
+    } else if (it.kind === 'agent') {
+      steps++;
+      if (it.description) last = shorten(oneLine(it.description), 120);
+    } else if (it.kind === 'text' && it.text.trim()) {
+      const line = oneLine(it.text);
+      if (line) last = shorten(line, 120);
+    }
+  }
+  return { steps, ...(last ? { last } : {}) };
+}
+
+function latestTextSince(items: readonly ChatItem[], floor: number): string {
+  for (let i = items.length - 1; i >= Math.max(0, floor); i--) {
+    const it = items[i];
+    if (it.kind === 'text' && it.text.trim()) return it.text.trim();
+  }
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.kind === 'text' && it.text.trim()) return it.text.trim();
+  }
+  return '';
+}
+
+const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
+const words = (s: string) => norm(s).split(/[^\p{L}\p{N}.]+/u).filter(Boolean);
+
+function pickCodexModel(
+  query: string,
+  providerHint: string | undefined,
+  models: readonly CodexModel[],
+): { model: string; provider: string | null; label: string } | string[] {
+  const q = norm(query);
+  const pool = providerHint ? models.filter((m) => m.provider === providerHint) : models;
+  const byValue = pool.filter((m) => m.value.toLowerCase() === q);
+  if (byValue.length === 1) return { model: byValue[0].value, provider: byValue[0].provider ?? null, label: byValue[0].name || byValue[0].value };
+  const byFull = pool.filter((m) => m.provider && `${m.provider}:${m.value}`.toLowerCase() === q);
+  if (byFull.length === 1) return { model: byFull[0].value, provider: byFull[0].provider ?? null, label: byFull[0].name || byFull[0].value };
+  const byName = pool.filter((m) => norm(m.name) === q);
+  if (byName.length === 1) return { model: byName[0].value, provider: byName[0].provider ?? null, label: byName[0].name || byName[0].value };
+  const want = words(q);
+  const found =
+    byName.length > 1
+      ? byName
+      : pool.filter((m) => want.length > 0 && want.every((w) => norm(`${m.name} ${m.value} ${m.provider_name ?? ''}`).includes(w)));
+  if (found.length === 1) return { model: found[0].value, provider: found[0].provider ?? null, label: found[0].name || found[0].value };
+  if (found.length > 1) {
+    return [
+      `«${query.trim()}» подходит к нескольким моделям Codex:`,
+      ...found.map((m) => `  ${m.value}${m.provider ? ` (${m.provider_name ?? m.provider})` : ''} «${m.name}»`),
+      'укажи точнее (флаг --model)',
+    ];
+  }
+  if (!models.length && !providerHint && isModelValue(query.trim())) {
+    return { model: query.trim(), provider: null, label: query.trim() };
+  }
+  return [`модели «${query.trim()}» нет в списке Codex → выбери из списка (qed agent --list --agent codex)`];
+}
+
+function subagentProgramOf(info: Pick<SessionInfo, 'agent'>): SubagentProgram {
+  const a = agentOf(info);
+  return a === 'codex' ? 'codex' : a === 'antigravity' ? 'antigravity' : 'claude';
+}
+
+function pickAgyModel(
+  query: string,
+  providerHint: string | undefined,
+  models: readonly AgyModel[],
+): { model: string; provider: string | null; effort?: AgyEffort; label: string } | string[] {
+  const raw = query.trim();
+  const q = norm(raw);
+  const pool = providerHint ? models.filter((m) => m.provider === providerHint) : models;
+  if (!providerHint) {
+    const exactOwn = agyModelOf(raw, pool, null) ?? agyModelOf(q.replace(/\s+/g, '-'), pool, null);
+    if (exactOwn) {
+      const split = agySplitChoice(raw, null, pool);
+      const level = split.effort ?? (exactOwn.id !== raw ? splitAgyLevel(raw)?.level : undefined);
+      return { model: exactOwn.id, provider: null, ...(level ? { effort: level } : {}), label: exactOwn.name || exactOwn.id };
+    }
+  }
+  const byId = pool.filter((m) => m.id.toLowerCase() === q);
+  if (byId.length === 1) return { model: byId[0].id, provider: byId[0].provider ?? null, label: byId[0].name || byId[0].id };
+  const byFull = pool.filter((m) => m.provider && `${m.provider}:${m.id}`.toLowerCase() === q);
+  if (byFull.length === 1) return { model: byFull[0].id, provider: byFull[0].provider ?? null, label: byFull[0].name || byFull[0].id };
+  const byName = pool.filter((m) => norm(m.name) === q);
+  if (byName.length === 1) return { model: byName[0].id, provider: byName[0].provider ?? null, label: byName[0].name || byName[0].id };
+  const want = words(q);
+  const found =
+    byName.length > 1
+      ? byName
+      : pool.filter((m) => want.length > 0 && want.every((w) => norm(`${m.name} ${m.id} ${m.provider_name ?? ''}`).includes(w)));
+  if (found.length === 1) return { model: found[0].id, provider: found[0].provider ?? null, label: found[0].name || found[0].id };
+  if (found.length > 1) {
+    return [
+      `«${raw}» подходит к нескольким моделям Antigravity:`,
+      ...found.map((m) => `  ${m.id}${m.provider ? ` (${m.provider_name ?? m.provider})` : ''} «${m.name}»`),
+      'укажи точнее (флаг --model)',
+    ];
+  }
+  if (!models.length && !providerHint && isModelValue(raw)) {
+    const split = splitAgyLevel(raw);
+    return split ? { model: split.base, provider: null, effort: split.level, label: split.base } : { model: raw, provider: null, label: raw };
+  }
+  return [`модели «${raw}» нет в списке Antigravity → выбери из списка (qed agent --list --agent antigravity)`];
+}
+
+export class SubagentManager {
+  private readonly runs = new Map<string, SubagentRun>();
+  private readonly store: SubagentStore;
+  /** T-293: the role a request was called by — its run takes it when it is made (`createRun`, `continueLive`) */
+  private readonly roleCalls = new WeakMap<CreateSubagentRequest, RoleCallInfo>();
+  private readonly onOpsBound: (session: string) => void;
+  private timings: SubagentTimings = {
+    startTimeoutMs: CLAUDE_START_TIMEOUT_MS,
+    stopSettleMaxMs: STOP_SETTLE_MAX_MS,
+    stopPollMs: STOP_POLL_MS,
+    abortCancelGraceMs: ABORT_CANCEL_GRACE_MS,
+    promptReadyWaitMs: PROMPT_READY_WAIT_MS,
+    promptSettleMs: PROMPT_SETTLE_MS,
+  };
+  private promptReadyOverridden = false;
+
+  constructor(private readonly app: App) {
+    this.store = new SubagentStore(app.settingsFile, (l) => app.log(l));
+    this.onOpsBound = (session: string) => this.onChildChatOps(session);
+    this.app.chat.on('ops', this.onOpsBound);
+  }
+
+  /** Overrides watchdog/settle timings (tests). */
+  setTimings(patch: Partial<SubagentTimings>): void {
+    this.timings = { ...this.timings, ...patch };
+    if (patch.promptReadyWaitMs !== undefined) this.promptReadyOverridden = true;
+  }
+
+  /** `POST /api/sessions/subagent`: create or continue a live child session for Claude Code, Codex or Antigravity. */
+  async start(raw: Record<string, unknown>): Promise<{ status: number; body: SubagentStartResponse }> {
+    const req = this.parseRequest(raw);
+    const parentId = this.app.sessions.resolve(req.parent_session);
+    const parentInfo = this.app.sessions.get(parentId);
+    if (!parentInfo) throw new HttpError(404, { error: 'родительская сессия не найдена — возможно, уже закрыта' });
+    const depth = (parentInfo.subagent_depth ?? 0) + 1;
+    if (depth > SUBAGENT_DEPTH_MAX) {
+      throw new HttpError(409, { error: `достигнута максимальная глубина вложенности субагентов (${SUBAGENT_DEPTH_MAX}) → выполни работу в этом агенте` });
+    }
+    // A read-only child cannot delegate a write to its own children, even through an editing role.
+    if ((parentInfo.parent_session && this.isReadOnly(parentId)) || (req.resume && this.isReadOnly(req.resume))) req.mode = 'plan';
+    const desc = req.desc ? shorten(oneLine(req.desc), DESC_MAX) : defaultDesc(req.prompt);
+    // a call by a role (T-293): the role picks the agent, the model or profile, the level and the rights
+    const role = req.role ? await this.applyRole(req, parentInfo, desc) : null;
+    const agent: SubagentProgram = req.agent ?? (!req.resume && req.model ? this.inferAgentFromModel(req.model) : 'claude');
+    if (role) this.roleCalls.set(req, role);
+    const r = await this.startOrResume(req, parentInfo, depth, agent, desc);
+    if (role) r.body.role = role.name;
+    return r;
+  }
+
+  private async startOrResume(
+    req: CreateSubagentRequest,
+    parentInfo: SessionInfo,
+    depth: number,
+    agent: SubagentProgram,
+    desc: string,
+  ): Promise<{ status: number; body: SubagentStartResponse }> {
+
+    if (req.resume) {
+      const existing = this.app.sessions.get(req.resume) ?? this.historicalSession(req.resume);
+      if (existing) {
+        if (!existing.parent_session) {
+          throw new HttpError(409, { error: 'эта сессия — основная сессия доски, а не дочерний субагент → укажи номер разговора субагента' });
+        }
+        if (existing.parent_session !== parentInfo.session_id) {
+          throw new HttpError(409, { error: 'этот субагент принадлежит другой родительской сессии' });
+        }
+        const existingAgent = subagentProgramOf(existing);
+        if (req.agent && req.agent !== existingAgent) {
+          throw new HttpError(409, { error: `разговор ${req.resume} идёт в ${AGENT_LABEL[existingAgent]}, а не в ${AGENT_LABEL[req.agent]}` });
+        }
+        if (this.app.pty.isLive(existing.session_id)) {
+          // A live process already has its launch-time permissions and tools.
+          if (req.mode === 'plan' && !this.isReadOnly(existing.session_id)) {
+            throw new HttpError(409, { error: `У этого субагента ${AGENT_LABEL[existingAgent]} есть право записи → для чтения запусти нового без --resume` });
+          }
+          return this.continueLive(existing, existingAgent, req, desc);
+        }
+        return this.spawnChild(parentInfo, depth, existingAgent, req, desc, existing);
+      }
+    }
+
+    // T-302: count only actively running children against the concurrency cap (finished `waiting` children do not block new calls)
+    if (this.activeCount(parentInfo.session_id) >= SUBAGENT_PER_PARENT_MAX) {
+      throw new HttpError(409, { error: `у этой сессии уже работает ${SUBAGENT_PER_PARENT_MAX} субагентов → дождись окончания одного из них` });
+    }
+    this.trimIdleChildren(parentInfo.session_id);
+    return this.spawnChild(parentInfo, depth, agent, req, desc, null);
+  }
+
+  /** `GET /api/sessions/subagent/:id`: current status and result without blocking. */
+  status(id: string): SubagentWaitResponse {
+    const run = this.requireRun(id);
+    return this.waitPayload(run);
+  }
+
+  /** Whether child `id` has an active in-memory run (used by MCP `wait_agent`). */
+  hasRun(id: string): boolean {
+    return this.runs.has(this.app.sessions.resolve(id));
+  }
+
+  /** Whether child `id` runs in read-only (`mode: 'plan'`) mode (T-313). */
+  isReadOnly(id: string): boolean {
+    const sid = this.app.sessions.resolve(id);
+    const run = this.runs.get(sid);
+    if (run) return run.readOnly;
+    return this.store.getChild(sid)?.read_only === true;
+  }
+
+  /** Parent session id of child `id` (live run, live session, or persisted history). */
+  parentOf(id: string): string | undefined {
+    const sid = this.app.sessions.resolve(id);
+    return this.runs.get(sid)?.parent ?? this.app.sessions.get(sid)?.parent_session ?? this.store.getChild(sid)?.parent;
+  }
+
+  /** Current status from live RAM run or persisted disk history (for MCP `wait_agent` after restarts). */
+  statusOrPersisted(id: string, parentId?: string): SubagentWaitResponse {
+    const sid = this.app.sessions.resolve(id);
+    const run = this.runs.get(sid);
+    if (run) {
+      if (parentId && run.parent !== parentId) throw new HttpError(409, { error: 'этот субагент принадлежит другой родительской сессии' });
+      return this.waitPayload(run);
+    }
+    const rec = this.store.getChild(sid);
+    if (!rec) throw new HttpError(404, { error: 'субагент не найден — возможно, родительская сессия уже закрыта' });
+    if (parentId && rec.parent !== parentId) throw new HttpError(409, { error: 'этот субагент принадлежит другой родительской сессии' });
+    const status: SubagentStatus = rec.agent.state === 'done' ? 'done' : rec.agent.state === 'failed' ? 'failed' : 'stopped';
+    const startMs = Date.parse(rec.agent.started);
+    const endMs = rec.agent.ended ? Date.parse(rec.agent.ended) : NaN;
+    return {
+      session_id: rec.agent.id,
+      agent: rec.agent.program === 'codex' || rec.agent.program === 'antigravity' ? rec.agent.program : 'claude',
+      status,
+      result: status === 'done' ? (rec.agent.result ?? '') : '',
+      ...(status !== 'done' && rec.agent.result ? { error: rec.agent.result } : {}),
+      ...(Number.isFinite(startMs) && Number.isFinite(endMs) ? { duration_ms: Math.max(0, endMs - startMs) } : {}),
+      ...(rec.agent.model ? { model: rec.agent.model } : {}),
+    };
+  }
+
+  /** `DELETE /api/sessions/subagent/:id`: cancel and stop a child subagent (with `onlyUnstarted`, never kills an already-working child — T-306). */
+  cancel(id: string, reason = 'вызов субагента отменён', opts: { onlyUnstarted?: boolean } = {}): { session_id: string; status: SubagentStatus } {
+    const sid = this.app.sessions.resolve(id);
+    const run = this.runs.get(sid);
+    const info = this.app.sessions.get(sid);
+    if (!run && !info?.parent_session) {
+      throw new HttpError(404, { error: 'субагент не найден — возможно, уже закрыт' });
+    }
+    if (opts.onlyUnstarted && run?.startedSeen) {
+      this.app.log(`субагент ${sid}: ожидание qed agent прервано, но дочерняя сессия уже работает — не останавливаю`);
+      return { session_id: sid, status: run.status };
+    }
+    if (run) {
+      this.clearRunTimers(run);
+      if (run.status === 'running') this.finishRun(run, 'stopped', '', reason);
+    }
+    if (info?.parent_session) {
+      this.app.killSession(sid);
+    }
+    return { session_id: sid, status: 'stopped' };
+  }
+
+  /**
+   * Synchronous `qed agent` dropped its `/wait?sync=1` socket before a response was sent (e.g. `TerminateProcess`,
+   * Bash 2-minute timeout, or parent turn Esc). Only cancel a silent unstarted launch (`!startedSeen`); never kill
+   * a child that has already started working (T-306).
+   */
+  onSyncWaitAborted(id: string): void {
+    const sid = this.app.sessions.resolve(id);
+    const run = this.runs.get(sid);
+    if (!run || run.status !== 'running' || run.background || run.waiters.size > 0) return;
+    if (run.startedSeen) {
+      this.app.log(`субагент ${run.id}: ожидание qed agent прервано после старта — субагент продолжает работу`);
+      return;
+    }
+    if (run.abortCancelTimer) clearTimeout(run.abortCancelTimer);
+    run.abortCancelTimer = setTimeout(() => {
+      run.abortCancelTimer = undefined;
+      if (run.status !== 'running' || run.background || run.waiters.size > 0 || run.startedSeen) return;
+      this.app.log(`субагент ${run.id}: ожидание qed agent прервано до старта — останавливаю дочерний процесс`);
+      try {
+        this.cancel(run.id, 'команда qed agent прервана');
+      } catch {
+        /* already removed */
+      }
+    }, this.timings.abortCancelGraceMs);
+    run.abortCancelTimer.unref?.();
+  }
+
+  /** `GET /api/sessions/subagent/:id/wait`: long-poll until the active turn ends or `timeoutMs` elapses. */
+  async wait(id: string, timeoutMs = WAIT_SLICE_DEFAULT_MS, onAbort?: (stop: () => void) => void): Promise<SubagentWaitResponse> {
+    const run = this.requireRun(id);
+    if (run.abortCancelTimer) {
+      clearTimeout(run.abortCancelTimer);
+      run.abortCancelTimer = undefined;
+    }
+    if (run.status !== 'running') return this.waitPayload(run);
+    const slice = Number.isFinite(timeoutMs) ? Math.min(Math.max(100, Math.floor(timeoutMs)), WAIT_SLICE_MAX_MS) : WAIT_SLICE_DEFAULT_MS;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        run.waiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, slice);
+      timer.unref?.();
+      run.waiters.add(done);
+      onAbort?.(done);
+    });
+    return this.waitPayload(run);
+  }
+
+  /** Server restart (`adoptPtys`): restore tracking & parent projection for a live child session (T-274, T-306). */
+  adopt(info: SessionInfo): void {
+    if (!info.parent_session) return;
+    const saved = this.store.getChild(info.session_id);
+    const agent = subagentProgramOf(info);
+    const running = info.state === 'starting' || info.state === 'running' || info.state === 'background';
+    const agyFailed = !running && agent === 'antigravity' && saved?.agent.state === 'failed';
+    const roleName = info.subagent_role || saved?.agent.role;
+    const run: SubagentRun = {
+      id: info.session_id,
+      parent: info.parent_session,
+      agent,
+      description: info.subagent_desc || saved?.agent.description || 'Субагент',
+      modelLabel: this.modelLabelOf(info, agent) || saved?.agent.model || '',
+      ...(saved?.choice_name ? { choiceName: saved.choice_name } : {}),
+      instructions: saved?.instructions ?? false,
+      background: saved?.agent.background ?? false,
+      readOnly: saved?.read_only === true,
+      startedIso: saved?.agent.started || info.started,
+      startedMs: Date.parse(saved?.agent.started || info.started) || Date.now(),
+      ...(running ? {} : { endedIso: info.ended || info.updated, endedMs: Date.parse(info.ended || info.updated) || Date.now() }),
+      status: running ? 'running' : info.state === 'crashed' || agyFailed ? 'failed' : 'done',
+      result: agyFailed ? '' : info.last_message ?? saved?.agent.result ?? '',
+      ...(agyFailed ? { error: saved.agent.result || 'Ошибка Antigravity' } : {}),
+      steps: saved?.agent.steps ?? 0,
+      ...(saved?.agent.last ? { last: saved.agent.last } : {}),
+      turnItemFloor: 0,
+      waiters: new Set(),
+      startedSeen: true,
+      stopSeq: 0,
+      ...(saved?.agent.tool_use ? { toolUse: saved.agent.tool_use } : {}),
+      toolUses: new Set([...(saved?.tool_uses ?? []), ...(saved?.agent.tool_use ? [saved.agent.tool_use] : [])]),
+      ...(info.codex_thread ? { persistedCodexThread: info.codex_thread } : {}),
+      ...(info.agy_session ? { persistedAgySession: info.agy_session } : {}),
+      ...(roleName ? { role: { id: '', name: roleName, mode: 'edit' as const, reason: '', project: '', task: null, logged: true } } : {}),
+    };
+    this.runs.set(info.session_id, run);
+    this.syncParent(run, { persist: true });
+  }
+
+  /** Called by `ChatHub` when a parent tool row binds to child `childId`: persists `tool_use` across restarts (T-306, T-307). */
+  onAgentBound(parent: string, childId: string, toolUse: string): void {
+    const run = this.runs.get(childId);
+    if (run) {
+      if (!run.toolUse) run.toolUse = toolUse;
+      run.toolUses.add(toolUse);
+    }
+    this.store.patchToolUse(parent, childId, toolUse);
+  }
+
+  /**
+   * Restores persisted historical child plaques for `parentId` into `ChatHub` (T-306, T-307) so plaques remain
+   * visible and clickable after server restarts and when reopening past chats.
+   */
+  hydrateParent(parentId: string): void {
+    const list = this.store.listForParent(parentId);
+    for (const rec of list) {
+      if (this.runs.has(rec.agent.id)) continue;
+      const agent: ChatAgent = {
+        ...rec.agent,
+        // Not live in `this.runs`: normalize any stale `running` state from an unexpected crash/restart
+        state: rec.agent.state === 'running' ? 'stopped' : rec.agent.state,
+      };
+      this.app.chat.hydrateLiveAgent(parentId, agent, rec.tool_uses);
+    }
+  }
+
+  /** Builds a read-only ended `SessionInfo` for a persisted historical child subagent so `LiveAgentLayer` can open its chat (T-306). */
+  historicalSession(childId: string): SessionInfo | undefined {
+    const rec = this.store.getChild(childId);
+    if (!rec) return undefined;
+    const ended = rec.agent.ended || rec.updated || rec.agent.started;
+    return {
+      session_id: rec.agent.id,
+      task: null,
+      state: rec.agent.state === 'failed' ? 'crashed' : 'ended',
+      started: rec.agent.started,
+      updated: ended,
+      ended,
+      cwd: rec.cwd,
+      cols: DEFAULT_COLS,
+      rows: DEFAULT_ROWS,
+      worktree: cwdIsWorktree(rec.cwd),
+      ...(rec.agent.program && rec.agent.program !== 'claude' ? { agent: rec.agent.program } : {}),
+      ...(rec.codex_thread ? { codex_thread: rec.codex_thread } : {}),
+      ...(rec.agy_session ? { agy_session: rec.agy_session } : {}),
+      ...(rec.profile ? { profile: rec.profile } : {}),
+      ...(rec.codex_model ? { codex_model: rec.codex_model } : {}),
+      ...(rec.codex_effort ? { codex_effort: rec.codex_effort } : {}),
+      ...(rec.codex_provider ? { codex_provider: rec.codex_provider } : {}),
+      ...(rec.agy_model ? { agy_model: rec.agy_model } : {}),
+      ...(rec.agy_effort ? { agy_effort: rec.agy_effort } : {}),
+      ...(rec.agy_provider ? { agy_provider: rec.agy_provider } : {}),
+      parent_session: rec.parent,
+      subagent_desc: rec.agent.description,
+      ...(rec.agent.role ? { subagent_role: rec.agent.role } : {}),
+      subagent_depth: rec.subagent_depth ?? 1,
+    };
+  }
+
+  /** Saved Claude Code transcript path for a persisted historical child, if any (T-306). */
+  historicalTranscript(childId: string): string | undefined {
+    return this.store.getChild(childId)?.transcript;
+  }
+
+  /** Hook arrived for a child Claude Code session (`App.ingestHook`). */
+  onHook(info: SessionInfo, event: HookEvent, payload: Record<string, unknown>): void {
+    const run = this.runs.get(info.session_id);
+    if (!run) return;
+    this.noteStarted(run);
+    if (event === 'session-start') {
+      if (run.pendingPrompt !== undefined) {
+        const prompt = run.pendingPrompt;
+        delete run.pendingPrompt;
+        void this.deliverInitialPrompt(run, prompt);
+      }
+      return;
+    }
+    if (event === 'user-prompt-submit') {
+      run.stopSeq++;
+      if (run.status !== 'running') {
+        run.status = 'running';
+        run.startedMs = Date.now();
+        delete run.endedIso;
+        delete run.endedMs;
+        delete run.error;
+        run.turnItemFloor = this.app.chat.items(run.id).length;
+        this.syncParent(run);
+      }
+      return;
+    }
+    if (event === 'stop') {
+      if (info.state === 'background') return; // still waiting on its own background tasks
+      const msg = typeof payload.last_assistant_message === 'string' && payload.last_assistant_message.trim() ? payload.last_assistant_message.trim() : '';
+      void this.finishClaudeTurn(run, info, msg, payload);
+      return;
+    }
+    if (event === 'stop-failure') {
+      run.stopSeq++;
+      const details = typeof payload.error_details === 'string' && payload.error_details.trim() ? payload.error_details.trim() : '';
+      const last = typeof payload.last_assistant_message === 'string' && payload.last_assistant_message.trim() ? payload.last_assistant_message.trim() : '';
+      const err = info.last_message || last || details || 'ошибка выполнения';
+      this.finishRun(run, 'failed', '', err);
+      return;
+    }
+    if (event === 'session-end' && run.status === 'running') {
+      run.stopSeq++;
+      this.finishRun(run, 'stopped', '', 'сессия субагента закрылась');
+    }
+  }
+
+  /** Codex main turn ended (`CodexSession.turnEnded`). */
+  onCodexTurnEnded(id: string, outcome: CodexTurnOutcome): void {
+    const run = this.runs.get(id);
+    if (!run) return;
+    if (outcome.status === 'interrupted') {
+      this.finishRun(run, 'interrupted', '', 'остановлено пользователем');
+      return;
+    }
+    if (outcome.status === 'failed') {
+      this.finishRun(run, 'failed', '', outcome.error || 'ошибка Codex');
+      return;
+    }
+    const answer = outcome.answer.trim() || latestTextSince(this.app.chat.items(id), run.turnItemFloor);
+    this.finishRun(run, 'done', answer);
+  }
+
+  /** Antigravity main turn ended (`AgySession.turnEnded` / `finishSelfTurn`). */
+  onAgyTurnEnded(id: string, outcome: AgyTurnOutcome): void {
+    const run = this.runs.get(id);
+    if (!run) return;
+    if (outcome.status === 'interrupted') {
+      this.finishRun(run, 'interrupted', '', 'остановлено пользователем');
+      return;
+    }
+    if (outcome.status === 'failed') {
+      this.finishRun(run, 'failed', '', outcome.error || 'ошибка Antigravity');
+      return;
+    }
+    // ACP supplies the answer for this turn. Chat history can include an earlier turn or a pre-tool message.
+    const answer = outcome.answer.trim();
+    if (!answer) {
+      this.finishRun(run, 'failed', '', 'Antigravity не вернул ответ → повтори запрос.');
+      return;
+    }
+    this.finishRun(run, 'done', answer);
+  }
+
+  /** User interrupted a child session with Esc (`App.escStopped`, `App.onChatInterrupted`). */
+  onInterrupted(id: string): void {
+    const run = this.runs.get(id);
+    if (!run || run.status !== 'running') return;
+    this.finishRun(run, 'interrupted', '', 'остановлено пользователем');
+  }
+
+  /** Async start of a child Codex session failed (`CodexDriver.spawn`). */
+  onStartFailed(id: string, why: string): void {
+    const run = this.runs.get(id);
+    if (!run || run.status !== 'running') return;
+    this.finishRun(run, 'failed', '', why);
+  }
+
+  /** Live child session state changed (`App.publish`). */
+  onSessionChanged(info: SessionInfo): void {
+    const run = this.runs.get(info.session_id);
+    if (!run) return;
+    const nextModel = this.modelLabelOf(info, run.agent);
+    let dirty = false;
+    if (nextModel && nextModel !== run.modelLabel) {
+      run.modelLabel = nextModel;
+      dirty = true;
+    }
+    if (info.state === 'running' && run.status !== 'running') {
+      run.status = 'running';
+      run.startedMs = Date.now();
+      delete run.endedIso;
+      delete run.endedMs;
+      delete run.error;
+      run.turnItemFloor = this.app.chat.items(run.id).length;
+      dirty = true;
+    }
+    const metaChanged =
+      (!!info.codex_thread && info.codex_thread !== run.persistedCodexThread) ||
+      (!!info.agy_session && info.agy_session !== run.persistedAgySession);
+    if (dirty) this.syncParent(run, { persist: true });
+    else if (metaChanged) this.persistRun(run, info);
+  }
+
+  /** Child pty exited (`App.onPtyExit`). */
+  onPtyExit(id: string, code: number, killed: boolean): void {
+    const run = this.runs.get(id);
+    if (!run) return;
+    if (run.status === 'running') {
+      const info = this.app.sessions.get(id);
+      if (killed) this.finishRun(run, 'stopped', '', 'субагент остановлен');
+      else this.finishRun(run, 'failed', '', info?.end_reason || `процесс субагента вышел (код ${code})`);
+    }
+  }
+
+  /** Child or parent session was removed (`App.killSession`). */
+  onSessionRemoved(id: string): void {
+    const run = this.runs.get(id);
+    if (run) {
+      this.clearRunTimers(run);
+      if (run.status === 'running') this.finishRun(run, 'stopped', '', 'субагент закрыт');
+      this.runs.delete(id);
+    }
+    for (const [cid, r] of [...this.runs]) {
+      if (r.parent !== id) continue;
+      this.clearRunTimers(r);
+      if (r.status === 'running') this.finishRun(r, 'stopped', '', 'родительская сессия закрыта');
+      this.runs.delete(cid);
+    }
+  }
+
+  dispose(): void {
+    this.app.chat.off('ops', this.onOpsBound);
+    for (const run of this.runs.values()) {
+      this.clearRunTimers(run);
+      for (const w of [...run.waiters]) w();
+      run.waiters.clear();
+    }
+    this.runs.clear();
+  }
+
+  // ---------- internals ----------------------------------------------------------------------------
+
+  private requireRun(id: string): SubagentRun {
+    const run = this.runs.get(this.app.sessions.resolve(id));
+    if (!run) throw new HttpError(404, { error: 'субагент не найден — возможно, родительская сессия уже закрыта' });
+    return run;
+  }
+
+  private parseRequest(raw: Record<string, unknown>): CreateSubagentRequest {
+    const parent = typeof raw.parent_session === 'string' ? raw.parent_session.trim() : '';
+    if (!parent) throw new HttpError(400, { error: 'не указана родительская сессия (поле parent_session)' });
+    const agentRaw = raw.agent;
+    if (agentRaw !== undefined && agentRaw !== null && agentRaw !== '') {
+      if (!isSubagentProgram(agentRaw)) {
+        throw new HttpError(400, { error: `среда субагента «${String(agentRaw)}» не поддерживается → укажи claude, codex или antigravity (флаг --agent)` });
+      }
+    }
+    const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : '';
+    if (!prompt) throw new HttpError(400, { error: 'задача субагента пустая → передай текст в поле prompt' });
+    if (prompt.length > SUBAGENT_PROMPT_MAX) throw new HttpError(400, { error: `задача субагента длиннее ${SUBAGENT_PROMPT_MAX} символов` });
+    const resume = typeof raw.resume === 'string' && raw.resume.trim() ? raw.resume.trim().toLowerCase() : undefined;
+    if (resume && !SESSION_ID_RE.test(resume)) {
+      throw new HttpError(400, { error: 'номер разговора субагента (resume) должен быть UUID' });
+    }
+    const effort = typeof raw.effort === 'string' && raw.effort.trim() ? raw.effort.trim() : undefined;
+    if (effort !== undefined && !isProfileLevel(effort)) {
+      throw new HttpError(400, { error: `уровень размышлений «${effort}» не знаю → один из: low, medium, high, xhigh, max (у провайдеров и Codex ещё none, off, minimal)` });
+    }
+    const mode = typeof raw.mode === 'string' && raw.mode.trim() ? raw.mode.trim() : undefined;
+    if (mode !== undefined && !(AGENT_MODES as readonly string[]).includes(mode)) {
+      throw new HttpError(400, { error: `режим разрешений «${mode}» не знаю → один из: ${AGENT_MODES.join(', ')}` });
+    }
+    const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+    return {
+      parent_session: parent,
+      agent: isSubagentProgram(agentRaw) ? agentRaw : undefined,
+      model: str(raw.model),
+      provider: str(raw.provider),
+      desc: str(raw.desc),
+      prompt,
+      resume,
+      no_prompt: raw.no_prompt === true,
+      effort: effort as ProfileLevel | undefined,
+      mode,
+      cwd: str(raw.cwd),
+      detach: raw.detach === true,
+      role: str(raw.role),
+      tool_use_id: str(raw.tool_use_id),
+    };
+  }
+
+  /**
+   * A call by a role (T-293): the role of the settings named by `req.role` sets the request's agent, model or profile,
+   * level and rights (`--mode plan` for advice). Refused — and written into the journal of the roles as skipped — when
+   * the role is off, its profile gone, the parent session already on its model, its program missing, or its agent's
+   * limit at the role's threshold: the main agent does the work itself then.
+   */
+  private async applyRole(req: CreateSubagentRequest, parentInfo: SessionInfo, desc: string): Promise<RoleCallInfo> {
+    const sf = this.app.settingsFile;
+    const roles = readRoles(sf);
+    const role = findRole(req.role ?? '', roles);
+    if (!role) {
+      const on = roles.filter((r) => r.enabled).map((r) => `«${r.name}»`);
+      throw new HttpError(400, { error: `роли «${req.role}» нет в настройках → ${on.length ? `включены: ${on.join(', ')}` : 'включи роль в настройках доски («Роли агентов»)'}` });
+    }
+    if (req.agent || req.model || req.provider) throw new HttpError(400, { error: `роль «${role.name}» сама выбирает среду и модель → убери --agent и --model` });
+    const mode: 'plan' | 'edit' = role.access === 'advice' ? 'plan' : req.mode === 'plan' ? 'plan' : 'edit';
+    if (role.access === 'advice' && req.mode && req.mode !== 'plan') throw new HttpError(400, { error: `роль «${role.name}» только советует → без --mode или --mode plan` });
+    const info: RoleCallInfo = {
+      id: role.id,
+      name: role.name,
+      mode,
+      reason: desc,
+      project: this.app.sessions.rootOf(parentInfo.session_id) ?? this.app.root ?? parentInfo.cwd,
+      task: parentInfo.task ?? null,
+      logged: false,
+    };
+    if (info.task) {
+      try {
+        const t = loadTask(info.project, info.task);
+        if (t?.title) info.taskTitle = t.title;
+      } catch {
+        // the journal names the task by its number alone
+      }
+    }
+    const skip = (why: string): never => {
+      this.logRole(info, role, parentInfo.session_id, undefined, 'skipped', 0, why);
+      throw new HttpError(409, { error: `роль «${role.name}» пропущена: ${why} → сделай работу сам` });
+    };
+    if (!role.enabled) skip('она выключена в настройках');
+    const boardSettings = readSettings(sf);
+    const profiles = [...readProfiles(sf), ...readProviderModelProfiles(sf)];
+    const target = roleTarget(role, profiles, boardSettings);
+    if (target.missing) skip('её профиль удалён — выбери модель роли в настройках');
+    if (roleSameAsSession(role, this.parentChoice(parentInfo), profiles, boardSettings)) skip('сессия уже идёт на модели роли');
+    if (!process.env.QED_PTY_CMD && !this.app.agents.available(target.agent)) skip(`${AGENT_LABEL[target.agent]} не установлен на этом компьютере`);
+    if (role.quota !== null) {
+      const used = await this.usedOf(target.agent);
+      if (used !== null && used >= role.quota) skip(`лимит ${AGENT_LABEL[target.agent]} израсходован на ${Math.round(used)} % — порог роли ${role.quota} %`);
+    }
+    // the role's agent even when a conversation goes on: one of another agent is refused as a plain `--resume` would be
+    req.agent = target.agent;
+    if (!req.resume) {
+      if (role.profile) req.model = role.profile;
+      else if (role.model) {
+        // a model of a provider in Claude Code is a choice by itself (`m-…`, T-141); Codex names its provider with the model
+        if (target.agent === 'claude' && role.provider) req.model = providerModelProfileId(role.provider, role.model);
+        else {
+          req.model = role.model;
+          if (target.agent === 'codex' && role.provider) req.provider = role.provider;
+        }
+      }
+      if (!req.effort && role.effort) req.effort = role.effort;
+    }
+    if (mode === 'plan') req.mode = 'plan';
+    return info;
+  }
+
+  /** What the parent session runs on, for the same-model check of a role. */
+  private parentChoice(info: SessionInfo): SessionChoice {
+    const agent = agentOf(info);
+    if (agent === 'codex') return { agent, profile: info.profile ?? null, model: info.codex_model ?? null, provider: info.codex_provider ?? null };
+    if (agent === 'antigravity') return { agent, profile: info.profile ?? null, model: info.agy_model ?? null, provider: info.agy_provider ?? null };
+    return { agent: 'claude', profile: info.profile ?? null, model: this.app.chat.snapshot(info.session_id)?.model ?? null };
+  }
+
+  /** The most used window of `agent`'s limits, %; null — not known in ROLE_QUOTA_WAIT_MS (the call goes on unchecked). */
+  private async usedOf(agent: AgentRole['agent']): Promise<number | null> {
+    const src = agent === 'codex' ? this.app.codexLimits : agent === 'antigravity' ? this.app.agyLimits : this.app.limits;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const r = await Promise.race([
+        src.get(false),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), ROLE_QUOTA_WAIT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      if (!r || !r.windows.length) return null;
+      return Math.max(...r.windows.map((w) => w.used));
+    } catch {
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** One line of the journal of the roles (T-293, T-302: fills `model` on `skipped` via `roleWhere`). */
+  private logRole(info: RoleCallInfo, role: AgentRole | null, parent: string, run: SubagentRun | undefined, status: RoleCallStatus, durationMs: number, result: string): void {
+    const sf = this.app.settingsFile;
+    const model = run?.modelLabel || (role ? roleWhere(role, readProfiles(sf), providerNameOf(sf)) : '');
+    const entry: RoleCallEntry = {
+      at: run?.startedIso && status !== 'skipped' ? new Date(run.startedMs).toISOString() : nowIso(),
+      project: info.project,
+      task: info.task,
+      ...(info.taskTitle ? { task_title: info.taskTitle } : {}),
+      session: parent,
+      ...(run ? { child: run.id } : {}),
+      role: info.id,
+      role_name: info.name,
+      agent: run?.agent ?? role?.agent ?? 'claude',
+      model,
+      mode: info.mode,
+      reason: info.reason,
+      status,
+      duration_ms: Math.max(0, Math.round(durationMs)),
+      result,
+    };
+    appendRoleCall(entry, roleLogNextTo(sf));
+  }
+
+  /** When `--agent` is omitted, route `--model` that uniquely matches a Codex or Antigravity profile to its agent (T-283). */
+  private inferAgentFromModel(model: string): SubagentProgram {
+    const sf = this.app.settingsFile;
+    const claudePick = pickChoice(model, agentChoices(sf, this.app.models.known()));
+    if (!Array.isArray(claudePick)) return 'claude';
+    const other = pickChoice(model, [...agentProfileChoices(sf, 'codex'), ...agentProfileChoices(sf, 'antigravity')]);
+    if (!Array.isArray(other) && other.profile) return profileAgent(other.profile);
+    return 'claude';
+  }
+
+  private async continueLive(
+    info: SessionInfo,
+    agent: SubagentProgram,
+    req: CreateSubagentRequest,
+    desc: string,
+  ): Promise<{ status: number; body: SubagentStartResponse }> {
+    const id = info.session_id;
+    let run = this.runs.get(id);
+    if (!run) {
+      run = {
+        id,
+        parent: info.parent_session!,
+        agent,
+        description: info.subagent_desc || desc,
+        modelLabel: this.modelLabelOf(info, agent),
+        instructions: false,
+        background: req.detach === true,
+        readOnly: this.store.getChild(id)?.read_only === true || req.mode === 'plan',
+        startedIso: info.started,
+        startedMs: Date.now(),
+        status: 'running',
+        result: '',
+        steps: 0,
+        turnItemFloor: this.app.chat.items(id).length,
+        waiters: new Set(),
+        startedSeen: true,
+        stopSeq: 0,
+        ...(req.tool_use_id ? { toolUse: req.tool_use_id } : {}),
+        toolUses: new Set(req.tool_use_id ? [req.tool_use_id] : []),
+      };
+      this.runs.set(id, run);
+    } else {
+      if (req.desc) {
+        run.description = desc;
+        info.subagent_desc = desc;
+      }
+      if (req.tool_use_id) {
+        run.toolUse = req.tool_use_id;
+        run.toolUses.add(req.tool_use_id);
+      }
+      run.background = req.detach === true;
+      run.status = 'running';
+      run.startedMs = Date.now();
+      run.stopSeq++;
+      this.clearRunTimers(run);
+      delete run.pendingPrompt;
+      delete run.endedIso;
+      delete run.endedMs;
+      delete run.error;
+      run.result = '';
+      run.turnItemFloor = this.app.chat.items(id).length;
+      // a turn gone on with by plain `--resume` is no call of a role; one by `--role` gets its own line
+      delete run.role;
+    }
+    const roleCall = this.roleCalls.get(req);
+    if (roleCall) {
+      run.role = roleCall;
+      info.subagent_role = roleCall.name;
+    }
+    if (agent === 'codex' && (req.model || req.effort)) {
+      const codex = this.app.codex.get(id);
+      let effort: CodexEffort | undefined = req.effort ? profileCodexEffort(req.effort) : undefined;
+      if (req.model) {
+        const sf = this.app.settingsFile;
+        const prevProf = info.profile ? (readProfiles(sf).find((p) => p.id === info.profile && profileAgent(p) === 'codex') ?? null) : null;
+        const profHit = !req.provider ? pickChoice(req.model, agentProfileChoices(sf, 'codex')) : [];
+        if (!Array.isArray(profHit) && profHit.profile) {
+          if (profHit.problem) throw new HttpError(409, { error: `агент «${profHit.name}» не запустить: ${profHit.problem}` });
+          const prof = profHit.profile;
+          if ((prof.provider ?? null) !== (info.codex_provider ?? null)) {
+            throw new HttpError(409, { error: 'Codex не меняет провайдера начатого разговора → запусти нового субагента без --resume' });
+          }
+          if (!effort && prof.level) effort = profileCodexEffort(prof.level);
+          info.profile = prof.id;
+          codex?.setModel(prof.model, effort);
+          const note = codexProfileText(req.no_prompt ? null : prof, profileUsesBackgroundPrompt(prevProf));
+          if (note && codex) await codex.restyle(note).catch(() => undefined);
+          run.modelLabel = prof.name;
+          run.choiceName = prof.name;
+          run.instructions = !req.no_prompt && profileUsesBackgroundPrompt(prof);
+        } else {
+          const list = (await this.app.codexModelList()).models;
+          const picked = pickCodexModel(req.model, req.provider, list);
+          if (Array.isArray(picked)) throw new HttpError(400, { error: picked[0], details: picked });
+          if ((picked.provider ?? null) !== (info.codex_provider ?? null)) {
+            throw new HttpError(409, { error: 'Codex не меняет провайдера начатого разговора → запусти нового субагента без --resume' });
+          }
+          delete info.profile;
+          codex?.setModel(picked.model, effort);
+          if (profileUsesBackgroundPrompt(prevProf) && codex) {
+            const note = codexProfileText(null, true);
+            if (note) await codex.restyle(note).catch(() => undefined);
+          }
+          run.modelLabel = picked.label;
+          run.choiceName = picked.label;
+          run.instructions = false;
+        }
+      } else if (effort) {
+        codex?.setModel(undefined, effort);
+      }
+    }
+    if (agent === 'antigravity' && (req.model || req.effort)) {
+      const sf = this.app.settingsFile;
+      const list = (await this.app.agyModelList()).models;
+      let nextModel: string | undefined;
+      let nextEffort: AgyEffort | undefined;
+      if (req.effort !== undefined) {
+        if (!isAgyEffort(req.effort)) {
+          throw new HttpError(400, { error: `глубина «${req.effort}» для Antigravity не подходит → выбери одну из: ${AGY_EFFORTS.join(', ')}` });
+        }
+        nextEffort = req.effort;
+      }
+      const agy = (this.app.agents.get('antigravity') as AgyDriver | undefined)?.sessions.get(id);
+      if (req.model) {
+        const prevProf = info.profile ? (readProfiles(sf).find((p) => p.id === info.profile && profileAgent(p) === 'antigravity') ?? null) : null;
+        const profHit = !req.provider ? pickChoice(req.model, agentProfileChoices(sf, 'antigravity')) : [];
+        if (!Array.isArray(profHit) && profHit.profile) {
+          if (profHit.problem) throw new HttpError(409, { error: `агент «${profHit.name}» не запустить: ${profHit.problem}` });
+          const prof = profHit.profile;
+          const prov = prof.provider ?? null;
+          const own = list.filter((m) => !m.provider);
+          const split = !prov && own.length ? agySplitChoice(prof.model, nextEffort ?? (isAgyEffort(prof.level) ? prof.level : null), own) : { model: prof.model, effort: nextEffort ?? (isAgyEffort(prof.level) ? prof.level : null) };
+          nextModel = split.model ?? prof.model;
+          nextEffort = split.effort ?? undefined;
+          const why = this.app.agyChoiceProblem(nextModel, prov, nextEffort ?? info.agy_effort ?? null);
+          if (why) throw new HttpError(400, { error: why });
+          info.profile = prof.id;
+          agy?.setModel(nextModel, nextEffort, prov);
+          const note = agyProfileText(req.no_prompt ? null : prof, profileUsesBackgroundPrompt(prevProf));
+          if (note && agy) await agy.restyle(note);
+          run.modelLabel = prof.name;
+          run.choiceName = prof.name;
+          run.instructions = !req.no_prompt && profileUsesBackgroundPrompt(prof);
+        } else {
+          const picked = pickAgyModel(req.model, req.provider, list);
+          if (Array.isArray(picked)) throw new HttpError(400, { error: picked[0], details: picked });
+          nextModel = picked.model;
+          if (!nextEffort && picked.effort) nextEffort = picked.effort;
+          const why = this.app.agyChoiceProblem(nextModel, picked.provider, nextEffort ?? info.agy_effort ?? null);
+          if (why) throw new HttpError(400, { error: why });
+          delete info.profile;
+          agy?.setModel(nextModel, nextEffort, picked.provider);
+          if (profileUsesBackgroundPrompt(prevProf) && agy) {
+            const note = agyProfileText(null, true);
+            if (note) await agy.restyle(note);
+          }
+          run.modelLabel = picked.label;
+          run.choiceName = picked.label;
+          run.instructions = false;
+        }
+      } else if (nextEffort) {
+        const why = info.agy_model ? this.app.agyChoiceProblem(info.agy_model, info.agy_provider ?? null, nextEffort) : agyChoiceProblem({ model: info.agy_model, effort: nextEffort }, list.length ? list : null);
+        if (why) throw new HttpError(400, { error: why });
+        agy?.setModel(undefined, nextEffort);
+      }
+    }
+    this.syncParent(run, { persist: true });
+    try {
+      await this.app.sendChat(id, { text: req.prompt });
+    } catch (e) {
+      this.finishRun(run, 'failed', '', (e as Error).message);
+      throw e;
+    }
+    return {
+      status: 200,
+      body: {
+        session: info,
+        session_id: id,
+        agent,
+        ...(run.modelLabel ? { model: run.modelLabel } : {}),
+        ...(run.choiceName ? { choice_name: run.choiceName } : {}),
+        instructions: run.instructions,
+      },
+    };
+  }
+
+  private async spawnChild(
+    parentInfo: SessionInfo,
+    depth: number,
+    agent: SubagentProgram,
+    req: CreateSubagentRequest,
+    desc: string,
+    prev: SessionInfo | null,
+  ): Promise<{ status: number; body: SubagentStartResponse }> {
+    let cwd = parentInfo.cwd;
+    if (req.cwd) {
+      const resolved = path.resolve(req.cwd);
+      let isDir = false;
+      try {
+        isDir = fs.statSync(resolved).isDirectory();
+      } catch {
+        isDir = false;
+      }
+      if (!isDir) throw new HttpError(400, { error: `папка субагента не найдена: ${resolved}` });
+      cwd = resolved;
+    }
+    const root = this.app.sessions.rootOf(parentInfo.session_id) ?? this.app.root ?? cwd;
+    const id = prev?.session_id ?? req.resume ?? randomUUID();
+    const now = nowIso();
+    const info: SessionInfo = {
+      session_id: id,
+      task: null,
+      state: 'starting',
+      started: prev?.started ?? now,
+      updated: now,
+      cwd,
+      cols: DEFAULT_COLS,
+      rows: DEFAULT_ROWS,
+      worktree: cwdIsWorktree(cwd),
+      parent_session: parentInfo.session_id,
+      subagent_desc: desc,
+      subagent_depth: depth,
+    };
+    const who = `субагент «${shorten(desc, 40)}»`;
+
+    if (agent === 'codex') {
+      return this.spawnCodexChild(root, info, req, desc, prev, who);
+    }
+    if (agent === 'antigravity') {
+      return this.spawnAgyChild(root, info, req, desc, prev, who);
+    }
+    return this.spawnClaudeChild(root, info, req, desc, !!prev || !!req.resume, who);
+  }
+
+  private async spawnClaudeChild(
+    root: string,
+    info: SessionInfo,
+    req: CreateSubagentRequest,
+    desc: string,
+    resuming: boolean,
+    who: string,
+  ): Promise<{ status: number; body: SubagentStartResponse }> {
+    const settingsFile = this.app.settingsFile;
+    let choice: AgentChoice | null = null;
+    if (req.model) {
+      let choices = agentChoices(settingsFile, this.app.models.known());
+      let picked = pickChoice(req.model, choices);
+      if (Array.isArray(picked)) {
+        const list = await this.app.models.get();
+        choices = agentChoices(settingsFile, list.models.length ? list.models : null);
+        picked = pickChoice(req.model, choices);
+        if (Array.isArray(picked) && !list.models.length && isModelValue(req.model)) {
+          picked = { id: req.model, name: req.model, kind: 'claude', model: req.model, provider: null, instructions: false };
+        }
+      }
+      if (Array.isArray(picked)) {
+        const other = pickChoice(req.model, [...agentProfileChoices(settingsFile, 'codex'), ...agentProfileChoices(settingsFile, 'antigravity')]);
+        if (!Array.isArray(other) && other.profile) {
+          const a = profileAgent(other.profile);
+          throw new HttpError(400, { error: `профиль «${other.name}» создан для ${AGENT_LABEL[a]}, а не для Claude Code → укажи --agent ${a}` });
+        }
+        throw new HttpError(400, { error: picked[0], details: picked });
+      }
+      if (picked.problem) throw new HttpError(409, { error: `агент «${picked.name}» не запустить: ${picked.problem}` });
+      choice = picked;
+    }
+
+    let profile: ModelProfile | null = choice?.profile ?? null;
+    if (!choice) {
+      const defProfileId = readSettings(settingsFile).chat_profile;
+      const found = defProfileId ? this.app.providers.findProfile(defProfileId) : null;
+      if (found && profileAgent(found) === 'claude') profile = found;
+    }
+    if (req.effort && (!isThinkLevel(req.effort) || (!isEffortLevel(req.effort) && !profile?.provider))) {
+      throw new HttpError(400, { error: `уровень «${profileLevelLabel(req.effort)}» Claude Code не знает → выбери от low до max` });
+    }
+    const effectiveProfile = profile ? { ...profile, ...(req.effort ? { level: req.effort } : {}) } : null;
+    let prof: ProfileEnv | null = null;
+    if (effectiveProfile) {
+      const envRes = profileEnv(this.app, effectiveProfile, info.session_id);
+      if (envRes && 'problem' in envRes) {
+        if (choice) throw new HttpError(409, { error: `агент «${choice.name}» не запустить: ${envRes.problem}` });
+        profile = null;
+      } else {
+        prof = envRes;
+      }
+    }
+    if (profile) info.profile = profile.id;
+
+    const extraEnv: Record<string, string> = {};
+    if (!effectiveProfile && req.effort && isEffortLevel(req.effort)) {
+      extraEnv.CLAUDE_CODE_EFFORT_LEVEL = req.effort;
+    }
+
+    const readOnly = req.mode === 'plan' || this.isReadOnly(info.session_id);
+    const permissionMode = childPermissionMode(readSettings(settingsFile).agent_permissions === 'full', readOnly, req.mode);
+    const settings = subagentClaudeSettings(this.app.port, readOnly, process.env, settingsFile, permissionMode === 'bypassPermissions');
+    const args: string[] = resuming ? [...claudeResumeArgs(info.session_id, settings), '--system-prompt-snapshot', 'off'] : ['--session-id', info.session_id, '--settings', settings];
+    const modelArg = choice?.model ?? profile?.model;
+    if (modelArg) args.push('--model', modelArg);
+    const pFile = profile ? profileFile(profilesDir(settingsFile), profile.id) : '';
+    const instructions = !!profile && !req.no_prompt && profileUsesBackgroundPrompt(profile) && fs.existsSync(pFile);
+    if (instructions) args.push('--append-system-prompt-file', pFile);
+    args.push('--permission-mode', permissionMode);
+    // T-302: never pass multi-line/long `req.prompt` via argv (Win32 CreateProcess / ConPTY hang); deliver via `sendChat` on `SessionStart`
+    // A caller can supply a new working directory. Leave the owner's global trust list alone in safe mode.
+    if (permissionMode === 'bypassPermissions') ensureClaudeTrust(info.cwd, process.env, (l) => this.app.log(l));
+
+    const modelName = choice?.name ?? (profile?.name || (modelArg ? modelLabel(modelArg, this.app.models.known() ?? []) : 'Claude Code'));
+    const run = this.createRun(info, 'claude', desc, modelName, choice?.name ?? profile?.name, instructions, req.detach === true, readOnly, req);
+    run.pendingPrompt = req.prompt;
+    run.startedSeen = false;
+    try {
+      await spawnPty(this.app, root, info, args, who, prof, true, { extraEnv, silent: true, skipDefaultModel: !!modelArg, readOnly });
+    } catch (e) {
+      this.finishRun(run, 'failed', '', (e as Error).message);
+      throw e;
+    }
+    this.armStartTimer(run);
+    this.app.publish(info);
+    this.syncParent(run, { persist: true });
+    return {
+      status: 201,
+      body: {
+        session: info,
+        session_id: info.session_id,
+        agent: 'claude',
+        model: run.modelLabel,
+        ...(run.choiceName ? { choice_name: run.choiceName } : {}),
+        instructions,
+      },
+    };
+  }
+
+  private async spawnCodexChild(
+    root: string,
+    info: SessionInfo,
+    req: CreateSubagentRequest,
+    desc: string,
+    prev: SessionInfo | null,
+    who: string,
+  ): Promise<{ status: number; body: SubagentStartResponse }> {
+    const driver = this.app.agents.get('codex');
+    if (!driver) throw new HttpError(409, { error: 'Codex не подключён в этой версии QED' });
+    if (!process.env.QED_PTY_CMD && !this.app.agents.available('codex')) {
+      throw new HttpError(409, { error: launchAgentUnavailable('codex') });
+    }
+    info.agent = 'codex';
+    const settingsFile = this.app.settingsFile;
+    let modelLabelText = '';
+    let prof: ModelProfile | null = null;
+    if (req.model) {
+      const profHit = !req.provider ? pickChoice(req.model, agentProfileChoices(settingsFile, 'codex')) : [];
+      if (!Array.isArray(profHit) && profHit.profile) {
+        if (profHit.problem) throw new HttpError(409, { error: `агент «${profHit.name}» не запустить: ${profHit.problem}` });
+        const why = this.app.codexChoiceProblem(profHit.profile.model, profHit.profile.provider ?? null);
+        if (why) throw new HttpError(400, { error: why });
+        prof = profHit.profile;
+        info.profile = prof.id;
+        info.codex_model = prof.model;
+        if (prof.provider) info.codex_provider = prof.provider;
+        modelLabelText = prof.name;
+      } else {
+        const list = (await this.app.codexModelList()).models;
+        const picked = pickCodexModel(req.model, req.provider, list);
+        if (Array.isArray(picked)) throw new HttpError(400, { error: picked[0], details: picked });
+        const why = this.app.codexChoiceProblem(picked.model, picked.provider);
+        if (why) throw new HttpError(400, { error: why });
+        info.codex_model = picked.model;
+        if (picked.provider) info.codex_provider = picked.provider;
+        modelLabelText = picked.label;
+      }
+    } else if (prev) {
+      if (prev.profile) {
+        prof = readProfiles(settingsFile).find((p) => p.id === prev.profile && profileAgent(p) === 'codex') ?? null;
+        if (prof) {
+          info.profile = prof.id;
+          modelLabelText = prof.name;
+        }
+      }
+      if (prev.codex_model) {
+        info.codex_model = prev.codex_model;
+        if (prev.codex_provider) info.codex_provider = prev.codex_provider;
+        if (!modelLabelText) modelLabelText = prev.codex_model;
+      }
+    } else {
+      const defId = readSettings(settingsFile).codex_profile;
+      if (defId) {
+        const defProf = readProfiles(settingsFile).find((p) => p.id === defId && profileAgent(p) === 'codex') ?? null;
+        if (defProf && !this.app.codexChoiceProblem(defProf.model, defProf.provider ?? null)) {
+          prof = defProf;
+          info.profile = prof.id;
+          info.codex_model = prof.model;
+          if (prof.provider) info.codex_provider = prof.provider;
+          modelLabelText = prof.name;
+        }
+      }
+    }
+    if (req.effort) {
+      const e: CodexEffort = profileCodexEffort(req.effort);
+      if (!isCodexEffort(e)) throw new HttpError(400, { error: `глубина «${req.effort}» для Codex не подходит` });
+      info.codex_effort = e;
+    } else if (prof?.level) {
+      info.codex_effort = profileCodexEffort(prof.level);
+    } else if (prev?.codex_effort) {
+      info.codex_effort = prev.codex_effort;
+    }
+
+    const instructions = !!prof && !req.no_prompt && profileUsesBackgroundPrompt(prof);
+    const readOnly = req.mode === 'plan' || this.isReadOnly(info.session_id);
+    const sandbox = readOnly ? 'read-only' : undefined;
+    const run = this.createRun(info, 'codex', desc, modelLabelText || info.codex_model || 'Codex', modelLabelText || undefined, instructions, req.detach === true, readOnly, req);
+    try {
+      await driver.spawn(
+        this.app,
+        root,
+        info,
+        {
+          conversation: prev?.codex_thread,
+          prompt: req.prompt,
+          was: info,
+          headless: true,
+          sandbox,
+          ...(req.no_prompt ? { noPrompt: true } : {}),
+        },
+        who,
+      );
+    } catch (e) {
+      this.finishRun(run, 'failed', '', (e as Error).message);
+      throw e;
+    }
+    const finalModel = prof ? prof.name : (info.codex_model || run.modelLabel);
+    if (finalModel) run.modelLabel = finalModel;
+    this.app.publish(info);
+    this.syncParent(run, { persist: true });
+    return {
+      status: 201,
+      body: {
+        session: info,
+        session_id: info.session_id,
+        agent: 'codex',
+        ...(run.modelLabel ? { model: run.modelLabel } : {}),
+        ...(run.choiceName ? { choice_name: run.choiceName } : {}),
+        instructions,
+      },
+    };
+  }
+
+  private async spawnAgyChild(
+    root: string,
+    info: SessionInfo,
+    req: CreateSubagentRequest,
+    desc: string,
+    prev: SessionInfo | null,
+    who: string,
+  ): Promise<{ status: number; body: SubagentStartResponse }> {
+    const driver = this.app.agents.get('antigravity');
+    if (!driver) throw new HttpError(409, { error: 'Antigravity не подключён в этой версии QED' });
+    if (!process.env.QED_PTY_CMD && !this.app.agents.available('antigravity')) {
+      throw new HttpError(409, { error: launchAgentUnavailable('antigravity') });
+    }
+    info.agent = 'antigravity';
+    const settingsFile = this.app.settingsFile;
+    let modelLabelText = '';
+    let pickedEffort: AgyEffort | undefined;
+    let prof: ModelProfile | null = null;
+    const list = req.model || req.effort ? (await this.app.agyModelList()).models : [];
+    if (req.effort !== undefined) {
+      if (!isAgyEffort(req.effort)) {
+        throw new HttpError(400, { error: `глубина «${req.effort}» для Antigravity не подходит → выбери одну из: ${AGY_EFFORTS.join(', ')}` });
+      }
+      pickedEffort = req.effort;
+    }
+    if (req.model) {
+      const profHit = !req.provider ? pickChoice(req.model, agentProfileChoices(settingsFile, 'antigravity')) : [];
+      if (!Array.isArray(profHit) && profHit.profile) {
+        if (profHit.problem) throw new HttpError(409, { error: `агент «${profHit.name}» не запустить: ${profHit.problem}` });
+        prof = profHit.profile;
+        const prov = prof.provider ?? null;
+        const own = list.filter((m) => !m.provider);
+        const split = !prov && own.length ? agySplitChoice(prof.model, pickedEffort ?? (isAgyEffort(prof.level) ? prof.level : null), own) : { model: prof.model, effort: pickedEffort ?? (isAgyEffort(prof.level) ? prof.level : null) };
+        if (!pickedEffort && split.effort) pickedEffort = split.effort;
+        const why = this.app.agyChoiceProblem(split.model ?? prof.model, prov, pickedEffort ?? null);
+        if (why) throw new HttpError(400, { error: why });
+        info.profile = prof.id;
+        info.agy_model = split.model ?? prof.model;
+        if (prov) info.agy_provider = prov;
+        modelLabelText = prof.name;
+      } else {
+        const picked = pickAgyModel(req.model, req.provider, list);
+        if (Array.isArray(picked)) throw new HttpError(400, { error: picked[0], details: picked });
+        if (!pickedEffort && picked.effort) pickedEffort = picked.effort;
+        const why = this.app.agyChoiceProblem(picked.model, picked.provider, pickedEffort ?? null);
+        if (why) throw new HttpError(400, { error: why });
+        info.agy_model = picked.model;
+        if (picked.provider) info.agy_provider = picked.provider;
+        modelLabelText = picked.label;
+      }
+    } else if (prev) {
+      if (prev.profile) {
+        prof = readProfiles(settingsFile).find((p) => p.id === prev.profile && profileAgent(p) === 'antigravity') ?? null;
+        if (prof) {
+          info.profile = prof.id;
+          modelLabelText = prof.name;
+        }
+      }
+      if (prev.agy_model) {
+        info.agy_model = prev.agy_model;
+        if (prev.agy_provider) info.agy_provider = prev.agy_provider;
+        if (!modelLabelText) modelLabelText = prev.agy_model;
+      }
+    } else {
+      const defId = readSettings(settingsFile).agy_profile;
+      if (defId) {
+        const defProf = readProfiles(settingsFile).find((p) => p.id === defId && profileAgent(p) === 'antigravity') ?? null;
+        if (defProf && !this.app.agyChoiceProblem(defProf.model, defProf.provider ?? null)) {
+          prof = defProf;
+          info.profile = prof.id;
+          info.agy_model = prof.model;
+          if (prof.provider) info.agy_provider = prof.provider;
+          if (!pickedEffort && isAgyEffort(prof.level)) pickedEffort = prof.level;
+          modelLabelText = prof.name;
+        }
+      }
+    }
+    if (pickedEffort) {
+      const why = !req.model
+        ? info.agy_model
+          ? this.app.agyChoiceProblem(info.agy_model, info.agy_provider ?? null, pickedEffort)
+          : agyChoiceProblem({ model: info.agy_model, effort: pickedEffort }, list.length ? list : null)
+        : null;
+      if (why) throw new HttpError(400, { error: why });
+      info.agy_effort = pickedEffort;
+    } else if (prev?.agy_effort) {
+      info.agy_effort = prev.agy_effort;
+    }
+
+    const instructions = !!prof && !req.no_prompt && profileUsesBackgroundPrompt(prof);
+    const readOnly = req.mode === 'plan' || this.isReadOnly(info.session_id);
+    const sandbox = readOnly ? 'read-only' : undefined;
+    // A second cold resume can race model lookup and profile preparation. Do not replace a reader's gate.
+    if (this.runs.get(info.session_id)?.status === 'running' || this.app.pty.isLive(info.session_id)) {
+      throw new HttpError(409, { error: 'Субагент Antigravity уже запускается → дождись ответа и продолжи разговор' });
+    }
+    const run = this.createRun(
+      info,
+      'antigravity',
+      desc,
+      modelLabelText || info.agy_model || 'Antigravity',
+      modelLabelText || undefined,
+      instructions,
+      req.detach === true,
+      readOnly,
+      req,
+    );
+    try {
+      await driver.spawn(
+        this.app,
+        root,
+        info,
+        {
+          conversation: prev?.agy_session,
+          prompt: req.prompt,
+          was: info,
+          headless: true,
+          sandbox,
+          ...(req.no_prompt ? { noPrompt: true } : {}),
+        },
+        who,
+      );
+    } catch (e) {
+      this.finishRun(run, 'failed', '', (e as Error).message);
+      throw e;
+    }
+    const finalModel = prof ? prof.name : (info.agy_model || run.modelLabel);
+    if (finalModel && (!modelLabelText || run.modelLabel === 'Antigravity')) run.modelLabel = finalModel;
+    this.app.publish(info);
+    this.syncParent(run, { persist: true });
+    return {
+      status: 201,
+      body: {
+        session: info,
+        session_id: info.session_id,
+        agent: 'antigravity',
+        ...(run.modelLabel ? { model: run.modelLabel } : {}),
+        ...(run.choiceName ? { choice_name: run.choiceName } : {}),
+        instructions,
+      },
+    };
+  }
+
+  private createRun(
+    info: SessionInfo,
+    agent: SubagentProgram,
+    description: string,
+    modelLabelText: string,
+    choiceName: string | undefined,
+    instructions: boolean,
+    background: boolean,
+    readOnly: boolean,
+    req?: CreateSubagentRequest,
+  ): SubagentRun {
+    const role = req ? this.roleCalls.get(req) : undefined;
+    if (role) info.subagent_role = role.name;
+    const run: SubagentRun = {
+      id: info.session_id,
+      parent: info.parent_session!,
+      agent,
+      description,
+      modelLabel: modelLabelText,
+      choiceName,
+      instructions,
+      background,
+      readOnly,
+      startedIso: info.started,
+      startedMs: Date.now(),
+      status: 'running',
+      result: '',
+      steps: 0,
+      turnItemFloor: 0,
+      waiters: new Set(),
+      startedSeen: agent !== 'claude',
+      stopSeq: 0,
+      ...(req?.tool_use_id ? { toolUse: req.tool_use_id } : {}),
+      toolUses: new Set(req?.tool_use_id ? [req.tool_use_id] : []),
+      ...(role ? { role } : {}),
+    };
+    this.runs.set(info.session_id, run);
+    return run;
+  }
+
+  /** Actively running direct children of `parentId` (T-302, T-337: finished `waiting` children do not count). */
+  runningCount(parentId: string): number {
+    const owner = this.app.sessions.resolve(parentId);
+    let n = 0;
+    for (const r of this.runs.values()) {
+      if (r.parent === owner && r.status === 'running') n++;
+    }
+    return n;
+  }
+
+  private activeCount(parentId: string): number {
+    return this.runningCount(parentId);
+  }
+
+  /** Keeps idle live child processes bounded per parent: stops the oldest finished child PTY once > `SUBAGENT_PER_PARENT_MAX` idle children stay alive. */
+  private trimIdleChildren(parentId: string): void {
+    const idle: SubagentRun[] = [];
+    for (const r of this.runs.values()) {
+      if (r.parent === parentId && r.status !== 'running' && this.app.pty.isLive(r.id)) idle.push(r);
+    }
+    if (idle.length <= SUBAGENT_PER_PARENT_MAX) return;
+    idle.sort((a, b) => (a.endedMs ?? a.startedMs) - (b.endedMs ?? b.startedMs));
+    while (idle.length > SUBAGENT_PER_PARENT_MAX) {
+      const oldest = idle.shift()!;
+      this.app.pty.kill(oldest.id);
+    }
+  }
+
+  private clearRunTimers(run: SubagentRun): void {
+    if (run.startTimer) {
+      clearTimeout(run.startTimer);
+      run.startTimer = undefined;
+    }
+    if (run.abortCancelTimer) {
+      clearTimeout(run.abortCancelTimer);
+      run.abortCancelTimer = undefined;
+    }
+  }
+
+  private noteStarted(run: SubagentRun): void {
+    if (run.startedSeen) return;
+    run.startedSeen = true;
+    if (run.startTimer) {
+      clearTimeout(run.startTimer);
+      run.startTimer = undefined;
+    }
+  }
+
+  private armStartTimer(run: SubagentRun): void {
+    if (run.startTimer) clearTimeout(run.startTimer);
+    run.startTimer = setTimeout(() => {
+      run.startTimer = undefined;
+      this.onSilentStart(run);
+    }, this.timings.startTimeoutMs);
+    run.startTimer.unref?.();
+  }
+
+  private onSilentStart(run: SubagentRun): void {
+    if (run.status !== 'running' || run.startedSeen) return;
+    const snap = this.app.chat.snapshot(run.id);
+    if (snap?.journal === 'ok' || this.app.chat.items(run.id).length > 0) {
+      run.startedSeen = true;
+      return;
+    }
+    const secs = Math.max(1, Math.round(this.timings.startTimeoutMs / 1000));
+    const why = `Claude Code не ответил за ${secs} с после запуска → открой Claude Code в папке проекта и проверь запрос доверия`;
+    this.app.log(`субагент ${run.id}: немой старт — ${why}`);
+    if (this.app.pty.isLive(run.id)) this.app.pty.kill(run.id);
+    this.finishRun(run, 'failed', '', why);
+  }
+
+  private async deliverInitialPrompt(run: SubagentRun, prompt: string): Promise<void> {
+    try {
+      const maxWait = !this.promptReadyOverridden && process.env.QED_CLAUDE_BIN ? Math.min(this.timings.promptReadyWaitMs, 200) : this.timings.promptReadyWaitMs;
+      const deadline = Date.now() + maxWait;
+      while (run.status === 'running' && this.app.pty.isLive(run.id)) {
+        const lines = await this.app.pty.screen(run.id).catch(() => null);
+        if (lines === null) break;
+        if (promptShown(lines)) {
+          if (this.timings.promptSettleMs > 0) await sleep(this.timings.promptSettleMs);
+          break;
+        }
+        if (Date.now() >= deadline) break;
+        await sleep(100);
+      }
+      if (run.status !== 'running' || !this.app.pty.isLive(run.id)) return;
+      await this.app.sendChat(run.id, { text: prompt });
+    } catch (e) {
+      if (run.status === 'running') {
+        this.finishRun(run, 'failed', '', `не удалось передать задачу субагенту: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  private async finishClaudeTurn(run: SubagentRun, info: SessionInfo, hookMsg: string, payload: Record<string, unknown>): Promise<void> {
+    const seq = ++run.stopSeq;
+    const tp = (typeof payload.transcript_path === 'string' && payload.transcript_path.trim()) || this.app.chat.transcriptOf(run.id) || '';
+    if (tp && fs.existsSync(tp)) {
+      const scanFrom = stopScanOffset(tp);
+      const deadline = Date.now() + this.timings.stopSettleMaxMs;
+      for (;;) {
+        if (run.stopSeq !== seq || run.status !== 'running') return;
+        const outcome = inspectStopTranscript(tp, scanFrom);
+        if (outcome === 'blocked') {
+          // A third-party Stop hook blocked Stop: keep waiting for the second pass (T-302)
+          if (info.state === 'waiting') {
+            info.state = 'running';
+            info.updated = nowIso();
+            this.app.publish(info);
+          }
+          return;
+        }
+        if (outcome === 'done') break;
+        if (Date.now() >= deadline) break;
+        await sleep(this.timings.stopPollMs);
+      }
+    }
+    if (run.stopSeq !== seq || run.status !== 'running') return;
+    let answer = hookMsg;
+    if (!answer) {
+      await this.app.chat.readNow(run.id).catch(() => undefined);
+      if (run.stopSeq !== seq || run.status !== 'running') return;
+      answer = latestTextSince(this.app.chat.items(run.id), run.turnItemFloor);
+    }
+    this.finishRun(run, 'done', answer);
+  }
+
+  private finishRun(run: SubagentRun, status: SubagentStatus, result: string, error?: string): void {
+    if (run.status !== 'running' && status === 'stopped') return;
+    this.clearRunTimers(run);
+    delete run.pendingPrompt;
+    run.stopSeq++;
+    run.status = status;
+    run.endedMs = Date.now();
+    run.endedIso = new Date(run.endedMs).toISOString();
+    run.result = result;
+    if (error) run.error = error;
+    else delete run.error;
+    const snap = this.app.chat.snapshot(run.id);
+    if (snap?.usage) run.usage = snap.usage;
+    if (snap?.model && !run.modelLabel) run.modelLabel = snap.model;
+    const stats = lastStepOf(this.app.chat.items(run.id));
+    if (stats.steps > run.steps) run.steps = stats.steps;
+    if (stats.last) run.last = stats.last;
+    if (run.role && !run.role.logged && status !== 'running') {
+      run.role.logged = true;
+      this.logRole(run.role, null, run.parent, run, status as RoleCallStatus, run.endedMs - run.startedMs, result || error || '');
+    }
+    this.syncParent(run, { persist: true });
+    for (const w of [...run.waiters]) w();
+    run.waiters.clear();
+  }
+
+  private onChildChatOps(sessionId: string): void {
+    const run = this.runs.get(sessionId);
+    if (!run) return;
+    const items = this.app.chat.items(sessionId);
+    if (items.length > 0) this.noteStarted(run);
+    const { steps, last } = lastStepOf(items);
+    const snap = this.app.chat.snapshot(sessionId);
+    const model = snap?.model;
+    if (steps === run.steps && last === run.last && (!model || model === run.modelLabel)) return;
+    run.steps = steps;
+    if (last !== undefined) run.last = last;
+    if (model && (!run.modelLabel || run.modelLabel === 'Claude Code' || run.modelLabel === 'Codex' || run.modelLabel === 'Antigravity')) {
+      run.modelLabel = model;
+    }
+    this.syncParent(run);
+  }
+
+  private buildChatAgent(run: SubagentRun): ChatAgent {
+    const prev = this.app.chat.liveAgentOf(run.parent, run.id);
+    return {
+      id: run.id,
+      session_id: run.id,
+      program: run.agent,
+      ...(run.modelLabel ? { model: run.modelLabel } : {}),
+      ...(run.role ? { role: run.role.name } : prev?.role ? { role: prev.role } : {}),
+      tool_use: run.toolUse || prev?.tool_use || '',
+      description: run.description,
+      type: '',
+      state: agentStateOf(run.status),
+      started: run.startedIso,
+      ...(run.endedIso ? { ended: run.endedIso } : {}),
+      background: run.background,
+      steps: run.steps,
+      ...(run.last ? { last: run.last } : {}),
+      ...(run.result ? { result: run.result.slice(0, AGENT_RESULT_MAX) } : run.error && run.status !== 'running' ? { result: run.error.slice(0, LIMITS.lastMessageChars) } : {}),
+    };
+  }
+
+  private persistRun(run: SubagentRun, info?: SessionInfo, chatAgent?: ChatAgent): void {
+    const s = info ?? this.app.sessions.get(run.id);
+    const parentInfo = this.app.sessions.get(run.parent);
+    const cwd = s?.cwd ?? parentInfo?.cwd ?? this.app.root ?? '';
+    if (!cwd) return;
+    const root = this.app.sessions.rootOf(run.id) ?? this.app.sessions.rootOf(run.parent) ?? undefined;
+    const transcript = run.agent === 'claude' ? this.app.chat.transcriptOf(run.id) ?? undefined : undefined;
+    const agent = chatAgent ?? this.buildChatAgent(run);
+    if (s?.codex_thread) run.persistedCodexThread = s.codex_thread;
+    if (s?.agy_session) run.persistedAgySession = s.agy_session;
+    const rec: PersistedSubagent = {
+      parent: run.parent,
+      agent,
+      ...(run.toolUses.size ? { tool_uses: [...run.toolUses] } : {}),
+      cwd,
+      ...(root ? { root } : {}),
+      ...(transcript ? { transcript } : {}),
+      ...(s?.codex_thread ? { codex_thread: s.codex_thread } : {}),
+      ...(s?.agy_session ? { agy_session: s.agy_session } : {}),
+      ...(s?.profile ? { profile: s.profile } : {}),
+      ...(s?.codex_model ? { codex_model: s.codex_model } : {}),
+      ...(s?.codex_effort ? { codex_effort: s.codex_effort } : {}),
+      ...(s?.codex_provider ? { codex_provider: s.codex_provider } : {}),
+      ...(s?.agy_model ? { agy_model: s.agy_model } : {}),
+      ...(s?.agy_effort ? { agy_effort: s.agy_effort } : {}),
+      ...(s?.agy_provider ? { agy_provider: s.agy_provider } : {}),
+      ...(s?.subagent_depth ? { subagent_depth: s.subagent_depth } : {}),
+      ...(run.choiceName ? { choice_name: run.choiceName } : {}),
+      ...(run.instructions ? { instructions: true } : {}),
+      read_only: run.readOnly,
+      updated: nowIso(),
+    };
+    this.store.upsert(rec);
+  }
+
+  private syncParent(run: SubagentRun, opts?: { persist?: boolean }): void {
+    const chatAgent = this.buildChatAgent(run);
+    this.app.chat.upsertLiveAgent(run.parent, chatAgent);
+    // Pick up any `tool_use` just discovered by `upsertLiveAgent` before writing to disk
+    const bound = this.app.chat.liveAgentOf(run.parent, run.id)?.tool_use;
+    if (bound) {
+      run.toolUse = bound;
+      run.toolUses.add(bound);
+      chatAgent.tool_use = bound;
+    }
+    if (opts?.persist) this.persistRun(run, undefined, chatAgent);
+    this.app.syncParentSubagentState(run.parent);
+  }
+
+  private modelLabelOf(info: SessionInfo, agent: SubagentProgram): string {
+    if (info.profile) {
+      const found = readProfiles(this.app.settingsFile).find((p) => p.id === info.profile && profileAgent(p) === agent);
+      if (found) return found.name;
+    }
+    if (agent === 'codex') return info.codex_model || 'Codex';
+    if (agent === 'antigravity') return info.agy_model || this.app.chat.snapshot(info.session_id)?.model || 'Antigravity';
+    if (info.profile) return this.app.providers.findProfile(info.profile)?.name ?? info.profile;
+    return this.app.chat.snapshot(info.session_id)?.model ?? '';
+  }
+
+  private waitPayload(run: SubagentRun): SubagentWaitResponse {
+    const snap = this.app.chat.snapshot(run.id);
+    const usage = run.usage ?? snap?.usage;
+    const duration_ms = (run.endedMs ?? Date.now()) - run.startedMs;
+    return {
+      session_id: run.id,
+      agent: run.agent,
+      status: run.status,
+      result: run.result,
+      ...(run.error ? { error: run.error } : {}),
+      duration_ms: Math.max(0, duration_ms),
+      ...(usage ? { usage } : {}),
+      ...(run.modelLabel ? { model: run.modelLabel } : {}),
+    };
+  }
+}

@@ -1,0 +1,307 @@
+{
+  "claude_code": "2.1.310",
+  "model": "claude-haiku-5-5",
+  "note": "Старт в bypass, Shift+Tab в план. PreToolUse держит 3 с (окна нет), отвечает пустым телом → сразу (тот же мс) приходит PermissionRequest → мгновенный allow + setMode bypassPermissions/session → режим bypass; окно плана мелькнуло (<300 мс, в выводе pty есть его текст).",
+  "events": [
+    {
+      "at": "2026-10-24T17:53:30.371Z",
+      "kind": "pty-input",
+      "data": "\u001b[Z"
+    },
+    {
+      "at": "2026-10-24T17:53:31.106Z",
+      "kind": "pty-input",
+      "data": "\u001b[Z"
+    },
+    {
+      "at": "2026-10-24T17:53:31.846Z",
+      "kind": "pty-input",
+      "data": "\u001b[Z"
+    },
+    {
+      "at": "2026-10-24T17:53:32.578Z",
+      "kind": "pty-input",
+      "data": "\u001b[Z"
+    },
+    {
+      "at": "2026-10-24T17:53:33.827Z",
+      "kind": "pty-input",
+      "data": "Это тест. Ничего не читай и не ищи. Составь план из одного пункта: ответить словом ok. Запиши его в файл плана и вызови ExitPlanMode. После утверждения ответь о…(200)"
+    },
+    {
+      "at": "2026-10-24T17:53:34.238Z",
+      "kind": "pty-input",
+      "data": "\r"
+    },
+    {
+      "at": "2026-10-24T17:53:34.280Z",
+      "kind": "request",
+      "n": 1,
+      "path": "/h/UserPromptSubmit",
+      "body": {
+        "session_id": "dddddddd-0000-4000-8000-000000000518",
+        "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518.jsonl",
+        "cwd": "C:\\Users\\dev\\qed\\.qed\\wt\\T-053",
+        "scratchpad_dir": "C:\\Users\\dev\\AppData\\Local\\Temp\\claude\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518\\scratchpad",
+        "prompt_id": "dddddddd-0000-4000-8000-000000000519",
+        "permission_mode": "plan",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "Это тест. Ничего не читай и не ищи. Составь план из одного пункта: ответить словом ok. Запиши его в файл плана и вызови ExitPlanMode. После утверждения ответь одним словом ok и ничего больше не делай."
+      },
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json",
+        "x-qed-session": "test-session-123",
+        "user-agent": "axios/1.15.2",
+        "content-length": "848",
+        "accept-encoding": "gzip, compress, deflate, br",
+        "connection": "keep-alive"
+      }
+    },
+    {
+      "at": "2026-10-24T17:53:34.281Z",
+      "kind": "reply",
+      "n": 1,
+      "status": 200,
+      "after_ms": 1,
+      "body": null
+    },
+    {
+      "at": "2026-10-24T17:53:39.762Z",
+      "kind": "request",
+      "n": 2,
+      "path": "/h/guard",
+      "body": {
+        "session_id": "dddddddd-0000-4000-8000-000000000518",
+        "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518.jsonl",
+        "cwd": "C:\\Users\\dev\\qed\\.qed\\wt\\T-053",
+        "scratchpad_dir": "C:\\Users\\dev\\AppData\\Local\\Temp\\claude\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518\\scratchpad",
+        "prompt_id": "dddddddd-0000-4000-8000-000000000519",
+        "permission_mode": "plan",
+        "effort": {
+          "level": "low"
+        },
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "C:\\Users\\dev\\.claude\\plans\\demo-1274.md",
+          "content": "# План\n\n## Контекст\nТестовый запрос: план из одного пункта — ответить словом «ok». Файлы не читаются и не ищутся.\n\n## Шаги\n1. Ответить словом «ok» и ничего больше.\n\n## Проверка\nОтвет после утверждения плана — ровно «ok».\n"
+        },
+        "tool_use_id": "toolu_demo00000000000000001106"
+      }
+    },
+    {
+      "at": "2026-10-24T17:53:39.762Z",
+      "kind": "reply",
+      "n": 2,
+      "status": 200,
+      "after_ms": 0,
+      "body": null
+    },
+    {
+      "at": "2026-10-24T17:53:43.054Z",
+      "kind": "request",
+      "n": 3,
+      "path": "/h/ask",
+      "body": {
+        "session_id": "dddddddd-0000-4000-8000-000000000518",
+        "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518.jsonl",
+        "cwd": "C:\\Users\\dev\\qed\\.qed\\wt\\T-053",
+        "scratchpad_dir": "C:\\Users\\dev\\AppData\\Local\\Temp\\claude\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518\\scratchpad",
+        "prompt_id": "dddddddd-0000-4000-8000-000000000519",
+        "permission_mode": "plan",
+        "effort": {
+          "level": "low"
+        },
+        "hook_event_name": "PreToolUse",
+        "tool_name": "ExitPlanMode",
+        "tool_input": {
+          "plan": "# План\n\n## Контекст\nТестовый запрос: план из одного пункта — ответить словом «ok». Файлы не читаются и не ищутся.\n\n## Шаги\n1. Ответить словом «ok» и ничего больше.\n\n## Проверка\nОтвет после утверждения плана — ровно «ok».\n",
+          "planFilePath": "C:\\Users\\dev\\.claude\\plans\\demo-1274.md"
+        },
+        "tool_use_id": "toolu_demo00000000000000001107"
+      }
+    },
+    {
+      "at": "2026-10-24T17:53:46.072Z",
+      "kind": "reply",
+      "n": 3,
+      "status": 200,
+      "after_ms": 3018,
+      "body": null
+    },
+    {
+      "at": "2026-10-24T17:53:46.072Z",
+      "kind": "connection-closed",
+      "n": 3,
+      "after_ms": 3018,
+      "response_sent": true
+    },
+    {
+      "at": "2026-10-24T17:53:46.080Z",
+      "kind": "request",
+      "n": 4,
+      "path": "/h/perm",
+      "body": {
+        "session_id": "dddddddd-0000-4000-8000-000000000518",
+        "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518.jsonl",
+        "cwd": "C:\\Users\\dev\\qed\\.qed\\wt\\T-053",
+        "scratchpad_dir": "C:\\Users\\dev\\AppData\\Local\\Temp\\claude\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518\\scratchpad",
+        "prompt_id": "dddddddd-0000-4000-8000-000000000519",
+        "permission_mode": "plan",
+        "effort": {
+          "level": "low"
+        },
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "ExitPlanMode",
+        "tool_input": {
+          "plan": "# План\n\n## Контекст\nТестовый запрос: план из одного пункта — ответить словом «ok». Файлы не читаются и не ищутся.\n\n## Шаги\n1. Ответить словом «ok» и ничего больше.\n\n## Проверка\nОтвет после утверждения плана — ровно «ok».\n",
+          "planFilePath": "C:\\Users\\dev\\.claude\\plans\\demo-1274.md"
+        }
+      }
+    },
+    {
+      "at": "2026-10-24T17:53:46.080Z",
+      "kind": "reply",
+      "n": 4,
+      "status": 200,
+      "after_ms": 0,
+      "body": {
+        "hookSpecificOutput": {
+          "hookEventName": "PermissionRequest",
+          "decision": {
+            "behavior": "allow",
+            "updatedInput": {
+              "plan": "# План\n\n## Контекст\nТестовый запрос: план из одного пункта — ответить словом «ok». Файлы не читаются и не ищутся.\n\n## Шаги\n1. Ответить словом «ok» и ничего больше.\n\n## Проверка\nОтвет после утверждения плана — ровно «ok».\n",
+              "planFilePath": "C:\\Users\\dev\\.claude\\plans\\demo-1274.md"
+            },
+            "updatedPermissions": [
+              {
+                "type": "setMode",
+                "mode": "bypassPermissions",
+                "destination": "session"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "at": "2026-10-24T17:53:46.097Z",
+      "kind": "request",
+      "n": 5,
+      "path": "/h/PostToolUse",
+      "body": {
+        "session_id": "dddddddd-0000-4000-8000-000000000518",
+        "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518.jsonl",
+        "cwd": "C:\\Users\\dev\\qed\\.qed\\wt\\T-053",
+        "scratchpad_dir": "C:\\Users\\dev\\AppData\\Local\\Temp\\claude\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518\\scratchpad",
+        "prompt_id": "dddddddd-0000-4000-8000-000000000519",
+        "permission_mode": "bypassPermissions",
+        "effort": {
+          "level": "low"
+        },
+        "hook_event_name": "PostToolUse",
+        "tool_name": "ExitPlanMode",
+        "tool_input": {},
+        "tool_response": {
+          "plan": "# План\n\n## Контекст\nТестовый запрос: план из одного пункта — ответить словом «ok». Файлы не читаются и не ищутся.\n\n## Шаги\n1. Ответить словом «ok» и ничего больше.\n\n## Проверка\nОтвет после утверждения плана — ровно «ok».\n",
+          "isAgent": false,
+          "filePath": "C:\\Users\\dev\\.claude\\plans\\demo-1274.md",
+          "hasTaskTool": true
+        },
+        "tool_use_id": "toolu_demo00000000000000001107",
+        "duration_ms": 0
+      }
+    },
+    {
+      "at": "2026-10-24T17:53:46.097Z",
+      "kind": "reply",
+      "n": 5,
+      "status": 200,
+      "after_ms": 0,
+      "body": null
+    },
+    {
+      "at": "2026-10-24T17:53:47.481Z",
+      "kind": "request",
+      "n": 6,
+      "path": "/h/MessageDisplay",
+      "body": {
+        "session_id": "dddddddd-0000-4000-8000-000000000518",
+        "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518.jsonl",
+        "cwd": "C:\\Users\\dev\\qed\\.qed\\wt\\T-053",
+        "scratchpad_dir": "C:\\Users\\dev\\AppData\\Local\\Temp\\claude\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518\\scratchpad",
+        "prompt_id": "dddddddd-0000-4000-8000-000000000519",
+        "hook_event_name": "MessageDisplay",
+        "turn_id": "dddddddd-0000-4000-8000-000000000520",
+        "message_id": "dddddddd-0000-4000-8000-000000000521",
+        "index": 0,
+        "final": true,
+        "delta": "ok"
+      }
+    },
+    {
+      "at": "2026-10-24T17:53:47.495Z",
+      "kind": "request",
+      "n": 7,
+      "path": "/h/Stop",
+      "body": {
+        "session_id": "dddddddd-0000-4000-8000-000000000518",
+        "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518.jsonl",
+        "cwd": "C:\\Users\\dev\\qed\\.qed\\wt\\T-053",
+        "scratchpad_dir": "C:\\Users\\dev\\AppData\\Local\\Temp\\claude\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518\\scratchpad",
+        "prompt_id": "dddddddd-0000-4000-8000-000000000519",
+        "permission_mode": "bypassPermissions",
+        "effort": {
+          "level": "low"
+        },
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "last_assistant_message": "ok",
+        "background_tasks": [],
+        "session_crons": []
+      }
+    },
+    {
+      "at": "2026-10-24T17:53:47.495Z",
+      "kind": "reply",
+      "n": 7,
+      "status": 200,
+      "after_ms": 1,
+      "body": null
+    },
+    {
+      "at": "2026-10-24T17:53:49.962Z",
+      "kind": "request",
+      "n": 8,
+      "path": "/h/SubagentStop",
+      "body": {
+        "session_id": "dddddddd-0000-4000-8000-000000000518",
+        "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518.jsonl",
+        "cwd": "C:\\Users\\dev\\qed\\.qed\\wt\\T-053",
+        "scratchpad_dir": "C:\\Users\\dev\\AppData\\Local\\Temp\\claude\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518\\scratchpad",
+        "prompt_id": "dddddddd-0000-4000-8000-000000000519",
+        "permission_mode": "bypassPermissions",
+        "agent_id": "ada00000000001249",
+        "agent_type": "",
+        "effort": {
+          "level": "low"
+        },
+        "hook_event_name": "SubagentStop",
+        "stop_hook_active": false,
+        "agent_transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--Users-dev-qed--qed-wt-T-053\\dddddddd-0000-4000-8000-000000000518\\subagents\\agent-ada00000000001249.jsonl",
+        "background_tasks": [],
+        "session_crons": []
+      }
+    },
+    {
+      "at": "2026-10-24T17:53:49.962Z",
+      "kind": "reply",
+      "n": 8,
+      "status": 200,
+      "after_ms": 0,
+      "body": null
+    }
+  ]
+}

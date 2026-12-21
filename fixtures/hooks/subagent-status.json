@@ -1,0 +1,27 @@
+{
+  "session_id": "dddddddd-0000-4000-8000-000000500072",
+  "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--repo\\dddddddd-0000-4000-8000-000000500072.jsonl",
+  "cwd": "C:\\repo",
+  "scratchpad_dir": "C:\\Users\\dev\\AppData\\Local\\Temp\\claude\\C--repo\\dddddddd-0000-4000-8000-000000500072\\scratchpad",
+  "prompt_id": "dddddddd-0000-4000-8000-000000500073",
+  "columns": 194,
+  "tasks": [
+    {
+      "id": "ada00000000500001",
+      "type": "local_agent",
+      "agentType": "general-purpose",
+      "status": "running",
+      "description": "size test wait",
+      "label": "size test wait",
+      "startTime": 1792800058532,
+      "model": "claude-haiku-5-5",
+      "contextWindowSize": 1000000,
+      "tokenCount": 43034,
+      "tokenSamples": [
+        0,
+        43034
+      ],
+      "cwd": "C:\\repo"
+    }
+  ]
+}

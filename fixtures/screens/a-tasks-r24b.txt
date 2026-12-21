@@ -1,0 +1,25 @@
+# a-tasks-r24b cols=200 rows=24 t=267254ms type=alternate baseY=0 viewportY=0 length=24 cursor=(199,23) appCursor=false
+01|
+02|
+03|● Agent(size test wait)
+04|  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)
+05|
+06|  Ran 1 shell command
+07|
+08|● started
+09|
+10|✻ Waiting for 1 background agent to finish
+11|
+12|❯ /model 
+13|  ⎿  Kept model as Haiku 5.5
+14|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+15|   Background
+16|   1 active shell · 1 active agent
+17|
+18|     Shells (1)
+19|   ❯ ● sleep 607        running
+20|
+21|     Local agents (1)
+22|     ● size test wait   running · Haiku 5.5
+23|
+24|   ↑/↓ to select · Enter to view · x to stop · Esc to close

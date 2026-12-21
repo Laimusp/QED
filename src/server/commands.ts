@@ -1,0 +1,232 @@
+/**
+ * server module — register CLI commands (SPEC §«Команды CLI» "server"):
+ * serve, stop, open, close-chat, review, agent, notify, device, sessions (and the hidden provider-key). Implementation is imported lazily inside each action.
+ */
+import { Option, type Command } from 'commander';
+import { register as registerSetup } from './setup/commands.js';
+
+export function register(program: Command): void {
+  registerSetup(program);
+  program
+    .command('serve [path]')
+    .description(
+      'сервер QED: доска и терминалы (по умолчанию http://127.0.0.1:4242); без пути — проект текущей папки, иначе выбор проекта на доске; сервер уже запущен — только открыть его доску',
+    )
+    .option('--port <n>', 'порт местного управления на 127.0.0.1 (по умолчанию 4242)')
+    .option('--mode <режим>', 'доступ с устройств на этот запуск: local, reverse-proxy, byo-tls или настроенный vps-ssh')
+    .option('--host <IP>', 'адрес второго входа для устройств, по умолчанию 127.0.0.1. Незашифрованный вход за прокси оставляй в доверенной сети')
+    .option('--listen <порт>', 'порт второго входа для устройств, по умолчанию 42443')
+    .option('--public-url <адрес>', 'адрес доски на устройстве с https://, без пути. Прокси должен сохранить Host и WebSocket')
+    .option('--cert <путь>', 'сертификат для своего HTTPS в формате PEM')
+    .option('--key <путь>', 'закрытый ключ сертификата в формате PEM')
+    .option('--open', 'открыть доску: окном приложения, если она установлена, иначе окном Chrome или вкладкой браузера')
+    .option('--log <file>', 'журнал: всё, что сервер пишет, ещё и в этот файл (запуск без консоли — ~/.qed/server.log)')
+    .option('--dev', 'режим разработки: подсказать про vite (npm run dev:ui на :5173 пересылает запросы сюда); собранный интерфейс раздаётся как обычно')
+    .option('--json', 'одна строка JSON о запуске в stdout')
+    .action(async (p: string | undefined, opts: import('./serve.js').ServeCliOptions) => {
+      const m = await import('./serve.js');
+      await m.runServe({ path: p, repo: program.opts().repo as string | undefined, ...opts });
+    });
+
+  program
+    .command('stop')
+    .description('выключить запущенный сервер QED: он закроет все сессии (QED_PORT или 4242)')
+    .option('--port <n>', 'порт сервера')
+    .option('--json', 'итог в JSON')
+    .action(async (opts: { port?: string; json?: boolean }) => {
+      const m = await import('./client.js');
+      await m.stopServer(opts);
+    });
+
+  program
+    .command('open <task>')
+    .description('открыть сессию задачи на запущенном сервере (QED_PORT или 4242)')
+    .option('--port <n>', 'порт сервера')
+    .option('--prompt <text>', 'первое сообщение сессии вместо "/qed-task <id>"')
+    .option('--now', 'сразу в работу по слову пользователя: старт без отказа из-за незакрытых задач, от которых она зависит, и её сессия на старте ничего не спрашивает')
+    .option('--base <task>', 'начать рабочую копию с коммитов этой задачи и связать их. При закрытии доска дождётся взятых правок')
+    .option('--json', 'ответ сервера в JSON')
+    .action(async (task: string, opts: { port?: string; prompt?: string; now?: boolean; base?: string; json?: boolean }) => {
+      const m = await import('./client.js');
+      // the task of this folder's project, whatever project the board shows
+      await m.openTask(task, { ...opts, repo: program.opts().repo as string | undefined });
+    });
+
+  program
+    .command('close-chat')
+    .description('закрыть текущий обычный чат доски QED (без задачи) после конца ответа — только по явной просьбе пользователя')
+    .option('--port <n>', 'порт сервера')
+    .option('--json', 'итог в JSON')
+    .action(async (opts: { port?: string; json?: boolean }) => {
+      const m = await import('./client.js');
+      await m.closeChat(opts);
+    });
+
+  program
+    .command('review <task>')
+    .description(
+      'второе мнение: Codex и Antigravity смотрят правки задачи в работе (у анализа — разбор); из сессии доски — запуск на доске, ответы придут командой /qed-review',
+    )
+    .option('--stop', 'остановить идущее второе мнение')
+    .option('--show', 'ход и итог: круг, снимок правок, ответы моделей и их счёт')
+    .addOption(new Option('--take', 'с --show: ответы взяты на разбор — доска больше не зовёт «Разобрать» (навык qed-review)').hideHelp())
+    .option('--outcome', 'записать итог разбора: --accepted N --rejected M [--summary "…"]')
+    .option('--accepted <n>', 'с --outcome: сколько замечаний принято')
+    .option('--rejected <n>', 'с --outcome: сколько отклонено')
+    .option('--summary <text>', 'с --outcome: одной строкой — что исправлено или почему ничего')
+    .option('--round <n>', 'второй круг после исправленного блокирующего замечания (только 2, один раз)')
+    .option('--after', 'после работы: доска запустит, когда агент предложит закрыть задачу; --stop отменяет')
+    .addOption(new Option('--run', 'сама проверка здесь, без доски (так её запускает сервер доски)').hideHelp())
+    .addOption(new Option('--helpers <list>', 'с --run: модели через запятую (codex,antigravity)').hideHelp())
+    .addOption(new Option('--agy-model <model>', 'с --run: модель Antigravity').hideHelp())
+    .addOption(new Option('--agy-fallback <model>', 'с --run: запасная модель Antigravity, когда у Google нет мощностей для основной').hideHelp())
+    .addOption(new Option('--skip <item>', 'с --run: <модель>=<почему> — пропущенная модель и причина (можно повторять)').argParser((v: string, prev: string[] = []) => [...prev, v]).hideHelp())
+    .option('--json', 'итог в JSON')
+    .action(async (task: string, opts: Record<string, unknown>) => {
+      const m = await import('./review/impl.js');
+      await m.reviewCommand(task, { ...(opts as object), repo: program.opts().repo as string | undefined });
+    });
+
+  // the key of a model provider for Claude Code of a board's session (T-134): its `apiKeyHelper`, not for people
+  program
+    .command('provider-key <id>', { hidden: true })
+    .description('ключ провайдера моделей для Claude Code сессии доски (apiKeyHelper)')
+    .action(async (id: string) => {
+      const m = await import('./providers/cli.js');
+      await m.printProviderKey(id);
+    });
+
+  // what runs in the pty of a board's session on Codex (T-229): its app-server and its terminal on one thread — not for people
+  program
+    .command('codex-host', { hidden: true })
+    .description('Codex в терминале сессии доски: его сервер и терминал на одном разговоре')
+    .requiredOption('--spec <file>', 'описание запуска (JSON, пишет сервер QED)')
+    .action(async (opts: { spec: string }) => {
+      const m = await import('./codex/host.js');
+      await m.runCodexHost(opts.spec);
+    });
+
+  // T-250, T-331: lifetime of the daemon or legacy ACP, its journal and the interactive terminal
+  program
+    .command('agy-host', { hidden: true })
+    .description('Чат и терминал сессии Antigravity на доске')
+    .requiredOption('--spec <file>', 'описание запуска (JSON, пишет сервер QED)')
+    .action(async (opts: { spec: string }) => {
+      const m = await import('./agy/host.js');
+      await m.runAgyHost(opts.spec);
+    });
+
+  // how `qed link` / `qed chat-notes` go to a profile or a provider's model chosen in the board's settings (T-211): not for people
+  program
+    .command('model-launch <id>', { hidden: true })
+    .description('переменные и флаги claude -p на профиле или модели провайдера из настроек доски (JSON в stdout)')
+    .option('--effort <уровень>', 'уровень для этого запуска, важнее уровня профиля')
+    .option('--fallback <уровень>', 'уровень, когда ни запуск, ни профиль его не задают')
+    .action(async (id: string, opts: { effort?: string; fallback?: string }) => {
+      const m = await import('./modellaunch.js');
+      await m.modelLaunchCommand(id, opts);
+    });
+
+  // a subagent on another model, provider or environment (T-163, T-274, T-275): live child session through the board server (fallback: standalone claude -p)
+  program
+    .command('agent [action] [target]')
+    .description(
+      'субагент (Claude Code, Codex или Antigravity): живая дочерняя сессия через сервер доски (без доски — отдельный claude -p); задача — --stdin или --text, ответ — в stdout; асинхронно — start и wait <номер>',
+    )
+    .option('--list', 'что можно выбрать: профили, модели провайдеров, модели Claude Code, Codex и Antigravity')
+    .option('--agent <среда>', 'среда субагента: claude, codex или antigravity (по умолчанию claude)')
+    .option('--model <пункт>', 'номер или название пункта выбора модели (список — --list)')
+    .option('--role <роль>', 'роль из настроек доски («Роли агентов»): сама выбирает среду, модель, глубину и права (список — --list)')
+    .option('--desc <описание>', 'короткое описание работы для плашки в чате родителя')
+    .option('--detach', 'запустить в фоне и сразу вернуть номер разговора (ждать потом — qed agent wait <номер>)')
+    .option('--stdin', 'задача из stdin (UTF-8; основной путь для длинного текста)')
+    .option('--prompt-file <файл>', 'задача из UTF-8 файла (для длинных промптов без ограничений оболочки)')
+    .option('--text <text>', 'задача текстом')
+    .option('--no-prompt', 'без инструкций профиля — только его модель')
+    .option('--effort <уровень>', 'глубина размышлений агента: low, medium, high, xhigh, max (у моделей провайдеров ещё off, minimal)')
+    .option('--mode <режим>', 'права из настроек, если не указано иначе: default, acceptEdits, plan, bypassPermissions, dontAsk (у Codex и Antigravity plan — только чтение)')
+    .option('--resume <разговор>', 'продолжить разговор агента: номер из строки «разговор агента …» прошлого запуска')
+    .option('--timeout <мин>', 'сколько ждать ответа, минут (по умолчанию 60)')
+    .option('--json', 'итог в JSON')
+    .action(async (action: string | undefined, target: string | undefined, opts: Record<string, unknown>) => {
+      const m = await import('./agentrun.js');
+      await m.agentCommand({ ...(opts as object), action, target, cwd: program.opts().repo as string | undefined });
+    });
+
+  // a message on the phone (T-201): Claude sends it when the person asks — the skill qed-notify
+  program
+    .command('notify')
+    .description('сообщение на телефон: уведомление на все привязанные устройства, где они включены (просьба пользователя — навык qed-notify); текст — из --stdin или --text')
+    .option('--stdin', 'текст из stdin (UTF-8; основной путь для текста с кавычками и кириллицей)')
+    .option('--text <text>', 'текст сообщения')
+    .option('--port <n>', 'порт сервера')
+    .option('--json', 'итог в JSON')
+    .action(async (opts: { stdin?: boolean; text?: string; port?: string; json?: boolean }) => {
+      const m = await import('./client.js');
+      await m.notifyPhone({ ...opts, repo: program.opts().repo as string | undefined });
+    });
+
+  // files and commands on the person's Mac or Windows computer through its mini-agent (T-314): the skill qed-device
+  const device = program
+    .command('device')
+    .description('файлы и команды на устройстве пользователя (Mac, Windows) через его мини-агента — навык qed-device; «сюда» — устройство, с которого пришло сообщение');
+  device
+    .command('list')
+    .description('привязанные устройства, их мини-агенты и откуда пришло последнее сообщение')
+    .option('--port <n>', 'порт сервера')
+    .option('--json', 'список в JSON')
+    .action(async (opts: { port?: string; json?: boolean }) => {
+      const m = await import('./devicecli.js');
+      await m.deviceList(opts);
+    });
+  device
+    .command('put')
+    .description('передать файлы и папки с ПК на устройство (по умолчанию — на Рабочий стол устройства, откуда пришло сообщение)')
+    .argument('<пути...>', 'файлы и папки на этом ПК')
+    .option('--to <устройство>', 'куда: here (по умолчанию — откуда пришло сообщение), имя устройства, mac, win')
+    .option('--dest <куда>', 'папка на устройстве: desktop (по умолчанию), downloads, documents, home, desktop/<папка>, полный путь')
+    .option('--replace', 'заменять файлы с тем же именем (устройство спросит разрешения); без флага — «имя (2)»')
+    .option('--confirm', 'спросить разрешения на устройстве перед записью')
+    .option('--port <n>', 'порт сервера')
+    .option('--json', 'итог в JSON')
+    .action(async (paths: string[], opts: { to?: string; dest?: string; replace?: boolean; confirm?: boolean; port?: string; json?: boolean }) => {
+      const m = await import('./devicecli.js');
+      await m.devicePut(paths, { ...opts, cwd: (program.opts().repo as string | undefined) ?? process.cwd() });
+    });
+  device
+    .command('run')
+    .description('выполнить команду на устройстве: zsh на Mac, PowerShell на Windows; опасная — после «Разрешить» на устройстве')
+    .option('--on <устройство>', 'где: here (по умолчанию — откуда пришло сообщение), имя устройства, mac, win')
+    .option('--cwd <папка>', 'папка команды: home (по умолчанию), desktop, downloads, documents, desktop/<папка>, полный путь')
+    .option('--timeout <с>', 'сколько ждать команду, секунд (по умолчанию 120, до 3600)')
+    .option('--confirm', 'спросить разрешения на устройстве и для неопасной команды')
+    .option('--stdin', 'команда из stdin (UTF-8; основной путь для кавычек и кириллицы)')
+    .option('--text <команда>', 'команда строкой')
+    .option('--port <n>', 'порт сервера')
+    .option('--json', 'итог в JSON')
+    .action(async (opts: { on?: string; cwd?: string; timeout?: string; confirm?: boolean; stdin?: boolean; text?: string; port?: string; json?: boolean }) => {
+      const m = await import('./devicecli.js');
+      await m.deviceRun(opts);
+    });
+  device
+    .command('check')
+    .description('проверить связь с мини-агентом устройства')
+    .argument('[устройство]', 'here (по умолчанию — откуда пришло сообщение), имя устройства, mac, win')
+    .option('--port <n>', 'порт сервера')
+    .option('--json', 'итог в JSON')
+    .action(async (name: string | undefined, opts: { port?: string; json?: boolean }) => {
+      const m = await import('./devicecli.js');
+      await m.deviceCheck(name, opts);
+    });
+
+  program
+    .command('sessions')
+    .description('живые сессии запущенного сервера')
+    .option('--port <n>', 'порт сервера')
+    .option('--all', 'вместе с недавно закончившимися')
+    .option('--json', 'список в JSON')
+    .action(async (opts: { port?: string; json?: boolean; all?: boolean }) => {
+      const m = await import('./client.js');
+      await m.listSessions({ ...opts, repo: program.opts().repo as string | undefined });
+    });
+}

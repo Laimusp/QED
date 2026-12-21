@@ -1,0 +1,25 @@
+# a-model-r24b cols=200 rows=24 t=198756ms type=alternate baseY=0 viewportY=0 length=24 cursor=(199,23) appCursor=false
+01|  run_in_background true, and a prompt telling the agent: call the Bash tool six times, strictly one after another (never in parallel), each time with timeout 120000 and exactly this command: node -e 
+02|  'setTimeout(()=>{},110000)' ; do nothing else; then reply ok. (2) Call the Bash tool with run_in_background true and the command sleep 607. Do not wait for either of them. Reply with the single     
+03|  word started.                                                                                                                                                                                         
+04|
+05|● Agent(size test wait)
+06|  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)
+07|
+08|  Ran 1 shell command
+09|
+10|● started
+11|
+12|✻ Waiting for 1 background agent to finish
+13|▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+14|   Select model
+15|   Switch between Claude models. Your pick becomes the default for new sessions. For other/previous model names, specify with --model.
+16|
+17|   ❯ 5.  Haiku 5.5 ✔            Fastest for quick answers
+18|     6.  Haiku 4.5              Fastest for quick answers
+19|   ↓ 7.  Sonnet 5               Efficient for routine tasks
+20|      … +6 models
+21|
+22|   ◐ Medium effort (default) ←/→ to adjust
+23|
+24|   Enter to set as default · s to use this session only · Esc to cancel

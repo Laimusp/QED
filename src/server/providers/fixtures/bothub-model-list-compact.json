@@ -1,0 +1,658 @@
+[
+ {
+  "id": "anthropic",
+  "label": "Claude",
+  "features": [
+   "TEXT_TO_TEXT",
+   "DOCUMENT_TO_TEXT",
+   "IMAGE_TO_TEXT",
+   "TOOLS",
+   "NATIVE_DOCUMENT_TO_TEXT",
+   "REASONING",
+   "BATCH"
+  ],
+  "functions": [],
+  "contextLength": 4095,
+  "order": 2,
+  "usedCount": 0,
+  "popularityScore": 36401,
+  "disabled": false,
+  "disabledWeb": false,
+  "disabledApi": false,
+  "isAllowed": false,
+  "allowedPlanType": "BASIC",
+  "isDefault": false,
+  "defaultFor": null,
+  "pricing": {
+   "discount": 1
+  },
+  "apiParams": [
+   {
+    "code": "temperature",
+    "type": "number",
+    "default": 0.7,
+    "maximum": 2,
+    "minimum": 0,
+    "multipleOf": 0.1
+   },
+   {
+    "code": "max_tokens",
+    "type": "number",
+    "default": 128000,
+    "maximum": 128000,
+    "minimum": 0,
+    "multipleOf": 1
+   },
+   {
+    "code": "reasoning_effort",
+    "enum": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max"
+    ],
+    "type": "string",
+    "default": "high"
+   },
+   {
+    "code": "cache_control",
+    "type": "boolean",
+    "default": true
+   }
+  ],
+  "discount": 1,
+  "isDiscounted": false,
+  "children": [
+   {
+    "id": "claude-opus-5.5",
+    "label": "claude-opus-5.5",
+    "features": [
+     "TEXT_TO_TEXT",
+     "IMAGE_TO_TEXT",
+     "DOCUMENT_TO_TEXT",
+     "NATIVE_DOCUMENT_TO_TEXT",
+     "IMAGE_TO_TEXT",
+     "REASONING",
+     "TOOLS",
+     "BATCH"
+    ],
+    "functions": [],
+    "contextLength": 1000000,
+    "order": 1,
+    "createdAt": "2026-09-22T17:00:18.449Z",
+    "usedCount": 0,
+    "popularityScore": 16383,
+    "disabled": false,
+    "disabledWeb": false,
+    "disabledApi": false,
+    "isAllowed": false,
+    "allowedPlanType": "BASIC",
+    "isDefault": false,
+    "defaultFor": null,
+    "pricing": {
+     "input": 3,
+     "output": 15,
+     "request": 0,
+     "discount": 0.82,
+     "webSearch": {
+      "low": 7500,
+      "high": 7500,
+      "medium": 7500
+     },
+     "inputImage": 0,
+     "outputImage": 1,
+     "cacheReadMultiplier": 0.05,
+     "cacheWriteMultiplier": 1.25,
+     "cacheWrite1hMultiplier": 2
+    },
+    "apiParams": [
+     {
+      "code": "temperature",
+      "type": "number",
+      "default": 0.7,
+      "maximum": 2,
+      "minimum": 0,
+      "multipleOf": 0.1
+     },
+     {
+      "code": "max_tokens",
+      "type": "number",
+      "default": 128000,
+      "maximum": 128000,
+      "minimum": 0,
+      "multipleOf": 1
+     },
+     {
+      "code": "reasoning_effort",
+      "enum": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "type": "string",
+      "default": "high"
+     },
+     {
+      "code": "cache_control",
+      "type": "boolean",
+      "default": true
+     }
+    ],
+    "discount": 0.82,
+    "isDiscounted": true
+   },
+   {
+    "id": "claude-opus-5.5-fast",
+    "label": "claude-opus-5.5-fast",
+    "features": [
+     "TEXT_TO_TEXT",
+     "IMAGE_TO_TEXT",
+     "DOCUMENT_TO_TEXT",
+     "NATIVE_DOCUMENT_TO_TEXT",
+     "IMAGE_TO_TEXT",
+     "REASONING",
+     "TOOLS"
+    ],
+    "functions": [],
+    "contextLength": 1000000,
+    "order": 2,
+    "createdAt": "2026-09-25T16:53:04.336Z",
+    "usedCount": 0,
+    "popularityScore": 314,
+    "disabled": false,
+    "disabledWeb": false,
+    "disabledApi": true,
+    "isAllowed": false,
+    "allowedPlanType": "BASIC",
+    "isDefault": false,
+    "defaultFor": null,
+    "pricing": {
+     "input": 6,
+     "output": 30.00000000000001,
+     "request": 0,
+     "discount": 1,
+     "webSearch": {
+      "low": 7500,
+      "high": 7500,
+      "medium": 7500
+     },
+     "inputImage": 0,
+     "outputImage": 1,
+     "cacheReadMultiplier": 0.025,
+     "cacheWriteMultiplier": 0.6250000000000001,
+     "cacheWrite1hMultiplier": 1
+    },
+    "apiParams": [
+     {
+      "code": "temperature",
+      "type": "number",
+      "default": 0.7,
+      "maximum": 2,
+      "minimum": 0,
+      "multipleOf": 0.1
+     },
+     {
+      "code": "max_tokens",
+      "type": "number",
+      "default": 128000,
+      "maximum": 128000,
+      "minimum": 0,
+      "multipleOf": 1
+     },
+     {
+      "code": "reasoning_effort",
+      "enum": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "type": "string",
+      "default": "high"
+     },
+     {
+      "code": "cache_control",
+      "type": "boolean",
+      "default": true
+     }
+    ],
+    "discount": 1,
+    "isDiscounted": false
+   },
+   {
+    "id": "claude-haiku-5.5",
+    "label": "claude-haiku-5.5",
+    "features": [
+     "BATCH",
+     "TEXT_TO_TEXT",
+     "DOCUMENT_TO_TEXT",
+     "IMAGE_TO_TEXT",
+     "TOOLS",
+     "NATIVE_DOCUMENT_TO_TEXT",
+     "REASONING"
+    ],
+    "functions": [],
+    "contextLength": 1000000,
+    "order": 10,
+    "createdAt": "2026-10-07T18:00:00.000Z",
+    "usedCount": 0,
+    "popularityScore": 516,
+    "disabled": false,
+    "disabledWeb": false,
+    "disabledApi": false,
+    "isAllowed": false,
+    "allowedPlanType": "BASIC",
+    "isDefault": false,
+    "defaultFor": null,
+    "pricing": {
+     "input": 0.075,
+     "tiers": [
+      {
+       "maxPromptTokens": 100000
+      },
+      {
+       "input": 0.375,
+       "output": 1.875
+      }
+     ],
+     "output": 0.375,
+     "request": 0,
+     "discount": 1,
+     "webSearch": {
+      "low": 7500,
+      "high": 7500,
+      "medium": 7500
+     },
+     "inputImage": 0,
+     "outputImage": 1,
+     "cacheReadMultiplier": 0.1,
+     "cacheWriteMultiplier": 1.25,
+     "cacheWrite1hMultiplier": 2
+    },
+    "apiParams": [
+     {
+      "code": "temperature",
+      "type": "number",
+      "default": 0.7,
+      "maximum": 2,
+      "minimum": 0,
+      "multipleOf": 0.1
+     },
+     {
+      "code": "max_tokens",
+      "type": "number",
+      "default": 128000,
+      "maximum": 128000,
+      "minimum": 0,
+      "multipleOf": 1
+     },
+     {
+      "code": "reasoning_effort",
+      "enum": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "type": "string",
+      "default": "medium"
+     },
+     {
+      "code": "cache_control",
+      "type": "boolean",
+      "default": true
+     }
+    ],
+    "discount": 1,
+    "isDiscounted": false
+   }
+  ]
+ },
+ {
+  "id": "deepseek",
+  "label": "Deepseek",
+  "features": [
+   "TEXT_TO_TEXT",
+   "DOCUMENT_TO_TEXT",
+   "IMAGE_TO_TEXT",
+   "TOOLS"
+  ],
+  "functions": [],
+  "contextLength": 4095,
+  "order": 4,
+  "usedCount": 27,
+  "popularityScore": 5147,
+  "disabled": false,
+  "disabledWeb": false,
+  "disabledApi": false,
+  "isAllowed": false,
+  "allowedPlanType": "BASIC",
+  "isDefault": false,
+  "defaultFor": null,
+  "pricing": {
+   "input": 1,
+   "output": 1,
+   "discount": 1,
+   "inputImage": 1
+  },
+  "apiParams": [
+   {
+    "code": "temperature",
+    "type": "number",
+    "default": 0.7,
+    "maximum": 2,
+    "minimum": 0,
+    "multipleOf": 0.1
+   },
+   {
+    "code": "max_tokens",
+    "type": "number",
+    "default": 393216,
+    "maximum": 393216,
+    "minimum": 0,
+    "multipleOf": 1
+   },
+   {
+    "code": "reasoning_effort",
+    "enum": [
+     "none",
+     "low",
+     "high",
+     "max"
+    ],
+    "type": "string",
+    "default": "high"
+   }
+  ],
+  "discount": 1,
+  "isDiscounted": false,
+  "children": [
+   {
+    "id": "deepseek-v4-flash",
+    "label": "deepseek-v4-flash",
+    "features": [
+     "TEXT_TO_TEXT",
+     "DOCUMENT_TO_TEXT",
+     "REASONING",
+     "TOOLS",
+     "IMAGE_TO_TEXT"
+    ],
+    "functions": [],
+    "contextLength": 1048576,
+    "order": 2,
+    "createdAt": "2026-04-24T05:00:03.726Z",
+    "usedCount": 0,
+    "popularityScore": 155,
+    "disabled": false,
+    "disabledWeb": false,
+    "disabledApi": false,
+    "isAllowed": false,
+    "allowedPlanType": "BASIC",
+    "isDefault": false,
+    "defaultFor": null,
+    "pricing": {
+     "input": 0.1125,
+     "output": 0.45,
+     "request": 0,
+     "discount": 0.73,
+     "webSearch": {
+      "low": 0,
+      "high": 0,
+      "medium": 0
+     },
+     "inputImage": 0,
+     "outputImage": 1,
+     "cacheReadMultiplier": 0.2
+    },
+    "apiParams": [
+     {
+      "code": "temperature",
+      "type": "number",
+      "default": 0.7,
+      "maximum": 2,
+      "minimum": 0,
+      "multipleOf": 0.1
+     },
+     {
+      "code": "max_tokens",
+      "type": "number",
+      "default": 393216,
+      "maximum": 393216,
+      "minimum": 0,
+      "multipleOf": 1
+     },
+     {
+      "code": "reasoning_effort",
+      "enum": [
+       "none",
+       "high",
+       "xhigh"
+      ],
+      "type": "string",
+      "default": "high"
+     }
+    ],
+    "discount": 0.73,
+    "isDiscounted": true
+   },
+   {
+    "id": "deepseek-v4-pro",
+    "label": "deepseek-v4-pro",
+    "features": [
+     "TEXT_TO_TEXT",
+     "DOCUMENT_TO_TEXT",
+     "REASONING",
+     "TOOLS",
+     "IMAGE_TO_TEXT"
+    ],
+    "functions": [],
+    "contextLength": 1048576,
+    "order": 4,
+    "createdAt": "2026-04-24T05:00:03.726Z",
+    "usedCount": 0,
+    "popularityScore": 1259,
+    "disabled": false,
+    "disabledWeb": false,
+    "disabledApi": false,
+    "isAllowed": false,
+    "allowedPlanType": "BASIC",
+    "isDefault": false,
+    "defaultFor": null,
+    "pricing": {
+     "input": 0.4950000000000001,
+     "output": 1.485,
+     "request": 0,
+     "discount": 1,
+     "webSearch": {
+      "low": 0,
+      "high": 0,
+      "medium": 0
+     },
+     "inputImage": 0,
+     "outputImage": 1,
+     "cacheReadMultiplier": 0.084375
+    },
+    "apiParams": [
+     {
+      "code": "temperature",
+      "type": "number",
+      "default": 0.7,
+      "maximum": 2,
+      "minimum": 0,
+      "multipleOf": 0.1
+     },
+     {
+      "code": "max_tokens",
+      "type": "number",
+      "default": 393216,
+      "maximum": 393216,
+      "minimum": 0,
+      "multipleOf": 1
+     },
+     {
+      "code": "reasoning_effort",
+      "enum": [
+       "none",
+       "high",
+       "xhigh"
+      ],
+      "type": "string",
+      "default": "high"
+     }
+    ],
+    "discount": 1,
+    "isDiscounted": false
+   }
+  ]
+ },
+ {
+  "id": "gemini-image",
+  "label": "Gemini Image",
+  "features": [
+   "TEXT_TO_IMAGE",
+   "IMAGE_TO_IMAGE",
+   "TEXT_TO_IMAGE_LLM",
+   "BATCH"
+  ],
+  "functions": [],
+  "contextLength": 4095,
+  "order": 5,
+  "usedCount": 0,
+  "popularityScore": 3943,
+  "disabled": false,
+  "disabledWeb": false,
+  "disabledApi": false,
+  "isAllowed": false,
+  "allowedPlanType": "BASIC",
+  "isDefault": false,
+  "defaultFor": null,
+  "pricing": {
+   "discount": 1
+  },
+  "apiParams": [
+   {
+    "code": "aspect_ratio",
+    "enum": [
+     "1:1",
+     "2:3",
+     "3:2",
+     "3:4",
+     "4:3",
+     "4:5",
+     "5:4",
+     "16:9",
+     "9:16",
+     "21:9"
+    ],
+    "type": "string",
+    "default": "1:1"
+   },
+   {
+    "code": "resolution",
+    "enum": [
+     "1K",
+     "2K",
+     "4K"
+    ],
+    "type": "string",
+    "default": "1K"
+   }
+  ],
+  "discount": 1,
+  "isDiscounted": false,
+  "children": [
+   {
+    "id": "gemini-3-pro-image",
+    "label": "nano-banana-pro",
+    "features": [
+     "TEXT_TO_IMAGE",
+     "IMAGE_TO_IMAGE",
+     "TEXT_TO_IMAGE_LLM",
+     "BATCH"
+    ],
+    "functions": [],
+    "contextLength": 131072,
+    "order": 1,
+    "createdAt": "2026-05-28T15:00:03.958Z",
+    "usedCount": 0,
+    "popularityScore": 2556,
+    "disabled": false,
+    "disabledWeb": false,
+    "disabledApi": false,
+    "isAllowed": false,
+    "allowedPlanType": "BASIC",
+    "isDefault": false,
+    "defaultFor": null,
+    "pricing": {
+     "discount": 1,
+     "inputText": 1.5,
+     "inputImage": 1.5,
+     "outputText": 9,
+     "outputImage": 100
+    },
+    "apiParams": [
+     {
+      "code": "aspect_ratio",
+      "enum": [
+       "1:1",
+       "2:3",
+       "3:2",
+       "3:4",
+       "4:3",
+       "4:5",
+       "5:4",
+       "16:9",
+       "9:16",
+       "21:9"
+      ],
+      "type": "string",
+      "default": "1:1"
+     },
+     {
+      "code": "resolution",
+      "enum": [
+       "1K",
+       "2K",
+       "4K"
+      ],
+      "type": "string",
+      "default": "1K"
+     }
+    ],
+    "discount": 1,
+    "isDiscounted": false
+   }
+  ]
+ },
+ {
+  "id": "other",
+  "label": "Other",
+  "features": [
+   "TEXT_TO_TEXT",
+   "DOCUMENT_TO_TEXT"
+  ],
+  "functions": [],
+  "contextLength": 4095,
+  "order": 19,
+  "usedCount": 25,
+  "popularityScore": 2,
+  "disabled": false,
+  "disabledWeb": false,
+  "disabledApi": false,
+  "isAllowed": false,
+  "allowedPlanType": "BASIC",
+  "isDefault": false,
+  "defaultFor": null,
+  "pricing": null,
+  "apiParams": null,
+  "discount": 1,
+  "isDiscounted": false,
+  "children": []
+ }
+]

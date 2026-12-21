@@ -1,0 +1,209 @@
+/* ---------- PDF in the file viewer (T-309, PdfStage.tsx): white sheets one under another on the dark stage ---------- */
+/* the scroller (.fv-scroll): its gutter stays, so a scrollbar that comes does not narrow the pages; it takes the keys on a PC */
+.pdf-scroll {
+  position: relative;
+  scrollbar-gutter: stable;
+}
+.pdf-scroll:focus {
+  outline: none;
+}
+/* the content at the zoom: its size comes inline (the widest page and its padding — a wider scroller centres it); a
+   sheet's `--total-scale-factor` (CSS px per PDF unit — its text layer's scale) too */
+.pdf-doc {
+  position: relative;
+  z-index: 0;
+  margin: 0 auto;
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+}
+/* a page: paper — white, a small round (no card), the floating shadow of the board; its canvas and layers inside.
+   The shadow is a layer under every page (`z-index: -1` in the stacking context of .pdf-doc): its 48 px blur on the
+   sheet itself would lie over the bottom of the page above, the gap being 8–16 px. So the sheet makes no stacking
+   context and clips nothing (no `overflow`, no `contain`): the canvas rounds its own corners, the text layer clips itself */
+.pdf-page {
+  position: absolute;
+  border-radius: 4px;
+  background: #fff;
+  color-scheme: light;
+}
+.pdf-page::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  box-shadow: var(--shadow-float);
+  pointer-events: none;
+}
+.pdf-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+}
+.pdf-page-note {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  color: #6b6760;
+  font-size: var(--fs-13);
+  text-align: center;
+}
+.pdf-wait {
+  position: absolute;
+  inset: 0;
+  justify-content: center;
+  pointer-events: none;
+}
+
+/* the text layer of pdf.js: transparent text over the picture — a selection, a copy, Ctrl+F (web/pdf_viewer.css of pdf.js, flat) */
+.pdf-page .textLayer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  text-align: initial;
+  letter-spacing: normal;
+  word-spacing: normal;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+.pdf-page .textLayer span,
+.pdf-page .textLayer br {
+  position: absolute;
+  color: transparent;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.pdf-page .textLayer > :not(.markedContent),
+.pdf-page .textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+.pdf-page .textLayer .markedContent {
+  display: contents;
+}
+.pdf-page .textLayer span[role='img'] {
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+/* the selection over white paper: the accent, see-through, the text under it stays the picture's */
+.pdf-page .textLayer ::selection {
+  background: rgba(88, 166, 255, 0.35);
+  color: transparent;
+}
+.pdf-page .textLayer br::selection {
+  background: transparent;
+}
+.pdf-page .textLayer .endOfContent {
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  display: block;
+  cursor: default;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.pdf-page .textLayer.selecting .endOfContent {
+  top: 0;
+}
+/* a page turned by its file (/Rotate): the layer is laid out unturned and turned here */
+.pdf-page .textLayer[data-main-rotation='90'] {
+  transform: rotate(90deg) translateY(-100%);
+}
+.pdf-page .textLayer[data-main-rotation='180'] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+.pdf-page .textLayer[data-main-rotation='270'] {
+  transform: rotate(270deg) translateX(-100%);
+}
+
+/* the links of a page: over its text, a web address opens a tab, a place in the document scrolls to it */
+.pdf-links {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+.pdf-link {
+  position: absolute;
+  border-radius: 2px;
+  pointer-events: auto;
+}
+.pdf-link:hover {
+  background: rgba(88, 166, 255, 0.12);
+}
+.pdf-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* the head: «стр. [3] / 12» — the page under the eye; a number and Enter go to a page (a PC); a phone — the counter */
+.pdf-goto {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 10px 0 8px;
+  border-radius: var(--r-md);
+  background: var(--bg-float);
+  box-shadow: var(--raise);
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pdf-goto-input {
+  box-sizing: content-box;
+  width: calc(var(--digits, 2) * 1ch);
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: var(--bg-field);
+  box-shadow: var(--sink);
+  color: var(--fg-0);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.pdf-goto-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-dim);
+}
+.pdf-goto-input.bad {
+  border-color: var(--err);
+}
+.pdf-count {
+  flex: none;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.fv-tools .btn.pdf-fit {
+  height: 36px;
+}

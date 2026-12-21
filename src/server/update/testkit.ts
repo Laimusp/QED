@@ -1,0 +1,96 @@
+/**
+ * Test helpers of the update (T-184): a «GitHub» repository with the releases v0.1.0 and v0.2.0 and the QED folder —
+ * its clone at v0.1.0. Temp folders, git with its own user; never the network.
+ */
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { copyCachedRepo } from '../../../test/helpers/repo.js';
+
+export function tmp(prefix = 'qed-update-'): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+export function sh(cwd: string, ...args: string[]): string {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
+  if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr || r.stdout}`);
+  return r.stdout.trim();
+}
+
+export function put(root: string, file: string, text: string): void {
+  const p = path.join(root, ...file.split('/'));
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, text);
+}
+
+const pkg = (version: string, node = '>=22', deps: Record<string, string> = {}) =>
+  `${JSON.stringify({ name: 'qed', version, engines: { node }, dependencies: deps }, null, 2)}\n`;
+const lock = (version: string, pty = '1.0.0') =>
+  `${JSON.stringify({ name: 'qed', version, lockfileVersion: 3, packages: { '': { name: 'qed', version }, 'node_modules/@lydell/node-pty': { version: pty } } }, null, 2)}\n`;
+
+export interface ReleaseShape {
+  /** engines.node of v0.2.0 */
+  node?: string;
+  /** node-pty version in v0.2.0's lock */
+  pty?: string;
+  /** PTY_HOST_PROTOCOL of v0.2.0 */
+  protocol?: number;
+}
+
+/** «GitHub»: v0.1.0, then v0.2.0 on top. */
+export function makeOrigin(shape: ReleaseShape = {}): string {
+  const key = `update-origin:${shape.node ?? '>=22'}:${shape.pty ?? '1.0.0'}:${shape.protocol ?? 1}`;
+  return copyCachedRepo(
+    key,
+    (dir) => {
+      sh(dir, 'init', '-q', '-b', 'main');
+      sh(dir, 'config', 'user.name', 'qed-test');
+      sh(dir, 'config', 'user.email', 'qed@test.local');
+      sh(dir, 'config', 'core.autocrlf', 'false');
+      put(dir, 'package.json', pkg('0.1.0', '>=22', { '@lydell/node-pty': '^1.0.0' }));
+      put(dir, 'package-lock.json', lock('0.1.0'));
+      put(dir, 'src/server/ptyhost.ts', 'export const PTY_HOST_PROTOCOL = 1;\n');
+      put(dir, 'README.md', 'QED\n');
+      put(dir, '.gitignore', 'dist/\ndist.tmp-*/\nnode_modules/\nQED.exe\n');
+      sh(dir, 'add', '-A');
+      sh(dir, 'commit', '-q', '-m', 'QED 0.1.0');
+      sh(dir, 'tag', 'v0.1.0');
+      put(dir, 'package.json', pkg('0.2.0', shape.node ?? '>=22', { '@lydell/node-pty': '^1.0.0' }));
+      put(dir, 'package-lock.json', lock('0.2.0', shape.pty ?? '1.0.0'));
+      put(dir, 'src/server/ptyhost.ts', `export const PTY_HOST_PROTOCOL = ${shape.protocol ?? 1};\n`);
+      put(dir, 'NEW.md', 'что нового\n');
+      sh(dir, 'add', '-A');
+      sh(dir, 'commit', '-q', '-m', 'QED 0.2.0');
+      sh(dir, 'tag', 'v0.2.0');
+    },
+    tmp('qed-origin-'),
+  );
+}
+
+/**
+ * The QED folder: a clone of `origin` at v0.1.0 without the tag v0.2.0 (it comes with `fetchTag`), node-pty 1.0.0
+ * «installed». `github` — its origin is named as GitHub's URL and git goes to the local folder instead.
+ */
+export function makeFolder(origin: string, o: { github?: boolean } = {}): string {
+  const dir = path.join(tmp('qed-folder-'), 'qed');
+  sh(path.dirname(dir), 'clone', '-q', origin, dir);
+  sh(dir, 'config', 'user.name', 'qed-test');
+  sh(dir, 'config', 'user.email', 'qed@test.local');
+  sh(dir, 'config', 'core.autocrlf', 'false');
+  sh(dir, 'reset', '-q', '--hard', 'v0.1.0');
+  sh(dir, 'tag', '-d', 'v0.2.0');
+  // A missing test URL rewrite must fail locally, even on a developer machine with network access.
+  sh(dir, 'config', 'protocol.allow', 'never');
+  sh(dir, 'config', 'protocol.file.allow', 'always');
+  put(dir, 'node_modules/@lydell/node-pty/package.json', JSON.stringify({ name: '@lydell/node-pty', version: '1.0.0' }));
+  if (o.github) {
+    const url = 'https://github.com/acme/qed.git';
+    sh(dir, 'remote', 'set-url', 'origin', url);
+    sh(dir, 'config', `url.${origin.replace(/\\/g, '/')}.insteadOf`, url);
+  }
+  return dir;
+}
+
+export const head = (dir: string): string => sh(dir, 'rev-parse', 'HEAD');
+export const tagAt = (dir: string, tag: string): string => sh(dir, 'rev-parse', `${tag}^{commit}`);

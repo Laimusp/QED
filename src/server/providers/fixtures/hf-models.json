@@ -1,0 +1,190 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+   "object": "model",
+   "created": 1792204838,
+   "owned_by": "deepseek-ai",
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "output_modalities": [
+     "text"
+    ]
+   },
+   "providers": [
+    {
+     "provider": "novita",
+     "status": "live",
+     "context_length": 1048576,
+     "pricing": {
+      "input": 0.3,
+      "output": 1.2
+     },
+     "is_free": false,
+     "supports_tools": true,
+     "supports_structured_output": false,
+     "first_token_latency_ms": 1124,
+     "throughput": 85.0478094362771,
+     "is_model_author": false
+    },
+    {
+     "provider": "scaleway",
+     "status": "live",
+     "is_free": false,
+     "supports_tools": true,
+     "supports_structured_output": true,
+     "first_token_latency_ms": 638.2,
+     "throughput": 110.25742677206054,
+     "is_model_author": false
+    },
+    {
+     "provider": "baseten",
+     "status": "live",
+     "context_length": 1048576,
+     "pricing": {
+      "input": 0.3,
+      "output": 1.2
+     },
+     "is_free": false,
+     "supports_tools": true,
+     "supports_structured_output": false,
+     "first_token_latency_ms": 272.2,
+     "throughput": 131.57551147166436,
+     "is_model_author": false
+    }
+   ]
+  },
+  {
+   "id": "zai-org/GLM-5.3",
+   "object": "model",
+   "created": 1787640170,
+   "owned_by": "zai-org",
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "output_modalities": [
+     "text"
+    ]
+   },
+   "providers": [
+    {
+     "provider": "novita",
+     "status": "live",
+     "context_length": 1048576,
+     "pricing": {
+      "input": 1.4,
+      "output": 4.4
+     },
+     "is_free": false,
+     "supports_tools": true,
+     "supports_structured_output": true,
+     "first_token_latency_ms": 902,
+     "throughput": 49.270976236752134,
+     "is_model_author": false
+    },
+    {
+     "provider": "nscale",
+     "status": "live",
+     "context_length": 1048576,
+     "pricing": {
+      "input": 1.4,
+      "output": 4.4
+     },
+     "is_free": false,
+     "supports_tools": true,
+     "supports_structured_output": true,
+     "first_token_latency_ms": 570.4,
+     "throughput": 118.65550119890354,
+     "is_model_author": false
+    },
+    {
+     "provider": "featherless-ai",
+     "status": "live",
+     "is_free": false,
+     "is_model_author": false
+    },
+    {
+     "provider": "zai-org",
+     "status": "live",
+     "is_free": false,
+     "supports_tools": true,
+     "supports_structured_output": true,
+     "first_token_latency_ms": 1012.8,
+     "throughput": 58.68665353662404,
+     "is_model_author": true
+    },
+    {
+     "provider": "scaleway",
+     "status": "live",
+     "is_free": false,
+     "supports_tools": true,
+     "supports_structured_output": true,
+     "first_token_latency_ms": 508.2,
+     "throughput": 176.05253664020216,
+     "is_model_author": false
+    },
+    {
+     "provider": "baseten",
+     "status": "live",
+     "context_length": 1048576,
+     "pricing": {
+      "input": 1.4,
+      "output": 4.4
+     },
+     "is_free": false,
+     "supports_tools": true,
+     "supports_structured_output": true,
+     "first_token_latency_ms": 1114,
+     "throughput": 77.86783489907842,
+     "is_model_author": false
+    },
+    {
+     "provider": "deepinfra",
+     "status": "live",
+     "context_length": 1048576,
+     "pricing": {
+      "input": 0.9,
+      "output": 4
+     },
+     "is_free": false,
+     "supports_tools": true,
+     "supports_structured_output": true,
+     "first_token_latency_ms": 379,
+     "throughput": 30.070632273487398,
+     "is_model_author": false
+    }
+   ]
+  },
+  {
+   "id": "zai-org/GLM-5.3-BF16",
+   "object": "model",
+   "created": 1787640235,
+   "owned_by": "zai-org",
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "output_modalities": [
+     "text"
+    ]
+   },
+   "providers": [
+    {
+     "provider": "zai-org",
+     "status": "live",
+     "is_free": false,
+     "supports_tools": true,
+     "supports_structured_output": true,
+     "first_token_latency_ms": 1043.2,
+     "throughput": 55.0716710374061,
+     "is_model_author": true
+    }
+   ]
+  }
+ ]
+}

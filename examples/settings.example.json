@@ -1,0 +1,17 @@
+{
+  "chat_agent": "claude",
+  "agent_permissions": "safe",
+  "answer_style": "default",
+  "time_zone": null,
+  "claude_notify": false,
+  "network": {
+    "mode": "direct"
+  },
+  "blocked_mcps": [],
+  "git_skip_hooks": false,
+  "git_trust_directories": false,
+  "updates_enabled": true,
+  "update_source": null,
+  "agy_bridge_family": null,
+  "discord_presence": false
+}

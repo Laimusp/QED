@@ -1,0 +1,395 @@
+/* ---------- a workbook and a csv in the file viewer (T-309, SheetStage.tsx): a sheet as Excel draws it on the dark card ---------- */
+/* the card: the formula bar, the notice, the grid, the tabs of the sheets; on a phone — the whole stage, no round */
+.ss-card {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+}
+.ss.touch .ss-card {
+  border-radius: 0;
+  box-shadow: none;
+}
+.ss-loading {
+  align-items: center;
+  justify-content: center;
+}
+
+/* the formula bar: the address of the cell, its formula or value (an editor for a finger) */
+.ss-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.ss-addr,
+.ss-fx {
+  height: 30px;
+  margin: 0;
+  border: none;
+  border-radius: var(--r-sm);
+  background: var(--bg-field);
+  /* a field is sunk (ui/design/volume.md): the card is the field's own colour, the inner shadow tells them apart */
+  box-shadow: var(--sink);
+  color: var(--fg-0);
+  font-family: var(--mono);
+  font-size: var(--fs-13);
+  line-height: 18px;
+}
+.ss-addr {
+  flex: none;
+  width: 84px;
+  padding: 0 8px;
+  text-align: center;
+}
+.ss-fx {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 8px;
+  color: var(--fg-prose);
+  resize: none;
+  white-space: pre;
+  overflow: hidden;
+}
+.ss-addr:focus,
+.ss-fx.editing {
+  outline: 2px solid var(--ring);
+  outline-offset: 0;
+}
+.ss-fx:not(.editing):focus {
+  outline: none;
+}
+.ss-bar-btn {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  color: var(--fg-1);
+}
+.ss.touch .ss-addr,
+.ss.touch .ss-fx {
+  height: var(--ctl-lg);
+  /* 16 px: Safari on an iPhone does not zoom the page into a field this big */
+  font-size: 16px;
+  line-height: 22px;
+}
+.ss.touch .ss-addr {
+  width: 72px;
+}
+.ss.touch .ss-fx {
+  padding: 8px;
+}
+.ss.touch .ss-bar-btn {
+  width: var(--ctl-lg);
+  height: var(--ctl-lg);
+}
+
+/* the notice under the bar: the .fv-bar of the viewer as a line of the card */
+.fv-bar.ss-note {
+  flex: none;
+  flex-wrap: nowrap;
+  margin: 0;
+  padding: 6px 8px 6px 12px;
+  border-radius: 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-1);
+  box-shadow: none;
+  color: var(--fg-1);
+}
+.fv-bar.ss-note.err {
+  color: var(--err);
+}
+.ss-note-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.ss-note .btn {
+  flex: none;
+}
+.ss.touch .ss-note .btn.sm {
+  min-height: var(--ctl-lg);
+}
+.ss.touch .ss-note-x {
+  width: var(--ctl-lg);
+  height: var(--ctl-lg);
+}
+
+/* the grid: the scroller, the canvas at the zoom (its size comes inline), the bands that stick */
+.ss-scroll {
+  position: relative;
+  background: var(--bg-chat);
+}
+.ss-canvas {
+  position: relative;
+  color: var(--fg-prose);
+  font-size: calc(13px * var(--z, 1));
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+/* the head of the columns and the frozen rows: stuck to the top over the rest */
+.ss-top {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--bg-chat);
+}
+/* the numbers of the rows and the frozen columns: stuck to the left; the corner — to both */
+.ss-corner,
+.ss-left {
+  position: sticky;
+  left: 0;
+  z-index: 6;
+  background: var(--bg-chat);
+}
+.ss-body {
+  position: relative;
+  z-index: 1;
+}
+.ss-left {
+  height: 100%;
+}
+
+/* a line of the grid: one per row and per column (Excel's grid, quiet) */
+.ss-gl {
+  position: absolute;
+  background: var(--fill-2);
+  pointer-events: none;
+}
+
+/* a cell with something in it: its words at the bottom, as in Excel; a text runs over the empty cells to its right */
+.ss-c {
+  position: absolute;
+  z-index: 1;
+  box-sizing: border-box;
+  display: flex;
+  align-items: flex-end;
+  padding: 0 calc(4px * var(--z, 1)) calc(2px * var(--z, 1));
+  overflow: hidden;
+  white-space: pre;
+}
+.ss-c.a-left {
+  justify-content: flex-start;
+  text-align: left;
+}
+.ss-c.a-center {
+  justify-content: center;
+  text-align: center;
+}
+.ss-c.a-right {
+  justify-content: flex-end;
+  text-align: right;
+}
+.ss-c.v-top {
+  align-items: flex-start;
+  padding-top: calc(2px * var(--z, 1));
+}
+.ss-c.v-mid {
+  align-items: center;
+  padding-bottom: 0;
+}
+.ss-c.wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ss-c.b {
+  color: var(--fg-0);
+  font-weight: 600;
+}
+.ss-c.i {
+  font-style: italic;
+}
+.ss-c.u {
+  text-decoration: underline;
+}
+.ss-c.x {
+  text-decoration: line-through;
+}
+.ss-c.u.x {
+  text-decoration: underline line-through;
+}
+.ss-c.err {
+  color: var(--err);
+}
+/* a merged cell and a text running over its neighbours cover the grid under them and draw their own edges */
+.ss-c.merged,
+.ss-c.spill {
+  background: var(--bg-chat);
+  box-shadow:
+    inset 0 -1px 0 var(--fill-2),
+    inset -1px 0 0 var(--fill-2);
+}
+/* an edit not saved: a warm tint and a line under it — over the cell itself, not the neighbours its text runs over */
+.ss-c.ed::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: -1;
+  width: var(--own, 100%);
+  box-sizing: border-box;
+  border-bottom: 2px solid var(--warn);
+  background: var(--warn-dim);
+  pointer-events: none;
+}
+
+/* the heads: letters of the columns, numbers of the rows; the chosen cell's lit */
+.ss-h {
+  position: absolute;
+  z-index: 2;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: var(--bg-1);
+  box-shadow:
+    inset -1px 0 0 var(--line),
+    inset 0 -1px 0 var(--line);
+  color: var(--fg-2);
+  white-space: nowrap;
+  cursor: default;
+}
+.ss-hc {
+  top: 0;
+}
+.ss-hr {
+  left: 0;
+  justify-content: flex-end;
+  padding-right: calc(6px * var(--z, 1));
+}
+.ss-h.on {
+  background: var(--bg-3);
+  color: var(--fg-0);
+}
+.ss-hc.on {
+  box-shadow:
+    inset -1px 0 0 var(--line),
+    inset 0 -2px 0 var(--accent);
+}
+.ss-hr.on {
+  box-shadow:
+    inset -2px 0 0 var(--accent),
+    inset 0 -1px 0 var(--line);
+}
+
+/* the chosen cell: a frame of the accent (dimmer when the keys are not on the grid) */
+.ss-sel {
+  position: absolute;
+  z-index: 4;
+  box-sizing: border-box;
+  border: 2px solid var(--accent-line);
+  pointer-events: none;
+}
+.ss:has(.ss-sink:focus) .ss-sel,
+.ss.touch .ss-sel {
+  border-color: var(--accent);
+}
+/* the editor over the cell (a mouse): as wide as its longest line, up to 640 */
+.ss-editor {
+  position: absolute;
+  z-index: 5;
+  box-sizing: border-box;
+  margin: 0;
+  padding: calc(2px * var(--z, 1)) calc(4px * var(--z, 1));
+  border: 2px solid var(--accent);
+  border-radius: 0;
+  background: var(--bg-field);
+  color: var(--fg-0);
+  font: inherit;
+  line-height: 1.25;
+  white-space: pre;
+  overflow: hidden;
+  resize: none;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* the tabs of the sheets and the count of unsaved cells; a phone scrolls the tabs sideways */
+.ss-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-1);
+}
+.ss-tabs {
+  flex: 0 1 auto;
+  display: flex;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  touch-action: pan-x;
+}
+.ss-tab {
+  flex: none;
+  max-width: 220px;
+  height: 26px;
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--fg-1);
+  font: inherit;
+  font-size: var(--fs-13);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.ss-tab:hover {
+  background: var(--fill-1);
+  color: var(--fg-0);
+}
+.ss-tab.on {
+  background: var(--bg-3);
+  color: var(--fg-0);
+  font-weight: 600;
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.ss-tab:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.ss.touch .ss-tab {
+  height: var(--ctl-lg);
+  padding: 0 16px;
+}
+.ss-status {
+  margin-left: auto;
+  padding: 0 12px;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  white-space: nowrap;
+}
+
+/* the field that holds the keys of the grid on a PC: there, but not seen */
+.ss-sink {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+}

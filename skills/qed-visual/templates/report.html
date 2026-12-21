@@ -1,0 +1,781 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Отчёт — QED</title>
+<style>
+  :root {
+    --bg: #161513;
+    --panel: #1b1917;
+    --card: #22201e;
+    --ctl: #2c2a26;
+    --ctl-hover: #36332e;
+    --line: rgba(255, 255, 255, 0.10);
+    --line-strong: rgba(255, 255, 255, 0.20);
+    --text: #ebe9e6;
+    --muted: #aba69f;
+    --subtle: #85817a;
+    --accent: #ff9f43;
+    --accent-soft: rgba(255, 159, 67, 0.14);
+    --ok: #3ddc97;
+    --ok-soft: rgba(61, 220, 151, 0.14);
+    --stop: #ff6b6b;
+    --stop-soft: rgba(255, 107, 107, 0.15);
+    --human: #58a6ff;
+    --human-soft: rgba(88, 166, 255, 0.15);
+    --r-sm: 8px;
+    --r-md: 10px;
+    --r-lg: 14px;
+    --r-xl: 18px;
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.40);
+    --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html {
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+  }
+  html, body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Roboto, Inter, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    min-height: 100%;
+    overflow-x: clip;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  .app {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: max(20px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) max(40px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  /* Header */
+  .header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .head-main {
+    min-width: 0;
+    flex: 1 1 320px;
+  }
+  .head-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .badge {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid rgba(255, 159, 67, 0.35);
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .period {
+    color: var(--muted);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+  .header h1 {
+    font-size: clamp(20px, 3vw, 26px);
+    font-weight: 700;
+    line-height: 1.25;
+    overflow-wrap: break-word;
+  }
+  .subtitle {
+    margin-top: 4px;
+    color: var(--muted);
+    font-size: 14px;
+    max-width: 720px;
+    overflow-wrap: break-word;
+  }
+
+  /* Verdict callout */
+  .verdict {
+    background: var(--panel);
+    border: 1.5px solid var(--line-strong);
+    border-radius: var(--r-lg);
+    padding: 16px 18px;
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .verdict.tone-ok { border-color: rgba(61, 220, 151, 0.55); background: #19221e; }
+  .verdict.tone-active { border-color: rgba(255, 159, 67, 0.55); background: #221d17; }
+  .verdict.tone-stop { border-color: rgba(255, 107, 107, 0.60); background: #241919; }
+  .verdict.tone-human { border-color: rgba(88, 166, 255, 0.55); background: #191f26; }
+  .verdict-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex: 0 0 10px;
+    margin-top: 6px;
+    background: var(--accent);
+  }
+  .verdict.tone-ok .verdict-dot { background: var(--ok); }
+  .verdict.tone-stop .verdict-dot { background: var(--stop); }
+  .verdict.tone-human .verdict-dot { background: var(--human); }
+  .verdict-body { min-width: 0; }
+  .verdict-label {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+  .verdict-text {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text);
+    overflow-wrap: break-word;
+  }
+
+  /* KPI strip */
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    padding: 15px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  .kpi-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .kpi-label {
+    font-size: 13px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .kpi-val {
+    font-size: clamp(22px, 3vw, 28px);
+    font-weight: 700;
+    line-height: 1.15;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+    overflow-wrap: break-word;
+  }
+  .kpi-sub {
+    font-size: 13px;
+    color: var(--subtle);
+    line-height: 1.35;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 700;
+    white-space: nowrap;
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--muted);
+  }
+  .pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .pill.active { background: var(--accent-soft); color: var(--accent); }
+  .pill.stop { background: var(--stop-soft); color: var(--stop); }
+  .pill.human { background: var(--human-soft); color: var(--human); }
+
+  /* Filter tabs */
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .filter-btn {
+    border: 1px solid var(--line-strong);
+    background: var(--panel);
+    color: var(--muted);
+    min-height: 40px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    touch-action: manipulation;
+    white-space: nowrap;
+    transition: background 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .filter-btn:hover { background: var(--card); color: var(--text); }
+  .filter-btn.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #161513;
+    font-weight: 700;
+  }
+  .filter-btn:focus-visible, summary:focus-visible {
+    outline: 2px solid var(--human);
+    outline-offset: 2px;
+  }
+
+  /* Panels */
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--r-xl);
+    padding: 18px 20px;
+    box-shadow: var(--shadow);
+  }
+  .panel-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .panel-head h2 {
+    font-size: 17px;
+    font-weight: 700;
+    line-height: 1.3;
+  }
+  .panel-note {
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  /* Comparison bars */
+  .bars {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .bar-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .bar-meta {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 14px;
+  }
+  .bar-name { font-weight: 600; color: var(--text); min-width: 0; overflow-wrap: break-word; }
+  .bar-num {
+    flex: none;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+  }
+  .bar-track {
+    height: 10px;
+    border-radius: 999px;
+    background: var(--card);
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 220ms var(--ease);
+  }
+  .bar-fill.ok { background: var(--ok); }
+  .bar-fill.stop { background: var(--stop); }
+  .bar-fill.human { background: var(--human); }
+
+  /* Cards grid */
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    padding: 15px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+  .card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .card-cat {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--subtle);
+  }
+  .card h3 {
+    font-size: 15.5px;
+    font-weight: 700;
+    line-height: 1.35;
+    overflow-wrap: break-word;
+  }
+  .card p {
+    font-size: 14px;
+    color: #d6d2cc;
+    overflow-wrap: break-word;
+  }
+  .card details {
+    margin-top: 4px;
+    border-top: 1px solid var(--line);
+    padding-top: 8px;
+  }
+  .card summary {
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--human);
+    min-height: 32px;
+    display: flex;
+    align-items: center;
+    user-select: none;
+    touch-action: manipulation;
+  }
+  .card details p {
+    margin-top: 6px;
+    font-size: 13.5px;
+    color: var(--muted);
+  }
+
+  /* Responsive table */
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--bg);
+  }
+  table {
+    width: 100%;
+    min-width: 540px;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: 13.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  th {
+    position: sticky;
+    top: 0;
+    padding: 10px 12px;
+    background: var(--card);
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 700;
+    text-align: left;
+    white-space: nowrap;
+    border-bottom: 1px solid var(--line-strong);
+  }
+  td {
+    padding: 9px 12px;
+    border-top: 1px solid var(--line);
+    vertical-align: top;
+    color: var(--text);
+  }
+  tbody tr:first-child td { border-top: 0; }
+  tbody tr:hover td { background: rgba(255, 255, 255, 0.025); }
+  .num { text-align: right; white-space: nowrap; }
+
+  /* Takeaways */
+  .steps {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    list-style: none;
+  }
+  .steps li {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    padding: 11px 14px;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    font-size: 14px;
+  }
+  .step-num {
+    flex: none;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Laptop / Tablet */
+  @media (max-width: 960px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  /* Phone */
+  @media (max-width: 680px) {
+    .app {
+      padding: max(14px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(28px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+      gap: 12px;
+    }
+    .panel { padding: 15px 14px; border-radius: var(--r-lg); }
+    .cards { grid-template-columns: 1fr; }
+    .filters {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      padding-bottom: 4px;
+    }
+    .kpi { padding: 13px 14px; }
+  }
+  @media (max-width: 390px) {
+    .kpis { grid-template-columns: 1fr; }
+  }
+
+  /* Touch ergonomics */
+  @media (pointer: coarse) {
+    .filter-btn { min-height: 44px; padding: 9px 16px; }
+    .card summary { min-height: 44px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; }
+  }
+
+  /* Clean Print / Save as PDF on desktop browsers */
+  @media print {
+    :root {
+      --bg: #ffffff;
+      --panel: #ffffff;
+      --card: #f6f6f5;
+      --line: #d9d9d6;
+      --line-strong: #bdbdb8;
+      --text: #161513;
+      --muted: #4b4844;
+      --subtle: #66635e;
+    }
+    html, body { background: #ffffff; color: #161513; }
+    .app { max-width: none; padding: 0; }
+    .panel, .kpi, .card, .verdict { box-shadow: none; break-inside: avoid; }
+    .filters { display: none; }
+    .table-wrap { overflow: visible; }
+    table { min-width: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="header">
+    <div class="head-main">
+      <div class="head-meta">
+        <span class="badge" id="r-badge"></span>
+        <span class="period" id="r-period"></span>
+      </div>
+      <h1 id="r-title"></h1>
+      <p class="subtitle" id="r-subtitle"></p>
+    </div>
+  </header>
+
+  <section class="verdict" id="r-verdict"></section>
+  <section class="kpis" id="r-kpis" aria-label="Главные показатели"></section>
+  <nav class="filters" id="r-filters" aria-label="Разделы отчёта"></nav>
+
+  <section class="panel" id="r-bars-panel">
+    <div class="panel-head">
+      <h2 id="r-bars-title"></h2>
+      <span class="panel-note" id="r-bars-note"></span>
+    </div>
+    <div class="bars" id="r-bars"></div>
+  </section>
+
+  <section class="panel" id="r-cards-panel">
+    <div class="panel-head">
+      <h2 id="r-cards-title"></h2>
+      <span class="panel-note" id="r-cards-count"></span>
+    </div>
+    <div class="cards" id="r-cards"></div>
+  </section>
+
+  <section class="panel" id="r-table-panel">
+    <div class="panel-head">
+      <h2 id="r-table-title"></h2>
+      <span class="panel-note" id="r-table-note"></span>
+    </div>
+    <div class="table-wrap" id="r-table"></div>
+  </section>
+
+  <section class="panel" id="r-steps-panel">
+    <div class="panel-head">
+      <h2 id="r-steps-title"></h2>
+    </div>
+    <ol class="steps" id="r-steps"></ol>
+  </section>
+</div>
+
+<script>
+// ==================== ДАННЫЕ ОТЧЁТА (ЗАМЕНИ ПОД ЗАДАЧУ) ====================
+const REPORT = {
+  badge: 'Отчёт',
+  period: '28.11.2026',
+  title: 'Ускорение ответов API после включения кэша',
+  subtitle: 'Сравнение задержек и нагрузки на базу до и после запуска кэша по четырём ключевым маршрутам',
+  verdict: {
+    tone: 'ok', // 'ok' | 'active' | 'stop' | 'human'
+    label: 'Главный вывод',
+    text: 'Среднее время ответа снизилось в 6 раз, а нагрузка на базу упала на 78% без потери свежести данных.'
+  },
+  // 2–4 главных показателя; tone: '' | 'ok' | 'active' | 'stop' | 'human'
+  kpis: [
+    { label: 'Средний ответ', value: '28 мс', pill: '−83%', tone: 'ok', sub: 'Было 168 мс до кэша' },
+    { label: 'Попаданий в кэш', value: '86%', pill: 'Норма', tone: 'ok', sub: 'Цель была выше 75%' },
+    { label: 'Ошибок 5xx', value: '0', pill: 'Чисто', tone: 'ok', sub: 'За 24 часа замеров' },
+    { label: 'Память кэша', value: '42 МБ', pill: 'Запас', tone: 'human', sub: 'Лимит 256 МБ' }
+  ],
+  // Полосы сравнения (убери массив или оставь пустым, если блок не нужен)
+  barsTitle: 'Задержка по маршрутам (p95)',
+  barsNote: 'Чем короче полоса, тем быстрее ответ',
+  bars: [
+    { cat: 'speed', name: 'Список заказов', value: '19 мс', pct: 18, tone: 'ok' },
+    { cat: 'speed', name: 'Карточка товара', value: '24 мс', pct: 24, tone: 'ok' },
+    { cat: 'speed', name: 'Сводка остатков', value: '41 мс', pct: 42, tone: 'active' },
+    { cat: 'risk', name: 'Выгрузка отчёта за год', value: '190 мс', pct: 95, tone: 'stop' }
+  ],
+  // Категории фильтрации
+  categories: [
+    { id: 'all', label: 'Всё' },
+    { id: 'speed', label: 'Скорость' },
+    { id: 'risk', label: 'Риски' },
+    { id: 'next', label: 'Улучшения' }
+  ],
+  cardsTitle: 'Ключевые находки',
+  cards: [
+    {
+      cat: 'speed',
+      catLabel: 'Скорость',
+      tone: 'ok',
+      status: 'Подтверждено',
+      title: 'Повторные страницы отдаются за 3–5 мс',
+      text: 'Обычная навигация по списку больше не ходит в базу — кэш держит готовый ответ 30 секунд.',
+      detail: 'На 10 000 запросов в час количество чтений базы упало с 10 000 до 2 180.'
+    },
+    {
+      cat: 'risk',
+      catLabel: 'Риски',
+      tone: 'stop',
+      status: 'Внимание',
+      title: 'Годовая выгрузка пока идёт мимо кэша',
+      text: 'Тяжёлый запрос строит отчёт заново на каждый клик и держит пиковую задержку 190 мс.',
+      detail: 'Нужен отдельный ключ по периоду и фоновое обновление раз в 5 минут.'
+    },
+    {
+      cat: 'speed',
+      catLabel: 'Скорость',
+      tone: 'ok',
+      status: 'Чисто',
+      title: 'Прогрев после перезапуска занимает 4 секунды',
+      text: 'Первые запросы после релиза проходят мягко без скачка ошибок и перегрузки базы.',
+      detail: 'Проверено на холодном старте при нагрузке 120 запросов в секунду.'
+    },
+    {
+      cat: 'next',
+      catLabel: 'Улучшения',
+      tone: 'human',
+      status: 'План',
+      title: 'Сброс кэша сразу при правке цены',
+      text: 'Сейчас новая цена видна в среднем через 15 секунд; точечный сброс уберёт задержку полностью.',
+      detail: 'Понадобится одно событие при сохранении цены, без смены формата кэша.'
+    }
+  ],
+  // Таблица (убери rows или оставь пустым, если таблица не нужна)
+  tableTitle: 'Подробные замеры по маршрутам',
+  tableNote: 'На телефоне таблица прокручивается вбок',
+  table: {
+    columns: [
+      { label: 'Маршрут', num: false },
+      { label: 'До, мс', num: true },
+      { label: 'После, мс', num: true },
+      { label: 'Попадания', num: true },
+      { label: 'Статус', num: false }
+    ],
+    rows: [
+      { cat: 'speed', cells: ['Список заказов', '184', '19', '91%', 'Отлично'] },
+      { cat: 'speed', cells: ['Карточка товара', '142', '24', '88%', 'Отлично'] },
+      { cat: 'speed', cells: ['Сводка остатков', '165', '41', '79%', 'Норма'] },
+      { cat: 'risk', cells: ['Выгрузка за год', '196', '190', '0%', 'Нужен кэш'] }
+    ]
+  },
+  stepsTitle: 'Что делаем дальше',
+  steps: [
+    'Оставляем текущий кэш в работе — целевые задержки достигнуты.',
+    'Добавляем отдельный кэш для годовой выгрузки с обновлением раз в 5 минут.',
+    'Подключаем точечный сброс при изменении цены товара.'
+  ]
+};
+
+// ==================== ЛОГИКА ОТЧЁТА ====================
+let activeCat = (REPORT.categories && REPORT.categories[0] && REPORT.categories[0].id) || 'all';
+
+function esc(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function matches(item) {
+  return activeCat === 'all' || !item.cat || item.cat === activeCat;
+}
+
+function renderStatic() {
+  document.title = (REPORT.title || 'Отчёт') + ' — QED';
+  document.getElementById('r-badge').textContent = REPORT.badge || 'Отчёт';
+  document.getElementById('r-period').textContent = REPORT.period || '';
+  document.getElementById('r-title').textContent = REPORT.title || '';
+  document.getElementById('r-subtitle').textContent = REPORT.subtitle || '';
+
+  const v = REPORT.verdict;
+  const vEl = document.getElementById('r-verdict');
+  if (v && v.text) {
+    vEl.className = 'verdict tone-' + (v.tone || 'active');
+    vEl.innerHTML = `
+      <span class="verdict-dot" aria-hidden="true"></span>
+      <div class="verdict-body">
+        <div class="verdict-label">${esc(v.label || 'Главный вывод')}</div>
+        <div class="verdict-text">${esc(v.text)}</div>
+      </div>
+    `;
+  } else {
+    vEl.style.display = 'none';
+  }
+
+  const kpis = Array.isArray(REPORT.kpis) ? REPORT.kpis : [];
+  const kEl = document.getElementById('r-kpis');
+  if (kpis.length) {
+    kEl.innerHTML = kpis.map((k) => `
+      <article class="kpi">
+        <div class="kpi-top">
+          <span class="kpi-label">${esc(k.label)}</span>
+          ${k.pill ? `<span class="pill ${esc(k.tone || '')}">${esc(k.pill)}</span>` : ''}
+        </div>
+        <div class="kpi-val">${esc(k.value)}</div>
+        ${k.sub ? `<div class="kpi-sub">${esc(k.sub)}</div>` : ''}
+      </article>
+    `).join('');
+  } else {
+    kEl.style.display = 'none';
+  }
+
+  const steps = Array.isArray(REPORT.steps) ? REPORT.steps : [];
+  const sPanel = document.getElementById('r-steps-panel');
+  if (steps.length) {
+    document.getElementById('r-steps-title').textContent = REPORT.stepsTitle || 'Что дальше';
+    document.getElementById('r-steps').innerHTML = steps.map((s, i) => `
+      <li><span class="step-num">${i + 1}.</span><span>${esc(s)}</span></li>
+    `).join('');
+  } else {
+    sPanel.style.display = 'none';
+  }
+}
+
+function renderFiltered() {
+  const cats = Array.isArray(REPORT.categories) ? REPORT.categories : [];
+  const fEl = document.getElementById('r-filters');
+  if (cats.length > 1) {
+    fEl.innerHTML = cats.map((c) => `
+      <button type="button" class="filter-btn ${c.id === activeCat ? 'active' : ''}" data-cat="${esc(c.id)}" aria-pressed="${c.id === activeCat ? 'true' : 'false'}">${esc(c.label)}</button>
+    `).join('');
+    fEl.querySelectorAll('.filter-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeCat = btn.getAttribute('data-cat') || 'all';
+        renderFiltered();
+      });
+    });
+  } else {
+    fEl.style.display = 'none';
+  }
+
+  const bars = (Array.isArray(REPORT.bars) ? REPORT.bars : []).filter(matches);
+  const bPanel = document.getElementById('r-bars-panel');
+  if (bars.length) {
+    bPanel.style.display = '';
+    document.getElementById('r-bars-title').textContent = REPORT.barsTitle || 'Сравнение';
+    document.getElementById('r-bars-note').textContent = REPORT.barsNote || '';
+    document.getElementById('r-bars').innerHTML = bars.map((b) => {
+      const pct = Math.max(2, Math.min(100, Number(b.pct) || 0));
+      return `
+        <div class="bar-row">
+          <div class="bar-meta">
+            <span class="bar-name">${esc(b.name)}</span>
+            <span class="bar-num">${esc(b.value)}</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill ${esc(b.tone || '')}" style="width:${pct}%"></div></div>
+        </div>
+      `;
+    }).join('');
+  } else {
+    bPanel.style.display = 'none';
+  }
+
+  const cards = (Array.isArray(REPORT.cards) ? REPORT.cards : []).filter(matches);
+  const cPanel = document.getElementById('r-cards-panel');
+  if (cards.length) {
+    cPanel.style.display = '';
+    document.getElementById('r-cards-title').textContent = REPORT.cardsTitle || 'Ключевые находки';
+    document.getElementById('r-cards-count').textContent = `Показано: ${cards.length}`;
+    document.getElementById('r-cards').innerHTML = cards.map((c) => `
+      <article class="card">
+        <div class="card-top">
+          <span class="card-cat">${esc(c.catLabel || '')}</span>
+          ${c.status ? `<span class="pill ${esc(c.tone || '')}">${esc(c.status)}</span>` : ''}
+        </div>
+        <h3>${esc(c.title)}</h3>
+        <p>${esc(c.text)}</p>
+        ${c.detail ? `<details><summary>Подробнее</summary><p>${esc(c.detail)}</p></details>` : ''}
+      </article>
+    `).join('');
+  } else {
+    cPanel.style.display = 'none';
+  }
+
+  const tbl = REPORT.table;
+  const rows = tbl && Array.isArray(tbl.rows) ? tbl.rows.filter(matches) : [];
+  const tPanel = document.getElementById('r-table-panel');
+  if (tbl && Array.isArray(tbl.columns) && rows.length) {
+    tPanel.style.display = '';
+    document.getElementById('r-table-title').textContent = REPORT.tableTitle || 'Таблица';
+    document.getElementById('r-table-note').textContent = REPORT.tableNote || '';
+    const head = tbl.columns.map((col) => `<th class="${col.num ? 'num' : ''}">${esc(col.label)}</th>`).join('');
+    const body = rows.map((r) => `<tr>${tbl.columns.map((col, i) => `<td class="${col.num ? 'num' : ''}">${esc((r.cells && r.cells[i]) ?? '')}</td>`).join('')}</tr>`).join('');
+    document.getElementById('r-table').innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  } else {
+    tPanel.style.display = 'none';
+  }
+}
+
+renderStatic();
+renderFiltered();
+</script>
+</body>
+</html>

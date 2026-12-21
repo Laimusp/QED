@@ -1,0 +1,4 @@
+# После слияния ветки QED ничего не запускает.
+# Выбор записывает команда qed release set --merge-only
+release:
+  mode: merge

@@ -1,0 +1,31 @@
+# boot1 cols=200 rows=30 t=4045ms type=alternate baseY=0 viewportY=0 length=30 cursor=(2,26) appCursor=false
+01|
+02| ▐▛███▛█   Claude Code v2.1.309
+03|▝▜██████▀  Haiku 5.5 · Claude Max
+04| ▝▝   ▝▝   ~\qed · /rc
+05|
+06|
+07|❯ This is a terminal UI test; do not read or edit any files. Do exactly two things, then stop: (1) Call the Agent tool with subagent_type general-purpose, description size test wait,                  
+08|  run_in_background true, and a prompt telling the agent: call the Bash tool six times, strictly one after another (never in parallel), each time with timeout 120000 and exactly this command: node -e 
+09|  'setTimeout(()=>{},110000)' ; do nothing else; then reply ok. (2) Call the Bash tool with run_in_background true and the command sleep 607. Do not wait for either of them. Reply with the single     
+10|  word started.                                                                                                                                                                                         
+11|
+12|
+13|
+14|
+15|
+16|
+17|
+18|
+19|
+20|
+21|
+22|
+23|
+24|* Ruminating…
+25|                                                                                                                                                                                    ◐ medium · /effort  
+26|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+27|❯ 
+28|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+29|
+30|  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 2 agents

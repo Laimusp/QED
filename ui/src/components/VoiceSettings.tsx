@@ -1,0 +1,502 @@
+/** Voice engines and the shared network route. Secrets are write-only. */
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { NETWORK_MODES, VOICE_ENGINES, type NetworkMode, type VoiceCheckResponse, type VoiceEngine } from '@shared/api';
+import { NETWORK_MODE_LABEL, VOICE_ENGINE_LABEL, proxyLabel } from '@shared/labels';
+import { IcChevronDown } from '../icons2';
+import { planLabel } from '../lib/helpers';
+import { useStore } from '../store';
+import { voiceReady, checkVoice, loadVoice, loadVoiceModels, notReadyWords, saveVoice } from '../voice/settings';
+import { SettingRow } from './Settings';
+
+const sentence = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+const Err = ({ text }: { text: string }) => <span className="set-err">{sentence(text)}</span>;
+
+/** The section is there once the server answered GET /api/voice (an older server has no voice input). */
+export const useVoiceShown = () => useStore((s) => s.voice !== null);
+
+/** «работает, задержка 340 мс» — or why OpenRouter was not reached. */
+function wayWords(c: VoiceCheckResponse): ReactNode {
+  if (!c.ok) return <Err text={c.error ?? 'OpenRouter не ответил'} />;
+  return (
+    <span className="voice-ok">
+      <span className="dot8 ok" aria-hidden />
+      {c.proxy ? `${proxyLabel(c.proxy)} — работает` : 'OpenRouter отвечает напрямую'}, задержка {c.latency_ms} мс
+    </span>
+  );
+}
+
+function KeyRow() {
+  const status = useStore((s) => s.voice);
+  const [editing, setEditing] = useState(false);
+  const [key, setKey] = useState('');
+  const [busy, setBusy] = useState<'save' | 'check' | 'forget' | null>(null);
+  const [note, setNote] = useState<ReactNode>(null);
+  const has = !!status?.key;
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    const k = key.trim();
+    if (!k || busy) return;
+    setBusy('save');
+    setNote(null);
+    const c = await checkVoice({ key: k });
+    if (c.key?.ok === false || (!c.ok && c.error && !c.key)) {
+      setBusy(null);
+      setNote(<Err text={c.key?.error ?? c.error ?? 'ключ не принят'} />);
+      return;
+    }
+    const why = await saveVoice({ key: k });
+    setBusy(null);
+    if (why) {
+      setNote(<Err text={why} />);
+      return;
+    }
+    setKey('');
+    setEditing(false);
+    // OpenRouter not reached: the key is kept, but not checked yet — the proxy may be what is missing
+    setNote(c.ok ? <span className="voice-ok">Ключ работает</span> : <Err text={`Ключ сохранён, но не проверен: ${c.error ?? 'OpenRouter не ответил'}`} />);
+  };
+  const check = async () => {
+    setBusy('check');
+    setNote(null);
+    const c = await checkVoice({});
+    setBusy(null);
+    if (!c.ok) setNote(wayWords(c));
+    else if (c.key?.ok === false) setNote(<Err text={c.key.error ?? 'OpenRouter не принял ключ'} />);
+    else setNote(<span className="voice-ok">Ключ работает, задержка {c.latency_ms} мс</span>);
+  };
+  const forget = async () => {
+    if (busy || !window.confirm('Убрать ключ OpenRouter с этого ПК? Голосовой ввод перестанет работать.')) return;
+    setBusy('forget');
+    const why = await saveVoice({ key: null });
+    setBusy(null);
+    setNote(why ? <Err text={why} /> : null);
+  };
+  if (has && !editing) {
+    return (
+      <SettingRow label="Ключ OpenRouter" hint={note ?? status?.key}>
+        <button className="btn sm" disabled={!!busy} onClick={() => void check()}>
+          {busy === 'check' ? 'Проверяю…' : 'Проверить'}
+        </button>
+        <button className="btn sm" disabled={!!busy} onClick={() => setEditing(true)}>
+          Заменить
+        </button>
+        <button className="btn sm danger framed" disabled={!!busy} onClick={() => void forget()}>
+          {busy === 'forget' ? 'Убираю…' : 'Убрать'}
+        </button>
+      </SettingRow>
+    );
+  }
+  const hint = note ?? (
+    <>
+      Ключ — на{' '}
+      <a className="linklike" href="https://openrouter.ai/keys" target="_blank" rel="noreferrer">
+        openrouter.ai/keys
+      </a>
+    </>
+  );
+  return (
+    <SettingRow label="Ключ OpenRouter" hint={hint} wide>
+      <form className="remote-key" onSubmit={save}>
+        <input
+          className="input"
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          placeholder="sk-or-v1-…"
+          aria-label="Ключ OpenRouter"
+          value={key}
+          disabled={busy === 'save'}
+          onChange={(e) => setKey(e.target.value)}
+        />
+        <button className="btn" type="submit" disabled={!key.trim() || !!busy}>
+          {busy === 'save' ? 'Проверяю ключ…' : 'Сохранить'}
+        </button>
+        {has && (
+          <button
+            className="btn ghost"
+            type="button"
+            disabled={!!busy}
+            onClick={() => {
+              setEditing(false);
+              setKey('');
+              setNote(null);
+            }}
+          >
+            Отмена
+          </button>
+        )}
+      </form>
+    </SettingRow>
+  );
+}
+
+/** The mode is shared by voice, models, catalogs and quota reads. */
+export function ProxyRow() {
+  const status = useStore((s) => s.voice);
+  const saved = status?.proxy ?? null;
+  const mode = status?.network_mode ?? (saved ? 'strict-proxy' : 'direct');
+  const saveMode = mode === 'direct' && !saved ? 'strict-proxy' : mode;
+  const [editing, setEditing] = useState(false);
+  const [line, setLine] = useState('');
+  const [busy, setBusy] = useState<'check' | 'save' | 'forget' | null>(null);
+  /** the last check: of the pasted line (`failed` keeps it for «Сохранить всё равно») or of the saved way */
+  const [last, setLast] = useState<{ c: VoiceCheckResponse; failedLine?: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  /** The pasted line: read, its kind found, OpenRouter reached through it — and saved when it works. */
+  const tryLine = async (text: string) => {
+    const t = text.trim();
+    if (!t || busy) return;
+    setBusy('check');
+    setError(null);
+    setLast(null);
+    const c = await checkVoice({ proxy: t });
+    if (!c.ok) {
+      setBusy(null);
+      setLast({ c, failedLine: c.proxy ? t : undefined });
+      return;
+    }
+    setBusy('save');
+    const why = await saveVoice({ proxy: t, network_mode: saveMode, ...(c.proxy?.kind ? { proxy_kind: c.proxy.kind } : {}) });
+    setBusy(null);
+    if (why) {
+      setError(why);
+      return;
+    }
+    setLine('');
+    setEditing(false);
+    setLast({ c });
+  };
+  const saveAnyway = async () => {
+    const t = last?.failedLine;
+    if (!t || busy) return;
+    setBusy('save');
+    const why = await saveVoice({ proxy: t, network_mode: saveMode });
+    setBusy(null);
+    if (why) setError(why);
+    else {
+      setLine('');
+      setEditing(false);
+      setLast(null);
+    }
+  };
+  const check = async () => {
+    setBusy('check');
+    setError(null);
+    const c = await checkVoice({});
+    setBusy(null);
+    setLast({ c });
+  };
+  const forget = async () => {
+    if (busy || (mode !== 'direct' && !window.confirm('Убрать прокси и разрешить прямые подключения?'))) return;
+    setBusy('forget');
+    const why = await saveVoice({ proxy: null, network_mode: 'direct' });
+    setBusy(null);
+    setLast(null);
+    if (why) setError(why);
+  };
+
+  const choose = async (value: NetworkMode) => {
+    if (busy || value === mode) return;
+    setBusy('save');
+    setLast(null);
+    const why = await saveVoice({ network_mode: value });
+    setBusy(null);
+    setError(why || null);
+  };
+  const result = error ? <Err text={error} /> : busy === 'check' ? 'Проверяю, отвечает ли OpenRouter…' : busy === 'save' ? 'Сохраняю…' : last ? wayWords(last.c) : null;
+
+  if (!editing) {
+    const hint = result ?? (saved ? proxyLabel(saved) : 'Не задан. Добавь адрес, чтобы включить прокси');
+    const detail = mode === 'strict-proxy' ? 'Если прокси недоступен, запросы остановятся' :
+      mode === 'prefer-proxy' ? 'Если прокси недоступен, QED сможет подключиться напрямую' :
+      'QED подключается без прокси';
+    return (
+      <>
+        <SettingRow label="Подключение к сети" hint={`Модели, голосовой ввод, каталоги и квоты Antigravity. ${detail}`}>
+          <span className="select">
+            <select aria-label="Режим подключения" value={mode} disabled={!!busy} onChange={(e) => void choose(e.target.value as NetworkMode)}>
+              {NETWORK_MODES.map((m) => (
+                <option key={m} value={m} disabled={m !== 'direct' && !saved}>{NETWORK_MODE_LABEL[m]}</option>
+              ))}
+            </select>
+            <IcChevronDown size={16} />
+          </span>
+        </SettingRow>
+        <SettingRow label="Прокси" hint={hint}>
+          <button className="btn sm" disabled={!!busy} onClick={() => void check()}>
+            {busy === 'check' ? 'Проверяю…' : 'Проверить'}
+          </button>
+          <button
+            className="btn sm"
+            disabled={!!busy}
+            onClick={() => {
+              setEditing(true);
+              setLast(null);
+              setError(null);
+            }}
+          >
+            {saved ? 'Заменить' : 'Добавить'}
+          </button>
+          {saved && (
+            <button className="btn sm danger framed" disabled={!!busy} onClick={() => void forget()}>
+              {busy === 'forget' ? 'Убираю…' : 'Убрать'}
+            </button>
+          )}
+        </SettingRow>
+      </>
+    );
+  }
+  return (
+    <SettingRow label="Прокси" hint={result ?? `Проверка через OpenRouter. После сохранения — «${NETWORK_MODE_LABEL[saveMode]}»`} wide>
+      <form
+        className="remote-key"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void tryLine(line);
+        }}
+      >
+        <input
+          className="input"
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          autoFocus
+          placeholder="proxy.example.org:8080:логин:пароль или socks5://…"
+          aria-label="Строка прокси"
+          value={line}
+          disabled={!!busy}
+          onChange={(e) => {
+            setLine(e.target.value);
+            if (last) setLast(null);
+          }}
+          // pasted — checked at once: nothing to press
+          onPaste={(e) => {
+            const pasted = e.clipboardData.getData('text');
+            if (!pasted.trim()) return;
+            e.preventDefault();
+            setLine(pasted.trim());
+            void tryLine(pasted);
+          }}
+        />
+        <button className="btn" type="submit" disabled={!line.trim() || !!busy}>
+          {busy === 'check' ? 'Проверяю…' : 'Проверить'}
+        </button>
+        {last?.failedLine && (
+          <button className="btn ghost" type="button" disabled={!!busy} onClick={() => void saveAnyway()}>
+            Сохранить всё равно
+          </button>
+        )}
+        <button
+          className="btn ghost"
+          type="button"
+          disabled={!!busy}
+          onClick={() => {
+            setEditing(false);
+            setLine('');
+            setLast(null);
+            setError(null);
+          }}
+        >
+          Отмена
+        </button>
+      </form>
+    </SettingRow>
+  );
+}
+
+function ModelRow() {
+  const status = useStore((s) => s.voice);
+  const list = useStore((s) => s.voiceModels);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  if (!status) return null;
+  const models = list?.models ?? [];
+  const value = status.model ?? status.default_model;
+  const listed = models.some((m) => m.id === value);
+  const name = (id: string) => models.find((m) => m.id === id)?.name ?? id;
+  const problem = error ?? (list?.error && !models.length ? list.error : null);
+  const hint = problem ? <Err text={problem} /> : list ? undefined : 'Читаю список…';
+  const choose = async (id: string) => {
+    setBusy(true);
+    setError(null);
+    const why = await saveVoice({ model: id === status.default_model && !status.model ? null : id });
+    setBusy(false);
+    if (why) setError(why);
+  };
+  return (
+    <SettingRow label="Модель" hint={hint}>
+      <span className={`select${busy || !models.length ? ' disabled' : ''}`}>
+        <select value={value} disabled={busy || !models.length} aria-label="Модель распознавания речи" onChange={(e) => void choose(e.currentTarget.value)}>
+          {!listed && (
+            <option value={value} disabled>
+              {name(value)}
+            </option>
+          )}
+          {models.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.name}
+            </option>
+          ))}
+        </select>
+        <IcChevronDown size={16} />
+      </span>
+    </SettingRow>
+  );
+}
+
+function EngineRow() {
+  const status = useStore((s) => s.voice);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!status?.engine) return null;
+  const engine = status.engine;
+  const choose = async (e: VoiceEngine) => {
+    if (busy || e === engine) return;
+    setBusy(true);
+    setError(null);
+    const why = await saveVoice({ engine: e });
+    if (!why && e === 'openrouter') void loadVoiceModels();
+    setBusy(false);
+    if (why) setError(why);
+  };
+  const hint = error ? (
+    <Err text={`Не сохранено: ${error}`} />
+  ) : engine === 'codex' ? (
+    'Запись отправится в ChatGPT по входу Codex. Это экспериментальная функция, сервис может хранить запись'
+  ) : engine === 'openai' ? (
+    'Запись отправится только на указанный адрес. Подойдут OpenAI, Groq или свой сервер Whisper'
+  ) : (
+    'Запись отправится в OpenRouter. Расходы спишутся с его счёта'
+  );
+  return (
+    <SettingRow label="Распознаёт" hint={hint}>
+      <span className="select">
+        <select aria-label="Кто распознаёт речь" value={engine} disabled={busy} onChange={(e) => void choose(e.target.value as VoiceEngine)}>
+          {VOICE_ENGINES.filter((e) => e !== 'openai' || status.openai).map((e) => (
+            <option key={e} value={e}>{VOICE_ENGINE_LABEL[e]}</option>
+          ))}
+        </select>
+        <IcChevronDown size={16} />
+      </span>
+    </SettingRow>
+  );
+}
+
+/** «Вход Codex» (T-169): the ChatGPT login of Codex the recordings go by, and a check of the whole way. */
+function CodexRow() {
+  const status = useStore((s) => s.voice);
+  const helper = useStore((s) => s.helpers?.find((h) => h.id === 'codex'));
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<ReactNode>(null);
+  // a login made meanwhile in «Второе мнение» (its row changes): auth.json is read again
+  useEffect(() => {
+    void loadVoice();
+  }, [helper?.state, helper?.account]);
+  const c = status?.codex;
+  if (!c) return null;
+  const check = async () => {
+    setBusy(true);
+    setNote(null);
+    const r = await checkVoice({ engine: 'codex' });
+    setBusy(false);
+    setNote(
+      r.ok ? (
+        <span className="voice-ok">
+          <span className="dot8 ok" aria-hidden />
+          Распознавание отвечает, задержка {r.latency_ms} мс
+        </span>
+      ) : (
+        <Err text={r.error ?? 'ChatGPT не ответил'} />
+      ),
+    );
+  };
+  const who = [c.plan ? `ChatGPT ${planLabel(c.plan)}` : 'ChatGPT', c.email].filter(Boolean).join(' · ');
+  const hint = note ?? (c.login === 'ready' ? who : <Err text={notReadyWords(status)} />);
+  return (
+    <SettingRow label="Вход Codex" hint={hint}>
+      <button className="btn sm" disabled={busy || c.login !== 'ready'} onClick={() => void check()}>
+        {busy ? 'Проверяю…' : 'Проверить'}
+      </button>
+    </SettingRow>
+  );
+}
+
+/** Keep the three fields in one patch so an old key cannot follow a new destination. */
+function SpeechRows() {
+  const status = useStore((s) => s.voice);
+  const saved = status?.openai;
+  const [url, setUrl] = useState(saved?.url ?? '');
+  const [model, setModel] = useState(saved?.model || 'whisper-1');
+  const [key, setKey] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<ReactNode>(null);
+  if (!status || !saved) return null;
+  const changed = url.trim() !== saved.url || model.trim() !== saved.model || !!key;
+  const submit = async (forget = false) => {
+    if (busy) return;
+    setBusy(true);
+    const why = await saveVoice({ openai: { url: url.trim(), model: model.trim(), ...(forget ? { key: null } : key.trim() ? { key: key.trim() } : {}) } });
+    setBusy(false);
+    if (why) return setNote(<Err text={why} />);
+    setUrl(new URL(url.trim()).href);
+    setKey('');
+    setNote(<span className="voice-ok">{forget ? 'Ключ убран' : 'Настройки сохранены'}</span>);
+  };
+  const check = async () => {
+    setBusy(true);
+    const c = await checkVoice({ engine: 'openai' });
+    setBusy(false);
+    setNote(c.ok ? <span className="voice-ok">Сервис отвечает, задержка {c.latency_ms} мс</span> : <Err text={c.error ?? 'Сервис не ответил'} />);
+  };
+  const address = (value: string, name?: string) => {
+    setNote(null);
+    setKey('');
+    setUrl(value);
+    if (name) setModel(name);
+  };
+  const hint = saved.has_key && url.trim() !== saved.url ? 'При смене адреса старый ключ удалится' :
+    saved.has_key ? 'Ключ сохранён на ПК. Оставь поле пустым, чтобы сохранить его' : 'Можно оставить пустым, если сервер не требует ключа';
+  return (
+    <>
+      <SettingRow label="Адрес распознавания" hint="Выбери пример или впиши полный адрес. Для сервиса на этом ПК можно использовать HTTP" wide>
+        <div className="remote-key">
+          <input className="input" type="url" aria-label="Адрес распознавания" autoComplete="off" spellCheck={false} disabled={busy}
+            placeholder="https://api.openai.com/v1/audio/transcriptions" value={url} onChange={(e) => address(e.target.value)} />
+        </div>
+      </SettingRow>
+      <SettingRow label="Примеры">
+        <button className="btn sm" disabled={busy} onClick={() => address('https://api.openai.com/v1/audio/transcriptions', 'whisper-1')}>OpenAI</button>
+        <button className="btn sm" disabled={busy} onClick={() => address('https://api.groq.com/openai/v1/audio/transcriptions', 'whisper-large-v3-turbo')}>Groq</button>
+        <button className="btn sm" disabled={busy} onClick={() => address('http://127.0.0.1:8000/v1/audio/transcriptions', 'whisper-1')}>На этом ПК</button>
+      </SettingRow>
+      <SettingRow label="Модель" wide>
+        <div className="remote-key">
+          <input className="input" aria-label="Модель распознавания речи" spellCheck={false} disabled={busy}
+            value={model} placeholder="whisper-1" onChange={(e) => { setModel(e.target.value); setNote(null); }} />
+        </div>
+      </SettingRow>
+      <SettingRow label="Ключ сервиса" hint={hint} wide>
+        <div className="remote-key">
+          <input className="input" type="password" autoComplete="off" aria-label="Ключ сервиса" disabled={busy}
+            placeholder={saved.has_key && saved.url === url ? 'Вставь новый ключ для замены' : 'Ключ'} value={key} onChange={(e) => { setKey(e.target.value); setNote(null); }} />
+          {saved.has_key && !changed && <button className="btn sm danger framed" disabled={busy} onClick={() => void submit(true)}>Убрать</button>}
+        </div>
+      </SettingRow>
+      <SettingRow label="Распознавание" hint={note ?? 'Для проверки отправится короткая запись тишины'}>
+        <button className="btn sm" disabled={busy || changed || !voiceReady(status)} onClick={() => void check()}>Проверить</button>
+        <button className="btn sm" disabled={busy || !changed || !url.trim() || !model.trim()} onClick={() => void submit()}>Сохранить</button>
+      </SettingRow>
+    </>
+  );
+}
+
+export function VoiceSettings() {
+  const engine = useStore((s) => s.voice?.engine);
+  return (
+    <>
+      <EngineRow />
+      {engine === 'codex' ? <CodexRow /> : engine === 'openai' ? <SpeechRows /> : <><KeyRow /><ModelRow /></>}
+    </>
+  );
+}

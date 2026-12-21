@@ -1,0 +1,409 @@
+/*
+ * The file viewer's Word, slides and archive stages (T-309, ui/design/chat-files.md §«Просмотрщик»). Loaded with their
+ * chunk, never with the board. Paper and slides are the document's own colours (white, its theme) on the dark stage;
+ * the archive's list is a card of the chat. Tokens for everything that is the board's; a document's look is its own.
+ */
+
+/* ---------- a document that zooms: the scroller, its content as wide as the zoomed pages, the pages centred --------- */
+.fv-office-wait {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  justify-content: center;
+  pointer-events: none;
+}
+.fv-office-scroll {
+  position: relative;
+}
+/* the zoomed box's place: at least the stage's width, the pages centred in it. The content (the zoom's anchor and its
+   live scale) is exactly as wide as the pages: a point of it moves with the zoom in proportion, and the centring margin
+   around it is the outer box's, not the content's */
+.fv-office-center {
+  width: max-content;
+  min-width: 100%;
+}
+.fv-office-content {
+  width: max-content;
+  margin: 0 auto;
+}
+.fv-office-zoom {
+  width: max-content;
+}
+
+/* ---------- Word: docx-preview's pages as paper; its own wrapper loses its grey and its padding ------------------- */
+.fv-docx-styles {
+  display: none;
+}
+.fv-docx .fv-dx-wrapper {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  row-gap: 24px;
+  padding: 0;
+  background: transparent;
+  /* a document's own defaults, not the board's: Word's single line, black text, no smoothing tricks */
+  color: #000;
+  font-family: Calibri, Carlito, 'Segoe UI', Arial, sans-serif;
+  font-size: 11pt;
+  line-height: normal;
+  letter-spacing: normal;
+  font-optical-sizing: auto;
+  -webkit-font-smoothing: auto;
+  text-rendering: auto;
+  color-scheme: light;
+}
+/* the viewer's picture rule (`.pv-stage img`: a block, a radius, a shadow, fitted to the stage) is not for the pictures
+   inside a page or a slide: they are the document's, inline, at their own size */
+.fv-office .fv-dx-wrapper img,
+.fv-office .fv-slide img {
+  display: inline;
+  max-width: none;
+  max-height: none;
+  object-fit: fill;
+  border-radius: 0;
+  box-shadow: none;
+}
+/* the board sizes every box by its border; docx-preview lays a page out for the browser's default */
+.fv-docx .fv-dx-wrapper * {
+  box-sizing: content-box;
+}
+.fv-docx .fv-dx-wrapper > section.fv-dx {
+  box-sizing: border-box;
+  flex: none;
+  margin: 0;
+  box-shadow: var(--shadow-float);
+}
+.fv-docx .fv-dx-wrapper ::selection,
+.fv-slide ::selection {
+  background: var(--accent-dim-hover);
+}
+
+/* ---------- slides: a ribbon of the slides at their own size in px, zoomed together ------------------------------ */
+.fv-slides {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.fv-slide-frame {
+  position: relative;
+  flex: none;
+  box-shadow: var(--shadow-float);
+  /* a long deck: a slide out of view is not painted (its size is set, Ctrl+F still finds its text) */
+  content-visibility: auto;
+}
+.fv-slide-hidden > .fv-slide {
+  opacity: 0.5;
+}
+/* «Скрыт при показе» over a hidden slide: the board's mark, its size undone from the zoom (--fv-unzoom = 1 / zoom) */
+.fv-slide-tag {
+  position: absolute;
+  top: calc(8px * var(--fv-unzoom, 1));
+  left: calc(8px * var(--fv-unzoom, 1));
+  padding: calc(2px * var(--fv-unzoom, 1)) calc(8px * var(--fv-unzoom, 1));
+  border-radius: calc(6px * var(--fv-unzoom, 1));
+  background: var(--bg-float);
+  box-shadow: var(--raise);
+  color: var(--fg-1);
+  font-family: var(--font);
+  font-size: calc(13px * var(--fv-unzoom, 1));
+  line-height: 1.5;
+  pointer-events: none;
+}
+.fv-slide {
+  position: relative;
+  overflow: hidden;
+  color: #000;
+  font-family: Calibri, Carlito, 'Segoe UI', Arial, sans-serif;
+  font-size: 18pt;
+  line-height: 1.2;
+  letter-spacing: normal;
+  font-optical-sizing: auto;
+  -webkit-font-smoothing: auto;
+  text-rendering: auto;
+  color-scheme: light;
+}
+.fv-slide-text {
+  overflow: visible;
+}
+.fv-slide-p {
+  margin: 0;
+  overflow-wrap: break-word;
+  tab-size: 96px;
+}
+.fv-slide a {
+  color: inherit;
+  text-decoration: underline;
+}
+.fv-slide a:hover {
+  text-underline-offset: auto;
+}
+.fv-slide-table {
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+.fv-slide-table td {
+  overflow: hidden;
+  overflow-wrap: break-word;
+}
+/* a picture of a kind the browser does not draw (EMF, WMF, TIFF): its place */
+.fv-slide-nopic {
+  background: #e8e8e8;
+}
+.fv-slide-chart svg {
+  display: block;
+  overflow: visible;
+}
+/* «2 / 10» in the head: as wide for 9 as for 10 */
+.fv-slide-count {
+  flex: none;
+  min-width: 56px;
+  text-align: center;
+}
+
+/* ---------- an archive: a card of the chat with its list ------------------------------------------------------- */
+.fv-zip {
+  align-items: center;
+}
+.fv-zip-card {
+  display: flex;
+  flex-direction: column;
+  width: min(960px, 100%);
+  min-height: 0;
+  max-height: 100%;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+}
+.fv-zip.touch .fv-zip-card {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+}
+.fv-zip-sum {
+  flex: none;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  box-shadow: var(--seam-hi);
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+}
+.fv-zip-empty,
+.fv-zip-more {
+  padding: 12px 16px;
+}
+.fv-zip-scroll {
+  flex: 1 1 auto;
+}
+.fv-zip-list {
+  margin: 0;
+  padding: 4px 0 8px;
+  list-style: none;
+}
+.fv-zip-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 88px 88px 136px;
+  align-items: center;
+  column-gap: 12px;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 16px 0 12px;
+  color: var(--fg-0);
+  font-size: var(--fs-14);
+  text-align: left;
+}
+button.fv-zip-row:hover {
+  background: var(--fill-1);
+}
+button.fv-zip-row:active {
+  background: var(--fill-2);
+}
+.fv-zip-cols {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  min-height: 32px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-chat);
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+.fv-zip-cols .fv-zip-name {
+  padding-left: 12px;
+}
+.fv-zip-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.fv-zip-chev,
+.fv-zip-ic {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-2);
+}
+.fv-zip-chev {
+  width: 14px;
+}
+.fv-zip-ic {
+  color: var(--fg-1);
+}
+.fv-zip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fv-zip-count {
+  flex: none;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+.fv-zip-row.locked .fv-zip-label {
+  color: var(--fg-2);
+}
+.fv-zip-size,
+.fv-zip-date {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+.fv-zip-cols .fv-zip-size,
+.fv-zip-cols .fv-zip-date {
+  color: var(--fg-2);
+}
+/* a finger: the name on its line, the facts under it, a row of 52 */
+.fv-zip.touch .fv-zip-row {
+  display: flex;
+  min-height: 52px;
+  padding-right: 16px;
+}
+.fv-zip.touch .fv-zip-name {
+  display: grid;
+  grid-template-columns: 14px 16px minmax(0, 1fr);
+  column-gap: 6px;
+  row-gap: 2px;
+  width: 100%;
+}
+.fv-zip.touch .fv-zip-chev,
+.fv-zip.touch .fv-zip-ic {
+  grid-row: 1 / span 2;
+}
+.fv-zip.touch .fv-zip-meta {
+  grid-column: 3;
+  overflow: hidden;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- a file inside, opened: the bar back to the list, its view under it --------------------------------- */
+.fv-zip-open {
+  align-items: stretch;
+}
+.fv-zip-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding-bottom: 8px;
+}
+.fv-zip-back,
+.fv-zip-save {
+  flex: none;
+  gap: 6px;
+}
+.fv-zip-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-0);
+  font-size: var(--fs-14);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fv-zip-bar-size {
+  flex: none;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+}
+.fv-zip.touch .fv-zip-bar {
+  padding: 4px 8px 8px;
+}
+.fv-zip.touch .fv-zip-back,
+.fv-zip.touch .fv-zip-save {
+  width: var(--ctl-lg);
+  height: var(--ctl-lg);
+  padding: 0;
+  background: var(--bg-float);
+  box-shadow: var(--raise);
+}
+.fv-zip.touch .fv-zip-back span,
+.fv-zip.touch .fv-zip-save span {
+  display: none;
+}
+.fv-zip-body {
+  position: relative;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.fv-zip-msg {
+  margin: auto;
+  padding: 24px;
+  text-align: center;
+}
+.fv-zip-pic {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+}
+.fv-zip-pic img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-float);
+}
+.fv-zip-text {
+  border-radius: var(--r-lg);
+  background: var(--bg-chat-code);
+  box-shadow: var(--shadow-float);
+}
+.fv-zip.touch .fv-zip-text {
+  border-radius: 0;
+}
+.fv-zip-text pre {
+  margin: 0;
+  padding: 12px 16px;
+  color: var(--fg-0);
+  font-family: var(--mono);
+  font-size: var(--fs-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+.fv-zip-cut {
+  padding: 0 16px 12px;
+}
+/* a PDF, a document, slides inside: their own stage fills the place under the bar */
+.fv-zip-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.fv-zip-stage .fv-fill {
+  inset: 0;
+}

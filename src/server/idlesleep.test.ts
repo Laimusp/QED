@@ -1,0 +1,682 @@
+/**
+ * Automatic idle sleep of free board sessions (T-312): unit tests for IdleSleepService + helper checks
+ * (hasSessionCrons, AgyBackground.hasSchedule), and end-to-end server tests over HTTP/WS with FakePty/FakeJournal.
+ */
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  END_REASON_IDLE,
+  END_REASON_TASK_CLOSED,
+  isIdleAsleep,
+  type CreateSessionResponse,
+  type ErrorResponse,
+  type ServerMessage,
+  type SessionInfo,
+  type SettingsResponse,
+} from '../shared/api.js';
+import { IDLE_ASLEEP_LABEL, idleSleepDuration, sessionStateLabel } from '../shared/labels.js';
+import { hasSessionCrons } from '../shared/schema.js';
+import { readSession, writeSession } from '../shared/store.js';
+import { AgyBackground } from './agy/background.js';
+import { journalFile } from './chat/paths.js';
+import { IdleSleepService, type IdleSleepMode } from './idlesleep.js';
+import type { PtyManager } from './pty.js';
+import { startServer, type RunningServer } from './serve.js';
+import {
+  FAKE_CLAUDE,
+  FakeJournal,
+  FakePty,
+  api,
+  askBody,
+  connect,
+  is,
+  makeRepo,
+  noRunner,
+  postAsk,
+  sleep,
+  waitFor,
+  type Conn,
+} from './chat-testkit.js';
+
+function fakeInfo(id: string, extra: Partial<SessionInfo> = {}): SessionInfo {
+  return {
+    session_id: id,
+    task: null,
+    chat: true,
+    cwd: 'C:\\repo',
+    cols: 80,
+    rows: 24,
+    state: 'waiting',
+    started: '2026-12-11T10:00:00.000Z',
+    updated: '2026-12-11T10:00:00.000Z',
+    state_since: '2026-12-11T10:00:00.000Z',
+    ...extra,
+  };
+}
+
+describe('IdleSleepService (unit)', () => {
+  it('puts an unprotected session to sleep once timeout elapses and respects idle_sleep = false', () => {
+    let now = Date.parse('2026-12-11T10:00:00.000Z');
+    let enabled = true;
+    let minutes = 60;
+    const live = new Set(['s1']);
+    const sleptCalls: Array<{ id: string; min: number }> = [];
+    const svc = new IdleSleepService({
+      settings: () => ({ idle_sleep: enabled, idle_sleep_minutes: minutes }),
+      candidates: () => (live.has('s1') ? [fakeInfo('s1')] : []),
+      protectReason: () => null,
+      sleep: (info, m) => {
+        sleptCalls.push({ id: info.session_id, min: m });
+        return 'graceful';
+      },
+      forceKill: () => {},
+      isLive: (id) => live.has(id),
+      keepRunning: () => {},
+      log: () => {},
+      now: () => now,
+      exitGraceMs: 5_000,
+    });
+
+    // 59 min — not yet
+    now += 59 * 60_000;
+    expect(svc.tick()).toEqual([]);
+
+    // disabled — never sleeps even past timeout
+    now += 10 * 60_000;
+    enabled = false;
+    expect(svc.tick()).toEqual([]);
+
+    // enabled again — sleeps immediately on next tick
+    enabled = true;
+    expect(svc.tick()).toEqual(['s1']);
+    expect(sleptCalls).toEqual([{ id: 's1', min: 69 }]);
+    expect(svc.isSleeping('s1')).toBe(true);
+
+    // second tick while still exiting does not sleep it twice
+    expect(svc.tick()).toEqual([]);
+    svc.onExit('s1');
+    live.delete('s1');
+    expect(svc.isSleeping('s1')).toBe(false);
+    svc.stop();
+  });
+
+  it('refreshes the idle clock continuously while protected so full timeout starts after work ends', () => {
+    let now = Date.parse('2026-12-11T10:00:00.000Z');
+    let protectedBy: string | null = 'session-cron';
+    const live = new Set(['s1']);
+    const svc = new IdleSleepService({
+      settings: () => ({ idle_sleep: true, idle_sleep_minutes: 60 }),
+      candidates: () => [fakeInfo('s1')],
+      protectReason: () => protectedBy,
+      sleep: () => 'kill',
+      forceKill: () => {},
+      isLive: (id) => live.has(id),
+      keepRunning: () => {},
+      log: () => {},
+      now: () => now,
+    });
+
+    // 5 hours pass while protected — clock stays fresh
+    now += 300 * 60_000;
+    expect(svc.tick()).toEqual([]);
+    expect(svc.lastActiveAt('s1')).toBe(now);
+
+    // protection clears: 59 min later still awake
+    protectedBy = null;
+    now += 59 * 60_000;
+    expect(svc.tick()).toEqual([]);
+
+    // 1 more min (60 min after protection cleared): now sleeps
+    now += 60_000;
+    expect(svc.tick()).toEqual(['s1']);
+    svc.stop();
+  });
+
+  it('touch resets clock; touch with cancelSleep cancels fallback kill and calls keepRunning', async () => {
+    vi.useFakeTimers();
+    try {
+      let now = Date.parse('2026-12-11T10:00:00.000Z');
+      const live = new Set(['s1']);
+      const forceKilled: string[] = [];
+      const kept: string[] = [];
+      const svc = new IdleSleepService({
+        settings: () => ({ idle_sleep: true, idle_sleep_minutes: 30 }),
+        candidates: () => [fakeInfo('s1')],
+        protectReason: () => null,
+        sleep: () => 'graceful',
+        forceKill: (id) => {
+          forceKilled.push(id);
+          live.delete(id);
+        },
+        isLive: (id) => live.has(id),
+        keepRunning: (id) => kept.push(id),
+        log: () => {},
+        now: () => now,
+        exitGraceMs: 2_000,
+      });
+
+      now += 25 * 60_000;
+      svc.touch('s1');
+      now += 25 * 60_000;
+      expect(svc.tick()).toEqual([]);
+
+      now += 10 * 60_000;
+      expect(svc.tick()).toEqual(['s1']);
+      expect(svc.isSleeping('s1')).toBe(true);
+
+      // real activity proves /exit did not close the session
+      svc.touch('s1', now, { cancelSleep: true });
+      expect(svc.isSleeping('s1')).toBe(false);
+      expect(kept).toEqual(['s1']);
+
+      vi.advanceTimersByTime(5_000);
+      expect(forceKilled).toEqual([]);
+      svc.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('graceful /exit falls back to forceKill after exitGraceMs, and waitExit escalates promptly', async () => {
+    vi.useFakeTimers();
+    try {
+      let now = Date.parse('2026-12-11T10:00:00.000Z');
+      const live = new Set(['s1', 's2']);
+      const forceKilled: string[] = [];
+      const logs: string[] = [];
+      const svc = new IdleSleepService({
+        settings: () => ({ idle_sleep: true, idle_sleep_minutes: 10 }),
+        candidates: () => [...live].map((id) => fakeInfo(id)),
+        protectReason: () => null,
+        sleep: (): IdleSleepMode => 'graceful',
+        forceKill: (id) => {
+          forceKilled.push(id);
+          live.delete(id);
+          svc.onExit(id);
+        },
+        isLive: (id) => live.has(id),
+        keepRunning: () => {},
+        log: (l) => logs.push(l),
+        now: () => now,
+        exitGraceMs: 4_000,
+      });
+
+      now += 15 * 60_000;
+      expect(svc.tick().sort()).toEqual(['s1', 's2']);
+
+      // user sends a message to s1 right away -> waitExit escalates within <= 1 s instead of 4 s
+      const waiting = svc.waitExit('s1');
+      vi.advanceTimersByTime(1_000);
+      await waiting;
+      expect(forceKilled).toEqual(['s1']);
+      expect(svc.isSleeping('s1')).toBe(false);
+
+      // s2 stays silent until exitGraceMs -> fallback kill fires and logs
+      vi.advanceTimersByTime(3_000);
+      expect(forceKilled).toEqual(['s1', 's2']);
+      expect(logs.some((l) => l.includes('s2') && l.includes('/exit'))).toBe(true);
+      svc.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('restore clamps persisted timestamp to now and survives restarts', () => {
+    const now = Date.parse('2026-12-11T12:00:00.000Z');
+    const svc = new IdleSleepService({
+      settings: () => ({ idle_sleep: true, idle_sleep_minutes: 60 }),
+      candidates: () => [fakeInfo('s1')],
+      protectReason: () => null,
+      sleep: () => 'kill',
+      forceKill: () => {},
+      isLive: () => true,
+      keepRunning: () => {},
+      log: () => {},
+      now: () => now,
+    });
+    svc.restore('s1', now + 60_000); // future timestamp clamped
+    expect(svc.lastActiveAt('s1')).toBe(now);
+    svc.restore('s1', now - 120 * 60_000);
+    expect(svc.tick()).toEqual(['s1']);
+    svc.stop();
+  });
+});
+
+describe('hasSessionCrons, AgyBackground.hasSchedule and labels (T-312)', () => {
+  it('hasSessionCrons detects active Claude Code session_crons and ignores empty/missing', () => {
+    expect(hasSessionCrons({})).toBe(false);
+    expect(hasSessionCrons({ session_crons: [] })).toBe(false);
+    expect(hasSessionCrons({ session_crons: [{ id: 'c1', cron: '*/5 * * * *' }] })).toBe(true);
+  });
+
+  it('AgyBackground.hasSchedule stays true for standing IsDaemon=true crons even though hasAwaited is false', () => {
+    const bg = new AgyBackground();
+    bg.onUpdate({
+      toolCallId: 'cron-1',
+      name: 'schedule',
+      status: 'in_progress',
+      rawInput: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: 'проверь статус' },
+    });
+    expect(bg.hasAwaited()).toBe(false);
+    expect(bg.hasSchedule()).toBe(true);
+
+    bg.onUpdate({ toolCallId: 'cron-1', status: 'completed' });
+    expect(bg.hasSchedule()).toBe(false);
+  });
+
+  it('sessionStateLabel and idleSleepDuration format sleeping sessions and durations in Russian', () => {
+    expect(sessionStateLabel({ state: 'ended', end_reason: END_REASON_IDLE })).toBe(IDLE_ASLEEP_LABEL);
+    expect(sessionStateLabel({ state: 'ended', end_reason: 'exit' })).toBe('сессия закончилась');
+    expect(idleSleepDuration(15)).toBe('15 мин');
+    expect(idleSleepDuration(60)).toBe('1 ч');
+    expect(idleSleepDuration(240)).toBe('4 ч');
+    expect(idleSleepDuration(90)).toBe('1 ч 30 мин');
+    expect(idleSleepDuration(1440)).toBe('24 ч');
+  });
+});
+
+describe('Idle sleep & transparent wake end-to-end (T-312)', () => {
+  let root: string;
+  let home: string;
+  let srv: RunningServer;
+  let base: string;
+  let wsUrl: string;
+  let pty: FakePty;
+  let now: number;
+  const journals: FakeJournal[] = [];
+  const logs: string[] = [];
+  const conns: Conn[] = [];
+  const saved = { ...process.env };
+
+  beforeAll(async () => {
+    root = makeRepo('qed-idle-');
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-idle-home-'));
+    process.env.QED_HOME = home;
+    process.env.QED_CLAUDE_HOME = home;
+    process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
+    now = Date.parse('2026-12-11T10:00:00.000Z');
+    pty = new FakePty();
+    srv = await startServer({
+      root,
+      port: 0,
+      runner: noRunner,
+      pty: pty as unknown as PtyManager,
+      staticDir: null,
+      recentFile: path.join(home, 'recent.json'),
+      settingsFile: path.join(home, 'settings.json'),
+      log: (l) => void logs.push(l),
+      watch: false,
+      idleSleep: false, // ticked deterministically in tests
+      idleNow: () => now,
+      idleExitGraceMs: 250,
+      claudeWakeReadyMs: 2_000,
+      createJournal: (o) => {
+        const j = new FakeJournal(o);
+        journals.push(j);
+        return j;
+      },
+      imageDir: path.join(home, 'images'),
+    });
+    base = srv.url;
+    wsUrl = base.replace('http', 'ws') + '/ws';
+  });
+
+  afterEach(async () => {
+    pty.onWrite = null;
+    pty.holdKills = false;
+    while (conns.length) conns.pop()!.close();
+    // reset settings back to default
+    await api(base, 'PATCH', '/api/settings', { idle_sleep: true, idle_sleep_minutes: 240 });
+    logs.length = 0;
+  });
+
+  afterAll(async () => {
+    await srv.close();
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  async function openWaitingChat(): Promise<{ id: string; journal: FakeJournal }> {
+    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: null, cols: 120, rows: 30 });
+    expect(r.status, r.text).toBe(201);
+    const id = r.body.session.session_id;
+    const journal = journals.find((j) => j.o.session === id)!;
+    // move session from 'starting' to 'waiting' via Stop hook
+    await api(base, 'POST', '/hook', { event: 'stop', session_id: id, task: null, cwd: root, payload: {}, state: 'waiting' });
+    expect(srv.app.sessions.get(id)?.state).toBe('waiting');
+    return { id, journal };
+  }
+
+  it('sleeps an idle waiting session with /exit, logs it, keeps it in sessions list, and skips chatNotes', async () => {
+    const { id } = await openWaitingChat();
+    pty.onWrite = (wid, data) => {
+      if (wid === id && data === '/exit\r') setImmediate(() => pty.exit(id, 0));
+    };
+
+    // 3 h 59 m — still awake
+    now += 239 * 60_000;
+    expect(srv.app.idleSleep.tick()).toEqual([]);
+    expect(pty.isLive(id)).toBe(true);
+
+    // 4 h — sleeps gracefully
+    now += 60_000;
+    expect(srv.app.idleSleep.tick()).toEqual([id]);
+    expect(pty.writes.some((w) => w.id === id && w.data === '/exit\r')).toBe(true);
+    await waitFor(() => !pty.isLive(id), 2_000, 'idle /exit');
+
+    const info = srv.app.sessions.get(id)!;
+    expect(isIdleAsleep(info)).toBe(true);
+    expect(info.state).toBe('ended');
+    expect(info.end_reason).toBe(END_REASON_IDLE);
+    // PTY released immediately on idle sleep
+    expect(pty.has(id)).toBe(false);
+    // stays in sessions.list() and persisted on disk with chat=true
+    expect(srv.app.sessions.list().some((s) => s.session_id === id)).toBe(true);
+    const onDisk = readSession(root, id);
+    expect(onDisk?.end_reason).toBe(END_REASON_IDLE);
+    expect(onDisk?.chat).toBe(true);
+    // server logged the idle sleep with duration
+    expect(logs.some((l) => l.includes('сон при простое:') && l.includes('4 ч'))).toBe(true);
+
+    await api(base, 'DELETE', `/api/sessions/${id}`);
+  });
+
+  it('protects active states, limit sleep, session_crons (even across stop-failure), held AskUserQuestion, and ignores idle_prompt / xterm focus', async () => {
+    const { id } = await openWaitingChat();
+
+    // 1. running, background, needs_input are protected
+    for (const st of ['running', 'background', 'needs_input'] as const) {
+      await api(base, 'POST', '/hook', { event: st === 'running' ? 'user-prompt-submit' : st === 'background' ? 'stop' : 'notification', session_id: id, task: null, cwd: root, payload: {}, state: st });
+      expect(srv.app.idleProtectReason(srv.app.sessions.get(id)!)).toBe(st);
+    }
+
+    // 2. limit with asleep=true is protected; limit without asleep is NOT protected
+    await api(base, 'POST', '/hook', { event: 'stop-failure', session_id: id, task: null, cwd: root, payload: { error: 'rate_limit' }, state: 'limit' });
+    srv.app.sessions.get(id)!.asleep = { kind: 'five_hour', until: '2026-12-11T16:00:00Z' };
+    expect(srv.app.idleProtectReason(srv.app.sessions.get(id)!)).toBe('limit-sleep');
+    delete srv.app.sessions.get(id)!.asleep;
+    expect(srv.app.idleProtectReason(srv.app.sessions.get(id)!)).toBeNull();
+
+    // 3. Claude Code session_crons protects the session AND persists across stop-failure (Esc / rate limit)
+    await api(base, 'POST', '/hook', {
+      event: 'stop',
+      session_id: id,
+      task: null,
+      cwd: root,
+      payload: { session_crons: [{ id: 'cron-1', cron: '*/5 * * * *' }] },
+      state: 'waiting',
+    });
+    expect(srv.app.idleProtectReason(srv.app.sessions.get(id)!)).toBe('session-cron');
+    expect(srv.app.ptyMeta(id).has_crons).toBe(true);
+
+    // Even after a stop-failure, cron protection stays active!
+    await api(base, 'POST', '/hook', { event: 'stop-failure', session_id: id, task: null, cwd: root, payload: { error: 'rate_limit' }, state: 'limit' });
+    expect(srv.app.idleProtectReason(srv.app.sessions.get(id)!)).toBe('session-cron');
+
+    // Once Stop reports no session_crons, protection clears
+    await api(base, 'POST', '/hook', { event: 'stop', session_id: id, task: null, cwd: root, payload: { session_crons: [] }, state: 'waiting' });
+    expect(srv.app.idleProtectReason(srv.app.sessions.get(id)!)).toBeNull();
+    expect(srv.app.ptyMeta(id).has_crons).toBeUndefined();
+
+    // 4. Held AskUserQuestion (/hook/ask) keeps state='waiting' yet protects the session from idle sleep
+    const held = postAsk(base, id, askBody(id, 'AskUserQuestion', 'tool-ask-idle'));
+    await waitFor(() => srv.app.idleProtectReason(srv.app.sessions.get(id)!) === 'held-ask', 2_000, 'held-ask');
+    const askId = srv.app.chat.asks.ofSession(id)[0]!.id;
+    const ans = await api(base, 'POST', `/api/sessions/${id}/answer`, { ask: askId, answers: { 'Какой цвет?': 'синий' } });
+    expect(ans.status, ans.text).toBe(204);
+    await held;
+    await api(base, 'POST', '/hook', { event: 'stop', session_id: id, task: null, cwd: root, payload: {}, state: 'waiting' });
+    expect(srv.app.idleProtectReason(srv.app.sessions.get(id)!)).toBeNull();
+
+    // 5. idle_prompt notification and xterm focus reports (\x1b[I / \x1b[O) do NOT reset the idle clock
+    srv.app.idleSleep.touch(id, now);
+    const baseline = srv.app.idleSleep.lastActiveAt(id)!;
+    now += 30 * 60_000;
+    await api(base, 'POST', '/hook', {
+      event: 'notification',
+      session_id: id,
+      task: null,
+      cwd: root,
+      payload: { notification_type: 'idle_prompt' },
+      state: 'waiting',
+    });
+    expect(srv.app.idleSleep.lastActiveAt(id)).toBe(baseline);
+
+    const c = await connect(wsUrl);
+    conns.push(c);
+    await c.wait(is('state'));
+    c.send({ type: 'input', session: id, data: '\x1b[I' });
+    c.send({ type: 'input', session: id, data: '\x1b[O' });
+    await sleep(60);
+    expect(srv.app.idleSleep.lastActiveAt(id)).toBe(baseline);
+
+    // Real terminal input DOES reset the idle clock
+    c.send({ type: 'input', session: id, data: 'hello' });
+    await waitFor(() => srv.app.idleSleep.lastActiveAt(id) === now, 2_000, 'real input resets clock');
+
+    await api(base, 'DELETE', `/api/sessions/${id}`);
+  });
+
+  it('transparently wakes an idle-asleep session on a new chat message under the same id (--resume when journal exists, --session-id when empty)', async () => {
+    const { id } = await openWaitingChat();
+    // Create a journal file so wake uses `--resume`
+    const jFile = journalFile(root, id);
+    fs.mkdirSync(path.dirname(jFile), { recursive: true });
+    fs.writeFileSync(jFile, '{"type":"user","message":{"content":"привет"}}\n');
+
+    pty.onWrite = (wid, data) => {
+      if (wid === id && data === '/exit\r') setImmediate(() => pty.exit(id, 0));
+    };
+    now += 241 * 60_000;
+    expect(srv.app.idleSleep.tick()).toEqual([id]);
+    await waitFor(() => !pty.isLive(id), 2_000, 'slept');
+    expect(isIdleAsleep(srv.app.sessions.get(id)!)).toBe(true);
+
+    // Prepare fake Claude readiness signal on spawn + prompt confirmation on Enter
+    const spawnedBefore = pty.spawned.length;
+    const origSpawn = pty.spawn.bind(pty);
+    const spawnSpy = vi.spyOn(pty, 'spawn').mockImplementation((o) => {
+      const res = origSpawn(o);
+      // simulate Claude Code enabling bracketed paste right after starting
+      setTimeout(() => pty.emit('data', o.id, Buffer.from('\x1b[?2004h')), 25);
+      return res;
+    });
+    pty.onWrite = (wid, data) => {
+      if (wid === id && data === '\r') {
+        void api(base, 'POST', '/hook', {
+          event: 'user-prompt-submit',
+          session_id: id,
+          task: null,
+          cwd: root,
+          payload: { prompt: 'продолжаем работу' },
+          state: 'running',
+        });
+      }
+    };
+
+    try {
+      const sent = await api(base, 'POST', `/api/sessions/${id}/chat`, { text: 'продолжаем работу' });
+      expect(sent.status, sent.text).toBe(204);
+      expect(pty.spawned.length).toBe(spawnedBefore + 1);
+      const resumed = pty.spawned.at(-1)!;
+      expect(resumed.id).toBe(id);
+      expect(resumed.args).toContain('--resume');
+      expect(resumed.args).toContain(id);
+      expect(pty.isLive(id)).toBe(true);
+      expect(isIdleAsleep(srv.app.sessions.get(id)!)).toBe(false);
+      // pasted message reached the resumed PTY
+      expect(pty.writes.some((w) => w.id === id && w.data.includes('продолжаем работу'))).toBe(true);
+      expect(logs.some((l) => l.includes('сессия разбужена после простоя'))).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+
+    await api(base, 'DELETE', `/api/sessions/${id}`);
+
+    // Second case: sleeping session with NO journal yet -> wakes with `--session-id` via POST /api/sessions/:id/wake
+    const { id: freshId } = await openWaitingChat();
+    pty.onWrite = (wid, data) => {
+      if (wid === freshId && data === '/exit\r') setImmediate(() => pty.exit(freshId, 0));
+    };
+    now += 241 * 60_000;
+    expect(srv.app.idleSleep.tick()).toEqual([freshId]);
+    await waitFor(() => !pty.isLive(freshId), 2_000, 'fresh slept');
+
+    const wakeRes = await api<{ session: SessionInfo }>(base, 'POST', `/api/sessions/${freshId}/wake`);
+    expect(wakeRes.status, wakeRes.text).toBe(200);
+    expect(wakeRes.body.session.session_id).toBe(freshId);
+    expect(wakeRes.body.session.state).toBe('starting');
+    const freshSpawn = pty.spawned.at(-1)!;
+    expect(freshSpawn.args).toContain('--session-id');
+    expect(freshSpawn.args).toContain(freshId);
+
+    await api(base, 'DELETE', `/api/sessions/${freshId}`);
+  });
+
+  it('wakes cleanly when a message arrives during the /exit grace window (waitExit escalates to kill, then resumes)', async () => {
+    const { id } = await openWaitingChat();
+    const jFile = journalFile(root, id);
+    fs.mkdirSync(path.dirname(jFile), { recursive: true });
+    fs.writeFileSync(jFile, '{"type":"user","message":{"content":"раз"}}\n');
+
+    // Do NOT exit automatically on /exit\r — simulate slow shutdown
+    pty.onWrite = null;
+    now += 241 * 60_000;
+    expect(srv.app.idleSleep.tick()).toEqual([id]);
+    expect(srv.app.idleSleep.isSleeping(id)).toBe(true);
+    expect(pty.isLive(id)).toBe(true);
+
+    const origSpawn = pty.spawn.bind(pty);
+    const spawnSpy = vi.spyOn(pty, 'spawn').mockImplementation((o) => {
+      const res = origSpawn(o);
+      setTimeout(() => pty.emit('data', o.id, Buffer.from('\x1b[?2004h')), 20);
+      return res;
+    });
+    pty.onWrite = (wid, data) => {
+      if (wid === id && data === '\r') {
+        void api(base, 'POST', '/hook', {
+          event: 'user-prompt-submit',
+          session_id: id,
+          task: null,
+          cwd: root,
+          payload: { prompt: 'проснулись вовремя' },
+          state: 'running',
+        });
+      }
+    };
+
+    try {
+      const sent = await api(base, 'POST', `/api/sessions/${id}/chat`, { text: 'проснулись вовремя' });
+      expect(sent.status, sent.text).toBe(204);
+      expect(pty.wasKilled(id)).toBe(true);
+      expect(pty.isLive(id)).toBe(true);
+      expect(pty.writes.some((w) => w.id === id && w.data.includes('проснулись вовремя'))).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+
+    await api(base, 'DELETE', `/api/sessions/${id}`);
+  });
+
+  it('DELETE /api/sessions/:id dismisses a sleeping tab (even loaded from disk after restart) by marking end_reason = killed', async () => {
+    const diskId = '11111111-1111-4111-8111-111111111111';
+    writeSession(root, {
+      session_id: diskId,
+      task: null,
+      chat: true,
+      cwd: root,
+      state: 'ended',
+      started: '2026-12-11T08:00:00.000Z',
+      updated: '2026-12-11T09:00:00.000Z',
+      ended: '2026-12-11T09:00:00.000Z',
+      end_reason: END_REASON_IDLE,
+    });
+    // Reload registry from disk as after server restart
+    srv.app.sessions.applyFile(readSession(root, diskId)!, root, { restart: true });
+    expect(isIdleAsleep(srv.app.sessions.get(diskId)!)).toBe(true);
+    expect(srv.app.sessions.list().some((s) => s.session_id === diskId)).toBe(true);
+
+    // Dismiss sleeping tab
+    const del = await api(base, 'DELETE', `/api/sessions/${diskId}`);
+    expect(del.status).toBe(200);
+    expect(readSession(root, diskId)?.end_reason).toBe('killed');
+    expect(isIdleAsleep(srv.app.sessions.get(diskId)!)).toBe(false);
+  });
+
+  it('PATCH /api/settings updates idle_sleep / idle_sleep_minutes and rejects invalid values', async () => {
+    const ok = await api<SettingsResponse>(base, 'PATCH', '/api/settings', { idle_sleep: false, idle_sleep_minutes: 120 });
+    expect(ok.status, ok.text).toBe(200);
+    expect(ok.body.settings.idle_sleep).toBe(false);
+    expect(ok.body.settings.idle_sleep_minutes).toBe(120);
+
+    const bad = await api<ErrorResponse>(base, 'PATCH', '/api/settings', { idle_sleep_minutes: 0 });
+    expect(bad.status).toBe(400);
+    expect(bad.body.error).toMatch(/время простоя/);
+  });
+
+  it('protects both child subagent and its parent while child PTY is live', async () => {
+    const { id: parentId } = await openWaitingChat();
+    const childId = '33333333-3333-4333-8333-333333333333';
+    const childInfo: SessionInfo = fakeInfo(childId, {
+      task: null,
+      cwd: root,
+      state: 'waiting',
+      parent_session: parentId,
+      subagent_depth: 1,
+    });
+    srv.app.sessions.register(childInfo, root);
+    pty.spawn({ id: childId, file: process.execPath, args: [], cwd: root, env: {}, cols: 80, rows: 24 });
+
+    expect(srv.app.idleProtectReason(childInfo)).toBe('subagent');
+    expect(srv.app.idleProtectReason(srv.app.sessions.get(parentId)!)).toBe('qed-subagent');
+
+    // once child exits, parent becomes eligible
+    pty.exit(childId, 0);
+    await waitFor(() => !pty.isLive(childId), 2_000, 'child exited');
+    expect(srv.app.idleProtectReason(srv.app.sessions.get(parentId)!)).toBeNull();
+
+    await api(base, 'DELETE', `/api/sessions/${parentId}`);
+  });
+
+  it('wakes a sleeping task session in place on POST /api/sessions { task } and dismisses it when task is closed', async () => {
+    const taskSid = '44444444-4444-4444-8444-444444444444';
+    writeSession(root, {
+      session_id: taskSid,
+      task: 'T-002',
+      cwd: root,
+      state: 'ended',
+      started: '2026-12-11T08:00:00.000Z',
+      updated: '2026-12-11T09:00:00.000Z',
+      ended: '2026-12-11T09:00:00.000Z',
+      end_reason: END_REASON_IDLE,
+    });
+    srv.app.sessions.applyFile(readSession(root, taskSid)!, root, { restart: true });
+    expect(isIdleAsleep(srv.app.sessions.get(taskSid)!)).toBe(true);
+
+    // Reopening the task wakes the sleeping session in place (200 with same session_id)
+    const opened = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002', cols: 120, rows: 30 });
+    expect(opened.status, opened.text).toBe(200);
+    expect(opened.body.session.session_id).toBe(taskSid);
+    expect(pty.isLive(taskSid)).toBe(true);
+
+    // Put it back to sleep via idleSleep
+    await api(base, 'POST', '/hook', { event: 'stop', session_id: taskSid, task: 'T-002', cwd: root, payload: {}, state: 'waiting' });
+    pty.onWrite = (wid, data) => {
+      if (wid === taskSid && data === '/exit\r') setImmediate(() => pty.exit(taskSid, 0));
+    };
+    now += 241 * 60_000;
+    expect(srv.app.idleSleep.tick()).toEqual([taskSid]);
+    await waitFor(() => !pty.isLive(taskSid), 2_000, 'task slept');
+    expect(isIdleAsleep(srv.app.sessions.get(taskSid)!)).toBe(true);
+
+    // Closing or superseding the task dismisses its sleeping tab cleanly
+    srv.app.dismissIdleSessionsForTask(root, 'T-002');
+    expect(srv.app.sessions.get(taskSid)?.end_reason).toBe(END_REASON_TASK_CLOSED);
+    expect(readSession(root, taskSid)?.end_reason).toBe(END_REASON_TASK_CLOSED);
+    await api(base, 'DELETE', `/api/sessions/${taskSid}`);
+  });
+});

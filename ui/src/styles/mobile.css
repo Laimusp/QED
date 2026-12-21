@@ -1,0 +1,1446 @@
+/*
+ * Phone and tablet (ui/design/phone.md). Added after app.css by boot.ts (a <style> at the end of <head>): equal
+ * specificity wins here. Tokens only, the rules of DESIGN.md §«Правила» hold.
+ *  - touch screens (`pointer: coarse`): the row of keys under the terminal (TerminalKeys), the app's height follows the
+ *    on-screen keyboard;
+ *  - the phone layout (`max-width: 760px`): the board's columns as tabs over a strip a finger swipes, «Новая задача»
+ *    floating over the board, the sessions as a summary under the board and a strip over the session with the list of
+ *    sessions (T-135); the panel,
+ *    the terminals and the windows take the whole screen; what stands on the screen's bottom edge keeps 16 px to it and
+ *    to the sides — the screen's rounded corners.
+ */
+
+/* ---------- the row of keys under the terminal (TerminalKeys.tsx) ------------------------------------------------- */
+/* one quiet row on the surface of the bars: keys without frames, the keyboard button at the right end. It stands on the
+   screen's bottom edge, often with no system bar under it, and its ends are in the screen's rounded corners (a radius of
+   40–60 px on phones): the keys keep 16 px to the bottom, the first key and the keyboard button 16 px to the sides — then
+   a corner of up to ~64 px cuts nothing (ui/design/phone.md §«Вёрстка телефона»). The line, 8, the keys 40, 16: 65 */
+.term-keys {
+  position: relative;
+  flex: none;
+  display: flex;
+  padding: 8px 0 16px;
+  background: var(--bg-1);
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+}
+/* a floating line over the terminal: the surface and the edge of a floating layer (§«Правила» п.9) */
+.tk-note {
+  position: absolute;
+  left: 16px;
+  bottom: calc(100% + 8px);
+  z-index: 3;
+  max-width: calc(100% - 32px);
+  padding: 6px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid transparent;
+  background: var(--bg-float);
+  box-shadow: var(--shadow-float);
+  color: var(--warn);
+  font-size: var(--fs-13);
+  line-height: var(--lh-tight);
+}
+/* the keys scroll sideways when they do not fit, from the screen's edge (the first key 16 px in from it): a phone shows
+   six and a half of them — the cut one says «more this way» (a key without a frame cut at its very edge would show
+   nothing) */
+.tk-scroll {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  padding: 0 4px 0 16px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  touch-action: pan-x;
+}
+.tk-scroll::-webkit-scrollbar {
+  display: none;
+}
+/* a key is its glyph in fg-1: 40 high, 40–56 wide; pressed — a step of the background (§«Правила» п.5) */
+.tk-key {
+  flex: none;
+  width: clamp(var(--ctl-lg), calc(100% / 6.5), 56px);
+  height: var(--ctl-lg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-md);
+  color: var(--fg-1);
+  font-size: var(--fs-14);
+  font-weight: 600;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.tk-key:active {
+  background: var(--fill-2);
+  color: var(--fg-0);
+}
+.tk-key:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+/* the keyboard button: out of the scrolling keys, parted from them by a line, 16 px in from the screen's edge; the
+   keyboard open — the accent */
+.tk-side {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 0 16px 0 4px;
+  border-left: 1px solid var(--line);
+}
+.tk-side .tk-key {
+  width: 48px;
+}
+.tk-kbd.on {
+  color: var(--accent);
+}
+/* Safari on iPhone zooms the page into a field with text under 16 px */
+@supports (-webkit-touch-callout: none) {
+  .nt-field {
+    font-size: var(--fs-17);
+  }
+  /* the fields of the file viewer (T-309): a text, a query, a cell, a page number — 16 px at least, also zoomed out */
+  .file-view input,
+  .file-view textarea,
+  .file-view select {
+    font-size: max(16px, 1em);
+  }
+}
+
+/* the hidden field that types straight into Claude Code's input (typing.ts): focusable for the on-screen keyboard,
+   never seen and never touched; in the corner of the terminal, so nothing scrolls to show it; 16 px — Safari zooms
+   into a smaller field */
+.term-direct {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  overflow: hidden;
+  white-space: pre;
+  font-size: 16px;
+  pointer-events: none;
+}
+
+/* ---------- «Текст»: the terminal as plain text (TerminalText.tsx) -------------------------------------------------- */
+.modal.term-text {
+  width: min(960px, calc(100vw - 32px));
+  height: calc(100vh - 64px);
+}
+.term-text .modal-box {
+  flex: 1;
+}
+.term-text-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-0);
+}
+.term-text-pre {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 16px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: var(--fs-13);
+  line-height: var(--lh);
+  color: var(--term-fg);
+  /* a long line wraps on a phone instead of a sideways scroll; copying keeps it one line */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+
+/* «Назад» of the panel lives on the phone only */
+.panel-back {
+  display: none;
+}
+
+/* Quiet load-more control at the bottom of windowed closed cards (Board.tsx, T-282) */
+.done-more {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--ctl-lg);
+  margin-top: 4px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background: var(--bg-1);
+  box-shadow: var(--raise);
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  transition: background var(--t-fast) var(--ease);
+}
+.done-more:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.done-more:active {
+  background: var(--bg-3);
+}
+
+/* ---------- touch screens ---------------------------------------------------------------------------------------------- */
+@media (pointer: coarse) {
+  /* eliminate tap delay on interactive controls outside the swipeable board columns (which keep pan-y pinch-zoom) */
+  .topbar button,
+  .status-tabs button,
+  .board-tabs button,
+  .dock-tabs button,
+  .panel button,
+  .modal button,
+  .fab,
+  .cmp-btn,
+  .chat button,
+  .chat a {
+    touch-action: manipulation;
+  }
+  /* no pull-to-refresh over the board: a column pulled past its top would reload the page */
+  html,
+  body {
+    overscroll-behavior: none;
+  }
+  /* the height left above the on-screen keyboard (Safari keeps the page under it: boot.ts `watchViewport`) */
+  .app {
+    position: relative;
+    top: var(--app-top, 0px);
+    height: var(--app-h, 100dvh);
+  }
+  /* a finger is the terminal's mouse (terminals.ts `setupTouch`); two fingers zoom the page */
+  .term-host {
+    touch-action: pinch-zoom;
+  }
+  /* no hover here: an invisible «×» of another terminal tab would take a tap meant for the tab — only the open one has it */
+  .dock-tabs .tab:not(.on) .x {
+    display: none;
+  }
+  .dock-tabs .tab {
+    padding-right: 14px;
+  }
+  .dock-tabs .tab.on {
+    padding-right: 4px;
+  }
+  /* «…» of a card is seen without hover: invisible, it would still take a tap meant for the card (and the menu of the
+     task's actions opens only there, T-121) */
+  .card .more {
+    opacity: 1;
+  }
+  .card:active {
+    background: var(--bg-3);
+  }
+  .card .claude:active {
+    background: var(--fill-2);
+  }
+  .status-tabs button:active {
+    background: var(--fill-1);
+  }
+}
+
+/* a tap leaves :hover on what it touched (Android keeps it until the next tap elsewhere): a card does not lift without a
+   pointer — back from its panel it would stay raised */
+@media (hover: none) {
+  .cmp-btn.pic:not(.on):hover {
+    color: var(--fg-2);
+    background: transparent;
+  }
+  .card:hover {
+    background: var(--bg-2);
+    transform: none;
+    box-shadow: var(--raise);
+  }
+  .card.selected:hover {
+    border-color: var(--accent);
+    box-shadow:
+      inset 0 0 0 1px var(--accent),
+      var(--raise-outer);
+  }
+  .card.landed:not(.selected):hover {
+    border-color: var(--ok);
+    box-shadow:
+      inset 0 0 0 1px var(--ok),
+      var(--raise-outer);
+  }
+  .card:active {
+    background: var(--bg-3);
+  }
+}
+
+/* the sheet «Новая задача» comes up from under the screen's edge (transform only, DESIGN.md §«Правила» п.10) */
+@keyframes sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+}
+
+/* ---------- the phone layout (PHONE_QUERY in lib/mobile.ts): narrow, or a phone turned sideways ---------------------- */
+@media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
+  /* no task field row: App renders none here — «Новая задача» floats over the board */
+  .app {
+    grid-template-rows: var(--header-h) minmax(0, 1fr) minmax(0, auto);
+  }
+
+  /* header: the mark, the project, «Доска / Граф / Сессии» as icons (the number of the waiting ones on «Сессии», T-135), the
+     limits, the settings — the rest is on the PC's board; 12 px from both edges of the screen */
+  .topbar {
+    --brand-size: 24px;
+    --topbar-gap: 8px;
+    gap: var(--topbar-gap);
+    padding: 0 12px;
+  }
+  .topbar .brand img {
+    width: var(--brand-size);
+    height: var(--brand-size);
+  }
+  .topbar .brand > span,
+  .topbar .sep,
+  .topbar .search,
+  .topbar .sound-btn {
+    display: none;
+  }
+  .topbar .menu-wrap:has(> .repo-btn) {
+    min-width: 0;
+    max-width: none;
+  }
+  .topbar .repo-btn {
+    max-width: 100%;
+    padding: 0 8px;
+  }
+  /* the book in front of the name is decoration: its room goes to the name */
+  .topbar .repo-btn > .ic:first-child {
+    display: none;
+  }
+  /* «Доска / Граф» of the header as icons: the words go, the icons stay (their size is their own). Only here — the
+     segments elsewhere (the settings) keep their words */
+  .topbar .seg button {
+    font-size: 0;
+    gap: 0;
+    padding: 0 10px;
+  }
+  .topbar .conn-off {
+    font-size: 0;
+    gap: 0;
+  }
+  /* the menus of the header (the project) — not wider than the screen; the menus of cards and columns keep theirs */
+  .topbar .menu.repo-menu {
+    /* The menu still starts at the screen inset, before the mark and the gap. */
+    left: calc(0px - var(--brand-size) - var(--topbar-gap));
+    min-width: 0;
+    max-width: calc(100vw - 24px);
+  }
+  /* the limits (T-057, ui/design/limits.md §«Телефон»): a gauge of 36 before the settings — the terminal bar has no room for the block;
+     from 70 % the gauge takes the colour of the level (Limits.tsx). The card under the header the whole width, as «Ждут
+     тебя»; a long one scrolls inside the screen */
+  .topbar .limits {
+    margin-right: 0;
+  }
+  .limits-mini .btn[aria-expanded='true'] {
+    background: var(--fill-2);
+    color: var(--fg-0);
+  }
+  .topbar .limits-card {
+    position: fixed;
+    top: calc(var(--header-h) + 4px);
+    left: 12px;
+    right: 12px;
+    width: auto;
+    min-width: 0;
+    max-width: none;
+    max-height: calc(var(--app-h, 100dvh) - var(--header-h) - 16px);
+  }
+  /* the spacer is 0 wide on a phone: one of its two gaps goes back to the project's name */
+  .topbar .spacer {
+    margin-left: calc(-1 * var(--topbar-gap));
+  }
+
+  /* ---- the board: one column at a time, its tabs on top (Board.tsx `phone`) — nothing scrolls sideways ---- */
+  .board.phone {
+    display: flex;
+    flex-direction: column;
+  }
+  .board.phone > .col {
+    flex: 1;
+    border-right: 0;
+  }
+  /* the head of the column: three equal tabs «Очередь · В работе · Готово» with their counts, the order at the right */
+  .board-tabs {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 48px;
+    padding: 0 6px 0 4px;
+    background: var(--bg-1);
+    border-bottom: 1px solid var(--line);
+    box-shadow: var(--seam-hi);
+  }
+  .status-tabs {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .status-tabs button {
+    position: relative;
+    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 0 4px;
+    color: var(--fg-1);
+    font-size: var(--fs-14);
+    font-weight: 500;
+    white-space: nowrap;
+    transition: color var(--t-fast) var(--ease);
+  }
+  .status-tabs button > span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .status-tabs .count {
+    font-family: var(--mono);
+    font-size: var(--fs-13);
+    color: var(--fg-2);
+  }
+  .status-tabs button.on {
+    color: var(--fg-0);
+    font-weight: 600;
+  }
+  .status-tabs button.on .count {
+    color: var(--fg-1);
+  }
+  /* the shown tab: a 3 px line under it in the colour of the text — not the accent: on this screen the accent is
+     «Новая задача» (§«Правила» п.7). One line for the three tabs: it moves with the columns (its `transform` — useBoardSwipe),
+     under a finger too, so it shows where the swipe goes */
+  .tab-ink {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: calc(100% / 3);
+    height: 3px;
+    transition: transform var(--t-slow) var(--ease);
+    pointer-events: none;
+  }
+  .tab-ink::after {
+    content: '';
+    position: absolute;
+    inset: 0 12px;
+    border-radius: var(--r-full) var(--r-full) 0 0;
+    background: var(--fg-0);
+  }
+  .status-tabs button:focus-visible {
+    outline-offset: -2px;
+  }
+  /* the order of the shown column: 40 for a finger; its menu opens under it at the right edge */
+  .board-tabs .col-order {
+    margin: 0;
+  }
+  .board-tabs .order-btn {
+    width: var(--ctl-lg);
+    height: var(--ctl-lg);
+    border-radius: var(--r-md);
+  }
+  /* the three columns side by side, the shown one in view: useBoardSwipe moves the strip by whole columns (its
+     `transform`), this slides it there. `clip`, not `hidden`: a hidden box is a scroller — `scrollIntoView` of a card
+     would shift it sideways */
+  .board-pages {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow: clip;
+  }
+  .board-track {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    transition: transform var(--t-slow) var(--ease);
+  }
+  .board-track > .col-body {
+    flex: 0 0 100%;
+    min-width: 0;
+  }
+  /* a finger carries the strip and the line itself; the first placing is not a slide either */
+  .board.phone .col:is(.swiping, .pager-still) :is(.board-track, .tab-ink) {
+    transition: none;
+  }
+  /* a swipe is not a press: what is under the finger keeps its resting colour while the columns move */
+  .board.phone .col.swiping .card:active {
+    background: var(--bg-2);
+  }
+  .board.phone .col.swiping .card .claude:active {
+    background: var(--fill-1);
+  }
+  .board.phone .col.swiping :is(.dropped-toggle, .status-tabs button):active {
+    background: transparent;
+  }
+  /* sideways only for the board's swipe: the browser keeps vertical scrolling and zoom, and leaves a gesture that starts
+     sideways to the board; a column body is a scroller — it would allow every direction again, so it says the same */
+  .board.phone,
+  .board.phone .col-body {
+    touch-action: pan-y pinch-zoom;
+  }
+  /* the last card scrolls out from under «Новая задача» */
+  .board.phone .col-body {
+    padding: 12px 12px 88px;
+  }
+  /* every column: the phone lays its three out side by side, and its «…» opens the menu in the window's layer
+     (CardActions.tsx), not inside the card (app.css `.card` off screen, T-208); a card not drawn yet keeps the
+     height of a usual phone card */
+  .board.phone .col-body > .card {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 135px;
+    overflow-clip-margin: 4px;
+  }
+  .board.phone .empty-line {
+    padding: 48px 16px;
+  }
+  /* «Отменённые» close «Готово»: a row of 44 that opens them under itself */
+  .dropped-toggle {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: var(--ctl-xl);
+    margin-top: 4px;
+    padding: 0 14px 0 16px;
+    border: 1px solid transparent;
+    border-radius: var(--r-lg);
+    background: var(--bg-1); /* a quieter plate than a card's: a row that opens the list, not a task */
+    box-shadow: var(--raise);
+    color: var(--fg-1);
+    font-weight: 500;
+    text-align: left;
+    transition: background var(--t-fast) var(--ease);
+  }
+  .dropped-toggle:active {
+    background: var(--bg-3);
+  }
+  .dropped-toggle .count {
+    font-family: var(--mono);
+    font-size: var(--fs-13);
+    color: var(--fg-2);
+  }
+  .dropped-toggle .ic {
+    margin-left: auto;
+    color: var(--fg-2);
+  }
+
+  /* ---- «Новая задача» (NewTask.tsx): the floating button and its sheet ---- */
+  .fab {
+    position: absolute;
+    right: 16px;
+    bottom: 16px;
+    z-index: 6;
+    height: 52px;
+    padding: 0 20px 0 16px;
+    gap: 10px;
+    border-radius: var(--r-xl);
+    font-size: var(--fs-15);
+    box-shadow: var(--shadow-float);
+  }
+  /* the sheet: the whole width, from the bottom edge — above the keyboard (Chrome shrinks the page for it) */
+  .modal.sheet {
+    width: 100vw;
+    max-width: none;
+    max-height: calc(100dvh - 48px);
+    margin: auto 0 0;
+    animation: sheet-in var(--t-slow) var(--ease);
+  }
+  .modal.sheet .modal-box {
+    border-bottom: 0;
+    border-radius: var(--r-xl) var(--r-xl) 0 0;
+  }
+  .new-task .modal-head {
+    padding: 0 8px 0 16px;
+  }
+  .new-task .modal-body {
+    padding: 16px;
+  }
+  /* «Создать» at the bottom edge, in its rounded corner: 16 px to it, as everything at the bottom of a phone's screen */
+  .new-task .modal-foot {
+    padding: 12px 16px 16px;
+  }
+  /* one line of 44 like the task field of the PC, growing to four lines (NewTask `FIELD_MAX_PX`) */
+  .nt-field {
+    width: 100%;
+    min-height: var(--ctl-xl);
+    resize: none;
+    padding: 11px 12px;
+    border-radius: var(--r-lg);
+    border: 1px solid transparent;
+    background: var(--bg-field);
+    box-shadow: var(--sink);
+    color: var(--fg-0);
+    font-size: var(--fs-15);
+    line-height: 20px;
+    overflow-y: auto;
+    scrollbar-width: none;
+    transition:
+      border-color var(--t-fast) var(--ease),
+      box-shadow var(--t-fast) var(--ease);
+  }
+  .nt-field:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-dim);
+  }
+  .nt-field::placeholder {
+    color: var(--fg-2);
+  }
+  /* the chat's microphone in the field's corner (T-120, ui/design/voice.md §«Поле новой задачи»): target 40, 2 px in
+     from the frame — by the last line of a grown field, its icon where the text ends */
+  .nt-wrap {
+    position: relative;
+  }
+  /* a block: an inline field leaves the line's descent under it, and the corner would sit below the frame */
+  .nt-wrap .nt-field {
+    display: block;
+  }
+  .nt-wrap.has-pic .nt-field {
+    padding-left: 46px;
+  }
+  .nt-wrap.has-mic .nt-field {
+    padding-right: 46px;
+  }
+  .nt-wrap .cmp-btn.pic {
+    position: absolute;
+    left: 2px;
+    bottom: 2px;
+    width: var(--ctl-lg);
+    height: var(--ctl-lg);
+  }
+  .nt-wrap .cmp-btn.pic:disabled {
+    opacity: 0.45;
+  }
+  .nt-wrap .cmp-btn.mic {
+    position: absolute;
+    right: 2px;
+    bottom: 2px;
+    width: var(--ctl-lg);
+    height: var(--ctl-lg);
+  }
+  .nt-wrap .cmp-btn.mic:disabled {
+    opacity: 0.45;
+  }
+  /* while it records the bar takes the field's place and frame: × · the wave · the time · ■, 40 each, 5 px of air */
+  .nt-wrap.voicing .nt-field {
+    display: none;
+  }
+  .nt-wrap .nt-voice {
+    min-height: 52px;
+    padding: 0 5px;
+    border: 1px solid transparent;
+    border-radius: var(--r-lg);
+    background: var(--bg-field);
+    box-shadow: var(--sink);
+  }
+  .nt-wrap .nt-voice .cmp-btn {
+    width: var(--ctl-lg);
+    height: var(--ctl-lg);
+  }
+  /* why a recording did not go: the words on the sheet's whole width, under them the link and × at the right end */
+  .new-task .cmp-voice-why {
+    padding: 8px 0 0 4px;
+  }
+  .new-task .cmp-voice-why .vw-text {
+    flex-basis: 100%;
+  }
+  .new-task .cmp-voice-why .vw-x {
+    margin-left: auto;
+    width: var(--ctl-lg);
+    height: var(--ctl-lg);
+  }
+
+  /* the panel of a task: the whole screen, «Назад» instead of «×» */
+  .panel {
+    position: fixed;
+    inset: 0;
+    width: auto;
+    z-index: 40;
+    border: 0;
+    border-radius: 0;
+    background: var(--bg-1); /* the whole screen, not a window over the cards (app.css gives the floating one bg-2) */
+    box-shadow: none;
+  }
+  .panel .panel-actions {
+    background: var(--bg-1);
+  }
+  .panel .panel-head,
+  .panel .panel-head.back {
+    padding-left: 8px;
+  }
+  .panel-back {
+    display: inline-flex;
+    padding: 0 12px 0 8px;
+  }
+  .panel-close {
+    display: none;
+  }
+  /* opened from the number over a session (T-135): at once — fading in, it would show the board between the session and
+     the card */
+  .panel.instant {
+    animation: none;
+  }
+  /* ⋮ of the task ends the head: 40 for a finger, as it was in the row of actions */
+  .panel-head .menu-wrap > .btn.icon {
+    width: var(--ctl-lg);
+    height: var(--ctl-lg);
+  }
+  .panel .panel-body {
+    padding: 16px;
+  }
+  /* the actions stand on the screen's bottom edge: 16 px to it and to the sides (the rounded corners) */
+  .panel .panel-actions {
+    padding: 12px 16px 16px;
+  }
+
+  /* the terminals: an open dock takes the screen (tabs above, the terminal and the keys below); closed — its bar of
+     tabs under the board */
+  .dock:not(.closed) {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    border-top: 0;
+    overflow: hidden; /* a swipe between sessions moves the terminal past the screen's edge (useDockSwipe.ts, T-122) */
+  }
+  .dock:not(.closed) .dock-body {
+    flex: 1;
+  }
+  .dock-resizer {
+    display: none;
+  }
+  /* the sessions (T-135, ui/design/phone-sessions.md): over an open session one strip of 48 — «←», the task's number,
+     the title with the dots of every session, the yellow number of the waiting ones, «Чат | Терминал»; under the board a
+     bar of 64 — the summary and «+ Чат». The plates (T-037) are gone: one title was seen, the rest only by scrolling */
+  .dock-tabs {
+    height: 48px;
+    align-items: center;
+    gap: 4px;
+    padding: 0 4px;
+  }
+  .dock-tabs .dock-back {
+    flex: none;
+    width: var(--ctl-lg);
+    height: var(--ctl-lg);
+    color: var(--fg-0);
+  }
+  /* «Чат | Терминал» ends the strip: the width goes to the title (chat.css keeps 12 + 8 around it for the old plates) */
+  .dock-tabs .view-switch {
+    margin: 0;
+  }
+  /* the task's number before the title: a button to its card, as the task numbers in the chat are links to it */
+  .ps-num {
+    flex: none;
+    height: var(--ctl-sm);
+    padding: 0 8px;
+    border-radius: var(--r-sm);
+    background: var(--fill-1);
+    box-shadow: var(--ghost-edge);
+    color: var(--fg-0);
+    font-family: var(--mono);
+    font-size: var(--fs-mono);
+  }
+  .ps-num:active {
+    background: var(--fill-2);
+  }
+  /* the title over the dots: a tap drops the list of sessions; pressed or open — a step of the background */
+  .ps-title {
+    flex: 1;
+    min-width: 0;
+    height: var(--ctl-xl);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    padding: 0 6px;
+    border-radius: var(--r-md);
+    text-align: left;
+  }
+  .ps-title:active,
+  .ps-title.on {
+    background: var(--fill-1);
+  }
+  .ps-line {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    color: var(--fg-0);
+    font-size: var(--fs-15);
+    font-weight: 600;
+    line-height: var(--lh-tight);
+  }
+  .ps-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ps-line > .ic {
+    flex: none;
+  }
+  .ps-line > .ic:last-child {
+    color: var(--fg-2);
+  }
+  /* a dot per session in the order of the tabs — the order a sideways swipe follows; the colour of its glyph, the one
+     on screen larger and ringed */
+  .ps-dots {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 14px;
+    margin-left: -2px;
+    padding: 0 3px;
+    overflow: hidden; /* many sessions: the dots past the width are cut, not wrapped (the ring of the shown one fits) */
+  }
+  .ps-dots i {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--fg-2);
+  }
+  .ps-dots i.ok {
+    background: var(--ok);
+  }
+  .ps-dots i.warn {
+    background: var(--warn);
+  }
+  .ps-dots i.err {
+    background: var(--err);
+  }
+  /* waits only for its second opinion (T-180): the accent of its glyph — it calls nobody */
+  .ps-dots i.accent {
+    background: var(--accent);
+  }
+  .ps-dots i.on {
+    width: 8px;
+    height: 8px;
+    box-shadow:
+      0 0 0 1.5px var(--bg-1),
+      0 0 0 2.5px var(--fg-0);
+  }
+  /* the sessions that wait for the person besides this one: a tap goes to the one that waits */
+  .ps-wait {
+    flex: none;
+    height: var(--ctl-sm);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px;
+    border-radius: var(--r-full);
+    background: var(--warn-dim);
+    color: var(--warn);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .ps-wait:active {
+    background: var(--fill-2);
+  }
+  /* the bar under the board stands on the screen's bottom edge, its ends in the rounded corners (as the row of keys under
+     a terminal): 8 px more under the bar's 56, so the summary and «+ Чат» stand 16 px above the edge, and 16 px to the
+     sides */
+  .dock.closed .dock-tabs {
+    height: 64px;
+    gap: 8px;
+    padding: 0 16px 8px;
+  }
+  .ps-sum {
+    flex: 1;
+    min-width: 0;
+    height: var(--ctl-lg);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 12px;
+    border-radius: var(--r-md);
+    background: var(--bg-2);
+    box-shadow: var(--raise);
+    white-space: nowrap;
+  }
+  .ps-sum:active,
+  .ps-sum.on {
+    background: var(--fill-2);
+  }
+  .ps-sum-n {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--fg-1);
+  }
+  .ps-sum-w {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--warn);
+    font-weight: 600;
+  }
+  .ps-sum > .ic {
+    flex: none;
+    margin-left: auto;
+    color: var(--fg-2);
+  }
+  .dock-chat {
+    flex: none;
+    height: var(--ctl-lg);
+    padding: 0 12px 0 10px;
+    gap: 6px;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: manipulation;
+  }
+
+  /* «Сессии» of the header: the yellow number of the waiting ones on its corner, over the segment's edge */
+  .topbar .seg .seg-sessions {
+    position: relative;
+  }
+  .seg-badge {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--r-full);
+    background: var(--warn);
+    box-shadow: 0 0 0 2px var(--bg-1);
+    color: var(--accent-fg);
+    font-size: var(--fs-13);
+    font-weight: 700;
+    line-height: 18px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* the list of sessions: under the strip of a session it drops from it (the strip stays tappable), over the board it
+     rises from the bottom edge; a scrim under it closes it */
+  .ps-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: var(--scrim);
+    animation: scrim-in var(--t-base) var(--ease);
+  }
+  .ps-scrim.top {
+    top: calc(var(--app-top, 0px) + 48px);
+  }
+  .ps-sheet {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 61;
+    max-height: min(76vh, calc(var(--app-h, 100dvh) - 48px));
+    display: flex;
+    flex-direction: column;
+    border-radius: var(--r-xl) var(--r-xl) 0 0;
+    background: var(--bg-1);
+    box-shadow: var(--shadow-float);
+    animation: sheet-in var(--t-slow) var(--ease);
+  }
+  .ps-sheet.top {
+    top: calc(var(--app-top, 0px) + 48px);
+    bottom: auto;
+    max-height: calc(var(--app-h, 100dvh) - 48px - 64px);
+    border-radius: 0 0 var(--r-xl) var(--r-xl);
+    animation-name: ps-drop;
+  }
+  @keyframes ps-drop {
+    from {
+      opacity: 0;
+      transform: translateY(-12px);
+    }
+  }
+  .ps-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 8px 8px 16px;
+  }
+  .ps-h {
+    font-size: var(--fs-17);
+    font-weight: 600;
+  }
+  .ps-cnt {
+    color: var(--fg-2);
+    font-family: var(--mono);
+    font-size: var(--fs-mono);
+  }
+  .ps-head .spacer {
+    flex: 1;
+  }
+  /* «Все проекты»: a quiet plate, on — filled and framed as a switch that is on */
+  .ps-all {
+    height: var(--ctl);
+    padding: 0 12px 0 10px;
+    gap: 7px;
+    background: var(--ghost-plate);
+    box-shadow: var(--ghost-edge);
+    color: var(--fg-1);
+  }
+  .ps-all.on {
+    background: var(--fill-2);
+    border-color: var(--fg-2);
+    color: var(--fg-0);
+  }
+  .ps-x {
+    width: var(--ctl-lg);
+    height: var(--ctl-lg);
+  }
+  .ps-rows {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 0 8px 12px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .ps-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ps-proj {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 14px 10px 6px;
+    color: var(--fg-2);
+    font-size: var(--fs-13);
+    font-weight: 500;
+  }
+  .ps-empty {
+    padding: 12px 10px;
+    color: var(--fg-2);
+  }
+  /* a row: the glyph, the number and the title (two lines at most), under them Claude's question or the state; 52 and up
+     for a finger; the session on screen — a step up, as a chosen row */
+  .ps-row {
+    width: 100%;
+    min-height: 52px;
+    display: grid;
+    grid-template-columns: 22px minmax(0, 1fr);
+    align-items: start;
+    gap: 4px 8px;
+    padding: 10px;
+    border-radius: var(--r-lg);
+    text-align: left;
+  }
+  .ps-row:active {
+    background: var(--fill-1);
+  }
+  .ps-row.on {
+    background: var(--bg-3);
+    box-shadow: var(--edge-hi);
+  }
+  .ps-g {
+    display: grid;
+    place-items: center;
+    padding-top: 4px;
+  }
+  .ps-l1 {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    color: var(--fg-0);
+    font-size: var(--fs-15);
+    font-weight: 500;
+    line-height: var(--lh-tight);
+  }
+  .ps-row.dead .ps-l1 {
+    color: var(--fg-2);
+  }
+  .ps-id {
+    margin-right: 6px;
+    color: var(--fg-2);
+    font-family: var(--mono);
+    font-size: var(--fs-mono);
+    font-weight: 400;
+  }
+  /* the task is an analysis (T-180): «А» after the number, as in «Сессии» of the PC; on the title's baseline — the box,
+     centred on the capital (T-187), then sits centred on the title's letters, with Segoe and without it */
+  .ps-l1 .sess-kind {
+    margin-right: 6px;
+  }
+  .ps-l2 {
+    grid-column: 2;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--fg-2);
+    font-size: var(--fs-13);
+  }
+  /* Claude waits for the person: its question, after a yellow mark */
+  .ps-l2.ask {
+    color: var(--fg-1);
+  }
+  .ps-l2.ask::before {
+    content: '';
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    margin-right: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    vertical-align: 1px;
+  }
+  /* a chat of the open project (T-149): «×» 40 over the right of its row, the row's words keep clear of it;
+     reorderable rows (T-324) carry a dedicated grip handle on the left with touch-action: none so the rest scrolls */
+  .ps-item {
+    position: relative;
+  }
+  .ps-row.with-x {
+    padding-right: 52px;
+  }
+  .ps-row.with-grip {
+    padding-left: 36px;
+  }
+  .ps-grip {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--fg-2);
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: grab;
+  }
+  .ps-group.dragging .ps-item,
+  .ps-group.dragging .ps-ask {
+    transition: transform var(--t-base) var(--ease);
+  }
+  .ps-item.lifted {
+    z-index: 2;
+    border-radius: var(--r-lg);
+    background: var(--bg-float);
+    scale: 1.02;
+    box-shadow: var(--shadow-float);
+    transition: scale var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
+  }
+  .ps-item.lifted .ps-row {
+    background: var(--fill-1);
+  }
+  .ps-item.lifted .ps-grip {
+    color: var(--fg-0);
+  }
+  .ps-item.lifted .ps-end {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .ps-group.dragging .ps-item:not(.lifted) .ps-end {
+    pointer-events: none;
+  }
+  .ps-item.lifted.settling {
+    scale: 1;
+    box-shadow: none;
+    transition: transform var(--t-base) var(--ease), scale var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease);
+  }
+  /* flat (T-181): a round plate 28 of fill-1 in the middle of the square target 40, no light edge, ring or shadow — the
+     raised square «×» of the sheet's head closes the list, this one only reads as a button of the row. The plate is
+     `::before`: rounding the button itself would cut the corners of its target */
+  .btn.icon.ghost.ps-end {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: var(--ctl-lg);
+    height: var(--ctl-lg);
+    background: transparent;
+    box-shadow: none;
+    color: var(--fg-2);
+  }
+  .ps-end::before {
+    content: '';
+    position: absolute;
+    inset: 5px;
+    border-radius: 50%;
+    background: var(--fill-1);
+    transition: background var(--t-fast) var(--ease);
+  }
+  .ps-end > svg {
+    position: relative; /* over the plate */
+  }
+  /* a tap leaves :hover on what it touched — the step comes with a real pointer only */
+  @media (hover: hover) {
+    .btn.icon.ghost.ps-end:hover {
+      background: transparent;
+      box-shadow: none;
+      color: var(--fg-1);
+    }
+    .ps-end:hover::before {
+      background: var(--fill-2);
+    }
+  }
+  .btn.icon.ghost.ps-end:active {
+    background: transparent;
+    box-shadow: none;
+    color: var(--fg-0);
+  }
+  .ps-end:active::before {
+    background: var(--fill-2);
+  }
+  /* «×» of a live chat asked: the row becomes the question — what stops, what stays, «Остановить» under the words */
+  .ps-ask {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px;
+    border-radius: var(--r-lg);
+    background: var(--bg-3);
+    box-shadow: var(--edge-hi);
+  }
+  .ps-ask-q {
+    color: var(--fg-0);
+    font-size: var(--fs-15);
+    font-weight: 500;
+    line-height: var(--lh-tight);
+    overflow-wrap: anywhere;
+  }
+  .ps-ask-sub {
+    color: var(--fg-2);
+    font-size: var(--fs-13);
+  }
+  .ps-ask-btns {
+    display: flex;
+    gap: 8px;
+    margin-top: 6px;
+  }
+  .ps-ask-yes {
+    flex: 1;
+    height: var(--ctl-lg);
+    gap: 7px;
+  }
+  .ps-ask-no {
+    flex: none;
+    width: var(--ctl-lg);
+    height: var(--ctl-lg);
+  }
+  /* the foot: «Прошлые чаты» and «+ Чат» halves of the width, 16 from the bottom edge and the sides */
+  .ps-foot {
+    flex: none;
+    display: flex;
+    gap: 8px;
+    padding: 10px 16px 16px;
+    border-top: 1px solid var(--line);
+  }
+  .ps-foot > * {
+    flex: 1;
+    min-width: 0;
+  }
+  .ps-foot-btn {
+    width: 100%;
+    height: var(--ctl-lg);
+    gap: 7px;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: manipulation;
+  }
+  .menu.sm.ctx-menu.over-sheet {
+    min-width: min(260px, calc(100vw - 8px));
+    max-width: min(320px, calc(100vw - 8px));
+  }
+  .menu.ctx-menu.over-sheet .item:active {
+    background: var(--fill-2);
+  }
+  /* «Прошлые чаты» of the list: a sheet over the list the whole width (12 from the sides), rows of 52 for a finger */
+  .ps-foot .past-chats-wrap {
+    position: static;
+  }
+  .ps-foot .menu.past-chats {
+    position: fixed;
+    top: auto;
+    left: 12px;
+    right: 12px;
+    bottom: 74px;
+    width: auto;
+    max-width: none;
+    max-height: min(70vh, 560px);
+  }
+  .ps-sheet.top .ps-foot .menu.past-chats {
+    top: calc(var(--app-top, 0px) + 56px);
+    bottom: auto;
+    max-height: calc(var(--app-h, 100dvh) - 48px - 64px - 16px);
+  }
+  .ps-foot .menu .item.pc-row {
+    min-height: 52px;
+  }
+
+  /* the graph: its switches in one row (it scrolls sideways when it does not fit), framed — a finger sees buttons */
+  .graph .tools {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding: 8px 12px;
+    scrollbar-width: none;
+  }
+  .graph .tools::-webkit-scrollbar {
+    display: none;
+  }
+  .graph .tools > * {
+    flex: none;
+  }
+  .graph .tools .btn.ghost {
+    background: var(--bg-ctl);
+    box-shadow: var(--raise);
+  }
+  .graph .tools .btn.ghost.on {
+    background: var(--fill-2);
+  }
+  .graph .legend {
+    gap: 4px 16px;
+    padding: 8px 12px 12px;
+  }
+  .term-host {
+    padding: 8px 0 4px 8px;
+  }
+
+  /* the windows of the plan — settings, editing a task, «Текст» — take the whole screen; other windows (the PC's pairing
+     window) stay as they are */
+  .modal:is(.settings, .edit-task, .term-text) {
+    width: 100vw;
+    max-width: none;
+    height: 100dvh;
+    max-height: none;
+    margin: 0;
+  }
+  .modal:is(.settings, .edit-task, .term-text) .modal-box {
+    flex: 1;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .modal:is(.settings, .edit-task, .term-text) .modal-body {
+    padding: 16px;
+  }
+  .modal:is(.settings, .edit-task, .term-text) .modal-foot {
+    flex-wrap: wrap;
+    padding: 12px 16px 16px;
+  }
+  /* «Текст»: the hint on its own line, «Скопировать всё» the whole width under it — a thumb finds it */
+  .term-text .modal-foot .hint {
+    flex-basis: 100%;
+  }
+  .term-text .modal-foot .btn {
+    flex: 1;
+  }
+
+  /* notices at the top — the bottom belongs to the keys — under the header and the tabs of the board, and under the
+     strip over a session: they never cover what is tapped to move around. They come down from above and go
+     back up */
+  .toasts {
+    --toast-rise: -8px;
+    top: calc(var(--header-h) + 56px);
+    bottom: auto;
+    left: 12px;
+    right: 12px;
+    width: auto;
+  }
+}
+
+/* a narrow phone (360): with «Ждут · N» (now the number on «Сессии», T-135) and the limits the header left the project's name one letter — tighter gaps, the
+   segments and the icon buttons of the header 32 wide (§«Правила» п.4: the minimum in a tight row) give it back ~30 px */
+@media (max-width: 380px) {
+  .topbar {
+    --topbar-gap: 6px;
+  }
+  .topbar .seg button {
+    padding: 0 8px;
+  }
+  .topbar .btn.icon {
+    width: var(--ctl-sm);
+  }
+}
+
+/* a phone with an on-screen keyboard: the whole-screen layers take the height left above it, as the app does */
+@media (max-width: 760px) and (pointer: coarse), (pointer: coarse) and (max-height: 500px) {
+  .dock:not(.closed),
+  .panel {
+    top: var(--app-top, 0px);
+    bottom: auto;
+    height: var(--app-h, 100dvh);
+  }
+  .modal:is(.settings, .edit-task, .term-text) {
+    height: var(--app-h, 100dvh);
+  }
+  /* the sheet stands on the visible bottom: above Safari's keyboard too (Safari keeps the page under it) */
+  .modal.sheet {
+    top: auto;
+    bottom: max(0px, calc(100dvh - var(--app-top, 0px) - var(--app-h, 100dvh)));
+    margin: 0;
+    max-height: calc(var(--app-h, 100dvh) - 48px);
+  }
+}
+
+/* sideways with the keyboard open: two rows of the terminal are worth more than the keys (Back puts the keyboard away);
+   the sheet «Новая задача» keeps its field and «Создать» — its head goes (Back and a tap above the sheet still close it) */
+@media (pointer: coarse) and (max-height: 300px) {
+  .term-keys {
+    display: none;
+  }
+  .new-task .modal-head {
+    display: none;
+  }
+  .new-task .modal-body {
+    padding: 12px 16px 8px;
+  }
+  .new-task .modal-foot {
+    padding: 8px 16px;
+    border-top: 0;
+  }
+}
+
+/* a phone turned sideways: the list keeps about the width of a phone held upright, in the middle — cards 890 px wide
+   read as banners */
+@media (pointer: coarse) and (max-height: 500px) and (min-width: 761px) {
+  .board.phone .col-body {
+    padding-inline: max(12px, calc((100% - 640px) / 2));
+  }
+}
+
+/* the second opinion on a phone (T-072, ui/design/other-models.md §«Второе мнение»): the line's button («Остановить», «Разобрать») goes under its
+   words, in line with them — beside them it squeezed the words into a column three words wide on 360 px */
+@media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
+  .review-line {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+  .review-line .rv-text {
+    flex-basis: calc(100% - 26px);
+  }
+  /* a ghost button: its glyph, not its frame, stands under the words */
+  .review-line .rv-act.ghost {
+    margin: 0 0 0 14px;
+  }
+  .review-line .rv-act:not(.ghost) {
+    margin: 0 0 0 26px;
+  }
+}

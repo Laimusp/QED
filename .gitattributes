@@ -1,0 +1,15 @@
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.woff2 binary
+*.avif binary
+*.webp binary
+*.mp4 binary
+*.pdf binary
+*.db binary
+*.docx binary
+*.pptx binary
+*.xlsx binary
+*.zip binary
+# журнал работы вне задач только дописывается строками: слияние берёт строки обеих веток
+.qed/log.md merge=union

@@ -1,0 +1,470 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "deepseek/deepseek-v4-pro",
+   "object": "model",
+   "created": 1755815280,
+   "released": 1776902400,
+   "owned_by": "deepseek",
+   "name": "DeepSeek V4 Pro",
+   "context_window": 1000000,
+   "max_tokens": 384000,
+   "type": "language",
+   "zdr": "some",
+   "no_training": "some",
+   "tags": [
+    "implicit-caching",
+    "reasoning",
+    "tool-use",
+    "structured-output",
+    "open-weights"
+   ],
+   "regions": [
+    "us"
+   ],
+   "supported_specifications": [
+    "v2",
+    "v3",
+    "v4"
+   ],
+   "modalities": {
+    "input": [
+     "text"
+    ],
+    "output": [
+     "text"
+    ]
+   },
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "temperature": true,
+   "reasoning_options": [
+    {
+     "type": "toggle"
+    },
+    {
+     "type": "effort",
+     "values": [
+      "none",
+      "low",
+      "high",
+      "max"
+     ]
+    }
+   ],
+   "knowledge": "2025-05",
+   "pricing": {
+    "input": "0.00000066",
+    "output": "0.00000198",
+    "input_cache_read": "0.000000022",
+    "peak_pricing": {
+     "multiplier": 2,
+     "windows": [
+      {
+       "start_minute_utc": 60,
+       "end_minute_utc": 240,
+       "days_of_week": [
+        1,
+        2,
+        3,
+        4,
+        5
+       ]
+      },
+      {
+       "start_minute_utc": 360,
+       "end_minute_utc": 600,
+       "days_of_week": [
+        1,
+        2,
+        3,
+        4,
+        5
+       ]
+      }
+     ],
+     "holiday_calendar": "cn"
+    },
+    "varies_by_provider": true,
+    "regional": {
+     "us": {
+      "input": "0.00000132",
+      "output": "0.00000396",
+      "input_cache_read": "0.000000132"
+     }
+    }
+   }
+  },
+  {
+   "id": "anthropic/claude-opus-5.5",
+   "object": "model",
+   "created": 1755815280,
+   "released": 1790035200,
+   "owned_by": "anthropic",
+   "name": "Claude Opus 5.5",
+   "context_window": 1000000,
+   "max_tokens": 128000,
+   "type": "language",
+   "zdr": "all",
+   "no_training": "all",
+   "tags": [
+    "explicit-caching",
+    "fast",
+    "file-input",
+    "reasoning",
+    "tool-use",
+    "vision",
+    "web-search",
+    "structured-output"
+   ],
+   "regions": [
+    "au",
+    "eu",
+    "jp",
+    "us"
+   ],
+   "supported_specifications": [
+    "v2",
+    "v3",
+    "v4"
+   ],
+   "modalities": {
+    "input": [
+     "text",
+     "image",
+     "pdf"
+    ],
+    "output": [
+     "text"
+    ]
+   },
+   "supported_parameters": [
+    "max_tokens",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "temperature": false,
+   "reasoning_options": [
+    {
+     "type": "effort",
+     "values": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ]
+    }
+   ],
+   "knowledge": "2026-06",
+   "pricing": {
+    "input": "0.000004",
+    "output": "0.00002",
+    "input_cache_read": "0.0000002",
+    "input_cache_write": "0.000005",
+    "web_search": "10",
+    "fast": {
+     "input": "0.000008",
+     "output": "0.00004",
+     "input_cache_read": "0.0000004",
+     "input_cache_write": "0.00001"
+    },
+    "regional": {
+     "au": {
+      "input": "0.0000044",
+      "output": "0.000022",
+      "input_cache_read": "0.00000022",
+      "input_cache_write": "0.0000055"
+     },
+     "eu": {
+      "input": "0.0000044",
+      "output": "0.000022",
+      "input_cache_read": "0.00000022",
+      "input_cache_write": "0.0000055"
+     },
+     "jp": {
+      "input": "0.0000044",
+      "output": "0.000022",
+      "input_cache_read": "0.00000022",
+      "input_cache_write": "0.0000055"
+     },
+     "us": {
+      "input": "0.0000044",
+      "output": "0.000022",
+      "input_cache_read": "0.00000022",
+      "input_cache_write": "0.0000055",
+      "fast": {
+       "input": "0.0000088",
+       "output": "0.000044",
+       "input_cache_read": "0.00000044",
+       "input_cache_write": "0.000011"
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "alibaba/qwen-3-14b",
+   "object": "model",
+   "created": 1755815280,
+   "released": 1745798400,
+   "owned_by": "alibaba",
+   "name": "Qwen3-14B",
+   "context_window": 40960,
+   "max_tokens": 16384,
+   "type": "language",
+   "zdr": "none",
+   "no_training": "all",
+   "tags": [
+    "reasoning",
+    "tool-use",
+    "structured-output",
+    "open-weights"
+   ],
+   "supported_specifications": [
+    "v2",
+    "v3",
+    "v4"
+   ],
+   "modalities": {
+    "input": [
+     "text"
+    ],
+    "output": [
+     "text"
+    ]
+   },
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "temperature": true,
+   "reasoning_options": [
+    {
+     "type": "toggle"
+    }
+   ],
+   "knowledge": "2025-04",
+   "pricing": {
+    "input": "0.00000012",
+    "output": "0.00000024"
+   }
+  },
+  {
+   "id": "alibaba/qwen3-max-thinking",
+   "object": "model",
+   "created": 1755815280,
+   "released": 1769126400,
+   "owned_by": "alibaba",
+   "name": "Qwen 3 Max Thinking",
+   "context_window": 256000,
+   "max_tokens": 65536,
+   "type": "language",
+   "zdr": "all",
+   "no_training": "all",
+   "tags": [
+    "reasoning",
+    "tool-use",
+    "structured-output"
+   ],
+   "supported_specifications": [
+    "v2",
+    "v3",
+    "v4"
+   ],
+   "modalities": {
+    "input": [
+     "text"
+    ],
+    "output": [
+     "text"
+    ]
+   },
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "temperature": true,
+   "reasoning_options": [
+    {
+     "type": "budget_tokens",
+     "min": 1,
+     "max": 81920
+    }
+   ],
+   "knowledge": "2025-01",
+   "pricing": {
+    "input": "0.0000012",
+    "input_tiers": [
+     {
+      "cost": "0.0000012",
+      "min": 0,
+      "max": 32001
+     },
+     {
+      "cost": "0.0000024",
+      "min": 32001,
+      "max": 128001
+     },
+     {
+      "cost": "0.000003",
+      "min": 128001
+     }
+    ],
+    "output": "0.000006",
+    "output_tiers": [
+     {
+      "cost": "0.000006",
+      "min": 0,
+      "max": 32001
+     },
+     {
+      "cost": "0.000012",
+      "min": 32001,
+      "max": 128001
+     },
+     {
+      "cost": "0.000015",
+      "min": 128001
+     }
+    ],
+    "input_cache_read": "0.00000024",
+    "input_cache_read_tiers": [
+     {
+      "cost": "0.00000024",
+      "min": 0,
+      "max": 32001
+     },
+     {
+      "cost": "0.00000048",
+      "min": 32001,
+      "max": 128001
+     },
+     {
+      "cost": "0.0000006",
+      "min": 128001
+     }
+    ]
+   }
+  },
+  {
+   "id": "inception/mercury-2",
+   "object": "model",
+   "created": 1755815280,
+   "released": 1771891200,
+   "owned_by": "inception",
+   "name": "Mercury 2",
+   "context_window": 128000,
+   "max_tokens": 128000,
+   "type": "language",
+   "zdr": "none",
+   "no_training": "all",
+   "tags": [
+    "reasoning",
+    "tool-use",
+    "structured-output"
+   ],
+   "supported_specifications": [
+    "v2",
+    "v3",
+    "v4"
+   ],
+   "modalities": {
+    "input": [
+     "text"
+    ],
+    "output": [
+     "text"
+    ]
+   },
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "temperature": true,
+   "reasoning_options": [
+    {
+     "type": "effort",
+     "values": [
+      "instant",
+      "low",
+      "medium",
+      "high"
+     ]
+    }
+   ],
+   "deprecated_at": 1794719100000,
+   "pricing": {
+    "input": "0.00000025",
+    "output": "0.00000075",
+    "input_cache_read": "0.000000025"
+   }
+  },
+  {
+   "id": "bfl/flux-2-flex",
+   "object": "model",
+   "created": 1755815280,
+   "released": 1764028800,
+   "owned_by": "bfl",
+   "name": "FLUX.2 [flex]",
+   "context_window": 0,
+   "max_tokens": 0,
+   "type": "image",
+   "zdr": "none",
+   "no_training": "none",
+   "tags": [
+    "image-generation"
+   ],
+   "supported_specifications": [
+    "v2",
+    "v3",
+    "v4"
+   ],
+   "modalities": {
+    "input": [
+     "text"
+    ],
+    "output": [
+     "image"
+    ]
+   },
+   "pricing": {}
+  }
+ ]
+}

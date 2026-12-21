@@ -1,0 +1,757 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>QED — видео для README</title>
+<!--
+  Видео README: сцена 1280×720, всё движение — чистая функция времени render(t).
+  render.mjs ставит t кадр за кадром и снимает экран через Chrome; открыть файл в браузере — проиграется само.
+  [0, LOOP) — петля без шва (README), [LOOP, DURATION) — финал со знаком (только MP4).
+  Одна строка ведёт глаз через весь продукт: набранный текст → карточка → запись решения → строка памяти →
+  «Уже решено» у следующей задачи. Цвета — «Тёплый графит» из ui/src/styles/tokens.css.
+-->
+<style>
+  :root {
+    --bg0: #161513; --bg1: #1b1917; --bg2: #22201e; --bg3: #2c2a26; --bg-ctl: #262421; --field: #201e1c;
+    --fg0: #ebe9e6; --fg1: #aba69f; --fg2: #85817a;
+    --acc: #58a6ff; --acc-dim: rgba(88, 166, 255, .16); --acc-fg: #9cc9ff;
+    --ok: #69bb94; --ok-dim: rgba(105, 187, 148, .14); --warn: #d7a955; --warn-dim: rgba(215, 169, 85, .14); --err: #d7786d;
+    --sans: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+    --disp: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif;
+    --mono: 'Cascadia Mono', 'Cascadia Code', Consolas, monospace;
+    --raise: inset 0 1px 0 rgba(255, 255, 255, .045), 0 0 0 1px rgba(0, 0, 0, .4), 0 1px 2px rgba(0, 0, 0, .25), 0 6px 16px -6px rgba(0, 0, 0, .45);
+  }
+  html, body { margin: 0; background: var(--bg0); }
+  body { display: grid; place-items: center; min-height: 100vh; }
+  #stage {
+    position: relative; width: 1280px; height: 720px; overflow: hidden; background: var(--bg0);
+    font-family: var(--sans); color: var(--fg0); -webkit-font-smoothing: antialiased;
+  }
+  .a { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+  .c { transform-origin: 50% 50%; }
+
+  /* top bar: the mark, captions, «Ждут тебя» — outside the camera */
+  #lockup { width: 407px; height: 128px; z-index: 20; }
+  #mark { position: absolute; left: -12px; top: -26px; width: 180px; height: 180px; }
+  #word { position: absolute; left: 180px; top: 0; font-family: var(--disp); font-weight: 700; font-size: 112px; line-height: 124px; letter-spacing: .01em; }
+  #sep { width: 1px; height: 30px; background: rgba(255, 255, 255, .12); z-index: 20; }
+  #capbox { width: 980px; height: 46px; overflow: hidden; z-index: 20; }
+  .cap { display: flex; align-items: baseline; gap: 16px; white-space: nowrap; height: 46px; line-height: 46px; }
+  .cap .n { font-family: var(--mono); font-size: 20px; color: var(--acc); }
+  .cap .t { font-family: var(--disp); font-size: 30px; font-weight: 600; letter-spacing: -.005em; }
+  .cap .tomb { display: inline-block; width: 13px; height: 17px; border-radius: 2px; background: var(--ok); align-self: center; }
+  .cap.ok .t { color: var(--ok); }
+  #waiting {
+    z-index: 20; height: 40px; padding: 0 16px; border-radius: 10px; background: var(--bg-ctl); box-shadow: var(--raise);
+    display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 600; white-space: nowrap;
+  }
+  #waiting i { width: 10px; height: 10px; border-radius: 50%; background: var(--warn); display: block; }
+
+  /* the camera: everything under the top bar */
+  #view { position: absolute; inset: 0; clip-path: inset(96px 0 0 0); z-index: 1; }
+  #cam { width: 1280px; height: 720px; }
+
+  /* field */
+  #field {
+    width: 1168px; height: 64px; border-radius: 14px; background: var(--field); box-shadow: var(--raise); z-index: 6;
+    display: flex; align-items: center; padding: 0 22px; box-sizing: border-box; font-size: 24px;
+  }
+  #field .plus { color: var(--fg2); font-size: 30px; font-weight: 300; margin-top: -3px; }
+  .ph { color: var(--fg2); position: absolute; left: 66px; white-space: nowrap; }
+  .typed { position: absolute; left: 66px; white-space: pre; }
+  #caret { position: absolute; top: 18px; width: 2px; height: 28px; background: var(--acc); }
+  #enter {
+    position: absolute; top: 13px; height: 38px; padding: 0 12px; border-radius: 9px; background: var(--bg3);
+    box-shadow: inset 0 -2px 0 rgba(0, 0, 0, .35), 0 0 0 1px rgba(0, 0, 0, .4); font-size: 17px; color: var(--fg1);
+    display: flex; align-items: center; gap: 7px; transform-origin: 50% 50%; white-space: nowrap;
+  }
+
+  /* board */
+  .col-h { font-size: 16px; font-weight: 600; letter-spacing: .08em; color: var(--fg1); z-index: 1; white-space: nowrap; display: flex; gap: 10px; align-items: center; }
+  .cnt { display: inline-block; height: 20px; overflow: hidden; font-family: var(--mono); font-weight: 400; letter-spacing: 0; color: var(--fg2); position: relative; width: 12px; }
+  .cnt .roll { position: absolute; left: 0; top: 0; }
+  .cnt .roll i { display: block; height: 20px; line-height: 20px; font-style: normal; }
+  .card {
+    width: 368px; height: 146px; box-sizing: border-box; padding: 18px 20px; border-radius: 14px; background: var(--bg2);
+    box-shadow: var(--raise); z-index: 1;
+  }
+  .card .row { display: flex; align-items: center; gap: 10px; height: 26px; }
+  .card .id { font-family: var(--mono); font-size: 17px; color: var(--fg1); }
+  .card .when { margin-left: auto; font-size: 15px; color: var(--fg2); }
+  .card .title { font-size: 22px; font-weight: 600; line-height: 1.3; margin-top: 10px; white-space: nowrap; }
+  .card .chips { display: flex; gap: 8px; margin-top: 14px; height: 30px; align-items: center; position: relative; }
+  .chip { font-size: 15px; height: 30px; line-height: 30px; padding: 0 11px; border-radius: 9px; background: var(--bg3); color: var(--fg1); white-space: nowrap; display: inline-block; }
+  .chip.k { color: var(--fg0); font-weight: 600; }
+  .chip.link { background: var(--acc-dim); color: var(--acc-fg); }
+  .chip.ok { background: var(--ok-dim); color: var(--ok); }
+  .chip.seek { background: var(--acc-dim); color: var(--acc-fg); position: absolute; left: 0; top: 0; }
+  .chip.seek i { display: inline-block; width: 4px; height: 4px; border-radius: 50%; background: var(--acc-fg); margin-left: 3px; vertical-align: middle; }
+  .meta { font-size: 15px; color: var(--fg2); }
+  .ghost { opacity: .5; }
+  .st { width: 16px; height: 16px; display: block; }
+  .waits { font-size: 15px; font-weight: 600; color: var(--warn); }
+  .hl { width: 368px; height: 146px; border-radius: 14px; box-shadow: 0 0 0 2px var(--acc); z-index: 3; }
+  .hl.ok { box-shadow: 0 0 0 2px var(--ok), inset 0 0 0 2px var(--ok-dim); z-index: 5; }
+  .morph { border-radius: 14px; background: var(--bg2); box-shadow: var(--raise); }
+  .fly { font-weight: 600; line-height: 1.3; white-space: nowrap; }
+  #t42 { transform-origin: 50% 50%; z-index: 3; }
+  .lift { position: absolute; inset: 0; border-radius: 14px; box-shadow: 0 18px 36px -14px rgba(0, 0, 0, .65), 0 0 0 1px rgba(0, 0, 0, .3); }
+  .slot {
+    width: 368px; height: 146px; box-sizing: border-box; border-radius: 14px; border: 2px dashed rgba(88, 166, 255, .5);
+    background: rgba(88, 166, 255, .08); color: var(--acc-fg); font-size: 17px; display: flex; align-items: center;
+    justify-content: center; z-index: 1; white-space: nowrap;
+  }
+  #links { width: 1280px; height: 720px; z-index: 2; overflow: visible; }
+  #cursor { z-index: 12; transform-origin: 5px 3px; overflow: visible; }
+
+  /* dock */
+  #dock { width: 1280px; height: 344px; background: var(--bg1); z-index: 4; box-shadow: 0 -1px 0 rgba(0, 0, 0, .5), 0 -12px 24px -12px rgba(0, 0, 0, .5); }
+  #dock .tabs {
+    height: 52px; display: flex; align-items: center; gap: 12px; padding: 0 56px; box-sizing: border-box;
+    box-shadow: inset 0 -1px 0 rgba(0, 0, 0, .45); font-size: 18px; white-space: nowrap; position: relative;
+  }
+  #dock .tabs .id { font-family: var(--mono); font-weight: 600; }
+  #dock .tabs .nm { color: var(--fg1); }
+  #dock .seg { margin-left: auto; display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: var(--bg-ctl); box-shadow: var(--raise); }
+  #dock .seg span { padding: 5px 12px; border-radius: 8px; font-size: 15px; color: var(--fg1); }
+  #dock .seg span.on { background: var(--bg3); color: var(--fg0); font-weight: 600; }
+  #dockbody { position: absolute; left: 0; top: 52px; width: 1280px; height: 292px; overflow: hidden; }
+  #chat { width: 1280px; height: 400px; }
+  .ln { font-size: 23px; white-space: nowrap; }
+  .bubble { padding: 8px 16px; border-radius: 14px; background: var(--bg3); font-family: var(--mono); font-size: 20px; left: auto; right: 220px; transform-origin: 100% 0; }
+  .tool { display: flex; align-items: center; gap: 12px; }
+  .tool .ico { width: 22px; height: 22px; position: relative; }
+  .tool .ico svg { position: absolute; inset: 0; }
+  .tool b { font-weight: 600; }
+  .tool code { font-family: var(--mono); font-size: 20px; color: var(--fg1); }
+  .tool .plus { color: var(--ok); font-family: var(--mono); font-size: 18px; }
+  .tool .minus { color: var(--err); font-family: var(--mono); font-size: 18px; }
+  .q { color: var(--fg1); }
+  .you { color: var(--warn); font-weight: 600; }
+
+  /* the record */
+  #dim { width: 1280px; height: 720px; background: rgba(12, 11, 10, .88); z-index: 5; }
+  .sheet { border-radius: 18px; background: var(--bg2); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .05), 0 0 0 1px rgba(0, 0, 0, .45), 0 24px 48px -16px rgba(0, 0, 0, .7); }
+  #sheetbg { z-index: 7; }
+  #doc { width: 800px; height: 410px; padding: 34px 44px; box-sizing: border-box; z-index: 8; }
+  #doc .rid { font-family: var(--mono); font-size: 18px; color: var(--fg2); height: 24px; }
+  #doc .gap { height: 64px; }
+  .chk { display: flex; align-items: center; gap: 16px; height: 48px; font-size: 23px; border-radius: 10px; margin: 0 -12px; padding: 0 12px; position: relative; white-space: nowrap; }
+  .chk .bx { width: 26px; height: 26px; border-radius: 8px; box-shadow: inset 0 0 0 2px #45423d; position: relative; flex: none; }
+  .chk .bx .on { position: absolute; inset: 0; border-radius: 8px; background: var(--ok); transform-origin: 50% 50%; }
+  .chk .bx svg { position: absolute; inset: 0; }
+  .chk b { font-weight: 600; }
+  .chk .d { color: var(--fg2); }
+  .chk .ring { position: absolute; inset: 0; border-radius: 10px; box-shadow: inset 0 0 0 2px var(--warn); background: var(--warn-dim); }
+  #val { margin-top: 22px; display: flex; gap: 16px; font-family: var(--mono); font-size: 21px; height: 30px; position: relative; white-space: nowrap; }
+  #val .p { color: var(--fg2); }
+  #val .r { position: absolute; left: 196px; }
+  #val .bad { color: var(--warn); }
+  #val .good { color: var(--ok); }
+  #dtitle { z-index: 9; font-family: var(--disp); font-size: 38px; font-weight: 600; line-height: 1.25; letter-spacing: -.005em; white-space: nowrap; }
+  #tomb { display: inline-block; width: .6em; height: .78em; border-radius: 2px; background: var(--ok); margin-left: .32em; vertical-align: -.02em; transform-origin: 0 100%; }
+
+  /* the project's memory */
+  #membg { width: 760px; height: 264px; z-index: 6; }
+  .mh { width: 760px; height: 48px; display: flex; align-items: center; padding: 0 28px; box-sizing: border-box; font-size: 21px; font-weight: 600; z-index: 8; white-space: nowrap; }
+  .mh code { margin-left: auto; font-family: var(--mono); font-size: 17px; font-weight: 400; color: var(--fg2); }
+  .mrow { width: 760px; height: 52px; display: flex; align-items: center; gap: 18px; padding: 0 28px; box-sizing: border-box; font-size: 21px; white-space: nowrap; box-shadow: inset 0 1px 0 rgba(0, 0, 0, .35); z-index: 8; }
+  .mrow .d, .mrow .i { font-family: var(--mono); font-size: 18px; width: 60px; flex: none; }
+  .mrow .d { color: var(--fg2); }
+  .mrow .i { color: var(--fg1); }
+  .mrow .w span { color: var(--fg1); }
+  #m4row { background: var(--acc-dim); border-radius: 0 0 14px 14px; }
+  .mtomb { display: inline-block; width: 12px; height: 16px; border-radius: 2px; background: var(--ok); margin-left: 7px; vertical-align: -1px; }
+
+  /* the next task */
+  #t43 { width: 600px; height: 200px; z-index: 8; }
+  #t43 .title { font-size: 26px; }
+  #t43 .chip { font-size: 17px; height: 32px; line-height: 32px; }
+  #t43 .chips { height: 32px; }
+  #t43 .last { margin-top: 12px; height: 38px; border-radius: 9px; background: rgba(0, 0, 0, .16); position: relative; font-size: 18px; white-space: nowrap; }
+  #t43 .last .lb { position: absolute; left: 14px; top: 8px; color: var(--fg1); }
+  #t43 .last .tx { position: absolute; left: 124px; top: 5px; }
+  .pill { font-weight: 600; background: var(--bg3); border-radius: 7px; padding: 2px 8px; box-shadow: 0 0 0 1px rgba(0, 0, 0, .35); }
+  #t43bg { z-index: 7; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="view">
+    <div id="cam" class="a">
+      <!-- task field -->
+      <div id="field" class="a">
+        <span class="plus">+</span>
+        <span id="ph" class="ph">Название задачи…</span>
+        <span id="typed" class="typed"></span>
+        <span id="caret"></span>
+        <span id="enter">Enter <span style="font-size:18px">↵</span></span>
+      </div>
+
+      <!-- board -->
+      <div id="h1" class="a col-h">ОЧЕРЕДЬ<span class="cnt"><span class="roll a" id="rq"><i>2</i><i>3</i><i>2</i></span></span></div>
+      <div id="h2" class="a col-h">В РАБОТЕ<span class="cnt"><span class="roll a" id="rw"><i>0</i><i>1</i><i>0</i></span></span></div>
+      <div id="h3" class="a col-h">ГОТОВО<span class="cnt"><span class="roll a" id="rd"><i>3</i><i>4</i></span></span></div>
+
+      <div id="g39" class="a card ghost">
+        <div class="row"><span class="id">T-039</span><span class="chip k">анализ</span><span class="when">28.10</span></div>
+        <div class="title">Выбрать подпись вебхуков</div>
+        <div class="chips"><span class="chip">webhook</span></div>
+      </div>
+      <div id="g36" class="a card ghost">
+        <div class="row"><span class="id">T-036</span><span class="when">27.10</span></div>
+        <div class="title">Хранить сессии в файлах</div>
+        <div class="chips"><span class="chip">storage</span></div>
+      </div>
+      <div id="g31" class="a card ghost">
+        <div class="row"><span class="id">T-031</span><span class="chip ok">выложено</span><span class="when">19.10</span></div>
+        <div class="title">Хранилище ответов</div>
+        <div class="chips"><span class="chip">storage</span><span class="meta">2 решения</span></div>
+      </div>
+      <div id="g17" class="a card ghost">
+        <div class="row"><span class="id">T-017</span><span class="chip ok">выложено</span><span class="when">24.10</span></div>
+        <div class="title">Повтор запросов к API</div>
+        <div class="chips"><span class="chip">api</span><span class="meta">1 решение</span></div>
+      </div>
+      <div id="g12" class="a card ghost">
+        <div class="row"><span class="id">T-012</span><span class="when">15.10</span></div>
+        <div class="title">Индекс настроек</div>
+        <div class="chips"><span class="chip">perf</span><span class="meta">1 решение</span></div>
+      </div>
+      <div id="hl31" class="a hl"></div>
+      <div id="hl17" class="a hl"></div>
+      <div id="slot1" class="a slot">Начать — откроется сессия</div>
+      <div id="slot2" class="a slot">Claude закроет задачу записью решения</div>
+
+      <svg id="links" class="a" viewBox="0 0 1280 720">
+        <path id="l1" d="M424,330 C560,330 720,321 856,321" fill="none" stroke="var(--acc)" stroke-width="2.5" pathLength="1" stroke-dasharray="1 1"/>
+        <path id="l2" d="M424,344 C580,344 700,483 856,483" fill="none" stroke="var(--acc)" stroke-width="2.5" pathLength="1" stroke-dasharray="1 1"/>
+        <circle id="l1d" cx="856" cy="321" r="5" fill="var(--acc)"/>
+        <circle id="l2d" cx="856" cy="483" r="5" fill="var(--acc)"/>
+      </svg>
+
+      <!-- the task: the line of the field becomes this card -->
+      <div id="t42bg" class="a morph" style="z-index:7"></div>
+      <div id="t42" class="a card">
+        <div class="lift" id="lift1"></div>
+        <div class="row" id="t42row"><span class="id">T-042</span><span id="t42w" class="waits">ждёт тебя</span><span class="when">сейчас</span>
+          <span style="position:relative;width:16px;height:16px">
+            <svg id="t42run" class="st c" viewBox="0 0 12 12" style="position:absolute;inset:0"><circle cx="6" cy="6" r="4.25" fill="var(--ok)"/></svg>
+            <svg id="t42wait" class="st" viewBox="0 0 12 12" style="position:absolute;inset:0" fill="none" stroke="var(--warn)" stroke-width="1.5"><circle cx="6" cy="6" r="4.25"/><path d="M6 1.75a4.25 4.25 0 010 8.5z" fill="var(--warn)" stroke="none"/></svg>
+          </span>
+        </div>
+        <div class="title">Кэш ответов API</div>
+        <div class="chips">
+          <span id="seek" class="chip seek c">ищу связи<i></i><i></i><i></i></span>
+          <span id="c1" class="chip link c">зависит от T-031</span>
+          <span id="c2" class="chip link c">связана с T-017</span>
+        </div>
+      </div>
+      <div id="fly1" class="a fly" style="font-size:22px;z-index:8">Кэш ответов API</div>
+      <div id="land" class="a hl ok"></div>
+
+      <!-- dock with the chat -->
+      <div id="dock" class="a">
+        <div class="tabs">
+          <span style="position:relative;width:16px;height:16px">
+            <svg id="tabrun" class="st" viewBox="0 0 12 12" style="position:absolute;inset:0"><circle cx="6" cy="6" r="4.25" fill="var(--ok)"/></svg>
+            <svg id="tabwait" class="st" viewBox="0 0 12 12" style="position:absolute;inset:0" fill="none" stroke="var(--warn)" stroke-width="1.5"><circle cx="6" cy="6" r="4.25"/><path d="M6 1.75a4.25 4.25 0 010 8.5z" fill="var(--warn)" stroke="none"/></svg>
+          </span>
+          <span class="id">T-042</span><span class="nm">Кэш ответов API</span>
+          <span class="seg"><span class="on">Чат</span><span>Терминал</span></span>
+        </div>
+        <div id="dockbody">
+          <div id="chat" class="a">
+            <div id="m1" class="a ln bubble">/qed-task T-042</div>
+            <div id="m2" class="a ln"><span class="q">Уже решено:</span> «Ответы храним в памяти процесса» — беру за основу.</div>
+            <div id="m3" class="a ln tool">
+              <span class="ico">
+                <svg id="sp3" class="c" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="none" stroke="var(--fg2)" stroke-width="2.2" stroke-dasharray="30 14" stroke-linecap="round"/></svg>
+                <svg id="ok3" viewBox="0 0 20 20"><path d="M4.5 10.5l3.5 3.5 7.5-8" fill="none" stroke="var(--ok)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+              <b>Правка</b><code>src/cache.ts</code><span class="plus">+48</span><span class="minus">−3</span>
+            </div>
+            <div id="m4" class="a ln tool">
+              <span class="ico">
+                <svg id="sp4" class="c" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="none" stroke="var(--fg2)" stroke-width="2.2" stroke-dasharray="30 14" stroke-linecap="round"/></svg>
+                <svg id="ok4" viewBox="0 0 20 20"><path d="M4.5 10.5l3.5 3.5 7.5-8" fill="none" stroke="var(--ok)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+              <b>Команда</b><code>npm test</code><span class="plus" id="m4r">14 тестов прошли</span>
+            </div>
+            <div id="m5" class="a ln">Тесты зелёные. <span class="you">Тебе:</span> перетащи карточку в «Готово».</div>
+            <div id="m6" class="a ln bubble">/qed-done T-042</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- the record grows out of the card; its title becomes a line of the memory -->
+      <div id="dim" class="a"></div>
+      <div id="sheetbg" class="a sheet"></div>
+      <div id="doc" class="a">
+        <div class="rid" id="rid">D-2026-10-31-T042</div>
+        <div class="gap"></div>
+        <div class="chk" id="k1"><span class="bx"><span class="on"></span><svg viewBox="0 0 26 26"><path d="M7 13.5l3.8 3.8L19 9.2" fill="none" stroke="#161513" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" pathLength="1" stroke-dasharray="1 1"/></svg></span><span><b>Решение</b> <span class="d">— что выбрали и почему</span></span></div>
+        <div class="chk" id="k2"><span class="bx"><span class="on"></span><svg viewBox="0 0 26 26"><path d="M7 13.5l3.8 3.8L19 9.2" fill="none" stroke="#161513" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" pathLength="1" stroke-dasharray="1 1"/></svg></span><span><b>Альтернативы</b> <span class="d">— Redis и файл: чем отвергнуты</span></span></div>
+        <div class="chk" id="k3"><span class="bx"><span class="on"></span><svg viewBox="0 0 26 26"><path d="M7 13.5l3.8 3.8L19 9.2" fill="none" stroke="#161513" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" pathLength="1" stroke-dasharray="1 1"/></svg></span><span><b>Доказательства</b> <span class="d">— test: npm test → exit 0</span></span></div>
+        <div class="chk" id="k4"><span class="ring" id="k4ring"></span><span class="bx"><span class="on"></span><svg viewBox="0 0 26 26"><path d="M7 13.5l3.8 3.8L19 9.2" fill="none" stroke="#161513" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" pathLength="1" stroke-dasharray="1 1"/></svg></span><span style="position:relative"><b>Что опровергнет</b> <span class="d" id="k4d"></span></span></div>
+        <div id="val"><span class="p">$ qed validate</span><span class="r bad" id="vbad">1 нарушение: нет «Что опровергнет»</span><span class="r good" id="vgood">нарушений нет</span></div>
+      </div>
+      <div id="dtitle" class="a">Кэш в памяти процесса, TTL 60 с<span id="tomb"></span></div>
+
+      <div id="membg" class="a sheet"></div>
+      <div id="mh" class="a mh">Память проекта<code>.qed/INDEX.md</code></div>
+      <div id="mr1" class="a mrow"><span class="d">15.10</span><span class="i">T-012</span><span class="w">Индекс настроек — один файл на проект</span></div>
+      <div id="mr2" class="a mrow"><span class="d">19.10</span><span class="i">T-031</span><span class="w">Ответы храним в памяти процесса</span></div>
+      <div id="mr3" class="a mrow"><span class="d">24.10</span><span class="i">T-017</span><span class="w">Три повтора с паузой 1 с <span>— не дольше 5 с</span></span></div>
+      <div id="m4row" class="a mrow"><span class="d" id="m4d">31.10</span><span class="i" id="m4i">T-042</span><span class="w" id="m4w">Кэш в памяти процесса, TTL 60 с<span class="mtomb"></span></span></div>
+
+      <!-- the next task -->
+      <div id="t43bg" class="a morph"></div>
+      <div id="t43" class="a card">
+        <div class="row" id="t43row"><span class="id">T-043</span><span class="when">сейчас</span></div>
+        <div class="title">Сбрасывать кэш по вебхуку</div>
+        <div class="chips">
+          <span id="seek2" class="chip seek c">ищу связи<i></i><i></i><i></i></span>
+          <span id="c3" class="chip link c">опирается на T-042</span>
+          <span id="c4" class="chip link c">связана с T-039</span>
+        </div>
+        <div class="last" id="t43last"><span class="lb">Уже решено:</span><span class="tx pill" id="t43tx">«Кэш в памяти процесса, TTL 60 с»</span></div>
+      </div>
+      <div id="fly2" class="a fly" style="font-size:26px;z-index:9">Сбрасывать кэш по вебхуку</div>
+      <div id="fly3" class="a pill" style="font-size:21px;z-index:10;white-space:nowrap">«Кэш в памяти процесса, TTL 60 с»</div>
+
+      <svg id="cursor" class="a" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+        <path d="M5 3L5 22.5L10 18L13.6 25.6L17.2 24L13.7 16.6L20.2 16.6Z" fill="#fff" stroke="#111" stroke-width="1.4" stroke-linejoin="round"/>
+      </svg>
+    </div>
+  </div>
+
+  <!-- top bar -->
+  <div id="lockup" class="a">
+    <img id="mark" src="../../../ui/icon/qed.svg" alt="">
+    <div id="word">QED</div>
+  </div>
+  <div id="sep" class="a"></div>
+  <div id="capbox" class="a">
+    <div id="cp1" class="a cap"><span class="n">01</span><span class="t">Задача — одной строкой</span></div>
+    <div id="cp2" class="a cap"><span class="n">02</span><span class="t">Связи QED находит сам</span></div>
+    <div id="cp3" class="a cap"><span class="n">03</span><span class="t">Claude Code работает прямо на доске</span></div>
+    <div id="cp4" class="a cap"><span class="n">04</span><span class="t">Закрыть можно только с записью решения</span></div>
+    <div id="cpq" class="a cap ok"><span class="tomb"></span><span class="t">что и требовалось доказать</span></div>
+    <div id="cp5" class="a cap"><span class="n">05</span><span class="t">Следующая задача помнит, что уже решено</span></div>
+    <div id="cp1b" class="a cap"><span class="n">01</span><span class="t">Задача — одной строкой</span></div>
+  </div>
+  <div id="waiting" class="a"><i></i>Ждут тебя · 1</div>
+</div>
+
+<script>
+// ---------- timeline engine: every visual property is a pure function of t ----------
+const EASE = {
+  lin: (p) => p,
+  out: (p) => 1 - Math.pow(1 - p, 3),
+  out5: (p) => 1 - Math.pow(1 - p, 5),
+  in: (p) => p * p * p,
+  io: (p) => (p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2),
+  io5: (p) => (p < 0.5 ? 16 * p ** 5 : 1 - (-2 * p + 2) ** 5 / 2),
+};
+const tracks = new Map(); // element → { prop → [[time, value, ease]] }
+const frames = []; // (t) => void: typing, pulses, spinners
+const $ = (id) => document.getElementById(id);
+
+function keysOf(el, prop) {
+  if (!tracks.has(el)) tracks.set(el, {});
+  const tr = tracks.get(el);
+  if (!tr[prop]) tr[prop] = [];
+  return tr[prop];
+}
+function valueAt(keys, t) {
+  if (!keys.length) return undefined;
+  let i = -1; // the last key at or before t (keys are sorted, equal times keep their order)
+  for (let k = 0; k < keys.length && keys[k][0] <= t; k++) i = k;
+  if (i === -1) return keys[0][1];
+  if (i === keys.length - 1) return keys[i][1];
+  const [t0, v0] = keys[i];
+  const [t1, v1, e = 'io'] = keys[i + 1];
+  return t1 === t0 ? v1 : v0 + (v1 - v0) * EASE[e]((t - t0) / (t1 - t0));
+}
+/** a value from time t on (the previous one holds until t) */
+function set(id, t, props) {
+  const el = typeof id === 'string' ? $(id) : id;
+  for (const [k, v] of Object.entries(props)) {
+    const keys = keysOf(el, k);
+    if (keys.length && t > 0) keys.push([t, valueAt(keys, t), 'lin']);
+    keys.push([t, v, 'lin']);
+    keys.sort((a, b) => a[0] - b[0]);
+  }
+}
+/** animate from the value at t to `props` over d seconds */
+function to(id, t, d, props, ease = 'io') {
+  const el = typeof id === 'string' ? $(id) : id;
+  for (const [k, v] of Object.entries(props)) {
+    const keys = keysOf(el, k);
+    const from = valueAt(keys, t);
+    keys.push([t, from ?? v, 'lin'], [t + d, v, ease]);
+    keys.sort((a, b) => a[0] - b[0]);
+  }
+}
+const fadeIn = (id, t, d = 0.35) => { set(id, 0, { o: 0 }); to(id, t, d, { o: 1 }, 'out'); };
+const fadeOut = (id, t, d = 0.3) => to(id, t, d, { o: 0 }, 'io');
+const rise = (id, t, d = 0.45, dy = 10) => {
+  const y = valueAt(keysOf($(id), 'y'), t) ?? 0;
+  set(id, 0, { o: 0 });
+  set(id, t, { y: y + dy });
+  to(id, t, d, { o: 1 }, 'out');
+  to(id, t, d, { y }, 'out');
+};
+const pop = (id, t) => { set(id, 0, { o: 0, s: 0.92 }); to(id, t, 0.15, { o: 1 }, 'out'); to(id, t, 0.3, { s: 1 }, 'out5'); };
+const draw = (id, t, d, ease = 'io') => { set(id, 0, { dash: 1, o: 0 }); set(id, t, { o: 1 }); to(id, t, d, { dash: 0 }, ease); };
+
+function render(t) {
+  for (const [el, tr] of tracks) {
+    const g = (k) => (tr[k] ? valueAt(tr[k], t) : undefined);
+    if (tr.x || tr.y || tr.s || tr.r) {
+      el.style.transform = `translate(${g('x') ?? 0}px, ${g('y') ?? 0}px) rotate(${g('r') ?? 0}deg) scale(${g('s') ?? 1})`;
+    }
+    const o = g('o');
+    if (o !== undefined) { el.style.opacity = o; el.style.visibility = o <= 0.001 ? 'hidden' : 'visible'; }
+    const dash = g('dash');
+    if (dash !== undefined) el.style.strokeDashoffset = dash;
+    const w = g('w'), h = g('h');
+    if (w !== undefined) el.style.width = `${w}px`;
+    if (h !== undefined) el.style.height = `${h}px`;
+  }
+  for (const f of frames) f(t);
+}
+
+// ---------- the story ----------
+const L = 56;
+const COL = [56, 456, 856];
+const ROW = [248, 410, 572];
+const LOOP = 26.5; // 25 blinks of the caret (1.06 s): the last frame of the loop is its first
+const OUTRO = 2.8;
+const DURATION = LOOP + OUTRO;
+const LOCK_X = 640 - 407 / 2;
+// camera plans: W — the whole board, F — the field close, C1 — the new card close
+const CAM = { W: { x: 0, y: 0, s: 1 }, F: { x: -22, y: 206, s: 1.4 }, C1: { x: 12, y: -146, s: 1.7 } };
+const cut = (t, k) => set('cam', t, CAM[k]);
+const move = (t, d, k) => to('cam', t, d, CAM[k], 'io5');
+
+// scene marks
+const A = 0;      // 01 the task in one line
+const B = 3.4;    // 02 links
+const C = 6.6;    // 03 Claude Code works on the board
+const D = 11.6;   // 04 closed only with a record
+const Q = 17.6;   // ∎ what was to be demonstrated
+const E = 18.8;   // 05 the next task remembers
+const BACK = 24.9;
+
+// --- top bar
+set('lockup', 0, { x: L, y: 30, s: 0.3125, o: 1 });
+set('sep', 0, { x: 196, y: 37, o: 1 });
+set('capbox', 0, { x: 220, y: 26, o: 1 });
+const capSeq = [['cp1', A], ['cp2', B], ['cp3', C], ['cp4', D], ['cpq', Q], ['cp5', E], ['cp1b', BACK]];
+capSeq.forEach(([id, a], i) => {
+  set(id, 0, { y: i === 0 ? 0 : 46 });
+  if (i > 0) to(id, a, 0.35, { y: 0 }, 'io5');
+  const next = capSeq[i + 1];
+  if (next) to(id, next[1], 0.35, { y: -46 }, 'io5');
+});
+set('waiting', 0, { x: 1280 - L - 176, y: 34, o: 0 });
+
+// --- camera
+set('cam', 0, CAM.F);
+
+// --- 01 · typing in the field, Enter, the line flies into «Очередь» and grows into a card
+set('field', 0, { x: L, y: 112, o: 1 });
+const typing = (text, t0, ms) => {
+  const at = [t0];
+  for (let i = 1; i < text.length; i++) at.push(at[i - 1] + ms[(i - 1) % ms.length] / 1000);
+  return at; // the moment each letter appears
+};
+const T1 = 'Кэш ответов API';
+const T1AT = typing(T1, A + 0.5, [70, 60, 95, 170, 65, 55, 80, 60, 75, 90, 180, 70, 85, 60]);
+const T2 = 'Сбрасывать кэш по вебхуку';
+const T2AT = typing(T2, E + 1.25, [55, 50, 70, 45, 60, 50, 65, 55, 50, 110, 60, 55, 100, 60, 100, 55, 50, 70, 55, 60, 50, 65, 55, 60]);
+const ENTER1 = T1AT.at(-1) + 0.22, FLY1 = ENTER1 + 0.1;
+const ENTER2 = T2AT.at(-1) + 0.22, FLY2 = ENTER2 + 0.1;
+const LAND1 = FLY1 + 0.6, LAND2 = FLY2 + 0.6;
+const caretOn = (t) => Math.round(t * 100) % 106 < 53;
+frames.push((t) => {
+  // which line is in the field now
+  let text = '', at = null;
+  if (t < FLY1) { text = T1; at = T1AT; } else if (t >= T2AT[0] && t < FLY2) { text = T2; at = T2AT; }
+  const n = at ? at.filter((x) => x <= t).length : 0;
+  $('typed').textContent = text.slice(0, n);
+  $('ph').style.opacity = n === 0 ? 1 : 0;
+  const tw = n ? $('typed').offsetWidth : 0;
+  $('caret').style.left = `${66 + tw + 2}px`;
+  const busy = at && t >= at[0] - 0.1 && t <= at.at(-1) + 0.15;
+  $('caret').style.opacity = busy || caretOn(t) ? 1 : 0;
+  $('enter').style.left = `${66 + tw + 16}px`;
+});
+set('enter', 0, { o: 0, s: 1 });
+for (const press of [ENTER1, ENTER2]) {
+  to('enter', press - 0.25, 0.15, { o: 1 }, 'out');
+  to('enter', press, 0.08, { s: 0.92 }, 'out');
+  to('enter', press + 0.08, 0.14, { s: 1 }, 'out');
+  to('enter', press + 0.12, 0.12, { o: 0 });
+}
+move(FLY1, 0.8, 'W');
+// the line: the typed text (24 px) becomes the card's title (22 px) at its place in the card
+set('fly1', 0, { x: 122, y: 128, s: 24 / 22, o: 0 });
+set('fly1', FLY1, { o: 1 });
+to('fly1', FLY1, 0.6, { x: COL[0] + 20, y: ROW[0] + 54, s: 1 }, 'io5');
+set('fly1', LAND1, { o: 0 });
+set('t42bg', 0, { x: 110, y: 122, w: 236, h: 44, o: 0 });
+to('t42bg', FLY1, 0.12, { o: 1 }, 'out');
+to('t42bg', FLY1, 0.6, { x: COL[0], y: ROW[0], w: 368, h: 146 }, 'io5');
+set('t42bg', LAND1, { o: 0 });
+set('t42', 0, { x: COL[0], y: ROW[0], o: 0, s: 1, r: 0 });
+set('t42', LAND1, { o: 1 });
+fadeIn('t42row', LAND1 + 0.12, 0.25);
+// the board comes in around it
+[['h1', 0], ['h2', 1], ['h3', 2]].forEach(([id, i]) => { set(id, 0, { x: COL[i] + 4, y: 208 }); rise(id, FLY1 + 0.1 + i * 0.04, 0.45, 8); });
+const ghosts = [['g39', 0, 1], ['g36', 0, 2], ['g31', 2, 0], ['g17', 2, 1], ['g12', 2, 2]];
+ghosts.forEach(([id, c, r], i) => { set(id, 0, { x: COL[c], y: ROW[r] }); rise(id, FLY1 + 0.2 + i * 0.04, 0.45, 10); });
+// counters roll like the board's
+const roll = (id, steps) => { set(id, 0, { y: 0 }); for (const [t, i] of steps) to(id, t, 0.25, { y: -20 * i }, 'io5'); };
+roll('rq', [[LAND1 + 0.05, 1], [C + 1.3, 2]]);
+roll('rw', [[C + 1.3, 1], [E + 1.0, 2]]);
+roll('rd', [[E + 1.0, 1]]);
+
+// --- 02 · «ищу связи…» (an accent chip, as on the board) → close-up → links → lines
+set('seek', 0, { o: 0 });
+to('seek', LAND1 + 0.2, 0.2, { o: 1 }, 'out');
+fadeOut('seek', B + 0.55, 0.15);
+frames.push((t) => {
+  for (const id of ['seek', 'seek2']) {
+    $(id).querySelectorAll('i').forEach((d, i) => { d.style.opacity = 0.35 + 0.65 * Math.max(0, Math.sin(t * 6 - i * 0.9)); });
+  }
+});
+cut(B, 'C1');
+set('field', B, { o: 0 }); // under the top edge of the close-up: a strip of an empty field says nothing
+pop('c1', B + 0.7);
+pop('c2', B + 0.85);
+cut(B + 1.6, 'W');
+set('field', B + 1.6, { o: 1 });
+draw('l1', B + 1.6, 0.55);
+draw('l2', B + 1.7, 0.55);
+for (const [id, a] of [['l1d', B + 2.15], ['l2d', B + 2.25]]) { set(id, 0, { o: 0 }); to(id, a, 0.12, { o: 1 }); fadeOut(id, C - 0.2, 0.2); }
+for (const id of ['l1', 'l2']) fadeOut(id, C - 0.2, 0.2);
+for (const [hl, g, r] of [['hl31', 'g31', 0], ['hl17', 'g17', 1]]) {
+  set(hl, 0, { x: COL[2], y: ROW[r], o: 0 });
+  to(hl, B + 2.15, 0.25, { o: 1 });
+  fadeOut(hl, C - 0.2, 0.2);
+  to(g, B + 2.1, 0.3, { o: 1 });
+  to(g, C - 0.2, 0.3, { o: 0.5 });
+}
+
+// --- 03 · dragged into «В работе»: the session opens, Claude works, then waits for you
+set('cursor', 0, { o: 0, s: 1 });
+set('lift1', 0, { o: 0 });
+const pointer = (t, from, grab, dx) => {
+  set('cursor', t, { x: from[0], y: from[1] });
+  to('cursor', t, 0.25, { o: 1 }, 'out');
+  to('cursor', t, 0.4, { x: grab[0], y: grab[1] }, 'out');
+  to('cursor', t + 0.45, 0.1, { s: 0.86 }, 'out');
+  to('cursor', t + 0.6, 0.65, { x: grab[0] + dx }, 'io');
+  to('cursor', t + 1.25, 0.12, { s: 1 }, 'out');
+  to('cursor', t + 1.35, 0.35, { o: 0, y: grab[1] + 24 }, 'io');
+};
+const drag = (t, toX) => {
+  to('t42', t + 0.45, 0.15, { s: 1.03, r: 1.2 }, 'out');
+  to('lift1', t + 0.45, 0.15, { o: 1 }, 'out');
+  to('t42', t + 0.6, 0.65, { x: toX }, 'io');
+  to('t42', t + 1.25, 0.18, { s: 1, r: 0 }, 'out');
+  to('lift1', t + 1.25, 0.18, { o: 0 }, 'out');
+};
+pointer(C, [COL[0] + 250, ROW[0] + 150], [COL[0] + 200, ROW[0] + 58], 400);
+drag(C, COL[1]);
+set('slot1', 0, { x: COL[1], y: ROW[0], o: 0 });
+to('slot1', C + 0.55, 0.2, { o: 1 });
+to('slot1', C + 1.25, 0.15, { o: 0 });
+to('g39', C + 1.3, 0.45, { y: ROW[0] }, 'io');
+to('g36', C + 1.3, 0.45, { y: ROW[1] }, 'io');
+const WAIT = C + 4.0;
+const DONE_SENT = D + 1.3;
+set('t42run', 0, { o: 0 });
+to('t42run', C + 1.4, 0.25, { o: 1 });
+to('t42run', WAIT - 0.05, 0.15, { o: 0 });
+to('t42run', DONE_SENT, 0.2, { o: 1 });
+frames.push((t) => {
+  const live = (t > C + 1.6 && t < WAIT) || (t > DONE_SENT + 0.2 && t < D + 2.2);
+  const k = live ? 1 + 0.2 * Math.max(0, Math.sin((t - C) * Math.PI * 1.4)) : 1;
+  $('t42run').style.transform = `scale(${k})`;
+});
+for (const id of ['t42wait', 't42w', 'tabwait']) { set(id, 0, { o: 0 }); to(id, WAIT, 0.25, { o: 1 }); to(id, DONE_SENT, 0.2, { o: 0 }); }
+set('tabrun', 0, { o: 1 });
+to('tabrun', WAIT, 0.2, { o: 0 });
+to('tabrun', DONE_SENT, 0.2, { o: 1 });
+set('waiting', WAIT + 0.05, { y: 26 });
+to('waiting', WAIT + 0.05, 0.35, { o: 1, y: 34 }, 'out');
+fadeOut('waiting', DONE_SENT, 0.25);
+
+set('dock', 0, { x: 0, y: 760 });
+to('dock', C + 1.35, 0.6, { y: 376 }, 'out5');
+set('dock', D + 2.3, { y: 760 }); // parked under the dimmed board
+set('chat', 0, { x: 0, y: 0 });
+const msgs = [['m1', C + 2.0, 14], ['m2', C + 2.4, 74], ['m3', C + 2.8, 122], ['m4', C + 3.2, 166], ['m5', C + 3.85, 212], ['m6', DONE_SENT, 264]];
+for (const [id, a, y] of msgs) { set(id, 0, { x: id === 'm1' || id === 'm6' ? 0 : 240, y }); rise(id, a, 0.35, 10); }
+to('chat', DONE_SENT - 0.05, 0.3, { y: -54 }, 'io5');
+set('sp3', 0, { o: 1 }); to('sp3', C + 3.1, 0.12, { o: 0 });
+set('ok3', 0, { o: 0 }); to('ok3', C + 3.15, 0.2, { o: 1 });
+set('sp4', 0, { o: 1 }); to('sp4', C + 3.7, 0.12, { o: 0 });
+set('ok4', 0, { o: 0 }); to('ok4', C + 3.75, 0.2, { o: 1 });
+set('m4r', 0, { o: 0 }); to('m4r', C + 3.75, 0.25, { o: 1 });
+frames.push((t) => {
+  $('sp3').style.transform = `rotate(${t * 400}deg)`;
+  $('sp4').style.transform = `rotate(${t * 400}deg)`;
+});
+
+// --- 04 · dragged into «Готово»: the card flies home (as on the board), Claude gets /qed-done,
+//          the record grows out of the card, the script checks it — once it fails, then ∎
+pointer(D, [COL[1] + 260, ROW[0] + 150], [COL[1] + 200, ROW[0] + 58], 400);
+drag(D, COL[2]);
+to('t42', D + 1.3, 0.45, { x: COL[1] }, 'io'); // home: it moves to «Готово» only when the record is accepted
+set('slot2', 0, { x: COL[2], y: ROW[0], o: 0 });
+to('slot2', D + 0.55, 0.2, { o: 1 });
+to('slot2', D + 1.85, 0.15, { o: 0 });
+to('g31', D + 0.5, 0.4, { y: ROW[1] }, 'io');
+to('g17', D + 0.5, 0.4, { y: ROW[2] }, 'io');
+to('g12', D + 0.5, 0.4, { y: 734 }, 'io');
+to('g31', D + 1.9, 0.4, { y: ROW[0] }, 'io');
+to('g17', D + 1.9, 0.4, { y: ROW[1] }, 'io');
+to('g12', D + 1.9, 0.4, { y: ROW[2] }, 'io');
+
+const DIM = D + 2.05, GROW = D + 2.3;
+set('dim', 0, { o: 0 });
+to('dim', DIM, 0.25, { o: 1 }, 'out');
+// the sheet: from the card's frame to the record
+set('sheetbg', 0, { x: COL[1], y: ROW[0], w: 368, h: 146, o: 0 });
+set('sheetbg', GROW, { o: 1 });
+to('sheetbg', GROW, 0.5, { x: 240, y: 168, w: 800, h: 410 }, 'io5');
+set('doc', 0, { x: 240, y: 168, o: 0 });
+const DOCIN = GROW + 0.62;
+to('doc', DOCIN, 0.15, { o: 1 });
+// the title: its own layer, it travels on into the memory
+set('dtitle', 0, { x: 284, y: 232, s: 1, o: 0 });
+to('dtitle', DOCIN, 0.15, { o: 1 });
+const tick = (id, a) => {
+  const on = $(id).querySelector('.on'), path = $(id).querySelector('path');
+  on.id = `${id}on`;
+  path.id = `${id}p`;
+  set(`${id}on`, 0, { o: 0, s: 1 });
+  to(`${id}on`, a, 0.15, { o: 1 }, 'out');
+  set(`${id}on`, a, { s: 0.7 });
+  to(`${id}on`, a, 0.28, { s: 1 }, 'out5');
+  draw(`${id}p`, a + 0.06, 0.22, 'out');
+};
+const K = DOCIN + 0.2;
+tick('k1', K);
+tick('k2', K + 0.3);
+tick('k3', K + 0.6);
+// the first check fails: no «Что опровергнет»
+const V1 = K + 0.95, FIX = V1 + 0.75, V2 = FIX + 0.75;
+set('val', 0, { o: 0 });
+to('val', V1, 0.12, { o: 1 });
+set('vbad', 0, { o: 0 });
+to('vbad', V1 + 0.3, 0.15, { o: 1 });
+to('vbad', V2, 0.1, { o: 0 });
+set('k4ring', 0, { o: 0 });
+to('k4ring', V1 + 0.3, 0.2, { o: 1 }, 'out');
+to('k4ring', FIX + 0.5, 0.25, { o: 0 });
+const K4TEXT = '— второй процесс сервера';
+frames.push((t) => {
+  const n = Math.max(0, Math.min(K4TEXT.length, Math.floor((t - FIX) / 0.016)));
+  $('k4d').textContent = t < FIX ? '' : K4TEXT.slice(0, n);
+});
+tick('k4', FIX + 0.45);
+set('vgood', 0, { o: 0 });
+to('vgood', V2 + 0.25, 0.15, { o: 1 });
+// ∎ stamps the title, the caption says it; then nothing moves
+set('tomb', 0, { o: 0, s: 1.35 });
+to('tomb', Q, 0.12, { o: 1 }, 'out');
+to('tomb', Q, 0.3, { s: 1 }, 'out5');
+
+// --- 05 · the record folds into the 4th line of the memory; the next task is typed and starts from it
+const FOLD = E + 0.15;
+for (const id of ['rid', 'k1', 'k2', 'k3', 'k4', 'val']) { set(id, 0, { o: 1 }); fadeOut(id, E, 0.15); }
+const MX = 56, MY = 196, MR4 = MY + 48 + 3 * 52, MTX = MX + 28 + 60 + 18 + 60 + 18;
+to('sheetbg', FOLD, 0.6, { x: MX, y: MR4, w: 760, h: 52 }, 'io5');
+to('dtitle', FOLD, 0.6, { x: MTX, y: MR4 + 13, s: 21 / 38 }, 'io5');
+set('sheetbg', FOLD + 0.6, { o: 0 });
+set('dtitle', FOLD + 0.6, { o: 0 });
+set('doc', FOLD, { o: 0 });
+set('m4row', 0, { x: MX, y: MR4, o: 0 });
+set('m4row', FOLD + 0.6, { o: 1 });
+for (const id of ['m4d', 'm4i']) fadeIn(id, FOLD + 0.6, 0.2);
+set('membg', 0, { x: MX, y: MY, o: 0 });
+to('membg', FOLD + 0.05, 0.3, { o: 1 });
+[['mh', 0], ['mr1', 1], ['mr2', 2], ['mr3', 3]].forEach(([id, i]) => {
+  const y = i === 0 ? MY : MY + 48 + (i - 1) * 52;
+  set(id, 0, { x: MX, y, o: 0 });
+  set(id, FOLD + 0.5 + i * 0.05, { y: y - 12 });
+  to(id, FOLD + 0.5 + i * 0.05, 0.4, { o: 1, y }, 'out');
+});
+to('dim', FOLD, 0.4, { o: 0.62 });
+for (const id of ['g39', 'g36']) to(id, FOLD, 0.3, { o: 0 }); // under the memory: nothing peeks between it and the next task
+// the card goes to «Готово» by itself: the record is accepted
+to('t42', E + 0.5, 0.5, { x: COL[2] }, 'io');
+to('g31', E + 0.5, 0.45, { y: ROW[1] }, 'io');
+to('g17', E + 0.5, 0.45, { y: ROW[2] }, 'io');
+to('g12', E + 0.5, 0.45, { y: 734 }, 'io');
+set('land', 0, { x: COL[2], y: ROW[0], o: 0 });
+to('land', E + 1.0, 0.2, { o: 1 });
+fadeOut('land', E + 1.6, 0.3);
+// the next task: the same line trick
+set('fly2', 0, { x: 122, y: 126, s: 24 / 26, o: 0 });
+set('fly2', FLY2, { o: 1 });
+to('fly2', FLY2, 0.6, { x: MX + 20, y: 476 + 54, s: 1 }, 'io5');
+set('fly2', LAND2, { o: 0 });
+set('t43bg', 0, { x: 110, y: 122, w: 330, h: 44, o: 0 });
+to('t43bg', FLY2, 0.12, { o: 1 }, 'out');
+to('t43bg', FLY2, 0.6, { x: MX, y: 476, w: 600, h: 200 }, 'io5');
+set('t43bg', LAND2, { o: 0 });
+set('t43', 0, { x: MX, y: 476, o: 0 });
+set('t43', LAND2, { o: 1 });
+fadeIn('t43row', LAND2 + 0.12, 0.25);
+set('seek2', 0, { o: 0 });
+to('seek2', LAND2 + 0.15, 0.2, { o: 1 }, 'out');
+fadeOut('seek2', LAND2 + 0.5, 0.12);
+pop('c3', LAND2 + 0.55);
+pop('c4', LAND2 + 0.7);
+// the memory line travels into «Уже решено»
+const FLY3 = LAND2 + 0.95;
+fadeIn('t43last', FLY3 - 0.15, 0.2);
+set('t43tx', 0, { o: 0 });
+set('fly3', 0, { x: MTX - 8, y: MR4 + 10, s: 1, o: 0 });
+set('fly3', FLY3, { o: 1 });
+to('fly3', FLY3, 0.55, { x: MX + 20 + 124, y: 476 + 18 + 26 + 10 + 34 + 14 + 32 + 12 + 5, s: 18 / 21 }, 'io5');
+set('fly3', FLY3 + 0.55, { o: 0 });
+set('t43tx', FLY3 + 0.55, { o: 1 });
+
+// --- back to the field: the last frame of the loop is its first
+const gone = ['h1', 'h2', 'h3', ...ghosts.map((g) => g[0]), 't42', 'dim', 'membg', 'mh', 'mr1', 'mr2', 'mr3', 'm4row', 't43'];
+for (const id of gone) fadeOut(id, BACK, 0.35);
+move(BACK + 0.35, 0.8, 'F');
+
+// --- MP4 only: the mark returns
+set('view', 0, { o: 1 });
+fadeOut('view', LOOP, 0.4);
+fadeOut('capbox', LOOP, 0.3);
+fadeOut('sep', LOOP, 0.3);
+to('lockup', LOOP + 0.2, 0.85, { x: LOCK_X, y: 296, s: 1 }, 'io');
+
+window.QED_INTRO = { render, duration: DURATION, loop: LOOP };
+render(0);
+
+// opened by hand: play the loop in real time; ?full — with the ending
+if (!/[?&]render\b/.test(location.search)) {
+  const total = /[?&]full\b/.test(location.search) ? DURATION : LOOP;
+  const t0 = performance.now();
+  const tickRT = (now) => { render(((now - t0) / 1000) % total); requestAnimationFrame(tickRT); };
+  requestAnimationFrame(tickRT);
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+node_modules/
+dist/
+coverage/
+.vite/
+*.log
+*.tmp-*
+*.stackdump
+.env*
+*.pem
+*.key
+
+# Local board and screenshots. Keep fixtures/repo/.qed/ in Git.
+/.qed/
+/.claude/
+/ui/screenshots/
+
+# Local builds and launcher
+/dist.tmp-*/
+/QED.exe*
+/qed-serve.cmd

@@ -1,0 +1,6 @@
+# HTTPS принимает свой сервер на том же компьютере.
+# Сохрани заголовок Host и поддержку WebSocket. Запросы передавай только на этот вход.
+mode: reverse-proxy
+host: 127.0.0.1
+listen: 42443
+public_url: https://board.example.org

@@ -1,0 +1,356 @@
+/**
+ * Antigravity as a driven agent of the App (T-250, `AgentDriver` of T-249): its sessions (`AgySessions`), their launch
+ * (`qed agy-host` in the pty — `agy.exe acp` and the journal — then the conversation once the host answers) and what
+ * the App asks of a live one. Registered in the App's constructor: `this.agents.register(new AgyDriver(this.agentHost('antigravity')))`.
+ *
+ * Before a start: the profile of the main sessions is made ready (profile.ts: the board's permission policy, QED's
+ * skills and the owner's MCP servers) and any configured local proxy is checked (env.ts): one that does not
+ * answer refuses the start with the reason and how to bring it up — not agy's own error minutes later.
+ */
+import { isAgyEffort, profileAgent, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type SessionInfo } from '../../shared/api.js';
+import { agySubagentData } from '../../shared/agypaths.js';
+import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
+import type { SessionFile } from '../../shared/schema.js';
+import { readProfiles } from '../../shared/settings.js';
+import type { AgentDriver, AgentHost, DrivenLaunch, DrivenRewind } from '../agent/driver.js';
+import { freePort, styleInstructions } from '../agent/launch.js';
+import { HttpError, type App } from '../app.js';
+import { ChatRefusal } from '../chat/asks.js';
+import { SEND_NOT_LIVE } from '../chat/input.js';
+import type { JournalChat, JournalChatOptions } from '../chat/types.js';
+import { PtySpawnError } from '../pty.js';
+import { agyBridgeToken } from '../providers/agy.js';
+import { readSettings } from '../settings.js';
+import { agyCommand, supportsSharedServer } from './bin.js';
+import { agyCommands } from './commands.js';
+import { cloudCodeUrl, geoProblem } from './env.js';
+import { agyMcpServersFor, dropHostFiles, hostEnv, hostLaunch, readHostSpec, sessionParams, writeHostSpec } from './launch.js';
+import { readSpec } from './host.js';
+import { dropServerProfile, prepareMainProfileSerialized, prepareServerProfile, prepareSubagentProfile } from './profile.js';
+import { AgySessions, agyChatFile } from './registry.js';
+import { agyTurnOf, rewindAgy } from './rewind.js';
+import type { AgyApp, AgyTurnOutcome } from './session.js';
+
+/** Spacing between consecutive real `agy acp` cold starts so burst subagent launches do not flood the local proxy backlog (T-275). */
+export const AGY_START_STAGGER_MS = 500;
+
+/** The words agy gets when the style of answers changes mid-conversation (T-223): with the next prompt, no restart. */
+export function restyleText(style: AnswerStyle): string {
+  const text = styleInstructions(style);
+  return text
+    ? `QED: с этого сообщения пиши человеку в стиле «${ANSWER_STYLE_LABEL[style]}» — правила ниже заменяют прежние правила стиля.\n${text}`
+    : 'QED: с этого сообщения пиши человеку как обычно — прежние правила стиля ответов больше не действуют.';
+}
+
+/** The note agy gets via `<qed-context>` when a profile changes mid-conversation (T-283, T-321: no restart); null — no instruction change. */
+export function agyProfileText(next: ModelProfile | null, hadPrompt: boolean): string | null {
+  const text = profileUsesBackgroundPrompt(next) ? next!.prompt.trim() : '';
+  if (text) return `QED: с этого сообщения действуют инструкции профиля «${next!.name}» — они заменяют прежние инструкции профиля.\n${text}`;
+  if (hadPrompt) return 'QED: прежние инструкции профиля больше не действуют — работай без них.';
+  return null;
+}
+
+/** The model, provider and level a session starts with: the conversation's own (`was`), else the board's; none — agy's own. */
+export function agyLaunchModel(
+  was: Partial<Pick<SessionInfo, 'agy_model' | 'agy_effort' | 'agy_provider'>> | null,
+  chosen: { agy_model: string | null; agy_effort: string | null; agy_provider?: string | null },
+): { model?: string; effort?: SessionInfo['agy_effort']; provider?: string } {
+  const wasModel = typeof was?.agy_model === 'string' && was.agy_model ? was.agy_model : undefined;
+  const wasProvider = typeof was?.agy_provider === 'string' && was.agy_provider ? was.agy_provider : undefined;
+  const model = wasModel ?? (chosen.agy_model || undefined);
+  const provider = wasModel ? wasProvider : (chosen.agy_model && chosen.agy_provider ? chosen.agy_provider : undefined);
+  const effort = isAgyEffort(was?.agy_effort) ? was.agy_effort : isAgyEffort(chosen.agy_effort) ? chosen.agy_effort : undefined;
+  return { ...(model ? { model } : {}), ...(provider ? { provider } : {}), ...(effort ? { effort } : {}) };
+}
+
+export type AgyDriverHost = AgentHost & {
+  settingsFile?: string;
+  titled?: (id: string, title: string) => void;
+  onTurnEnded?: (id: string, outcome: AgyTurnOutcome) => void;
+  profilePrompt?: (info: SessionInfo) => string | undefined;
+  /** the agent roles of a main session (T-293, `App.rolesPromptOf`) */
+  rolesPrompt?: (info: SessionInfo) => string | undefined;
+  /** T-303: QED provider models reachable by Antigravity (for `/model` in chat) */
+  providerModels?: () => import('../../shared/api.js').AgyModel[];
+};
+
+export class AgyDriver implements AgentDriver {
+  readonly agent = 'antigravity' as const;
+  readonly sessions: AgySessions;
+  private startChain: Promise<void> = Promise.resolve();
+  private nextStartAt = 0;
+
+  constructor(private readonly host: AgyDriverHost) {
+    const app: AgyApp = {
+      ...host,
+      hookEnv: (info) => hostEnv(info, host.port()),
+      sessionParams: (info, readOnly) =>
+        sessionParams(info, undefined, {
+          readOnly,
+          profilePrompt: host.profilePrompt?.(info),
+          rolesPrompt: host.rolesPrompt?.(info),
+          mcpServers: agyMcpServersFor(info, host.port(), readOnly),
+        }),
+    };
+    this.sessions = new AgySessions(app);
+  }
+
+  /** Spaces consecutive real `agy acp` spawns by `AGY_START_STAGGER_MS` so bursts do not overflow the local proxy backlog. */
+  private waitStartSlot(): Promise<void> {
+    if (agyCommand().fake) return Promise.resolve();
+    const wait = this.startChain.then(async () => {
+      const delay = this.nextStartAt - Date.now();
+      if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+      this.nextStartAt = Date.now() + AGY_START_STAGGER_MS;
+    });
+    this.startChain = wait.catch(() => undefined);
+    return wait;
+  }
+
+  async spawn(app: App, root: string, info: SessionInfo, opts: DrivenLaunch, who: string): Promise<boolean> {
+    const id = info.session_id;
+    const isSubagent = !!info.parent_session;
+    const chosen = readSettings(app.settingsFile);
+    info.agent = 'antigravity';
+    const was = (opts.was ?? null) as Partial<SessionInfo> | null;
+    const wasProfileId = typeof was?.profile === 'string' && was.profile ? was.profile : undefined;
+    const useDefaultProfile = !opts.conversation && !was?.agy_model && !wasProfileId && !isSubagent && !!chosen.agy_profile;
+    const wantProfileId = wasProfileId ?? (useDefaultProfile ? chosen.agy_profile! : undefined);
+    const prof = wantProfileId ? (readProfiles(app.settingsFile).find((p) => p.id === wantProfileId && profileAgent(p) === 'antigravity') ?? null) : null;
+    if (wantProfileId && !prof) {
+      app.log(`${who}: профиля Antigravity больше нет в настройках — разговор идёт без него`);
+      if (useDefaultProfile) app.toast('warn', `${who}: профиль Antigravity по умолчанию больше не существует → выбери другой в настройках`);
+    }
+    const pick = prof
+      ? {
+          model: prof.model,
+          ...(prof.provider ? { provider: prof.provider } : {}),
+          effort: isAgyEffort(was?.agy_effort) ? was.agy_effort : isAgyEffort(prof.level) ? prof.level : isAgyEffort(chosen.agy_effort) ? chosen.agy_effort : undefined,
+        }
+      : agyLaunchModel(was, chosen);
+    if (prof) info.profile = prof.id;
+    else delete info.profile;
+    if (pick.model) info.agy_model = pick.model;
+    else delete info.agy_model;
+    if (pick.provider) info.agy_provider = pick.provider;
+    else delete info.agy_provider;
+    if (pick.effort) info.agy_effort = pick.effort;
+    else delete info.agy_effort;
+    if (opts.conversation) info.agy_session = opts.conversation;
+    // Check a configured local endpoint before starting a real agent on Google's service.
+    if (!agyCommand().fake && !info.agy_provider) {
+      const geo = await geoProblem(cloudCodeUrl());
+      if (geo) {
+        if (!isSubagent) app.toast('error', `${who}: Antigravity не запущен — ${geo}`);
+        throw new HttpError(409, { error: `${who}: Antigravity не запущен — ${geo}` });
+      }
+    }
+    const readOnly = opts.sandbox === 'read-only';
+    const fullAccess = !readOnly && chosen.agent_permissions === 'full';
+    const policy = { fullAccess, blockedMcps: chosen.blocked_mcps };
+    let port: number;
+    let spec: string;
+    let token: string;
+    let agyData: string | undefined;
+    let serverHome: string | undefined;
+    try {
+      if (isSubagent) {
+        const prof = await prepareSubagentProfile(id, { ...policy, cwd: info.cwd, readOnly, log: (l) => app.log(`${who}: ${l}`) });
+        agyData = prof.dataDir;
+        port = await freePort('Antigravity');
+        spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, {
+          fullAccess,
+          geminiDir: prof.geminiDir,
+          homeDir: prof.homeDir,
+          headless: opts.headless ?? true,
+          readOnly,
+        });
+      } else if (!opts.headless && !readOnly && await supportsSharedServer(agyCommand(), line => app.log(`${who}: ${line}`))) {
+        serverHome = await prepareServerProfile(id, app.port, { ...policy, cwd: info.cwd, log: (l) => app.log(`${who}: ${l}`) });
+        port = await freePort('Antigravity');
+        spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, { fullAccess, serverHome, provider: !!info.agy_provider });
+      } else {
+        await prepareMainProfileSerialized({ ...policy, cwd: info.cwd, log: (l) => app.log(`${who}: ${l}`) });
+        port = await freePort('Antigravity');
+        spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, { fullAccess, headless: opts.headless, readOnly });
+      }
+      token = readSpec(spec).token;
+    } catch (e) {
+      if (serverHome) dropServerProfile(serverHome);
+      throw new HttpError(500, { error: `${who}: Antigravity не запустился — ${(e as Error).message}` });
+    }
+    await this.waitStartSlot();
+    if (opts.gone?.()) {
+      dropHostFiles(id);
+      return false;
+    }
+    app.sessions.register(info, root);
+    const session = this.sessions.create(id, port, { token, bridgeToken: agyBridgeToken(token), ...(readOnly ? { readOnly: true } : {}), ...(agyData ? { agyData } : {}) });
+    try {
+      const launch = hostLaunch(spec);
+      const { pid } = app.pty.spawn({ id, file: launch.file, args: launch.args, cwd: info.cwd, env: hostEnv(info, app.port), cols: info.cols, rows: info.rows, meta: app.ptyMeta(id) });
+      if (pid > 0) info.pid = pid;
+    } catch (e) {
+      const reason = e instanceof PtySpawnError ? e.message : String((e as Error)?.message ?? e);
+      this.sessions.close(id);
+      app.sessions.markSpawnError(id, `Antigravity не запустился: ${reason}`);
+      app.persistSession(info);
+      app.publish(info);
+      if (!isSubagent) app.toast('error', `${who}: Antigravity не запустился — ${reason}`);
+      throw new HttpError(500, { error: `${who}: Antigravity не запустился — ${reason}` });
+    }
+    app.persistSession(info);
+    app.startChat(info);
+    const params = sessionParams(info, undefined, {
+      readOnly,
+      profilePrompt: opts.noPrompt || !profileUsesBackgroundPrompt(prof) ? undefined : prof?.prompt,
+      rolesPrompt: app.rolesPromptOf(info),
+      mcpServers: agyMcpServersFor(info, app.port, readOnly),
+    });
+    void this.sessions.start(id, params, { conversation: opts.conversation, prompt: opts.prompt }).catch((e: unknown) => {
+      // The same QED id may already belong to a replacement. Only stop our own empty holder.
+      if (this.sessions.get(id) !== session) return;
+      const why = (e as Error).message;
+      app.log(`${who}: разговор Antigravity не начат — ${why}`);
+      if (isSubagent) app.onSubagentStartFailed(id, why);
+      else if (app.pty.isLive(id)) app.toast('error', `${who}: разговор Antigravity не начат — ${why}`);
+      if (!session.sessionId && app.pty.isLive(id)) app.pty.kill(id);
+    });
+    return true;
+  }
+
+  conversation(s: Partial<SessionInfo> | SessionFile | null | undefined): string | undefined {
+    return typeof s?.agy_session === 'string' && s.agy_session ? s.agy_session : undefined;
+  }
+
+  chatFile(id: string): string {
+    return agyChatFile(id);
+  }
+
+  chatFor(o: JournalChatOptions, info: (id: string) => SessionInfo | undefined): JournalChat | null {
+    return this.sessions.chatFor(o, info);
+  }
+
+  has(id: string): boolean {
+    return this.sessions.has(id);
+  }
+
+  ready(id: string): boolean {
+    const s = this.sessions.get(id);
+    return !!s?.client?.isOpen() && !!s.sessionId;
+  }
+
+  queuesInput(id: string): boolean {
+    const s = this.sessions.get(id);
+    return !!s && s.acceptsInput();
+  }
+
+  terminalAttached(id: string): void {
+    this.sessions.get(id)?.terminalAttached();
+  }
+
+  terminalDetached(id: string): void {
+    this.sessions.get(id)?.terminalDetached();
+  }
+
+  port(id: string): number | null {
+    return this.sessions.get(id)?.port ?? null;
+  }
+
+  busy(id: string): boolean {
+    const s = this.sessions.get(id);
+    return !!s && (s.isWorking() || s.hasPendingInput() || s.isRewinding());
+  }
+
+  holdsIdle(id: string): boolean {
+    const s = this.sessions.get(id);
+    return !!s && s.holdsIdle();
+  }
+
+  hasOpenAsk(id: string): boolean {
+    return !!this.sessions.get(id)?.hasOpenAsk();
+  }
+
+  private live(id: string) {
+    const s = this.sessions.get(id);
+    if (!s) throw new ChatRefusal(409, SEND_NOT_LIVE);
+    return s;
+  }
+
+  send(id: string, text: string, images: readonly string[]): Promise<void> {
+    return this.live(id).send(text, images);
+  }
+
+  interrupt(id: string): Promise<void> {
+    return this.live(id).interrupt();
+  }
+
+  answer(id: string, ask: string, answers: Record<string, unknown> | undefined): boolean | Promise<boolean> {
+    return this.sessions.get(id)?.answer(ask, answers) ?? false;
+  }
+
+  toTerminal(id: string, ask: string): boolean {
+    return this.sessions.get(id)?.toTerminal(ask) ?? false;
+  }
+
+  /** T-254, T-326: agy cuts by steps — every user message is a turn of its own; agent items return null so composer stays empty (agy/rewind.ts). */
+  turnOf(id: string, itemId: string): string | null {
+    const s = this.sessions.get(id);
+    return s ? agyTurnOf(s.items(), itemId) : null;
+  }
+
+  /** T-254, T-326: the conversation cut by agy's language server to any item, the files back by agy's edits (agy/rewind.ts). */
+  rewind(id: string, itemId: string, files: boolean): Promise<DrivenRewind> {
+    return rewindAgy(this.live(id), itemId, files);
+  }
+
+  restyle(id: string, style: AnswerStyle): Promise<void> {
+    return this.live(id).restyle(restyleText(style), 'style', { answer_style: style });
+  }
+
+  async commands(id: string): Promise<CommandsResponse> {
+    return agyCommands(this.sessions.get(id));
+  }
+
+  async hook(id: string, event: HookEvent, extra: Record<string, unknown>): Promise<void> {
+    await this.sessions.get(id)?.hook(event, extra);
+  }
+
+  /** The terminal of Antigravity on the session's conversation. */
+  openTerminal(id: string): void {
+    this.live(id).openTerminal();
+  }
+
+  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void }): void {
+    const spec = readHostSpec(id);
+    if (!spec) {
+      o.log('Antigravity не подхвачен — не найден файл параметров держателя с токеном');
+      return;
+    }
+    const agyData = info.parent_session ? agySubagentData(id) : undefined;
+    const opts = { token: spec.token, bridgeToken: agyBridgeToken(spec.token), ...(spec.readOnly ? { readOnly: true } : {}), ...(agyData ? { agyData } : {}) };
+    this.sessions.create(id, port, opts);
+    o.openChat();
+    void this.sessions.rejoin(id, port, opts).catch((e: unknown) => o.log(`Antigravity не подхвачен — ${(e as Error).message}`));
+  }
+
+  prepareClose(id: string): void {
+    this.sessions.get(id)?.close();
+  }
+
+  ended(id: string): void {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    void s.hook('session-end', { reason: 'other' });
+    this.sessions.close(id);
+  }
+
+  /** The gate of Antigravity's limit fell asleep (T-252): the sessions whose turn failed on the limit wait for its reset. */
+  sleepBegan(): void {
+    this.sessions.sleepBegan();
+  }
+
+  dispose(): void {
+    this.sessions.dispose();
+  }
+}

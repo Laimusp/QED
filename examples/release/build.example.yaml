@@ -1,0 +1,11 @@
+# Для проекта, где npm run build собирает приложение локально.
+# Выбор записывает команда qed release set --command "npm run build" --summary "Сборка приложения" --timeout 300
+release:
+  mode: command
+  command: npm run build
+  summary: Сборка приложения
+  skip:
+    - ".qed/**"
+    - "docs/**"
+    - "*.md"
+  timeout_sec: 300

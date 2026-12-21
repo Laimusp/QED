@@ -1,0 +1,59 @@
+// The board's stylesheets (ui/src/styles): rules that make Chrome's page die.
+import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const styles = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui', 'src', 'styles');
+
+/** Every innermost rule of a stylesheet: its selector and its declarations (comments off; an @media wrapper is skipped). */
+function rules(css: string): { selector: string; body: string }[] {
+  const plain = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  return [...plain.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({ selector: m[1].trim(), body: m[2] }));
+}
+
+describe('стили доски', () => {
+  it('разбор правил видит запись ленты чата', () => {
+    const chat = rules(fs.readFileSync(path.join(styles, 'chat.css'), 'utf8'));
+    const ce = chat.find((r) => r.selector === '.ce');
+    expect(ce?.body).toMatch(/content-visibility:\s*auto/);
+    // the focus ring of a control at the entry's edge is whole without a switch by focus
+    expect(ce?.body).toMatch(/overflow-clip-margin:\s*4px/);
+  });
+
+  it('content-visibility не меняется по фокусу (T-168: Chrome падал с STATUS_BREAKPOINT)', () => {
+    // a press on an entry's text takes the focus off its button: a rule by focus turns the entry back to `auto` in the
+    // middle of that press, and the page dies
+    const bad: string[] = [];
+    for (const file of fs.readdirSync(styles).filter((f) => f.endsWith('.css'))) {
+      for (const r of rules(fs.readFileSync(path.join(styles, file), 'utf8')))
+        if (/content-visibility/.test(r.body) && /:focus|:has\(/.test(r.selector)) bad.push(`${file}: ${r.selector}`);
+    }
+    expect(bad).toEqual([]);
+  });
+
+  it('карточка вне экрана не рисуется (T-208): на ПК — только закрытые, у карточек очереди и работы меню «…» внутри', () => {
+    const app = rules(fs.readFileSync(path.join(styles, 'app.css'), 'utf8')).filter((r) => /\.card\b/.test(r.selector) && /content-visibility:\s*auto/.test(r.body));
+    expect(app.map((r) => r.selector)).toEqual([".col-body:is([data-flip-clip='done'], [data-flip-clip='dropped']) > .card"]);
+    // the focus ring of a control at the card's edge is whole
+    expect(app[0].body).toMatch(/overflow-clip-margin:\s*4px/);
+    const phone = rules(fs.readFileSync(path.join(styles, 'mobile.css'), 'utf8')).filter((r) => /\.card\b/.test(r.selector) && /content-visibility:\s*auto/.test(r.body));
+    expect(phone.map((r) => r.selector)).toEqual(['.board.phone .col-body > .card']);
+  });
+
+  it('пол типографики 13 px (T-281, DESIGN.md): в mobile.css нет font-size меньше 13px', () => {
+    const mobile = rules(fs.readFileSync(path.join(styles, 'mobile.css'), 'utf8'));
+    const below = mobile.filter((r) => /font-size:\s*(?:[0-9]|1[012])px\b/.test(r.body)).map((r) => r.selector);
+    expect(below).toEqual([]);
+  });
+
+  it('стрелка выбора остаётся на самом поле даже с длинным пунктом списка (T-320)', () => {
+    const app = rules(fs.readFileSync(path.join(styles, 'app.css'), 'utf8'));
+    const field = app.find((r) => r.selector === '.select select')?.body;
+    // The wrapper follows the row. The field caps its intrinsic width and fills the wrapper even with a short name.
+    expect(app.find((r) => r.selector === '.select')?.body).toMatch(/max-width:\s*100%;/);
+    expect(field).toMatch(/max-width:\s*320px;/);
+    expect(field).toMatch(/flex:\s*auto;/);
+    expect(app.find((r) => r.selector === '.select > .ic')?.body).toMatch(/pointer-events:\s*none;/);
+  });
+});

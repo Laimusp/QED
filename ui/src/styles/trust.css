@@ -1,0 +1,109 @@
+/* The cards over the board — «Перезапусти сервер QED» (T-193, ui/design/server-build.md) over «Разрешить команды
+   проекта?» (T-185, ui/design/project-trust.md): one column under the header, centred, under the toasts; the same
+   floating card as the pairing request (remote.css .remote-card). The column lets the clicks through between them. */
+.float-cards {
+  position: fixed;
+  top: calc(var(--header-h) + 12px);
+  left: 50%;
+  translate: -50% 0;
+  z-index: 90; /* under the toasts (100) */
+  width: min(520px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
+}
+.float-cards:empty {
+  display: none;
+}
+.float-cards > * {
+  pointer-events: auto;
+}
+.trust-card,
+.build-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--r-lg);
+  border: 1px solid transparent;
+  background: var(--bg-float);
+  box-shadow: var(--shadow-float);
+  animation: trust-card-in var(--t-slow) var(--ease);
+}
+.trust-card {
+  max-height: calc(100vh - var(--header-h) - 24px);
+  overflow-y: auto;
+}
+.build-title {
+  font-size: var(--fs-15);
+  font-weight: 600;
+  line-height: var(--lh-tight);
+}
+.build-note {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  line-height: var(--lh-tight);
+}
+.build-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+@keyframes trust-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+.trust-title {
+  font-size: var(--fs-15);
+  font-weight: 600;
+  line-height: var(--lh-tight);
+}
+.trust-waiting {
+  color: var(--warn);
+  font-size: var(--fs-13);
+  line-height: var(--lh-tight);
+}
+.trust-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.trust-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.trust-kind {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+/* the command exactly as config.yaml has it: whole, wrapped, never cut — the person allows what is written */
+.trust-cmd {
+  font-family: var(--mono);
+  font-size: var(--fs-mono);
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--fill-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.trust-note {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  line-height: var(--lh-tight);
+}
+.trust-err {
+  color: var(--err);
+  font-size: var(--fs-13);
+  white-space: pre-line;
+}
+.trust-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

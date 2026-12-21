@@ -1,0 +1,285 @@
+{
+ "platform": "API_COMPLETIONS",
+ "multiplier": 0.9167738636363637,
+ "providerType": "PRO",
+ "rates": {
+  "planType": "ELITE",
+  "rubPerMillionCaps": 157.142857,
+  "usdPerMillionCaps": 1.6
+ },
+ "models": [
+  {
+   "id": "claude-opus-5.5",
+   "label": "claude-opus-5.5",
+   "parentId": "anthropic",
+   "features": [
+    "TEXT_TO_TEXT",
+    "IMAGE_TO_TEXT",
+    "DOCUMENT_TO_TEXT",
+    "NATIVE_DOCUMENT_TO_TEXT",
+    "IMAGE_TO_TEXT",
+    "REASONING",
+    "TOOLS",
+    "BATCH"
+   ],
+   "allowedPlanType": "BASIC",
+   "discount": 1,
+   "isDiscounted": false,
+   "prices": [
+    {
+     "key": "input",
+     "unit": "per_1m_tokens",
+     "caps": 2750321.590909,
+     "rub": 432.193393,
+     "usd": 4.400515
+    },
+    {
+     "key": "cache_read",
+     "unit": "per_1m_tokens",
+     "caps": 137516.079545,
+     "rub": 21.60967,
+     "usd": 0.220026
+    },
+    {
+     "key": "cache_write",
+     "unit": "per_1m_tokens",
+     "caps": 3437901.988636,
+     "rub": 540.241741,
+     "usd": 5.500643
+    },
+    {
+     "key": "cache_write_1h",
+     "unit": "per_1m_tokens",
+     "caps": 5500643.181818,
+     "rub": 864.386786,
+     "usd": 8.801029
+    },
+    {
+     "key": "output",
+     "unit": "per_1m_tokens",
+     "caps": 13751607.954545,
+     "rub": 2160.966964,
+     "usd": 22.002573
+    }
+   ],
+   "generationPrices": []
+  },
+  {
+   "id": "claude-haiku-5.5",
+   "label": "claude-haiku-5.5",
+   "parentId": "anthropic",
+   "features": [
+    "BATCH",
+    "TEXT_TO_TEXT",
+    "DOCUMENT_TO_TEXT",
+    "IMAGE_TO_TEXT",
+    "TOOLS",
+    "NATIVE_DOCUMENT_TO_TEXT",
+    "REASONING"
+   ],
+   "allowedPlanType": "BASIC",
+   "discount": 1,
+   "isDiscounted": false,
+   "prices": [
+    {
+     "key": "input",
+     "unit": "per_1m_tokens",
+     "caps": 68758.039773,
+     "rub": 10.804835,
+     "usd": 0.110013
+    },
+    {
+     "key": "cache_read",
+     "unit": "per_1m_tokens",
+     "caps": 6875.803977,
+     "rub": 1.080483,
+     "usd": 0.011001
+    },
+    {
+     "key": "cache_write",
+     "unit": "per_1m_tokens",
+     "caps": 85947.549716,
+     "rub": 13.506044,
+     "usd": 0.137516
+    },
+    {
+     "key": "cache_write_1h",
+     "unit": "per_1m_tokens",
+     "caps": 137516.079545,
+     "rub": 21.60967,
+     "usd": 0.220026
+    },
+    {
+     "key": "output",
+     "unit": "per_1m_tokens",
+     "caps": 343790.198864,
+     "rub": 54.024174,
+     "usd": 0.550064
+    }
+   ],
+   "generationPrices": []
+  },
+  {
+   "id": "deepseek-v4-flash",
+   "label": "deepseek-v4-flash",
+   "parentId": "deepseek",
+   "features": [
+    "TEXT_TO_TEXT",
+    "DOCUMENT_TO_TEXT",
+    "REASONING",
+    "TOOLS",
+    "IMAGE_TO_TEXT"
+   ],
+   "allowedPlanType": "BASIC",
+   "discount": 1,
+   "isDiscounted": false,
+   "prices": [
+    {
+     "key": "input",
+     "unit": "per_1m_tokens",
+     "caps": 103137.059659,
+     "rub": 16.207252,
+     "usd": 0.165019
+    },
+    {
+     "key": "cache_read",
+     "unit": "per_1m_tokens",
+     "caps": 20627.411932,
+     "rub": 3.24145,
+     "usd": 0.033004
+    },
+    {
+     "key": "cache_write",
+     "unit": "per_1m_tokens",
+     "caps": 103137.059659,
+     "rub": 16.207252,
+     "usd": 0.165019
+    },
+    {
+     "key": "output",
+     "unit": "per_1m_tokens",
+     "caps": 412548.238636,
+     "rub": 64.829009,
+     "usd": 0.660077
+    }
+   ],
+   "generationPrices": []
+  },
+  {
+   "id": "deepseek-v4-pro",
+   "label": "deepseek-v4-pro",
+   "parentId": "deepseek",
+   "features": [
+    "TEXT_TO_TEXT",
+    "DOCUMENT_TO_TEXT",
+    "REASONING",
+    "TOOLS",
+    "IMAGE_TO_TEXT"
+   ],
+   "allowedPlanType": "BASIC",
+   "discount": 1,
+   "isDiscounted": false,
+   "prices": [
+    {
+     "key": "input",
+     "unit": "per_1m_tokens",
+     "caps": 453803.0625,
+     "rub": 71.31191,
+     "usd": 0.726085
+    },
+    {
+     "key": "cache_read",
+     "unit": "per_1m_tokens",
+     "caps": 38289.633398,
+     "rub": 6.016942,
+     "usd": 0.061263
+    },
+    {
+     "key": "cache_write",
+     "unit": "per_1m_tokens",
+     "caps": 453803.0625,
+     "rub": 71.31191,
+     "usd": 0.726085
+    },
+    {
+     "key": "output",
+     "unit": "per_1m_tokens",
+     "caps": 1361409.1875,
+     "rub": 213.935729,
+     "usd": 2.178255
+    }
+   ],
+   "generationPrices": []
+  },
+  {
+   "id": "gemini-3-pro-image",
+   "label": "nano-banana-pro",
+   "parentId": "gemini-image",
+   "features": [
+    "TEXT_TO_IMAGE",
+    "IMAGE_TO_IMAGE",
+    "TEXT_TO_IMAGE_LLM",
+    "BATCH"
+   ],
+   "allowedPlanType": "BASIC",
+   "discount": 1,
+   "isDiscounted": false,
+   "prices": [
+    {
+     "key": "input",
+     "unit": "per_1m_tokens",
+     "caps": 1375160.795455,
+     "rub": 216.096696,
+     "usd": 2.200257
+    },
+    {
+     "key": "output",
+     "unit": "per_1m_tokens",
+     "caps": 8250964.772727,
+     "rub": 1296.580179,
+     "usd": 13.201544
+    },
+    {
+     "key": "input_image",
+     "unit": "per_1k_tokens",
+     "caps": 1375.160795,
+     "rub": 0.216097,
+     "usd": 0.0022
+    },
+    {
+     "key": "output_image",
+     "unit": "per_1k_tokens",
+     "caps": 91677.386364,
+     "rub": 14.406446,
+     "usd": 0.146684
+    }
+   ],
+   "generationPrices": [
+    {
+     "size": null,
+     "quality": null,
+     "resolution": "1K",
+     "caps": 102678.672727,
+     "rub": 16.13522,
+     "usd": 0.164286
+    },
+    {
+     "size": null,
+     "quality": null,
+     "resolution": "2K",
+     "caps": 102678.672727,
+     "rub": 16.13522,
+     "usd": 0.164286
+    },
+    {
+     "size": null,
+     "quality": null,
+     "resolution": "4K",
+     "caps": 183354.772727,
+     "rub": 28.812893,
+     "usd": 0.293368
+    }
+   ]
+  }
+ ]
+}

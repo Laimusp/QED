@@ -1,0 +1,14 @@
+# Пример .qed/config.yaml для обычного проекта.
+# Пропущенные поля, включая правила classes, сохраняют значения QED по умолчанию.
+parallel:
+  mode: worktree
+ai:
+  link_timeout_sec: 240
+limits:
+  related_records: 10
+  related_chars: 9000
+merge:
+  checks: []
+  link: []
+  timeout_sec: 300
+# Выкладка не включена. Выбери её отдельно командой qed release set.
