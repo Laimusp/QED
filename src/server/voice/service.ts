@@ -5,15 +5,19 @@
  */
 import {
   AGENT_KINDS,
+  DEFAULT_VOICE_HOTKEY,
   MODELS_RETRY_MS,
   MODELS_TTL_MS,
+  VOICE_HOTKEY_OFF,
   VOICE_KEEP_MS,
+  formatVoiceHotkey,
   isAgentKind,
   isNetworkAgentMode,
   isNetworkMode,
   isNetworkScope,
   isProxyKind,
   isVoiceEngine,
+  validateVoiceHotkey,
   type NetworkAgents,
   type ProxyKind,
   type TranscribeResponse,
@@ -93,6 +97,7 @@ interface Saved extends Network {
   openai: OpenAiSpeech;
   model: string | null;
   engine: VoiceEngine;
+  hotkey: string | null;
 }
 
 type Patch = Omit<VoiceUpdate, 'openai'> & { openai?: OpenAiSpeech };
@@ -164,7 +169,14 @@ export class VoiceService {
     const openai = speechSettings(obj(voice.openai));
     const model = typeof voice.model === 'string' && MODEL_RE.test(voice.model) ? voice.model : null;
     const engine = isVoiceEngine(voice.engine) ? voice.engine : 'openrouter';
-    return { key, ...networkFromRaw(raw), model, engine, openai };
+    let hotkey: string | null = DEFAULT_VOICE_HOTKEY;
+    if (voice.hotkey === VOICE_HOTKEY_OFF || voice.hotkey === null) {
+      hotkey = null;
+    } else if (typeof voice.hotkey === 'string') {
+      const checked = validateVoiceHotkey(voice.hotkey);
+      hotkey = checked.ok ? checked.value : DEFAULT_VOICE_HOTKEY;
+    }
+    return { key, ...networkFromRaw(raw), model, engine, openai, hotkey };
   }
 
   /** Merge a validated patch without changing unrelated settings or dropping another engine's key. */
@@ -220,6 +232,10 @@ export class VoiceService {
     put(voice, 'model', patch.model);
     // `openrouter` is the default: not written, so a file of before T-169 and one switched back look the same
     put(voice, 'engine', patch.engine === 'openrouter' ? null : patch.engine);
+    // DEFAULT_VOICE_HOTKEY is the default (absent in settings.json); explicit disable writes `'off'`
+    if (patch.hotkey !== undefined) {
+      put(voice, 'hotkey', patch.hotkey === null ? VOICE_HOTKEY_OFF : patch.hotkey === DEFAULT_VOICE_HOTKEY ? null : patch.hotkey);
+    }
     if (Object.keys(or).length) raw.openrouter = or;
     else delete raw.openrouter;
     if (Object.keys(voice).length) raw.voice = voice;
@@ -245,6 +261,7 @@ export class VoiceService {
       proxy: s.proxy ? proxyView(s.proxy) : null,
       engine: s.engine,
       codex: codexView(readCodexAuth(this.codexFile())),
+      hotkey: s.hotkey,
     };
   }
 
@@ -326,6 +343,12 @@ export class VoiceService {
         patch.model = u.model;
         log.push(`голосовой ввод: модель ${u.model}`);
       }
+    }
+    if (u.hotkey !== undefined) {
+      const checked = validateVoiceHotkey(u.hotkey);
+      if (!checked.ok) throw new VoiceRefusal(400, checked.error);
+      patch.hotkey = checked.value;
+      log.push(checked.value ? `голосовой ввод: клавиши записи ${formatVoiceHotkey(checked.value)}` : 'голосовой ввод: клавиши записи выключены');
     }
     if (Object.keys(patch).length) {
       try {

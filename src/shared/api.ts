@@ -4,6 +4,24 @@
  */
 import type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, QedConfig, RecordStatus, ReleaseConfig, ReleaseRun, ReviewRun, SessionState, Task, TaskKind, TaskStatus } from './schema.js';
 export type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, QedConfig, RecordStatus, ReleaseConfig, ReleaseRun, ReviewRun, SessionState, Task, TaskKind, TaskStatus };
+export {
+  DEFAULT_VOICE_HOTKEY,
+  VOICE_HOTKEY_OFF,
+  VOICE_HOTKEY_PRESETS,
+  captureVoiceHotkey,
+  formatVoiceHotkey,
+  formatVoiceHotkeyModifiers,
+  isModifierKeyEvent,
+  isVoiceHotkeyPreset,
+  matchesVoiceHotkey,
+  parseVoiceHotkey,
+  resolveVoiceKeyCode,
+  validateVoiceHotkey,
+  voiceHotkeyConflict,
+  type ParsedVoiceHotkey,
+  type VoiceHotkeyEvent,
+  type VoiceHotkeyPreset,
+} from './voice-hotkey.js';
 
 /**
  * Models QED runs for the second opinion through the program's own login (T-072): Codex, Antigravity and, since T-241,
@@ -2380,7 +2398,8 @@ export interface VoiceCodex {
  * GET /api/voice — the voice input's settings (`network`, `openrouter` and `voice` of `~/.qed/settings.json`). `key` — the OpenRouter
  * key masked (`sk-or-v1-…a1b2`), null — none: the microphone then asks for one. `model` — the chosen model, null — the
  * server's `default_model`. `proxy` — the configured proxy without credentials. `engine` — who recognizes (T-169); `codex` — the
- * login of Codex, read at this request (the microphone of the `codex` engine needs `ready`).
+ * login of Codex, read at this request (the microphone of the `codex` engine needs `ready`). `hotkey` (T-346) — canonical chat
+ * recording shortcut (`Alt+KeyQ`, `Ctrl+Shift+Space`, …), null when explicitly disabled, absent on older servers.
  */
 export interface VoiceStatus {
   network_mode?: NetworkMode;
@@ -2394,13 +2413,16 @@ export interface VoiceStatus {
   proxy: ProxyView | null;
   engine: VoiceEngine;
   codex: VoiceCodex;
+  /** Chat voice recording shortcut (`Alt+KeyQ`, …); null when disabled; absent on servers older than T-346. */
+  hotkey?: string | null;
 }
 
 /**
  * PATCH /api/voice → VoiceStatus: only the fields to change; null removes. `key` — a new key as pasted (the board checks
  * it first with POST /api/voice/check); `proxy` — the line as pasted from a site (any of the forms `parseProxy` reads),
  * `proxy_kind` — the kind the check found, for a line that does not say it; `model` — an id of GET /api/voice/models;
- * `engine` — who recognizes (the other's settings are kept: switching back needs nothing new).
+ * `engine` — who recognizes (the other's settings are kept: switching back needs nothing new); `hotkey` — canonical chat
+ * recording shortcut or null / `'off'` to disable (T-346).
  */
 export interface VoiceUpdate {
   network_mode?: NetworkMode;
@@ -2413,6 +2435,7 @@ export interface VoiceUpdate {
   proxy?: string | null;
   proxy_kind?: ProxyKind;
   engine?: VoiceEngine;
+  hotkey?: string | null;
 }
 
 /**

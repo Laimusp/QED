@@ -3373,6 +3373,7 @@ const voice = {
   proxy: null,
   engine: arg('--voice-engine', 'openrouter'),
   codex: VOICE_CODEX === 'ready' ? { login: 'ready', plan: 'plus', email: 'me@example.com' } : { login: VOICE_CODEX, plan: '', email: '' },
+  hotkey: 'Alt+KeyQ',
 };
 const CODEX_NOT_READY =
   VOICE_CODEX === 'api-key'
@@ -3408,6 +3409,7 @@ async function voiceRoute(req, res, url) {
     const b = await readBody(req);
     if ('key' in b) voice.key = b.key ? `${String(b.key).slice(0, 9)}…${String(b.key).slice(-4)}` : null;
     if ('model' in b) voice.model = b.model || null;
+    if ('hotkey' in b) voice.hotkey = b.hotkey === null || b.hotkey === '' || b.hotkey === 'off' ? null : String(b.hotkey);
     if ('engine' in b) {
       if (b.engine !== 'openrouter' && b.engine !== 'codex') return json(res, 400, { error: `распознавание ${JSON.stringify(b.engine)} — нужно одно из: openrouter, codex` }), true;
       voice.engine = b.engine;

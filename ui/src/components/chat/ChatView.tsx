@@ -612,6 +612,7 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
                   dropTarget={fieldDrop}
                   rewindAt={rewindAt}
                   onRewindAt={setRewindAt}
+                  voiceHotkeyActive={visible && !layer}
                   inLayer={inLayer}
                   onLayerBack={onLayerBack}
                 />

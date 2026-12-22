@@ -1958,8 +1958,13 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
     });
 
     try {
-      // Wait for server #1 and tui #1 to spawn
-      expect(await waitFor(() => readTrace().filter((l) => l.startsWith('tui:start:')).length >= 1, 5_000)).toBe(true);
+      // Wait for both server #1 and tui #1 to boot (they spawn concurrently and may log in either order under load)
+      expect(
+        await waitFor(() => {
+          const lines = readTrace();
+          return lines.filter((l) => l.startsWith('server:start:')).length >= 1 && lines.filter((l) => l.startsWith('tui:start:')).length >= 1;
+        }, 5_000),
+      ).toBe(true);
       const serversBefore = readTrace().filter((l) => l.startsWith('server:start:'));
       expect(serversBefore).toHaveLength(1);
 
@@ -2386,7 +2391,13 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
       let hbStop: ReturnType<typeof setInterval> | null = null;
       let hbSrv: ReturnType<typeof setInterval> | null = null;
       try {
-        expect(await waitFor(() => readTrace().filter((l) => l.startsWith('tui:start:')).length >= 1, 5_000)).toBe(true);
+        // Wait for both initial processes: server #1 and tui #1 start concurrently and may log in either order under load
+        expect(
+          await waitFor(() => {
+            const lines = readTrace();
+            return lines.filter((l) => l.startsWith('server:start:')).length >= 1 && lines.filter((l) => l.startsWith('tui:start:')).length >= 1;
+          }, 5_000),
+        ).toBe(true);
         const nonce = 'hb-nonce-1';
         fs.writeFileSync(tf, JSON.stringify({ thread: TID, reload: { id: nonce, phase: 'stop', ts: Date.now() } }), 'utf8');
         hbStop = setInterval(() => {
@@ -2420,10 +2431,14 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
         expect(await waitFor(() => readTrace().filter((l) => l.startsWith('tui:start:')).length >= 2, 5_000)).toBe(true);
 
         const events = readTrace();
+        const srvIndices = events.flatMap((l, i) => (l.startsWith('server:start:') ? [i] : []));
+        const tuiIndices = events.flatMap((l, i) => (l.startsWith('tui:start:') ? [i] : []));
         const idxCut = events.indexOf('cutRename');
-        const idxSrv2 = events.findIndex((l, i) => i > 0 && l.startsWith('server:start:'));
+        const idxSrv2 = srvIndices[1] ?? -1;
         const idxRes = events.indexOf('resumeDone');
-        const idxTui2 = events.findIndex((l, i) => i > 1 && l.startsWith('tui:start:'));
+        const idxTui2 = tuiIndices[1] ?? -1;
+        expect(srvIndices).toHaveLength(2);
+        expect(tuiIndices).toHaveLength(2);
         expect(idxCut).toBeGreaterThan(-1);
         expect(idxSrv2).toBeGreaterThan(idxCut);
         expect(idxRes).toBeGreaterThan(idxSrv2);

@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { VoiceStatus } from '@shared/api';
-import { ProxyRow, VoiceSettings } from '../components/VoiceSettings';
+import { DEFAULT_VOICE_HOTKEY, type VoiceStatus } from '@shared/api';
+import { HotkeyRow, ProxyRow, VoiceSettings } from '../components/VoiceSettings';
 import { resetStore, setState } from '../store';
 import { rest } from '../api';
 import { loadVoiceModels, notReadyWords, voiceReady } from './settings';
@@ -12,6 +12,7 @@ const status: VoiceStatus = {
   openai: { url: 'http://127.0.0.1:8080/v1/audio/transcriptions', model: 'whisper-1', has_key: false },
   codex: { login: 'none', plan: '', email: '' }, network_mode: 'strict-proxy',
   proxy: { kind: 'http', host: 'proxy.example.org', port: 8080, login: true },
+  hotkey: DEFAULT_VOICE_HOTKEY,
 };
 
 describe('speech settings', () => {
@@ -98,5 +99,31 @@ describe('speech settings', () => {
     const noProxy = renderToStaticMarkup(createElement(ProxyRow));
     expect(noProxy).toContain('Маршрут · Claude Code');
     expect((noProxy.match(/disabled=""[^>]*>Через прокси/g) ?? []).length).toBe(3);
+  });
+
+  it('renders voice recording hotkey presets, disabled mode, custom combo and old-server fallback', () => {
+    setState({ voice: status });
+    const defHtml = renderToStaticMarkup(createElement(HotkeyRow));
+    expect(defHtml).toContain('Клавиши записи');
+    expect(defHtml).toContain('Выключено');
+    expect(defHtml).toContain('Alt+Q');
+    expect(defHtml).toContain('Alt+S');
+    expect(defHtml).toContain('Ctrl+Shift+Space');
+    expect(defHtml).toContain('Задать своё');
+    expect(defHtml).toContain('Старт и остановка в открытом чате');
+
+    setState({ voice: { ...status, hotkey: null } });
+    const offHtml = renderToStaticMarkup(createElement(HotkeyRow));
+    expect(offHtml).toContain('<option value="off" selected="">Выключено</option>');
+    expect(offHtml).not.toContain('Старт и остановка в открытом чате');
+
+    setState({ voice: { ...status, hotkey: 'Ctrl+KeyB' } });
+    const customHtml = renderToStaticMarkup(createElement(HotkeyRow));
+    expect(customHtml).toContain('Своё · Ctrl+B');
+
+    const { hotkey: _omit, ...oldStatus } = status;
+    setState({ voice: oldStatus });
+    const oldHtml = renderToStaticMarkup(createElement(HotkeyRow));
+    expect(oldHtml).toContain('Сервер старой версии');
   });
 });

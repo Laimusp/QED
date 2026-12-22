@@ -1,11 +1,17 @@
 /** Voice engines and the shared network route. Secrets are write-only. */
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   AGENT_KINDS,
   NETWORK_AGENT_MODES,
   NETWORK_MODES,
   NETWORK_SCOPES,
   VOICE_ENGINES,
+  VOICE_HOTKEY_OFF,
+  VOICE_HOTKEY_PRESETS,
+  captureVoiceHotkey,
+  formatVoiceHotkey,
+  formatVoiceHotkeyModifiers,
+  isVoiceHotkeyPreset,
   type AgentKind,
   type NetworkAgentMode,
   type NetworkAgents,
@@ -24,9 +30,12 @@ import {
   proxyLabel,
 } from '@shared/labels';
 import { IcChevronDown } from '../icons2';
+import { MAC } from '../lib/appwindow';
 import { planLabel } from '../lib/helpers';
 import { loadProviders } from '../providers';
+import { OLD_SERVER } from '../settings';
 import { useStore } from '../store';
+import { setVoiceHotkeyCapturing } from '../voice/hotkey';
 import { voiceReady, checkVoice, loadVoice, loadVoiceModels, notReadyWords, saveVoice } from '../voice/settings';
 import { SettingRow } from './Settings';
 
@@ -594,12 +603,190 @@ function SpeechRows() {
   );
 }
 
+/** Chat voice recording shortcut (T-346): left-hand presets, off, or custom key capture independent of layout. */
+export function HotkeyRow() {
+  const status = useStore((s) => s.voice);
+  const [capturing, setCapturing] = useState(false);
+  const [pressedMods, setPressedMods] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const ctlRef = useRef<HTMLDivElement>(null);
+  const captureRef = useRef<HTMLDivElement>(null);
+  const customBtnRef = useRef<HTMLButtonElement>(null);
+
+  const old = !!status && status.hotkey === undefined;
+  const saved = status && !old ? (status.hotkey ?? null) : null;
+  const savedRef = useRef<string | null>(saved);
+  savedRef.current = saved;
+
+  const commit = async (next: string | null) => {
+    setBusy(true);
+    setError(null);
+    const why = await saveVoice({ hotkey: next });
+    setBusy(false);
+    if (why) setError(why);
+  };
+  const commitRef = useRef(commit);
+  commitRef.current = commit;
+
+  useEffect(() => {
+    if (!capturing) {
+      setVoiceHotkeyCapturing(false);
+      return;
+    }
+    setVoiceHotkeyCapturing(true);
+    captureRef.current?.focus();
+    const stopCapture = (restoreFocus: boolean) => {
+      setCapturing(false);
+      setPressedMods('');
+      if (restoreFocus) requestAnimationFrame(() => customBtnRef.current?.focus());
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        e.stopPropagation();
+        setError(null);
+        stopCapture(true);
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      const res = captureVoiceHotkey(
+        {
+          key: e.key,
+          code: e.code,
+          ctrlKey: e.ctrlKey,
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+          metaKey: e.metaKey,
+          isComposing: e.isComposing,
+          keyCode: e.keyCode,
+        },
+        MAC,
+      );
+      if (res.kind === 'modifier') {
+        setPressedMods(formatVoiceHotkeyModifiers(e, MAC));
+        return;
+      }
+      if (res.kind === 'invalid') {
+        setPressedMods('');
+        setError(res.reason);
+        return;
+      }
+      setPressedMods('');
+      setError(null);
+      setCapturing(false);
+      if (res.parsed.canonical !== savedRef.current) void commitRef.current(res.parsed.canonical);
+      requestAnimationFrame(() => customBtnRef.current?.focus());
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      setPressedMods(formatVoiceHotkeyModifiers(e, MAC));
+    };
+    const onBlur = () => {
+      stopCapture(false);
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      if (ctlRef.current && !ctlRef.current.contains(e.target as Node)) {
+        setError(null);
+        stopCapture(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      setVoiceHotkeyCapturing(false);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, [capturing]);
+
+  if (!status) return null;
+  const custom = !!saved && !isVoiceHotkeyPreset(saved);
+  const selectValue = old || !saved ? VOICE_HOTKEY_OFF : saved;
+  const hint = old ? (
+    <Err text={OLD_SERVER} />
+  ) : error ? (
+    <Err text={error} />
+  ) : capturing ? (
+    'Нажми сочетание клавиш (Esc — отмена)'
+  ) : saved ? (
+    'Старт и остановка в открытом чате, в любой раскладке'
+  ) : undefined;
+
+  return (
+    <SettingRow label="Клавиши записи" hint={hint}>
+      <div ref={ctlRef} className="voice-hotkey-ctl">
+        {capturing ? (
+          <>
+            <div ref={captureRef} className="voice-hotkey-capture" tabIndex={0} role="status" aria-label="Нажми сочетание клавиш для записи голоса">
+              {pressedMods || 'Нажми сочетание…'}
+            </div>
+            <button
+              className="btn ghost"
+              type="button"
+              onClick={() => {
+                setCapturing(false);
+                setPressedMods('');
+                setError(null);
+              }}
+            >
+              Отмена
+            </button>
+          </>
+        ) : (
+          <>
+            <span className={`select${busy || old ? ' disabled' : ''}`}>
+              <select
+                aria-label="Клавиши записи голоса"
+                value={selectValue}
+                disabled={busy || old}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  void commit(v === VOICE_HOTKEY_OFF ? null : v);
+                }}
+              >
+                <option value={VOICE_HOTKEY_OFF}>Выключено</option>
+                {VOICE_HOTKEY_PRESETS.map((preset) => (
+                  <option key={preset} value={preset}>
+                    {formatVoiceHotkey(preset, MAC)}
+                  </option>
+                ))}
+                {custom && <option value={saved}>{`Своё · ${formatVoiceHotkey(saved, MAC)}`}</option>}
+              </select>
+              <IcChevronDown size={16} />
+            </span>
+            <button
+              ref={customBtnRef}
+              className="btn"
+              type="button"
+              disabled={busy || old}
+              onClick={() => {
+                setError(null);
+                setPressedMods('');
+                setCapturing(true);
+              }}
+            >
+              Задать своё
+            </button>
+          </>
+        )}
+      </div>
+    </SettingRow>
+  );
+}
+
 export function VoiceSettings() {
   const engine = useStore((s) => s.voice?.engine);
   return (
     <>
       <EngineRow />
       {engine === 'codex' ? <CodexRow /> : engine === 'openai' ? <SpeechRows /> : <><KeyRow /><ModelRow /></>}
+      <HotkeyRow />
     </>
   );
 }

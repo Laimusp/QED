@@ -11,7 +11,7 @@
  * bar with the wave while it records; its words come into the field (■) or go at once (↑).
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
-import { CHAT_IMAGES_MAX, isIdleAsleep, profileAgent, providerModelProfiles, type ChatAgent, type ChatItem, type ModelProfile, type SessionPermission, type SlashCommand } from '@shared/api';
+import { CHAT_IMAGES_MAX, formatVoiceHotkey, isIdleAsleep, matchesVoiceHotkey, profileAgent, providerModelProfiles, type ChatAgent, type ChatItem, type ModelProfile, type SessionPermission, type SlashCommand } from '@shared/api';
 import { PERMISSION_MODE_LABEL, SESSION_STATE_LABEL, endReasonLabel, modelLabel, toolLabel } from '@shared/labels';
 import type { ReviewRun } from '@shared/api';
 import { stopReview } from '../../actions';
@@ -59,6 +59,7 @@ import { StyleSwitch } from './StyleSwitch';
 import { useNow } from './useNow';
 import { MicButton, VoiceBar, VoiceWhy, useVoice } from './Voice';
 import { joinWords } from '../../voice/audio';
+import { chatVoiceHotkeyAction, isExternalEditableTarget, isVoiceHotkeyCapturing } from '../../voice/hotkey';
 import { loadVoice } from '../../voice/settings';
 
 /** A label of labels.ts at the start of a line: «сессия закончилась» → «Сессия закончилась». */
@@ -440,6 +441,7 @@ export function Composer({
   dropTarget,
   rewindAt = null,
   onRewindAt,
+  voiceHotkeyActive = false,
   inLayer = false,
   onLayerBack,
 }: {
@@ -457,6 +459,8 @@ export function Composer({
   /** a rewind chosen in the feed by the right button (T-212): its confirmation opens over the field */
   rewindAt?: ChatItem | null;
   onRewindAt?: (item: ChatItem | null) => void;
+  /** this chat view is currently on screen and uncovered: eligible for the voice recording hotkey (T-346) */
+  voiceHotkeyActive?: boolean;
   /** inside a `<LiveAgentLayer>` (T-274) */
   inLayer?: boolean;
   onLayerBack?: () => void;
@@ -749,6 +753,82 @@ export function Composer({
     }
   });
   const recording = voice.phase.kind !== 'idle';
+  /** Configured voice recording shortcut for open chat (T-346); null when disabled or on an older server. */
+  const voiceHotkey = voiceSet?.hotkey ?? null;
+  const voiceHotkeyLabel = !touch && voiceHotkey ? formatVoiceHotkey(voiceHotkey, MAC) : null;
+  const voiceHotkeyCtx = useRef({
+    active: false,
+    shown: false,
+    can: false,
+    voiceEnabled: false,
+    hotkey: null as string | null,
+    phase: voice.phase.kind,
+    menu,
+    rewinding: false,
+    start: voice.start,
+    stop: voice.stop,
+    cancel: voice.cancel,
+  });
+  voiceHotkeyCtx.current = {
+    active: voiceHotkeyActive,
+    shown,
+    can,
+    voiceEnabled: !!voiceSet,
+    hotkey: voiceHotkey,
+    phase: voice.phase.kind,
+    menu,
+    rewinding: rewinding || !!rewindAt,
+    start: voice.start,
+    stop: voice.stop,
+    cancel: voice.cancel,
+  };
+  useEffect(() => {
+    if (!voiceHotkeyActive || !voiceHotkey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const cur = voiceHotkeyCtx.current;
+      if (
+        !matchesVoiceHotkey(
+          {
+            key: e.key,
+            code: e.code,
+            ctrlKey: e.ctrlKey,
+            shiftKey: e.shiftKey,
+            altKey: e.altKey,
+            metaKey: e.metaKey,
+            isComposing: e.isComposing,
+            keyCode: e.keyCode,
+          },
+          cur.hotkey,
+        )
+      ) {
+        return;
+      }
+      const hasOtherMenu = cur.menu !== 'none' || [...document.querySelectorAll('.menu')].some((m) => !m.contains(card.current));
+      const action = chatVoiceHotkeyAction({
+        active: cur.active,
+        shown: cur.shown,
+        can: cur.can,
+        voiceEnabled: cur.voiceEnabled,
+        phase: cur.phase,
+        capturing: isVoiceHotkeyCapturing(),
+        dialogOpen: !!document.querySelector('dialog[open]'),
+        inTerminal: e.target instanceof Element && !!e.target.closest('.xterm'),
+        inExternalInput: isExternalEditableTarget(e.target, card.current),
+        hasOtherMenu,
+        rewinding: cur.rewinding,
+      });
+      if (action === 'ignore') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      if (action === 'start') cur.start();
+      else if (action === 'stop') cur.stop('field');
+      else if (action === 'cancel') cur.cancel();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [voiceHotkeyActive, voiceHotkey]);
   useEffect(() => {
     if (menu === 'photo' && (!can || pending || recording)) setMenu('none');
   }, [menu, can, pending, recording]);
@@ -1023,7 +1103,7 @@ ${text}` : back);
       {(shots.length > 0 || !!shotWhy) && <Shots shots={shots} why={shotWhy} onDrop={dropShot} touch={touch} />}
       <VoiceWhy v={voice} />
       {recording ? (
-        <VoiceBar v={voice} touch={touch} />
+        <VoiceBar v={voice} touch={touch} hotkey={voiceHotkeyLabel} />
       ) : (
         <>
           <textarea
@@ -1156,7 +1236,7 @@ ${text}` : back);
             )}
             {task && review && reviewInChat(review) && <ReviewChip run={review} task={task} open={menu === 'review'} onToggle={() => setMenu((m) => (m === 'review' ? 'none' : 'review'))} />}
             <span className="cmp-gap" />
-            {voiceSet && can && <MicButton onStart={voice.start} />}
+            {voiceSet && can && <MicButton onStart={voice.start} hotkey={voiceHotkeyLabel} />}
             {canStop && (
               <button
                 type="button"

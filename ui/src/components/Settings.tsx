@@ -88,6 +88,7 @@ import { StepSlider, type Step } from './StepSlider';
 import { useMedia } from './useMedia';
 import { ProxyRow, VoiceSettings, useVoiceShown } from './VoiceSettings';
 import { DiscordSettings } from './DiscordSettings';
+import { isVoiceHotkeyCapturing } from '../voice/hotkey';
 import { loadVoice, loadVoiceModels } from '../voice/settings';
 
 export interface SettingsSection {
@@ -1626,6 +1627,9 @@ export function Settings() {
       ref={ref}
       className="modal settings"
       aria-label="Настройки"
+      onCancel={(e) => {
+        if (isVoiceHotkeyCapturing()) e.preventDefault();
+      }}
       onClose={() => setSettingsOpen(false)}
       // A press outside an open model list only closes the list (the browser does it): Chrome lets the press through, so
       // it would also move the slider under it or, on the backdrop, close the window. Esc already closes only the list.

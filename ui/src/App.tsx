@@ -24,6 +24,7 @@ import { RIGHT_QUERY, clampDockWidth, dockLayout, panelFloats, shortcutOf } from
 import { PHONE_QUERY, matches } from './lib/mobile';
 import { stopClaude } from './chat/actions';
 import { chatHub } from './chat/store';
+import { isVoiceHotkeyCapturing } from './voice/hotkey';
 import { activateNeighbour, activateTabIndex, escStopsSession, getState, inSessions, openRecord, revealSessions, selectTask, setNewTaskOpen, setSearch, toggleDock, toggleSessions, useStore } from './store';
 
 function inTerminal(target: EventTarget | null): boolean {
@@ -72,6 +73,8 @@ function useShortcuts() {
     const pendingEsc = new WeakMap<KeyboardEvent, HTMLDialogElement | 'stop'>();
     const onKey = (e: KeyboardEvent) => {
       guardAppWindow(e);
+      // While capturing a custom voice shortcut in Settings, let the capture box receive every key (including Ctrl+Q/W and Esc)
+      if (isVoiceHotkeyCapturing()) return;
       // Ctrl+1..9 — a session by its number, Ctrl+PgUp / Ctrl+PgDn — the one before or after; Ctrl+J and Ctrl+` — fold
       // the panel (Ctrl+J stays Claude Code's in the terminal); Ctrl+Tab and Ctrl+Shift+F — the board ↔ «Сессии» from
       // anywhere, the terminal too (T-108, lib/dockplace.ts); Ctrl+Q — a new chat (T-152), Ctrl+W — one of the other kind:

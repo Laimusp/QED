@@ -303,7 +303,7 @@ function Wave({ level, live }: { level: (() => number) | null; live: boolean }) 
  * The bar in place of the field while recording or OpenRouter listens. `touch` — no focus moves (a phone's keyboard);
  * `send` — ↑ (stop and send at once), the chat's; the field of a new task has ■ alone.
  */
-export function VoiceBar({ v, touch, send = true, className = '' }: { v: VoiceInput; touch: boolean; send?: boolean; className?: string }) {
+export function VoiceBar({ v, touch, send = true, hotkey = null, className = '' }: { v: VoiceInput; touch: boolean; send?: boolean; hotkey?: string | null; className?: string }) {
   const { phase } = v;
   const busy = phase.kind === 'busy';
   const recording = phase.kind === 'recording';
@@ -325,7 +325,7 @@ export function VoiceBar({ v, touch, send = true, className = '' }: { v: VoiceIn
         ref={stopBtn}
         type="button"
         className="cmp-btn vb-stop"
-        title="Остановить — слова встанут в поле"
+        title={hotkey ? `Остановить — слова встанут в поле (${hotkey})` : 'Остановить — слова встанут в поле'}
         aria-label="Остановить запись, слова — в поле"
         aria-disabled={!recording}
         onPointerDown={(e) => e.preventDefault()}
@@ -351,12 +351,12 @@ export function VoiceBar({ v, touch, send = true, className = '' }: { v: VoiceIn
 }
 
 /** The microphone at «Отправить»: an icon only, no frame and no fill (the person asked for it so). */
-export function MicButton({ onStart, disabled = false, className = '' }: { onStart: () => void; disabled?: boolean; className?: string }) {
+export function MicButton({ onStart, disabled = false, hotkey = null, className = '' }: { onStart: () => void; disabled?: boolean; hotkey?: string | null; className?: string }) {
   return (
     <button
       type="button"
       className={`cmp-btn mic${className ? ` ${className}` : ''}`}
-      title="Сказать голосом"
+      title={hotkey ? `Сказать голосом (${hotkey})` : 'Сказать голосом'}
       aria-label="Голосовой ввод"
       disabled={disabled}
       onPointerDown={(e) => e.preventDefault()}

@@ -368,8 +368,8 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
           {/* Keep Antigravity's feed laid out under its terminal. Rebuilding or display-hiding the scrolling rows
               makes Chrome skip their text on the first paint when returning to the chat. */}
           {active && (view === 'chat' || (agentOf(active) === 'antigravity' && support !== 'no')) && (
-            <div key={active.session_id} className="chat-host" inert={view !== 'chat'} style={{ position: 'absolute', inset: 0 }}>
-              <ChatPane sessionId={active.session_id} phone={phone} touch={touch} visible={view === 'chat'} />
+            <div key={active.session_id} className="chat-host" inert={!shown || view !== 'chat'} style={{ position: 'absolute', inset: 0 }}>
+              <ChatPane sessionId={active.session_id} phone={phone} touch={touch} visible={shown && view === 'chat'} />
             </div>
           )}
           <div ref={rootRef} hidden={view !== 'term'} style={{ position: 'absolute', inset: 0, background: 'var(--bg-0)' }} />

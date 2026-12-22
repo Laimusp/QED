@@ -5,7 +5,7 @@ import http from 'node:http';
 import type net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { ROUTES, VOICE_KEEP_MS } from '../../shared/api.js';
+import { DEFAULT_VOICE_HOTKEY, ROUTES, VOICE_KEEP_MS } from '../../shared/api.js';
 import { App } from '../app.js';
 import { createRequestHandler } from '../http.js';
 import { audioFormat, maskKey, refusalWords, VOICE_KEEP_MAX, VoiceService } from './service.js';
@@ -36,7 +36,7 @@ describe('the voice input service', () => {
   const saved = () => JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
 
   it('keeps the key, the model and the proxy beside the other settings; the board sees no secret, the log none either', () => {
-    const none = { engine: 'openrouter', openai: { url: '', model: 'whisper-1', has_key: false }, codex: { login: 'none', plan: '', email: '' } };
+    const none = { engine: 'openrouter', openai: { url: '', model: 'whisper-1', has_key: false }, codex: { login: 'none', plan: '', email: '' }, hotkey: DEFAULT_VOICE_HOTKEY };
     expect(voice.status()).toEqual({
       network_mode: 'direct',
       network_scope: 'shared',
@@ -314,6 +314,29 @@ describe('the voice input service', () => {
     expect(refusalWords(429, '', 'm')).toMatch(/подождать/);
     expect(refusalWords(503, 'down', 'm')).toBe('OpenRouter не справился (503): down → повтори позже');
   });
+
+  it('persists voice hotkey presets, custom combos and explicit off; rejects conflicts and tolerates broken file values', () => {
+    expect(voice.status().hotkey).toBe(DEFAULT_VOICE_HOTKEY);
+    // Custom non-conflicting combo persists under voice.hotkey
+    expect(voice.update({ hotkey: 'Ctrl+Shift+Space' }).hotkey).toBe('Ctrl+Shift+Space');
+    expect((saved().voice as Record<string, unknown>).hotkey).toBe('Ctrl+Shift+Space');
+    // Explicit disable persists as 'off' and reads back as null
+    expect(voice.update({ hotkey: null }).hotkey).toBeNull();
+    expect((saved().voice as Record<string, unknown>).hotkey).toBe('off');
+    // Restoring default cleans voice.hotkey out of settings.json
+    expect(voice.update({ hotkey: DEFAULT_VOICE_HOTKEY }).hotkey).toBe(DEFAULT_VOICE_HOTKEY);
+    expect(saved().voice).toBeUndefined();
+    // Conflicting and invalid shortcuts fail with 400 without touching disk
+    const before = saved();
+    expect(() => voice.update({ hotkey: 'Ctrl+KeyQ' })).toThrow(/QED/);
+    expect(() => voice.update({ hotkey: 'Ctrl+KeyA' })).toThrow(/редактированием/);
+    expect(() => voice.update({ hotkey: 'Ctrl+KeyD' })).toThrow(/браузером/);
+    expect(() => voice.update({ hotkey: 'KeyQ' })).toThrow(/сочетание/);
+    expect(saved()).toEqual(before);
+    // Hand-edited broken value on disk falls back safely to default
+    fs.writeFileSync(file, JSON.stringify({ voice: { hotkey: 'Ctrl+KeyA' } }));
+    expect(voice.status().hotkey).toBe(DEFAULT_VOICE_HOTKEY);
+  });
 });
 
 describe('the voice routes over HTTP', () => {
@@ -369,5 +392,19 @@ describe('the voice routes over HTTP', () => {
     expect(((await res.json()) as { error: string }).error).toMatch(/вставь ключ OpenRouter/);
     expect((await fetch(`${base}${ROUTES.voice}/nope`)).status).toBe(404);
     expect((await fetch(`${base}${ROUTES.voiceCheck}`)).status).toBe(405);
+  });
+
+  it('PATCH /api/voice saves and disables hotkey and rejects conflicts with 400', async () => {
+    const initial = (await (await fetch(`${base}${ROUTES.voice}`)).json()) as { hotkey: string | null };
+    expect(initial.hotkey).toBe(DEFAULT_VOICE_HOTKEY);
+    const set = await fetch(`${base}${ROUTES.voice}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hotkey: 'Alt+KeyS' }) });
+    expect(set.status).toBe(200);
+    expect(((await set.json()) as { hotkey: string | null }).hotkey).toBe('Alt+KeyS');
+    const off = await fetch(`${base}${ROUTES.voice}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hotkey: null }) });
+    expect(off.status).toBe(200);
+    expect(((await off.json()) as { hotkey: string | null }).hotkey).toBeNull();
+    const bad = await fetch(`${base}${ROUTES.voice}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hotkey: 'Ctrl+KeyD' }) });
+    expect(bad.status).toBe(400);
+    expect(((await bad.json()) as { error: string }).error).toMatch(/браузером/);
   });
 });
