@@ -276,6 +276,7 @@ export function SessionPicker({ top }: { top: boolean }) {
         </div>
         <div className="ps-rows" ref={rowsBox}>
           {groups.map((g) => {
+            if (g.kind === 'here' && !projectTabs.length) return null;
             if (g.kind === 'here')
               return (
                 <section key="here" className="ps-group" aria-label={g.name ? `Проект ${g.name}` : undefined}>
@@ -284,7 +285,7 @@ export function SessionPicker({ top }: { top: boolean }) {
                       <IcFolders size={16} /> {g.name}
                     </div>
                   )}
-                  {projectTabs.length ? projectTabs.map((id, idx) => pickRow(id, repo?.root, projectTabs, idx)) : <div className="ps-empty">Открытых сессий нет</div>}
+                  {projectTabs.map((id, idx) => pickRow(id, repo?.root, projectTabs, idx))}
                 </section>
               );
             const rows = g.kind === 'away' ? g.group.sessions : g.sessions;
@@ -320,7 +321,6 @@ export function SessionPicker({ top }: { top: boolean }) {
               {looseTabs.map((id, idx) => pickRow(id, null, looseTabs, idx))}
             </section>
           )}
-          {all && groups.length === 1 && <div className="ps-empty">В других проектах сессий нет</div>}
         </div>
         <div className="ps-foot">
           <PastChats phone words />

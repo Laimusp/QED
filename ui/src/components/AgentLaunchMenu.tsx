@@ -38,7 +38,8 @@ export function openAgentMenuFromEvent(e: MouseEvent<HTMLElement>, enabled: bool
   if (pointer === 'touch') return null;
   e.preventDefault();
   closeCardMenu();
-  const keys = pointer === '' || (e.clientX === 0 && e.clientY === 0);
+  // Chromium can send Shift+F10 with pointerType "mouse" and the button's screen coordinates.
+  const keys = e.button === -1 || pointer === '' || (e.clientX === 0 && e.clientY === 0);
   const box = e.currentTarget.getBoundingClientRect();
   return keys
     ? { x: Math.round(box.left), y: Math.round(box.bottom + MENU_GAP), keys, seq: ++menuSeq }

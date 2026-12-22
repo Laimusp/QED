@@ -69,14 +69,13 @@ export function PcAccess() {
   const now = useNow(!!remote?.pairing, 1000);
   const slow = useNow(true, 30_000);
 
+  const retry = readError && (
+    <button className="btn sm" onClick={() => void loadRemote().then(setReadError)}>Повторить</button>
+  );
   if (!remote) {
     return (
       <SettingRow label={readError ? 'Не прочитано' : 'Читаю…'} hint={readError ? <Err text={readError} /> : undefined}>
-        {readError && (
-          <button className="btn sm" onClick={() => void loadRemote().then(setReadError)}>
-            Повторить
-          </button>
-        )}
+        {retry}
       </SettingRow>
     );
   }
@@ -93,6 +92,7 @@ export function PcAccess() {
         }
         hint={readError ? <Err text={readError} /> : h.hint}
       >
+        {retry}
         {remote.configured && (
           // one accent: while a device waits, it belongs to «Разрешить»
           <button className={live?.requests.length ? 'btn' : 'btn primary'} onClick={() => setPairOpen(true)}>
@@ -179,7 +179,7 @@ function AgentRow({ device, actions, here, now, sub }: { device: DeviceInfo; act
             Мини-агент
           </span>
         }
-        hint={note ? note.err ? <Err text={note.text} /> : sentence(note.text) : sentence(agentLine(a, now))}
+        hint={note ? note.err ? <Err text={note.text} /> : sentence(note.text) : a ? sentence(agentLine(a, now)) : undefined}
       >
         {a && (
           <button
@@ -223,7 +223,7 @@ function DeviceRights({ device }: { device: DeviceInfo }) {
     setBusy(false);
   };
   return (
-    <SettingRow label="Права устройства" hint={error ? <Err text={error} /> : 'Файлы и команды — через мини-агента; настройки — разделы «Вся программа» и обновления'} wide>
+    <SettingRow label="Права устройства" hint={error ? <Err text={error} /> : undefined} wide>
       <div className="remote-key" role="group" aria-label={`Права устройства «${device.name}»`}>
         {(['board', 'files', 'commands', 'settings'] as const).map((field) => (
           <button key={field} className="btn sm" aria-pressed={permissions[field]} disabled={busy} onClick={() => void toggle(field)}>
@@ -239,7 +239,7 @@ function DeviceRights({ device }: { device: DeviceInfo }) {
 function DeviceList({ devices, now }: { devices: DeviceInfo[]; now: number }) {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
-  if (!devices.length) return <SettingRow label="Устройств пока нет" />;
+  if (!devices.length) return null;
   const revoke = async (d: DeviceInfo) => {
     if (busy || !window.confirm(`Отозвать доступ у «${d.name}»? Его доска сразу закроется.`)) return;
     setBusy(d.id);

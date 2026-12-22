@@ -165,6 +165,7 @@ export function App() {
   const stored = useStore((s) => s.view);
   const place = useStore((s) => s.dock.place);
   const dockOpen = useStore((s) => s.dock.open);
+  const hasTasks = useStore((s) => s.tasks.length > 0);
   const dockWidth = useStore((s) => s.dock.width);
   const selected = useStore((s) => s.selected);
   const settingsOpen = useStore((s) => s.settingsOpen);
@@ -230,8 +231,7 @@ export function App() {
         {/* keyed by repo: optimistic columns and timers of one repo never leak into another with the same task ids */}
         {view === 'board' ? <Board key={repo.root} /> : <Graph key={repo.root} />}
         {selected && !sessions && <Panel />}
-        {/* over the board only: on the graph it would cover the plates and the legend */}
-        {phone && view === 'board' && <NewTaskButton />}
+        {phone && (view === 'board' || !hasTasks) && <NewTaskButton />}
       </main>
       <TerminalDock layout={layout} />
       {/* the menu of the right mouse button on a card: in the window's layer, never clipped by a column */}

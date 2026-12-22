@@ -152,7 +152,7 @@ export const stopNote = (s: Pick<SessionInfo, 'task'>): string =>
   s.task ? 'Задача останется в работе — «Открыть сессию» на карточке продолжит разговор' : 'Разговор останется в «Прошлых чатах» — его можно продолжить';
 
 /** «5 сессий», «1 сессия»: the open project's sessions in the summary under the board. */
-export const sessionsText = (n: number): string => (n ? plural(n, ['сессия', 'сессии', 'сессий']) : 'Сессий нет');
+export const sessionsText = (n: number): string => (n ? plural(n, ['сессия', 'сессии', 'сессий']) : 'Сессии');
 
 /** «2 ждут», «1 ждёт»: the sessions that wait for the person, every project's. */
 export const waitingText = (n: number): string => plural(n, ['ждёт', 'ждут', 'ждут']);

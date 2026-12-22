@@ -117,7 +117,6 @@ export function SessionList() {
   }, [repo?.root]);
   const width = clampSessListWidth(saved, windowWidth || saved);
   blocksNow.current = list.blocks;
-  const empty = list.blocks.every((b) => !b.rows.length);
   return (
     <nav className="sess-list" aria-label="Сессии" style={{ width }}>
       <div className="sess-head">
@@ -173,7 +172,7 @@ export function SessionList() {
                 {b.count !== undefined && <span className="n">{b.count}</span>}
               </div>
             )}
-            {b.home && !b.rows.length && <div className="sess-empty">Открытых сессий нет</div>}
+            {b.home && !b.rows.length && liftedChat && <div className="sess-empty sess-home-target" aria-hidden />}
             {b.drop === null && !b.rows.length && <div className="sess-empty sess-drop-hint">Отпусти здесь — чат будет без проекта</div>}
             {b.rows.map((r, idx) => {
               const canMoveChat = byProject && movableRow(r);
@@ -198,8 +197,6 @@ export function SessionList() {
             {drag.dropLine && drag.dropLine.block === b.key && <div className="sess-drop-line" style={{ top: drag.dropLine.top }} aria-hidden="true" />}
           </section>
         ))}
-        {order !== 'project' && empty && <div className="sess-empty">Открытых сессий нет</div>}
-        {list.noneElsewhere && <div className="sess-empty">В других проектах сессий нет</div>}
       </div>
       <WidthHandle width={width} />
       <AgentLaunchMenu

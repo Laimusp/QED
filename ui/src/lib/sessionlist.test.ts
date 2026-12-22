@@ -85,7 +85,6 @@ describe('sessionBlocks', () => {
     const l = sessionBlocks(input({ all: true, projects: ['c:\\a', 'c:\\qed', 'c:\\b'], away: [away('s7', 'running', 'C:\\b'), away('s8', 'waiting', 'C:\\a')] }));
     expect(l.blocks.map((b) => b.head)).toEqual(['a', 'qed', 'b']);
     expect(l.blocks[0].rows[0]).toMatchObject({ id: 's8', tab: null, project: 'a' });
-    expect(l.noneElsewhere).toBe(false);
   });
 
   it('по состоянию: «Ждут тебя», «Второе мнение», «Работают», «Стоят» — пустых нет, у каждой число', () => {
@@ -110,10 +109,11 @@ describe('sessionBlocks', () => {
     expect(flat.blocks[0].rows.map((r) => r.id)).toEqual(['s1', 's2', 's3', 's4', 's7']);
   });
 
-  it('пусто: по проектам — блок открытого проекта без строк; по состоянию — ни одного блока; «все проекты» без других — так и сказано', () => {
+  it('пусто: по проектам остаётся цель переноса, по состоянию и без групп — ни одного блока', () => {
     expect(sessionBlocks(input({ list: [] })).blocks).toEqual([expect.objectContaining({ home: true, head: 'qed', rows: [] })]);
     expect(sessionBlocks(input({ list: [], order: 'state' })).blocks).toEqual([]);
-    expect(sessionBlocks(input({ all: true })).noneElsewhere).toBe(true);
+    expect(sessionBlocks(input({ all: true, list: [], order: 'flat' })).blocks).toEqual([]);
+    expect(sessionBlocks(input({ all: true, list: [] })).blocks).toEqual([expect.objectContaining({ home: true, drop: expect.any(String), rows: [] })]);
   });
 
   it('сессия другого проекта: вид и второе мнение — свои, из сессии', () => {

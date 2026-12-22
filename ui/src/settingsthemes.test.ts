@@ -170,6 +170,24 @@ it('shows host policies on the PC and points paired devices to their location un
   expect(pcAccess).toContain('Выполнение команд');
   expect(pcAccess).toContain('Настройки');
   expect(pcAccess).toMatch(/aria-pressed="true"[^>]*>.*Настройки/);
+  const another = { ...remote.devices[0]!, id: 'tablet', name: 'Планшет' };
+  setState({ remote: { ...remote, devices: [...remote.devices, another] } });
+  const both = renderToStaticMarkup(createElement(PcAccess));
+  for (const page of [pcAccess, both]) {
+    expect(page).not.toContain('Файлы и команды — через мини-агента');
+    expect(page).not.toContain('настройки — разделы');
+    for (const row of page.split('<div class="set-row').filter((s) => s.includes('Права устройства'))) {
+      expect(row).not.toContain('aria-describedby');
+      expect(row).not.toContain('set-hint');
+    }
+    expect(page).not.toContain('Не настроен');
+  }
+  expect(both).toContain('aria-label="Права устройства «Планшет»"');
+  expect(both.match(/aria-pressed=/g)).toHaveLength(8);
+  setState({ remote: { ...remote, devices: [] } });
+  const empty = renderToStaticMarkup(createElement(PcAccess));
+  expect(empty).toContain('Привязать устройство');
+  expect(empty).not.toContain('Устройств пока нет');
   resetAccess();
 });
 
@@ -253,7 +271,8 @@ describe('the themes of the app (T-102 → T-188)', () => {
     expect(network).toContain('Прокси');
     expect(network).toContain('Напрямую');
     expect(network).toContain('Только через прокси');
-    expect(network.some((line) => line.startsWith('Не задан'))).toBe(true);
+    expect(network).toContain('Добавить');
+    expect(network.join(' ')).not.toMatch(/Не задан|подключается без прокси/);
     expect(network).toContain('Выключить сервер');
     const voiceRows = words(html({ themes: pick, current: 'voice' }));
     expect(voiceRows).toContain('Ключ OpenRouter');

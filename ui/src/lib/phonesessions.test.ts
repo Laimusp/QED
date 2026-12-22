@@ -198,8 +198,8 @@ describe('backEntries: the list of sessions over a session has an entry of its o
 });
 
 describe('sessionsText / waitingText: the words of the summary under the board', () => {
-  it('Russian forms of the numbers; no tabs — «Сессий нет»', () => {
-    expect(sessionsText(0)).toBe('Сессий нет');
+  it('Russian forms of the numbers; no tabs — «Сессии»', () => {
+    expect(sessionsText(0)).toBe('Сессии');
     expect(sessionsText(1)).toBe('1 сессия');
     expect(sessionsText(3)).toBe('3 сессии');
     expect(sessionsText(5)).toBe('5 сессий');

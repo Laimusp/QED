@@ -153,31 +153,21 @@ function PanelHead({ task, back = false, menu, fixed = false }: { task: Task; ba
   );
 }
 
-/** «Задача» section of the card, or the one-line promise when the description has not been written yet. */
-function Description({ task, onOpen, who }: { task: Task; onOpen: () => void; who: string }) {
+/** Keep the way into the session when confirmation controls replace the action bar. */
+function Description({ task, onOpen }: { task: Task; onOpen?: () => void }) {
   const refs = useRefs();
   const description = taskDescription(task.body, task.title);
-  // «Связи» are drawn above from the card fields (with titles and reasons), not from the body text; «Ответ Claude» — on top
+  // Links come from the card fields, the answer has its own section.
   const { rest } = splitSection(splitSection(splitSection(task.body, 'Задача').rest, 'Связи').rest, ANSWER_SECTION);
   const closed = task.status === 'done' || task.status === 'dropped';
   return (
     <>
       {description ? (
         <Markdown text={`## Задача\n${description}`} refs={refs} />
-      ) : (
+      ) : !closed && (
         <div className="md">
-          <h2>Задача</h2>
           <p className="dim">
-            {closed ? (
-              'описания нет'
-            ) : (
-              <>
-                Описание появится после разговора с {who}:{' '}
-                <button className="linklike" onClick={onOpen}>
-                  открой сессию
-                </button>
-              </>
-            )}
+            {onOpen ? <button className="linklike" onClick={onOpen}>Добавь описание в сессии</button> : 'Добавь описание в сессии'}
           </p>
         </div>
       )}
@@ -462,6 +452,8 @@ function TaskDetail({ task: stored, fixed }: { task: Task; fixed: boolean }) {
   // waiting only for its second opinion — its own glyph and words (T-180)
   const stateIcon = live ? shownState(session!, review) : session?.state === 'crashed' ? 'crashed' : session?.state === 'ended' ? 'ended' : null;
   const open = () => void run('open', () => openSession(task.id));
+  const showSessionState = task.status !== 'backlog' || !!session;
+  const description = loading || bodyError ? <BodyWait error={bodyError} /> : <Description task={task} onOpen={asking && !busy && !inflight ? open : undefined} />;
   // a repeated `qed done` of the closed task merges the branch that did not merge (SPEC §«Параллельная работа»)
   const mergeAgain = () => void run('merge', () => patchTask(task.id, 'done'));
   const kind = kindSwitch(kindOf(task));
@@ -504,17 +496,20 @@ function TaskDetail({ task: stored, fixed }: { task: Task; fixed: boolean }) {
       <PanelHead task={task} fixed={fixed} menu={<MoreMenu closeOn={`${task.status}:${kindOf(task)}`} items={more} disabled={!!busy || inflight || asking} />} />
       <div className="panel-body">
         <h2>{task.title}</h2>
-        <div className="state-line">
-          <IcState state={stateIcon} size={14} title={glyphTitle(session, stateIcon)} />
-          <span className="label">{live && session ? shownLabel(session, review) : sessionTitle(session)}</span>
-          {session && <span className="dim">· {relTime(session.updated)}</span>}
-          {session?.worktree && <span className="chip">рабочая копия</span>}
-          {task.tags.map((t) => (
-            <span className="chip" key={t}>
-              {t}
-            </span>
-          ))}
-        </div>
+        {(showSessionState || task.tags.length > 0) && (
+          <div className="state-line">
+            {showSessionState && <IcState state={stateIcon} size={14} title={glyphTitle(session, stateIcon)} />}
+            {showSessionState && <span className="label">{live && session ? shownLabel(session, review) : sessionTitle(session)}</span>}
+            {session && <span className="dim">· {relTime(session.updated)}</span>}
+            {session?.worktree && <span className="chip">рабочая копия</span>}
+            {task.tags.map((t) => (
+              <span className="chip" key={t}>
+                {t}
+              </span>
+            ))}
+          </div>
+        )}
+        {task.status === 'backlog' && description}
         {/* why the branch waits in the merge queue, in the merge command's words (T-193): whole, it wraps */}
         {mergeWait && <div className="mergewait-line">{mergeWaitLine(mergeWait)}</div>}
         {waitsInTerminal && session && (
@@ -551,52 +546,54 @@ function TaskDetail({ task: stored, fixed }: { task: Task; fixed: boolean }) {
         {/* the pictures pasted with the task (T-094): before «Связи», seen without scrolling to the description */}
         <TaskPictures task={task.id} />
 
-        <div>
-          <div className="section-label">Связи</div>
-          {linking && <div className="note">ищу связи…</div>}
-          {!linking && linkError && (
-            <div className="note" style={{ marginBottom: 8 }}>
-              связи не определены ({linkError}) ·{' '}
-              <button className="linklike" onClick={() => void retryLink(task.id)}>
-                повторить
-              </button>
-            </div>
-          )}
-          {groups.map((g) => (
-            <div className="link-group" key={`${g.kind}${g.settled ? '-settled' : ''}`}>
-              <div className="glabel">{g.settled ? CONFLICT_SETTLED_GROUP : RELATION_GROUP_LABEL[g.kind]}</div>
-              <div className="rows">{g.rows.map((row) => linkRow(g, row))}</div>
-            </div>
-          ))}
-          {!groups.length && !linking && <div className="note">связей нет</div>}
-        </div>
-
-        <div>
-          <div className="section-label">{plural(recs.length, ['запись решения', 'записи решений', 'записей решений'])}</div>
-          {recs.length === 0 && <div className="note">пока нет — появятся, когда {who} закроет задачу</div>}
-          <div className="rows">
-            {recs.map((r) => (
-              <button className="rowbtn" key={r.id} onClick={() => openRecord(r.id)} title={r.summary || r.id}>
-                <IcRecord />
-                <span className="main">
-                  <span className="t">{r.title}</span>
-                  <span className="sub">
-                    <span className="mono">
-                      {shortDate(r.date)} · класс {r.class}
-                    </span>
-                    {r.reusable && ` · ${REUSABLE_LABEL}`}
-                  </span>
-                </span>
-                <span className="st">
-                  <span className={r.status}>{RECORD_STATUS_LABEL[r.status]}</span>
-                  {r.stale && <IcStale size={16} className="stale" title={`${STALE_LABEL}: файлы решения менялись после его коммита`} />}
-                </span>
-              </button>
+        {(linking || !!linkError || groups.length > 0) && (
+          <div>
+            <div className="section-label">Связи</div>
+            {linking && <div className="note">ищу связи…</div>}
+            {!linking && linkError && (
+              <div className="note" style={{ marginBottom: 8 }}>
+                связи не определены ({linkError}) ·{' '}
+                <button className="linklike" onClick={() => void retryLink(task.id)}>
+                  повторить
+                </button>
+              </div>
+            )}
+            {groups.map((g) => (
+              <div className="link-group" key={`${g.kind}${g.settled ? '-settled' : ''}`}>
+                <div className="glabel">{g.settled ? CONFLICT_SETTLED_GROUP : RELATION_GROUP_LABEL[g.kind]}</div>
+                <div className="rows">{g.rows.map((row) => linkRow(g, row))}</div>
+              </div>
             ))}
           </div>
-        </div>
+        )}
 
-        {loading || bodyError ? <BodyWait error={bodyError} /> : <Description task={task} onOpen={open} who={who} />}
+        {recs.length > 0 && (
+          <div>
+            <div className="section-label">{plural(recs.length, ['запись решения', 'записи решений', 'записей решений'])}</div>
+            <div className="rows">
+              {recs.map((r) => (
+                <button className="rowbtn" key={r.id} onClick={() => openRecord(r.id)} title={r.summary || r.id}>
+                  <IcRecord />
+                  <span className="main">
+                    <span className="t">{r.title}</span>
+                    <span className="sub">
+                      <span className="mono">
+                        {shortDate(r.date)} · класс {r.class}
+                      </span>
+                      {r.reusable && ` · ${REUSABLE_LABEL}`}
+                    </span>
+                  </span>
+                  <span className="st">
+                    <span className={r.status}>{RECORD_STATUS_LABEL[r.status]}</span>
+                    {r.stale && <IcStale size={16} className="stale" title={`${STALE_LABEL}: файлы решения менялись после его коммита`} />}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {task.status !== 'backlog' && description}
       </div>
 
       <div className={`panel-actions${(canReview || reviewGoing) && task.status === 'doing' && !phone && !asking ? ' with-review' : ''}`}>

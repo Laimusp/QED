@@ -82,7 +82,7 @@ import { AgyPickRows, AgySessions } from './AgySettings';
 import { agyModelGone, agyModelsProblem } from '../lib/agy';
 import { ModelSelect } from './ModelSelect';
 import { ProfilesSettings } from './ProfilesSettings';
-import { OwnRoles, PresetRoles, RoleCallLog, RolesContextPreview } from './RolesSettings';
+import { OwnRoles, PresetRoles, RoleCallLog, RolesAvailability, RolesContextPreview } from './RolesSettings';
 import { ProvidersSettings } from './ProvidersSettings';
 import { StepSlider, type Step } from './StepSlider';
 import { useMedia } from './useMedia';
@@ -260,14 +260,20 @@ function ClaudeSessions() {
     useStore((s) => s.settingsSaveError),
     ['chat_effort'],
   );
+  const models = useStore((s) => s.models);
+  const modelError = useStore((s) => s.modelsError);
+  const profiles = useStore((s) => s.profiles?.profiles);
+  const providers = useStore((s) => s.providers?.providers);
   const value = settings ? (settings.settings.chat_effort ?? settings.inherited_effort) : null;
   const problem = error ?? refused;
-  const hint = problem ? <span className="set-err">{problem}</span> : undefined;
+  const noEffort = settings && !noChatModel(settings) && !problem && !modelError && models && !models.problem &&
+    pickLevels(chatPick(settings), models.models, profiles, providers).noEffort;
+  const hint = problem ? <span className="set-err">{problem}</span> : noEffort ? NO_EFFORT : undefined;
   return (
     <>
       <ChatModelSetting />
       <SettingRow label="Глубина размышлений" hint={hint} wide>
-        <StepSlider steps={EFFORT_STEPS} value={value} onChange={setChatEffort} label="Глубина размышлений" disabled={!settings || !!error} />
+        {!noEffort && <StepSlider steps={EFFORT_STEPS} value={value} onChange={setChatEffort} label="Глубина размышлений" disabled={!settings || !!error} />}
       </SettingRow>
     </>
   );
@@ -485,7 +491,7 @@ export interface CodexPickProps {
 /**
  * The model and the level of Codex: profiles and Codex's list with «Как решит Codex» (nothing chosen), the slider over
  * the chosen model's levels (nothing chosen — Codex's default model's). A level the model lacks shows as the model's
- * own; a model without levels greys the slider out.
+ * own; a known model without levels only needs a reason.
  */
 export function CodexPickRows({ ready, value, provider, profile = null, profiles, chosen, inherited = null, list, problem, onModel, onEffort, aria }: CodexPickProps) {
   const prof = profile ? profiles?.find((p) => p.id === profile && profileAgent(p) === 'codex') : undefined;
@@ -498,7 +504,8 @@ export function CodexPickRows({ ready, value, provider, profile = null, profiles
   const entry = effModel ? codexModelOf(effModel, list, effProvider) : undefined;
   const shown = profile ? (prof?.name ?? (profiles ? 'Профиля больше нет' : 'Профиль')) : !value ? CODEX_MODEL_UNSET_LABEL : entry ? codexModelLabel(entry) : value;
   const selectValue = ready ? (profile ? codexProfileKey(profile) : value ? codexPickKey(value, provider) : '') : null;
-  const effortHint = levels.noEffort
+  const noEffort = ready && !problem && levels.noEffort;
+  const effortHint = noEffort
     ? NO_EFFORT
     : wanted && codexEffortLacking(wanted, levels)
       ? `Нет «${CODEX_EFFORT_LABEL[wanted]}» — ${effort ? `будет «${CODEX_EFFORT_LABEL[effort]}»` : 'Codex выберет сам'}`
@@ -509,7 +516,7 @@ export function CodexPickRows({ ready, value, provider, profile = null, profiles
         <ModelSelect value={selectValue} groups={codexModelGroups(list, profiles)} shown={shown} unset={CODEX_MODEL_UNSET_LABEL} onChange={onModel} label={aria.model} disabled={!ready} />
       </SettingRow>
       <SettingRow label="Глубина размышлений" hint={effortHint} wide>
-        <StepSlider steps={codexEffortSteps(levels.noEffort ? CODEX_EFFORTS : levels.levels)} value={effort} onChange={onEffort} label={aria.effort} disabled={!ready || levels.noEffort} />
+        {!noEffort && <StepSlider steps={codexEffortSteps(levels.noEffort ? CODEX_EFFORTS : levels.levels)} value={effort} onChange={onEffort} label={aria.effort} disabled={!ready || levels.noEffort} />}
       </SettingRow>
     </>
   );
@@ -811,7 +818,7 @@ function pickGone(pick: ModelPick | null, groups: readonly PickGroup[], models: 
 /**
  * «Названия и связи задач»: the model and effort of the background Claude run that names a new task and finds its links.
  * The list is the chat menu's (T-211, `pickGroups`): the profiles, the providers' models, Claude Code's own (GET
- * /api/models); the slider has only the levels of the chosen model, a model without effort greys it out. Nothing chosen
+ * /api/models); the slider only appears for models with levels or while the list is unavailable. Nothing chosen
  * → what the project's config.yaml gives (opus, medium by default).
  */
 export function LinkAiRows({ settings, settingsError, saveError: refused = null, models, modelsError, profiles = null, providers = null, onModel, onEffort }: LinkAiProps) {
@@ -828,14 +835,15 @@ export function LinkAiRows({ settings, settingsError, saveError: refused = null,
 
   const problem = old ? OLD_SERVER : (settingsError ?? refused ?? pickGone(pick, groups, list, profiles, providers) ?? modelsError ?? modelsProblem(models));
   const modelHint = problem ? <span className="set-err">{problem}</span> : undefined;
-  const effortHint = levels.noEffort ? NO_EFFORT : undefined;
+  const noEffort = ready && !problem && !!models && levels.noEffort;
+  const effortHint = noEffort ? NO_EFFORT : undefined;
   return (
     <>
       <SettingRow label="Модель" hint={modelHint}>
         <ModelSelect value={pick ? pickKey(pick) : null} groups={groups} shown={pickName(pick, list, profiles ?? undefined, providers ?? undefined)} onChange={onModel} label="Модель для названий и связей" disabled={!ready || !groups.length} />
       </SettingRow>
       <SettingRow label="Глубина размышлений" hint={effortHint} wide>
-        <StepSlider steps={effortSteps(levels.noEffort || !levels.levels.length ? EFFORT_LEVELS : levels.levels)} value={effort} onChange={onEffort} label="Глубина размышлений для названий и связей" disabled={!ready || levels.noEffort} />
+        {!noEffort && <StepSlider steps={effortSteps(levels.levels.length ? levels.levels : EFFORT_LEVELS)} value={effort} onChange={onEffort} label="Глубина размышлений для названий и связей" disabled={!ready || levels.noEffort} />}
       </SettingRow>
     </>
   );
@@ -1128,8 +1136,8 @@ export function ReleaseRows({ release, onChange }: ReleaseRowsProps) {
     <span className="set-err">{OLD_SERVER}</span>
   );
   return (
-    <SettingRow label="Выкладка" hint={hint}>
-      <button className="btn" disabled={!release} onClick={onChange}>
+    <SettingRow label={hint}>
+      <button className="btn" aria-label="Изменить способ выкладки" disabled={!release} onClick={onChange}>
         Изменить
       </button>
     </SettingRow>
@@ -1153,7 +1161,7 @@ const useProjectShown = () => useStore((s) => s.repo !== null);
 
 type TextPreference = 'blocked_mcps' | 'time_zone' | 'agy_bridge_family' | 'update_source';
 
-function PreferenceText({ field, label, hint, placeholder }: { field: TextPreference; label: string; hint: string; placeholder: string }) {
+function PreferenceText({ field, label, hint, placeholder }: { field: TextPreference; label: string; hint: string; placeholder?: string }) {
   const saved = useStore((s) => s.settings?.settings[field]);
   const error = saveError(useStore((s) => s.settingsSaveError), [field]);
   const [draft, setDraft] = useState<string | null>(null);
@@ -1184,7 +1192,7 @@ function PreferenceText({ field, label, hint, placeholder }: { field: TextPrefer
 }
 
 type SwitchPreference = 'git_skip_hooks' | 'git_trust_directories' | 'updates_enabled' | 'agent_permissions';
-function PreferenceSwitch({ field, label, hint }: { field: SwitchPreference; label: string; hint: string }) {
+function PreferenceSwitch({ field, label, hint }: { field: SwitchPreference; label: string; hint?: string }) {
   const saved = useStore((s) => s.settings?.settings[field]);
   const error = saveError(useStore((s) => s.settingsSaveError), [field]);
   if (saved === undefined) return null;
@@ -1209,7 +1217,7 @@ function SessionPolicy() {
   return (
     <>
       <PreferenceSwitch field="agent_permissions" label="Полный доступ агентов" hint="Позволяет менять файлы и выполнять команды без подтверждения в новых сессиях" />
-      <PreferenceText field="blocked_mcps" label="Отключённые серверы MCP" hint="Укажи имена через запятую. Пустое поле оставляет все серверы включёнными" placeholder="Нет отключённых" />
+      <PreferenceText field="blocked_mcps" label="Отключённые серверы MCP" hint="Укажи имена через запятую. Пустое поле оставляет все серверы включёнными" />
       <PreferenceText field="time_zone" label="Часовой пояс задач" hint="Укажи город в формате IANA или оставь пустым для времени компьютера" placeholder="Например, Asia/Tokyo" />
       <PreferenceText field="agy_bridge_family" label="Семейство моделей Antigravity" hint="Для подключения сторонних моделей через Antigravity" placeholder="По умолчанию" />
     </>
@@ -1226,7 +1234,7 @@ function NetworkRows() {
       {proxy && <ProxyRow />}
       {canSettings && (
         <>
-          <PreferenceSwitch field="updates_enabled" label="Проверять обновления" hint="Искать новые выпуски QED на GitHub" />
+          <PreferenceSwitch field="updates_enabled" label="Проверять обновления QED на GitHub" />
           <PreferenceText field="update_source" label="Источник обновлений" hint="Укажи доверенный проект GitHub. По умолчанию используется источник установленной копии" placeholder="владелец/проект" />
           <PreferenceSwitch field="git_trust_directories" label="Доверять папкам других владельцев" hint="Добавляет такие проекты в доверенные для всех программ, работающих с git" />
           <PreferenceSwitch field="git_skip_hooks" label="Пропускать проверки git" hint="При записи изменений QED пропускает проверки проекта перед коммитом" />
@@ -1432,13 +1440,14 @@ function ThemeBody({ theme }: { theme: SettingsTheme }) {
     const name = theme.id === 'net' ? 'Сервер и сеть' : theme.title;
     return <div className="empty-line">Открой на компьютере «Настройки» → «{name}»</div>;
   }
-  return (
+  const sections = (
     <>
       {agentOrder(theme.sections, main).map((s) => (
         <SectionBlock key={s.id} section={s} />
       ))}
     </>
   );
+  return theme.id === 'roles' ? <RolesAvailability>{sections}</RolesAvailability> : sections;
 }
 
 interface ThemePartProps {

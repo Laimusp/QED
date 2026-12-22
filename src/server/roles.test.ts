@@ -127,6 +127,33 @@ describe('the roles through the board’s server (T-293)', () => {
     return opened.body.session.session_id;
   }
 
+  it('distinguishes an absent log from a read failure and never reports defaults for unreadable roles', async () => {
+    const file = roleLogNextTo(settingsFile);
+    const empty = await api<RoleLogResponse>(base, 'GET', ROUTES.roleLog);
+    expect(empty.status).toBe(200);
+    expect(empty.body.entries).toEqual([]);
+
+    // A directory in place of a file fails reliably even as an administrator.
+    fs.mkdirSync(file);
+    try {
+      const bad = await api<ErrorResponse>(base, 'GET', ROUTES.roleLog);
+      expect(bad.status).toBe(500);
+      expect(bad.body.error).toBe('Не удалось прочитать журнал');
+    } finally {
+      fs.rmdirSync(file);
+    }
+
+    const previous = fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile) : null;
+    fs.writeFileSync(settingsFile, '{', 'utf8');
+    try {
+      expect((await api(base, 'GET', ROUTES.roles)).status).toBe(500);
+    } finally {
+      if (previous) fs.writeFileSync(settingsFile, previous);
+      else fs.unlinkSync(settingsFile);
+    }
+    expect((await api(base, 'GET', ROUTES.roles)).status).toBe(200);
+  });
+
   it('lists, saves, refuses and puts back the roles; writes the rules by the background model', async () => {
     const list = await api<RolesResponse>(base, 'GET', ROUTES.roles);
     expect(list.status).toBe(200);

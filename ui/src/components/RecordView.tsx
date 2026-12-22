@@ -31,13 +31,19 @@ export const READING_ORDER: readonly (readonly string[])[] = [
 /** Status chip colour: «действует» ok, «временная» warn, «отклонена» err; «черновик» and «заменена» stay neutral. */
 const STATUS_CHIP: Record<RecordStatus, string> = { draft: '', accepted: ' ok', provisional: ' warn', superseded: '', rejected: ' err' };
 
-function layoutRecord(body: string): { decision: string; sections: MdSection[] } {
-  const all = splitSections(body);
+// Required headings mirror REQUIRED_SECTIONS (schema.ts also loads the server's YAML parser).
+function layoutRecord(body: string, cls: DecisionRecord['class']) {
+  const all = splitSections(body).filter((s) => s.content && !(
+    isSection(s, ['Альтернативы']) && /^(?:### ЗАМЕНИ: вариант\s+отвергнута:\s+опровергло бы:\s*)+$/u.test(s.content)
+  ));
+  const required = [DECISION, ['Доказательства']];
+  if (cls >= 1) required.push(['Проблема'], ['Альтернативы'], ['Что опровергнет решение'], ['Не проверено']);
+  if (cls === 2) required.push(['Эксперимент', 'Спайк']);
   return {
+    missing: required.filter((names) => !all.some((s) => isSection(s, names))).map(([title]) => `«${title}»`),
     decision: all
       .filter((s) => isSection(s, DECISION))
       .map((s) => s.content)
-      .filter(Boolean)
       .join('\n\n'),
     sections: orderSections(
       all.filter((s) => !isSection(s, DECISION)),
@@ -46,16 +52,8 @@ function layoutRecord(body: string): { decision: string; sections: MdSection[] }
   };
 }
 
-/** A section present in the file but empty (a draft) says so instead of showing a bare heading. */
 function RecordSection({ s, refs }: { s: MdSection; refs?: RefResolver }) {
   if (s.title === null) return <Markdown text={s.content} refs={refs} />;
-  if (!s.content)
-    return (
-      <div className="md">
-        <h2>{s.title}</h2>
-        <p className="dim">не заполнено</p>
-      </div>
-    );
   return <Markdown text={`## ${s.title}\n${s.content}`} refs={refs} />;
 }
 
@@ -133,7 +131,8 @@ export function RecordBody({
   busy: boolean;
   onAccept: () => void;
 }) {
-  const layout = useMemo(() => layoutRecord(rec.body), [rec.body]);
+  const layout = useMemo(() => layoutRecord(rec.body, rec.class), [rec.body, rec.class]);
+  const empty = !layout.decision && !layout.sections.length;
   const hasKeywords = (rec.keywords?.length ?? 0) > 0;
   const keywords = hasKeywords ? rec.keywords : rec.tags;
   return (
@@ -141,7 +140,8 @@ export function RecordBody({
       <div className="panel-body">
         <div className="rec-head">
           <h2>{rec.title}</h2>
-          <div className="rec-gist">{layout.decision ? <Markdown text={layout.decision} refs={refs} /> : <div className="md dim">решение не заполнено</div>}</div>
+          {layout.decision && <div className="rec-gist"><Markdown text={layout.decision} refs={refs} /></div>}
+          {empty && <div className="md dim">Запись пока пуста</div>}
           <div className="rec-chips">
             <span className={`chip${STATUS_CHIP[rec.status]}`}>{RECORD_STATUS_LABEL[rec.status]}</span>
             {rec.human_reviewed && (
@@ -176,7 +176,7 @@ export function RecordBody({
             <Field k={RECORD_FIELD_LABEL.class}>{rec.class}</Field>
             <Field k={RECORD_FIELD_LABEL.date}>{humanDate(rec.date)}</Field>
             <Field k={RECORD_FIELD_LABEL.confidence}>{CONFIDENCE_LABEL[rec.confidence]}</Field>
-            <Field k={RECORD_FIELD_LABEL.model}>{rec.model || '—'}</Field>
+            {rec.model?.trim() && <Field k={RECORD_FIELD_LABEL.model}>{rec.model}</Field>}
             {rec.files.length > 0 && (
               <Field k={RECORD_FIELD_LABEL.files} mono>
                 {rec.files.map((f) => (
@@ -197,18 +197,17 @@ export function RecordBody({
             )}
           </dl>
         </details>
+        {!rec.human_reviewed && !empty && layout.missing.length > 0 && (
+          <div className="note">Для проверки не хватает {layout.missing.join(', ')}</div>
+        )}
       </div>
-      <div className="panel-actions">
-        {rec.human_reviewed ? (
-          <span className="reviewed">
-            <IcAccept /> {REVIEWED_LABEL}
-          </span>
-        ) : (
+      {!rec.human_reviewed && (
+        <div className="panel-actions">
           <button className="btn lg primary" disabled={busy} onClick={onAccept} title="Отметить, что ты проверил эту запись">
             <IcAccept /> Принять
           </button>
-        )}
-      </div>
+        </div>
+      )}
     </>
   );
 }

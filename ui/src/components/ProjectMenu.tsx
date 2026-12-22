@@ -185,7 +185,6 @@ function RenameRow({ p, onDone }: { p: MenuProject; onDone: () => void }) {
           className="proj-name-input"
           value={value}
           maxLength={PROJECT_NAME_MAX}
-          placeholder={p.folder}
           aria-label={`Имя проекта ${p.folder}`}
           autoFocus
           onFocus={(e) => e.currentTarget.select()}
@@ -211,7 +210,7 @@ function RenameRow({ p, onDone }: { p: MenuProject; onDone: () => void }) {
             onDone();
           }}
         />
-        <span className="path">{value.trim() && value.trim() !== p.folder ? `папка ${p.folder} · ${p.root}` : `пусто — имя папки · ${p.root}`}</span>
+        <span className="path" aria-live="polite">{value.trim() ? p.root : `Вернётся имя «${p.folder}»`}</span>
       </span>
     </div>
   );

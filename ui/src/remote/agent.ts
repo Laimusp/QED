@@ -40,9 +40,8 @@ export function agentFits(device: Pick<DeviceInfo, 'name' | 'agent'>, browser: A
   return !/^\s*(?:android|iphone|ipad|ipod|chromeos|linux)\b/i.test(device.name);
 }
 
-/** «на связи · MacBook-Pro» (имя компьютера, где стоит агент), «был на связи 5 мин назад», «не настроен». */
-export function agentLine(a: DeviceAgentInfo | null | undefined, now: number = Date.now()): string {
-  if (!a) return 'не настроен';
+/** Only an existing installation has a state. */
+export function agentLine(a: DeviceAgentInfo, now: number = Date.now()): string {
   if (a.online) return ['на связи', a.host].filter(Boolean).join(' · ');
   if (!a.last_seen) return 'ещё не подключался — запусти установку на устройстве';
   const rel = relTime(a.last_seen, now);

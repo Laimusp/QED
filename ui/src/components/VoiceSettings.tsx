@@ -267,7 +267,7 @@ export function ProxyRow() {
           ? 'Агенты, провайдеры, голос и квоты. Если прокси недоступен, QED сможет подключиться напрямую'
           : saved
             ? 'QED подключается без прокси; провайдеры с «Требовать прокси» идут через прокси'
-            : 'QED подключается без прокси';
+            : undefined;
 
   const agentHint = (agent: AgentKind): ReactNode => {
     if (agents[agent] !== 'proxy' || agent === 'antigravity' || !isSocks || !saved?.kind) return undefined;
@@ -275,7 +275,7 @@ export function ProxyRow() {
     return <Err text={`${AGENT_LABEL[agent]} поддерживает только HTTP или HTTPS`} />;
   };
 
-  const proxyHint = result ?? (saved ? proxyLabel(saved) : 'Не задан. Добавь адрес, чтобы включить прокси');
+  const proxyHint = result ?? (saved ? proxyLabel(saved) : undefined);
   return (
     <>
       <SettingRow label="Маршрут" hint={scope === 'split' ? 'Агенты настраиваются отдельно от сервисов и провайдеров QED' : undefined}>

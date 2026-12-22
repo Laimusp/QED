@@ -1869,10 +1869,13 @@ body.proj-drag * {
   scrollbar-width: thin;
   scrollbar-color: var(--scroll-thumb) transparent;
 }
-.col-body .nothing {
-  padding: 8px 4px;
+.board > .search-result {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  text-align: center;
   color: var(--fg-2);
-  font-size: var(--fs-13);
 }
 .col.dropped {
   width: 40px;
@@ -2727,15 +2730,6 @@ body.card-drag.card-drag-no * {
 }
 .panel .reason.confirm .btn {
   flex: none;
-}
-.panel .reviewed {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: var(--ctl-lg);
-  color: var(--ok);
-  font-size: var(--fs-14);
-  font-weight: 500;
 }
 /* a refusal of the server, its lines as they are (DESIGN §«Правила» п.11): the panel («Нельзя завершить»), the edit window («Не сохранено») */
 .errors {
@@ -4035,6 +4029,11 @@ body.card-drag.card-drag-no * {
   color: var(--fg-2);
   font-size: var(--fs-14);
 }
+.sess-home-target {
+  min-height: 44px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-md);
+}
 /* a row dragged within its group or a chat dragged onto another project (T-200, T-324) — as a pinned project in its menu:
    the others make room on `transform` (`--t-base`), the lifted row rises (scale + float shadow) and follows the pointer,
    letting it through to the block below; a target block gets `.drop-on` and an insertion bar; let go — settles smoothly */
@@ -4115,14 +4114,6 @@ body.card-drag.card-drag-no * {
 }
 .dock-group.top-limits .hl-gauge {
   width: var(--ctl);
-}
-.dock-tabs .label {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 12px;
-  color: var(--fg-2);
-  font-size: var(--fs-13);
-  white-space: nowrap;
 }
 .dock-body {
   position: relative;
@@ -4212,18 +4203,12 @@ body.card-drag.card-drag-no * {
 .term-overlay .code {
   font-family: var(--mono);
 }
-/* a narrow right column wraps it in two or three lines: they stand in the middle, off the column's edges */
 .dock-empty {
   position: absolute;
   inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 0 32px;
-  text-align: center;
-  text-wrap: balance;
-  color: var(--fg-2);
-  font-size: var(--fs-14);
 }
 
 /* ---------- toasts (DESIGN.md §«Правила» п.16, ui/design/notifications.md) --------------------------------------------------------------------------
@@ -4878,6 +4863,10 @@ body.card-drag.card-drag-no * {
   margin: 0 0 -6px;
 }
 /* a model: its name and marks on one line, the id in mono, a line per group of fields, the buttons under the text */
+/* Source badges can still have an action when the service sent no limit or levels. */
+.prov-model .set-hint:empty {
+  display: none;
+}
 .prov-model-head {
   display: flex;
   align-items: baseline;

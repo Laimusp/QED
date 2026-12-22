@@ -249,6 +249,10 @@ export const NoteLine = memo(function NoteLine({ item }: { item: ChatNoteItem })
   }
 });
 
+export function showsWork(st: SessionInfo['state'], writing: boolean, quietStart: boolean): boolean {
+  return writing || st === 'running' || (st === 'starting' && !quietStart) || st === 'background';
+}
+
 /**
  * The end of the feed while Claude works: a turning ring, «Claude работает» (or «пишет» while its text grows), the time
  * of the turn; waiting for its background work — two dots and what it waits for («ждёт фоновую команду»). Nothing while it waits for the person: the field says enough.
@@ -259,7 +263,7 @@ export const NoteLine = memo(function NoteLine({ item }: { item: ChatNoteItem })
  */
 export function WorkingLine({ session, writing, quietStart = false }: { session: SessionInfo; writing: boolean; quietStart?: boolean }) {
   const st = session.state;
-  const show = writing || st === 'running' || (st === 'starting' && !quietStart) || st === 'background';
+  const show = showsWork(st, writing, quietStart);
   const now = useNow(show);
   // the line keeps its place while nothing runs: the feed held at its bottom would jump 40 px at each turn's start and end
   if (!show) return <div className="cw idle" aria-hidden="true" />;

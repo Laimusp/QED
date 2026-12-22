@@ -470,8 +470,10 @@ export function Graph() {
   const labels = placeLabels(labelNodes, k, { hover: hoverId, measure });
 
   const hints: ReactNode[] = [];
-  if (!tasks.length) hints.push(<span key="empty" className="dim">Запиши первую задачу выше</span>);
-  else if (!layout.plates.size) hints.push(<span key="none" className="dim">Открытых задач нет</span>);
+  const hasPlates = layout.plates.size > 0;
+  const closedLabel = hasPlates ? 'закрытые' : tasks.some((t) => t.status === 'dropped')
+    ? tasks.some((t) => t.status === 'done') ? 'Показать закрытые и отменённые' : 'Показать отменённые'
+    : 'Показать закрытые';
   if (hiddenMatches > 0) {
     hints.push(
       <button key="matches" className="linklike dim" onClick={() => setShowClosed(true)} title="Показать закрытые задачи">
@@ -490,25 +492,31 @@ export function Graph() {
 
   return (
     <div className="graph">
-      <div className="tools">
-        <button className={toggle(showRecords)} aria-pressed={showRecords} onClick={() => setShowRecords((v) => !v)} title={showRecords ? 'Убрать записи решений с графа' : 'Показать записи решений на графе'}>
-          решения
-        </button>
-        {layout.hiddenClosed > 0 && (
-          <button className={toggle(showClosed)} aria-pressed={showClosed} onClick={() => setShowClosed((v) => !v)} title={showClosed ? 'Оставить закрытые задачи, на которые опираются открытые' : 'Показать все закрытые и отменённые задачи'}>
-            закрытые · {layout.hiddenClosed}
-          </button>
-        )}
-        {anyRelated && (
-          <button className={toggle(showRelated)} aria-pressed={showRelated} onClick={() => setShowRelated((v) => !v)} title={showRelated ? '«Связана с» — только у выбранной задачи' : 'Показать все связи «связана с»'}>
-            все связи
-          </button>
-        )}
-        <button className="btn ghost" onClick={() => view(true)} title="Показать весь граф">
-          по центру
-        </button>
-        {hints}
-      </div>
+      {tasks.length > 0 && (
+        <div className="tools">
+          {hasPlates && (
+            <button className={toggle(showRecords)} aria-pressed={showRecords} onClick={() => setShowRecords((v) => !v)} title={showRecords ? 'Убрать записи решений с графа' : 'Показать записи решений на графе'}>
+              решения
+            </button>
+          )}
+          {layout.hiddenClosed > 0 && (
+            <button className={toggle(showClosed)} aria-pressed={showClosed} onClick={() => setShowClosed((v) => !v)} title={showClosed ? 'Оставить закрытые задачи, на которые опираются открытые' : 'Показать все закрытые и отменённые задачи'}>
+              {closedLabel} · {layout.hiddenClosed}
+            </button>
+          )}
+          {hasPlates && anyRelated && (
+            <button className={toggle(showRelated)} aria-pressed={showRelated} onClick={() => setShowRelated((v) => !v)} title={showRelated ? '«Связана с» — только у выбранной задачи' : 'Показать все связи «связана с»'}>
+              все связи
+            </button>
+          )}
+          {hasPlates && (
+            <button className="btn ghost" onClick={() => view(true)} title="Показать весь граф">
+              по центру
+            </button>
+          )}
+          {hints}
+        </div>
+      )}
       <svg
         ref={svgRef}
         className={panning ? 'panning' : undefined}
@@ -548,7 +556,7 @@ export function Graph() {
             <LinkSample cls="tree blocking" arrow /> {GRAPH_EDGE_LABEL.depends_on} незакрытой — стрелка к той, что ждёт
           </span>
         )}
-        {anyRelated && (
+        {hasPlates && anyRelated && (
           <span>
             <LinkSample cls="related" /> {GRAPH_EDGE_LABEL.related}
             {showRelated ? '' : ' — у выбранной задачи'}

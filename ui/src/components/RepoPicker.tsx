@@ -76,7 +76,7 @@ export function RepoPicker() {
           <PastePath />
         ) : (
           <button className="linklike dim" onClick={() => setPaste(true)}>
-            диалог не открылся? вставить путь
+            Вставить путь
           </button>
         )}
         {conn !== 'open' && <div className="hint" style={{ color: 'var(--warn)' }}>сервер недоступен, переподключение…</div>}

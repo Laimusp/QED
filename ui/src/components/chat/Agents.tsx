@@ -101,12 +101,15 @@ export const AgentCall = memo(function AgentCall({ item, agent, defaultOpen = fa
   const ms = agent ? agentTime(agent, now) : 0;
   const desc = agent?.description || item.description;
   const isLiveChild = !!agent?.session_id;
+  const expandable = !isLiveChild && (!running || !!agent);
+  const expanded = expandable && open;
   return (
-    <div className={`ca${open && !isLiveChild ? ' open' : ''}${flat ? ' flat' : ''}${isLiveChild ? ' live-child' : ''} st-${state}`} data-rw={item.id}>
+    <div className={`ca${expanded ? ' open' : ''}${flat ? ' flat' : ''}${isLiveChild ? ' live-child' : ''} st-${state}`} data-rw={item.id}>
       <button
         type="button"
         className="ca-row"
-        aria-expanded={isLiveChild ? undefined : open}
+        disabled={!isLiveChild && !expandable}
+        aria-expanded={expandable ? expanded : undefined}
         onClick={() => (isLiveChild && agent ? openAgent(agent.id) : setOpen((v) => !v))}
       >
         <span className="ca-glyph">
@@ -134,14 +137,14 @@ export const AgentCall = memo(function AgentCall({ item, agent, defaultOpen = fa
           </span>
         )}
       </button>
-      {open && !isLiveChild && (
+      {expanded && (
         <div className="ca-body">
           {agent?.result ? (
             <div className="ca-result">
               <ChatMarkdown text={agent.result} small />
             </div>
-          ) : (
-            <div className="ca-none">{running ? 'Итог появится, когда агент закончит' : 'Агент не оставил итога'}</div>
+          ) : !running && (
+            <div className="ca-none">Агент не оставил итога</div>
           )}
           {agent && (
             <button type="button" className="btn sm" onClick={() => openAgent(agent.id)}>

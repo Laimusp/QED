@@ -157,13 +157,19 @@ export function RewindMenu({
       </div>
     );
   }
+  if (!rows.length) {
+    return (
+      <div className="menu chat-rewind" role="dialog" aria-label="Откатить разговор" ref={box}>
+        <div className="cm-note">Откатывать пока нечего</div>
+      </div>
+    );
+  }
   return (
     <div className="menu chat-rewind" role="dialog" aria-label="Откатить разговор" ref={box}>
       <div className="rw-head">
         Откатить разговор
         <span className="rw-sub">выбери сообщение — оно и всё после него уйдут</span>
       </div>
-      {!rows.length && <div className="cm-note">Откатывать пока нечего</div>}
       <div className="rw-list" role="listbox" aria-label="Сообщения">
         {rows.map((r, i) => (
           <button

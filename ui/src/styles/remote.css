@@ -183,12 +183,6 @@
   color: var(--warn);
   font-size: var(--fs-13);
 }
-.pair-wait {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--fg-1);
-}
 .pair-done {
   display: flex;
   align-items: center;
@@ -202,7 +196,6 @@
   font-weight: 600;
   line-height: var(--lh-tight);
 }
-.pair-done-sub,
 .pair-note-text {
   color: var(--fg-1);
 }

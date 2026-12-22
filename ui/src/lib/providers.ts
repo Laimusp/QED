@@ -142,7 +142,8 @@ export const sortLevels = (levels: Iterable<ThinkLevel>): ThinkLevel[] => {
 };
 
 /** «окно 1M · выход 393K» */
-export const windowWords = (m: Pick<ProviderModel, 'context' | 'output'>): string => `окно ${tokensLabel(m.context)} · выход ${tokensLabel(m.output)}`;
+export const windowWords = (m: Pick<ProviderModel, 'context' | 'output'>): string =>
+  [m.context != null && `окно ${tokensLabel(m.context)}`, m.output != null && `выход ${tokensLabel(m.output)}`].filter(Boolean).join(' · ');
 
 const price = (n: number | null, currency: PriceCurrency) => (n == null ? '?' : moneyLabel(n, currency));
 
@@ -154,9 +155,9 @@ export function priceWords(p: ModelPrice, currency: PriceCurrency): string {
   return `за 1M токенов: ${parts.join(' · ')}`;
 }
 
-/** «уровни: без размышлений, низкая, высокая · по умолчанию высокая»; none known — «уровней нет». */
+/** Only report levels when the service or the person actually specified them. */
 export function levelWords(m: Pick<ProviderModel, 'levels' | 'default_level'>): string {
-  if (!m.levels.length) return 'уровней размышлений нет';
+  if (!m.levels.length) return '';
   const list = m.levels.map((l) => THINK_LEVEL_LABEL[l]).join(', ');
   return `уровни: ${list}${m.default_level ? ` · по умолчанию ${THINK_LEVEL_LABEL[m.default_level]}` : ''}`;
 }

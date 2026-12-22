@@ -239,6 +239,7 @@ export function Header() {
     if (ok) opened(before);
   };
 
+  const hasProjects = parts.pinned.length + parts.opened.length + parts.recent.length > 0;
   return (
     <header className="topbar">
       <Brand />
@@ -259,15 +260,16 @@ export function Header() {
         </button>
         {menu && (
           <div className="menu repo-menu" role="menu">
-            <ProjectMenu
-              parts={parts}
-              busy={busy}
-              onOpen={(p) => {
-                if (p.current) return setMenu(false);
-                void open(p.root);
-              }}
-            />
-            {!parts.pinned.length && !parts.opened.length && !parts.recent.length && <div className="item dim">недавних папок нет</div>}
+            {hasProjects && (
+              <ProjectMenu
+                parts={parts}
+                busy={busy}
+                onOpen={(p) => {
+                  if (p.current) return setMenu(false);
+                  void open(p.root);
+                }}
+              />
+            )}
             {needsInit && (
               <div className="init">
                 <span className="dim">в {basename(needsInit)} ещё нет .qed/</span>
@@ -276,14 +278,14 @@ export function Header() {
                 </button>
               </div>
             )}
-            <div className="sep" />
+            {hasProjects && <div className="sep" />}
             <div className="row">
               <button className="btn lg" disabled={busy} onClick={() => void pick()}>
                 <IcFolderOpen /> {busy ? 'открываю…' : 'Открыть папку…'}
               </button>
               {!paste && (
                 <button className="linklike dim" onClick={() => setPaste(true)}>
-                  вставить путь
+                  Вставить путь
                 </button>
               )}
             </div>

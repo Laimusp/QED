@@ -36,7 +36,7 @@ import { choiceAgent, choiceValue, keepLevel, parseChoice, profileLevels, profil
 import { durationText } from '../lib/limits';
 import { loadProfiles } from '../profiles';
 import { loadProviders } from '../providers';
-import { generateRules, loadRoleLog, loadRoles, removeRole, saveRole } from '../roles';
+import { generateRules, loadRoleLog, loadRoles, removeRole, saveRole, type RolesError } from '../roles';
 import { loadAgyModels, loadCodexModels, loadModels } from '../settings';
 import { useStore } from '../store';
 import { SettingRow } from './Settings';
@@ -466,21 +466,42 @@ function RoleRow({ r, onEdit }: { r: AgentRole; onEdit: () => void }) {
 /** Which form is open: a role of the list by its id, a new one, none. */
 type Open = { id: string } | { id: null; start: RoleSave } | null;
 
-function useRolesReady(): void {
+/** Keep the same sections mounted across a transient failure, including unsaved edits. */
+export function RolesAvailability({ children }: { children: ReactNode }) {
+  const list = useStore((s) => s.roles);
+  const [error, setError] = useState<RolesError | null>(null);
+  const unsupported = error === 'unavailable';
+  const [busy, setBusy] = useState(false);
+  const read = async () => {
+    setBusy(true);
+    setError(await loadRoles());
+    setBusy(false);
+  };
   useEffect(() => {
-    void loadRoles();
+    void read();
     void loadProfiles();
     void loadProviders();
     void loadModels();
     void loadCodexModels();
     void loadAgyModels();
   }, []);
+  return (
+    <>
+      {error && (
+        <div className="set-list">
+          <SettingRow label={<span className="set-err" role="alert">{unsupported ? 'Роли недоступны на этом сервере' : 'Не удалось загрузить роли'}</span>}>
+            <button className="btn sm" disabled={busy} onClick={() => void read()}>Повторить</button>
+          </SettingRow>
+        </div>
+      )}
+      {list ? !unsupported && children : !error && <div className="empty-line">Читаю список…</div>}
+    </>
+  );
 }
 
 function RoleList({ own }: { own: boolean }) {
   const list = useStore((s) => s.roles);
   const [open, setOpen] = useState<Open>(null);
-  useRolesReady();
   if (!list) return <SettingRow label="Роли" hint="Читаю список…" />;
   const roles = list.roles.filter((r) => !r.preset === own);
   const done = () => setOpen(null);
@@ -561,23 +582,26 @@ export function RolesContextPreview() {
 export function RoleCallLog() {
   const [log, setLog] = useState<{ entries: RoleCallEntry[]; file: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
   const read = async () => {
     setBusy(true);
-    setLog(await loadRoleLog());
+    const next = await loadRoleLog();
+    setFailed(!next);
+    if (next) setLog(next);
     setBusy(false);
   };
   useEffect(() => {
     void read();
   }, []);
-  if (!log) return <SettingRow label="Читаю…" />;
+  if (!log && !failed) return <SettingRow label="Читаю…" />;
   return (
     <>
-      <SettingRow label={log.entries.length ? 'Последние вызовы' : 'Вызовов пока нет'} hint={log.file}>
+      <SettingRow label={failed ? <span className="set-err" role="alert">Не удалось прочитать журнал</span> : log?.entries.length ? 'Последние вызовы' : 'Вызовов пока нет'} hint={log?.file}>
         <button className="btn sm" disabled={busy} onClick={() => void read()}>
           {busy ? 'Читаю…' : 'Обновить'}
         </button>
       </SettingRow>
-      {log.entries.slice(0, 10).map((e, i) => (
+      {log?.entries.slice(0, 10).map((e, i) => (
         <SettingRow
           key={`${e.at}-${i}`}
           label={`«${e.role_name}» · ${ROLE_CALL_STATUS_LABEL[e.status] ?? e.status}`}

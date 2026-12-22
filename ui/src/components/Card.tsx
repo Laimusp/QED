@@ -411,7 +411,7 @@ export const Card = memo(function Card({ task, session, decisions, linking, rele
         }
       }}
       tabIndex={0}
-      title={task.title}
+      title={task.status === 'backlog' || task.status === 'doing' ? `${task.title}\nДвойной щелчок — открыть сессию` : task.title}
       data-id={task.id}
       aria-busy={busy || undefined}
     >

@@ -62,7 +62,7 @@ export function AgentLayer({ id, agent, chat, agents, onBack, focus, nested = fa
         entries={entries}
         agents={agents}
         top={chat?.more ? <div className="cs quiet">Показаны последние шаги агента</div> : null}
-        empty={<div className="chat-empty">{items === null || items === undefined ? 'Загружаю разговор агента…' : 'Агент пока ничего не написал'}</div>}
+        empty={items == null ? <div className="chat-empty">Загружаю разговор агента…</div> : null}
         tail={
           running ? (
             <div className="cw">

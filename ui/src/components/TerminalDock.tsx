@@ -121,7 +121,8 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
   const newChat = newChatHint(looseNew);
   const chatChoices = useMemo(() => chatAgentChoices(settings, looseNew), [settings, looseNew]);
   const plusBtn = useRef<HTMLButtonElement>(null);
-  const [chatMenu, setChatMenu] = useState<AgentMenuAt | null>(null);
+  const centerBtn = useRef<HTMLButtonElement>(null);
+  const [chatMenu, setChatMenu] = useState<(AgentMenuAt & { center: boolean }) | null>(null);
   const attention = useStore((s) => s.attention);
   const flash = useStore((s) => s.flash);
   const pickerOpen = useStore((s) => s.pickerOpen);
@@ -132,9 +133,6 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
   const whole = layout === 'sessions';
   const right = layout === 'right';
   const canPickAgent = !chatOpening && chatChoices.length > 0;
-  useEffect(() => {
-    if ((whole || phone || !chatChoices.length) && chatMenu) setChatMenu(null);
-  }, [whole, phone, chatChoices.length, chatMenu]);
   useEffect(() => {
     setChatMenu(null);
   }, [repoRoot]);
@@ -214,7 +212,11 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
 
   const active = dock.active ? byId.get(dock.active) : undefined;
   const dead = active && !isLive(active);
-  // a phone has no room for an empty dock: without tabs it stays a bar, as when closed; «Сессии» never folds
+  // Fold on entry to an empty bottom panel. The arrow and Ctrl+J can still open it at the saved height.
+  const emptyBottom = layout === 'bottom' && !dock.tabs.length;
+  useEffect(() => {
+    if (emptyBottom) setDockOpen(false);
+  }, [emptyBottom, repoRoot]);
   const closed = !whole && (!dock.open || (phone && dock.tabs.length === 0));
   // under the board the height is the dragged one; the phone's open dock takes the whole screen (mobile.css), the right
   // column and «Сессии» — the height of the window
@@ -229,6 +231,30 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
    *  A server from before the styles knows no such route — no buttons then; a session of another agent has them too
    *  (T-229, T-249): its driver takes the new style itself */
   const styleSwitch = active && !closed && !phone && isLive(active) && styles && <StyleSwitch session={active} onPick={(s) => switchStyle(active.session_id, s)} />;
+
+  const showCenter = !closed && !dock.tabs.length;
+  useEffect(() => {
+    if (chatMenu && (phone || !chatChoices.length || (chatMenu.center ? !showCenter : whole))) setChatMenu(null);
+  }, [whole, phone, chatChoices.length, chatMenu, showCenter]);
+
+  const chatButton = (center: boolean) => (
+    <button
+      ref={center ? centerBtn : plusBtn}
+      className={center ? 'btn primary' : 'btn icon ghost'}
+      disabled={chatOpening}
+      title={chatChoices.length ? `${newChat.title}\nПравая кнопка — выбор агента` : newChat.title}
+      aria-label={center ? undefined : newChat.label}
+      aria-haspopup={chatChoices.length ? 'menu' : undefined}
+      aria-expanded={chatChoices.length ? chatMenu?.center === center : undefined}
+      onClick={() => void exclusive(CHAT_BUSY, () => openChat())}
+      onContextMenu={(e) => {
+        const next = openAgentMenuFromEvent(e, canPickAgent);
+        if (next) setChatMenu({ ...next, center });
+      }}
+    >
+      <IcPlus />{center && ' Новый чат'}
+    </button>
+  );
 
   return (
     <section className={`dock${closed ? ' closed' : ''}`} aria-label="Терминалы">
@@ -317,22 +343,7 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
           {!whole && !phone && (
             <div className="tools">
               <div className="dock-group">
-                <button
-                  ref={plusBtn}
-                  className="btn icon ghost"
-                  disabled={chatOpening}
-                  title={chatChoices.length ? `${newChat.title}\nПравая кнопка — выбор агента` : newChat.title}
-                  aria-label={newChat.label}
-                  aria-haspopup={chatChoices.length ? 'menu' : undefined}
-                  aria-expanded={chatChoices.length ? !!chatMenu : undefined}
-                  onClick={() => void exclusive(CHAT_BUSY, () => openChat())}
-                  onContextMenu={(e) => {
-                    const next = openAgentMenuFromEvent(e, canPickAgent);
-                    if (next) setChatMenu(next);
-                  }}
-                >
-                  <IcPlus />
-                </button>
+                {chatButton(false)}
                 <PastChats phone={false} />
               </div>
             </div>
@@ -341,13 +352,12 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
               the limits and «Ждут тебя» are in the header, on screen in every layout (T-108) */}
           {!phone && (
             <div className="right">
-              {dock.tabs.length === 0 && !whole && <span className="label">терминалы</span>}
               {styleSwitch}
               {viewSwitch}
               {!whole && (
                 <div className="dock-group">
-                  <button className="btn icon ghost" onClick={toggleDock} title={dock.open ? 'Свернуть терминалы (Ctrl+J)' : 'Развернуть терминалы (Ctrl+J)'}>
-                    {dock.open ? <IcChevronDown /> : <IcChevronUp />}
+                  <button className="btn icon ghost" onClick={toggleDock} aria-expanded={!closed} aria-label={closed ? 'Развернуть терминалы' : 'Свернуть терминалы'} title={closed ? 'Развернуть терминалы (Ctrl+J)' : 'Свернуть терминалы (Ctrl+J)'}>
+                    {closed ? <IcChevronUp /> : <IcChevronDown />}
                   </button>
                 </div>
               )}
@@ -364,7 +374,7 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
           )}
           <div ref={rootRef} hidden={view !== 'term'} style={{ position: 'absolute', inset: 0, background: 'var(--bg-0)' }} />
           {active && view === 'term' && support !== 'no' && <AskBar key={`ask:${active.session_id}`} sessionId={active.session_id} />}
-          {dock.tabs.length === 0 && <div className="dock-empty">Нет открытых сессий — перетащи карточку в «В работе» или дважды кликни по ней; «+» — чат без задачи</div>}
+          {showCenter && <div className="dock-empty">{chatButton(true)}</div>}
           {/* the chat draws the end of its session in place of its field (with «Продолжить» / «Закрыть»): the line over
               the terminal is the terminal's only */}
           {dead && active && view === 'term' && (
@@ -422,12 +432,12 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
       {whole && selected && <Panel fixed />}
       {/* the phone's list of sessions (T-135): from the strip over the session, or from the summary under the board */}
       {phone && pickerOpen && <SessionPicker top={!closed} />}
-      {!whole && !phone && (
+      {!phone && (
         <AgentLaunchMenu
           at={chatMenu}
           choices={chatChoices}
           disabled={chatOpening}
-          trigger={plusBtn}
+          trigger={chatMenu?.center ? centerBtn : plusBtn}
           heading={newChat.label}
           ariaLabel={newChat.label}
           itemLabel={(agent) => AGENT_LABEL[agent]}

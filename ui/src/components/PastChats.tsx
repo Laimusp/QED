@@ -119,7 +119,7 @@ export function PastChats({ phone, words = false }: { phone: boolean; words?: bo
       )}
       {open && (
         <div className={`menu past-chats${place.down ? ' down' : ''}`} style={phone ? undefined : { maxHeight: place.room }} role="dialog" aria-label="Прошлые чаты">
-          <div className="pc-head">Прошлые чаты</div>
+          {(error || chats?.length !== 0) && <div className="pc-head">Прошлые чаты</div>}
           {searchable && (
             <label className="search pc-search">
               <IcSearch size={18} />
@@ -138,7 +138,7 @@ export function PastChats({ phone, words = false }: { phone: boolean; words?: bo
           <div className="pc-list" role="list">
             {error && <div className="errors pc-error">{error}</div>}
             {!error && chats === null && <div className="pc-empty">Загружаю…</div>}
-            {!error && chats !== null && chats.length === 0 && <div className="pc-empty">Прошлых чатов пока нет</div>}
+            {!error && chats !== null && chats.length === 0 && <div className="pc-empty">Прошлых чатов нет</div>}
             {!error && chats !== null && chats.length > 0 && rows.length === 0 && <div className="pc-empty">Чатов со словами «{query.trim()}» нет</div>}
             {rows.map((c) => {
               // a live chat is always among the board's sessions (the server lists every live one)

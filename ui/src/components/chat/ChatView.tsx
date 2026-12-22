@@ -18,7 +18,6 @@ import { RECORD_STATUS_LABEL, TASK_STATUS_LABEL } from '@shared/labels';
 import type { ChatActions, ChatModel } from '../../chat/types';
 import { isStashKey } from '../../chat/stash';
 import { IcSpinner, IcTerminal } from '../../icons2';
-import { agentProgram, agentWho } from '../../lib/agent';
 import {
   IDLE_DROP_OVERLAY,
   buildDropOverlayState,
@@ -46,7 +45,7 @@ import { Composer } from './Composer';
 import { emptyDraft, type AskDraft } from './ask';
 import { AskContext, ChatEnvContext, SessionStateContext, type AskEnv, type ChatEnv, type PendingAsk } from './env';
 import { buildFeed } from './feed';
-import { StartMarker, WorkingLine } from './Messages';
+import { StartMarker, WorkingLine, showsWork } from './Messages';
 import { canRewindTo, currentConversation, rewindOpen } from './rewind';
 import { RewindPoint, type RewindPointAt } from './RewindPoint';
 import { Scroller } from './Scroller';
@@ -260,6 +259,8 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
   const quietStart = model.local.length === 0 && last?.kind !== 'user' && !(task && model.items.length === 0);
   // the conversation is read in a moment almost always: the word that it loads only once it takes longer
   const slow = useLater(model.journal === 'loading', LOADING_WORD_MS);
+  const waitingForTask = !!task && !entries.length && model.journal === 'wait' && !showsWork(model.session.state, writing, quietStart);
+  const delayed = useLater(waitingForTask, 10_000);
   const empty =
     model.journal === 'loading' ? (
       slow ? (
@@ -270,9 +271,6 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
       ) : (
         <div className="chat-empty" aria-hidden="true" />
       )
-    ) : model.journal === 'wait' && !task ? (
-      // a chat's journal comes with its first message: until then it is simply empty
-      <div className="chat-empty">Пока пусто — напиши {agentWho(agent)}</div>
     ) : model.journal === 'none' ? (
       <div className="chat-empty col">
         <span>Разговор этой сессии не записан — он виден только в терминале</span>
@@ -281,11 +279,9 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
           Открыть терминал
         </button>
       </div>
-    ) : model.journal === 'wait' ? (
-      <div className="chat-empty">Разговор появится здесь, как только {agentProgram(agent)} начнёт его записывать</div>
-    ) : (
-      <div className="chat-empty">Пока пусто — напиши {agentWho(agent)}</div>
-    );
+    ) : delayed ? (
+      <div className="chat-empty" role="status">Жду записи разговора…</div>
+    ) : null;
 
   const top = model.more ? (
     <div className="chat-older">

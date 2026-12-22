@@ -193,7 +193,7 @@ export default function ZipStage({ url, onFail }: StageProps) {
   return (
     <div className={`fv-fill fv-office fv-zip${touch ? ' touch' : ''}`}>
       <div className="fv-zip-card">
-        <div className="fv-zip-sum">{zipSummary(tree, arch.index.entries)}</div>
+        {tree.files > 0 && <div className="fv-zip-sum">{zipSummary(tree, arch.index.entries)}</div>}
         {tree.files === 0 ? (
           <div className="fv-zip-empty fv-note">В архиве нет файлов</div>
         ) : (

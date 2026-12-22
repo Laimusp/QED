@@ -176,7 +176,7 @@ export function AgentDialog({ device, actions, here, onClose }: { device: Device
 function AgentState({ agent, now, actions, onRemoved }: { agent: DeviceAgentInfo | null; now: number; actions: AgentActions; onRemoved: () => void }) {
   const [busy, setBusy] = useState<'check' | 'remove' | null>(null);
   const [note, setNote] = useNote(agent);
-  if (!agent) return <p className="agent-state hint">Агент пока не настроен.</p>;
+  if (!agent) return null;
   return (
     <div className="agent-state">
       <span className="remote-head">

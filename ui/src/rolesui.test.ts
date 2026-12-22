@@ -2,14 +2,42 @@
  * «Настройки» → «Роли агентов» (T-293, ui/design/roles.md): the rows of the roles, the choice of a model or profile in
  * the form, what a session gets in its context, and the badge of a role on a live subagent's plaque.
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { AgentRole, ChatAgent, ModelProfile } from '@shared/api';
 import { presetRole } from '@shared/roles';
 import { OwnRoles, PresetRoles, RolesContextPreview, parseRoleChoice, roleChoiceOf, roleChoiceValue, roleFieldsOf, roleHint } from './components/RolesSettings';
 import { AgentListRow } from './components/chat/Agents';
-import { resetStore, setState } from './store';
+import { getState, resetStore, setState } from './store';
+import { ApiError, rest } from './api';
+import { loadRoleLog, loadRoles } from './roles';
+
+describe('reading the roles and their journal', () => {
+  afterEach(() => { vi.restoreAllMocks(); resetStore(); });
+
+  it('does not replace the last successful list on errors and retries after a failure', async () => {
+    const roles = vi.spyOn(rest, 'roles')
+      .mockRejectedValueOnce(new ApiError(404, 'not found'))
+      .mockRejectedValueOnce(new ApiError(503, 'unavailable'))
+      .mockResolvedValue({ roles: [], log: 'example.log' });
+    setState({ roles: { roles: [designer], log: 'last.log' } });
+    const before = getState().roles;
+    expect(await loadRoles()).toBe('unavailable');
+    expect(getState().roles).toBe(before);
+    expect(await loadRoles()).toBe('failed');
+    expect(getState().roles).toBe(before);
+    await Promise.all([loadRoles(), loadRoles()]);
+    expect(roles).toHaveBeenCalledTimes(3);
+    expect(getState().roles?.log).toBe('example.log');
+  });
+
+  it('only a successful empty response means no calls', async () => {
+    vi.spyOn(rest, 'roleLog').mockRejectedValueOnce(new Error()).mockResolvedValue({ entries: [], file: 'example.log' });
+    expect(await loadRoleLog()).toBeNull();
+    expect(await loadRoleLog()).toEqual({ entries: [], file: 'example.log' });
+  });
+});
 
 const words = (h: string) =>
   h

@@ -11,7 +11,7 @@ import { isAgyEffort, type AgyModel, type AgyModelsResponse } from '@shared/api'
 import { AGY_EFFORT_LABEL } from '@shared/labels';
 import { agyChoice, agyEffortShown, agyEffortSteps, agyFamiliesOfIds, agyLevels, agyModelGroupsOf, agyModelOf } from '../lib/agy';
 import { loadAgyModels } from '../settings';
-import { CODEX_EFFORTS, EFFORT_LEVELS, isCodexEffort, isEffortLevel, type AgentKind, type CodexModel, type EffortLevel, type HelperId, type HelperInfo, type HelperLimitsResponse, type ModelOption } from '@shared/api';
+import { AGY_EFFORTS, CODEX_EFFORTS, EFFORT_LEVELS, isCodexEffort, isEffortLevel, type AgentKind, type CodexModel, type EffortLevel, type HelperId, type HelperInfo, type HelperLimitsResponse, type ModelOption } from '@shared/api';
 import { EFFORT_LABEL, HELPER_LABEL, MODEL_DEFAULT_LABEL, modelLabel } from '@shared/labels';
 import { mainAgentOf } from '../lib/agent';
 import { CODEX_MODEL_UNSET_LABEL, codexEffortShown, codexEffortSteps, codexLevels } from '../lib/codex';
@@ -48,6 +48,8 @@ export interface HelperRowsProps {
   busy?: Partial<Record<HelperId, boolean>>;
   /** the last refusal of a model's request, as its row's line */
   errors?: Partial<Record<HelperId, string | null>>;
+  /** A failed refresh can leave cached choices; missing levels then say nothing about support. */
+  modelErrors?: Partial<Record<HelperId, boolean>>;
   onAction: (id: HelperId, action: HelperAction) => void;
   onModel: (id: HelperId, model: string | null) => void;
   /** Codex's access in the second opinion: true — full, false — read-only */
@@ -297,9 +299,11 @@ function SliderRow<T extends string>({ label, aria, hint, steps, value, disabled
           </span>
         )}
       </div>
-      <div className="set-control">
-        <StepSlider steps={steps} value={value} onChange={onChange} label={aria} disabled={disabled} />
-      </div>
+      {steps.length > 0 && (
+        <div className="set-control">
+          <StepSlider steps={steps} value={value} onChange={onChange} label={aria} disabled={disabled} />
+        </div>
+      )}
     </div>
   );
 }
@@ -316,13 +320,14 @@ function ClaudeEffortRow({ h, props }: { h: HelperInfo; props: HelperRowsProps }
   const l = claudeLevels(h.model ?? '', props.claudeModels ?? []);
   const chosen = isEffortLevel(h.effort) ? h.effort : null;
   const value = l.noEffort || !chosen ? null : l.levels.includes(chosen) ? chosen : null;
+  const unknown = l.noEffort && props.modelErrors?.claude;
   const hint = l.noEffort ? 'У модели нет глубины' : chosen && !value ? `Нет «${EFFORT_LABEL[chosen]}» — Claude Code выберет сам` : undefined;
   return (
     <SliderRow
       label="Глубина размышлений"
       aria={`Глубина размышлений ${HELPER_LABEL[h.id]} для второго мнения`}
-      hint={hint}
-      steps={(l.noEffort ? EFFORT_LEVELS : l.levels).map((v) => ({ value: v, label: EFFORT_LABEL[v] }))}
+      hint={unknown ? undefined : hint}
+      steps={(unknown ? EFFORT_LEVELS : l.levels).map((v) => ({ value: v, label: EFFORT_LABEL[v] }))}
       value={value}
       disabled={!!props.busy?.[h.id] || l.noEffort || !props.onEffort}
       onChange={(v) => props.onEffort?.(h.id, v)}
@@ -379,6 +384,7 @@ function AgyEffortRow({ h, props }: { h: HelperInfo; props: HelperRowsProps }) {
   const l = agyLevels(pick.model, families, props.agyDefault ?? (families[0]?.efforts.length ? { model: families[0].id, effort: families[0].default_effort ?? 'high' } : undefined));
   const chosen = pick.effort;
   const value = agyEffortShown(chosen, l);
+  const unknown = l.noEffort && (!props.agyModels?.length || props.modelErrors?.antigravity);
   const hint = l.noEffort
     ? 'У модели нет глубины'
     : chosen && chosen !== value
@@ -388,8 +394,8 @@ function AgyEffortRow({ h, props }: { h: HelperInfo; props: HelperRowsProps }) {
     <SliderRow
       label="Глубина размышлений"
       aria={`Глубина размышлений ${HELPER_LABEL[h.id]} для второго мнения`}
-      hint={hint}
-      steps={agyEffortSteps(l.noEffort ? [] : l.levels)}
+      hint={unknown ? undefined : hint}
+      steps={agyEffortSteps(unknown ? AGY_EFFORTS : l.levels)}
       value={value}
       disabled={!!props.busy?.[h.id] || l.noEffort || !props.onEffort}
       onChange={(v) => props.onEffort?.(h.id, v)}
@@ -403,13 +409,14 @@ function CodexEffortRow({ h, props }: { h: HelperInfo; props: HelperRowsProps })
   const l = codexLevels(h.model, models);
   const chosen = isCodexEffort(h.effort) ? h.effort : null;
   const value = codexEffortShown(chosen, l);
+  const unknown = l.noEffort && props.modelErrors?.codex;
   const hint = l.noEffort ? 'У модели нет глубины' : chosen && chosen !== value ? 'Нет такой глубины — Codex возьмёт свою' : undefined;
   return (
     <SliderRow
       label="Глубина размышлений"
       aria={`Глубина размышлений ${HELPER_LABEL[h.id]} для второго мнения`}
-      hint={hint}
-      steps={codexEffortSteps(l.noEffort ? CODEX_EFFORTS : l.levels)}
+      hint={unknown ? undefined : hint}
+      steps={codexEffortSteps(unknown ? CODEX_EFFORTS : l.levels)}
       value={value}
       disabled={!!props.busy?.[h.id] || l.noEffort || !props.onEffort}
       onChange={(v) => props.onEffort?.(h.id, v)}
@@ -486,6 +493,9 @@ export function OtherModels() {
   const claudeModels = useStore((s) => s.models?.models ?? null);
   const codexModels = useStore((s) => s.codexModels?.models ?? null);
   const agyList = useStore((s) => s.agyModels);
+  const claudeError = useStore((s) => !!(s.modelsError || s.models?.problem));
+  const codexError = useStore((s) => !!(s.codexModelsError || s.codexModels?.problem));
+  const agyError = useStore((s) => !!(s.agyModelsError || s.agyModels?.problem));
   const agyOn = useStore((s) => !!s.helpers?.some((h) => h.id === 'antigravity' && h.state !== 'missing'));
   const mainAgent = useStore((s) => mainAgentOf(s.settings));
   // T-251: Antigravity's families and their levels — the server's list is the same run of `agy models` as the check's
@@ -525,6 +535,7 @@ export function OtherModels() {
       now={now}
       busy={busy}
       errors={errors}
+      modelErrors={{ claude: claudeError, codex: codexError, antigravity: agyError }}
       onAction={onAction}
       onModel={(id, m) => void run(id, () => setHelperModel(id, m))}
       onAccess={(full) => void run('codex', () => setCodexAccess(full))}

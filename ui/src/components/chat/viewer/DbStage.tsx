@@ -19,7 +19,7 @@ function Cell({ v }: { v: ChatDbCell }) {
   return <td title={cut ? v.slice(0, 2000) : undefined}>{cut ? `${v.slice(0, 120)}…` : v}</td>;
 }
 
-type Shown = { kind: 'loading' } | { kind: 'ok'; d: ChatFileDbResponse };
+type Shown = { kind: 'loading' } | { kind: 'ok'; d: ChatFileDbResponse; initial: boolean };
 
 export default function DbStage({ file, onFail }: StageProps) {
   const { actions } = useChatEnv();
@@ -47,7 +47,7 @@ export default function DbStage({ file, onFail }: StageProps) {
         if (n !== seq.current) return;
         // a query counts no tables (their rows null): the counts of the last page stay
         setTables((old) => d.tables.map((t) => (t.rows !== null || !old ? t : { ...t, rows: old.find((o) => o.name === t.name)?.rows ?? null })));
-        setShown({ kind: 'ok', d });
+        setShown({ kind: 'ok', d, initial: first });
         scroller.current?.scrollTo(0, 0);
       } catch (e) {
         if (n !== seq.current) return;
@@ -92,6 +92,8 @@ export default function DbStage({ file, onFail }: StageProps) {
       </div>
     );
 
+  // A database without tables and a SELECT returning no columns have the same wire format.
+  const emptyDatabase = shown.initial && !tables.length;
   const hasPrev = !!d && d.table !== null && d.offset > 0;
   const hasNext = !!d && d.table !== null && (d.total === null ? d.rows.length === CHAT_DB_ROWS_MAX : d.offset + d.rows.length < d.total);
   return (
@@ -110,29 +112,33 @@ export default function DbStage({ file, onFail }: StageProps) {
           <span className="fv-tool-word">Запрос</span>
         </button>
       </StageTools>
-      <div className="fv-db-head">
-        <select className="fv-db-tables" value={asking || !table ? '' : table} onChange={(e) => e.target.value && goTable(e.target.value)} aria-label="Таблица базы">
-          {(asking || !table) && <option value="">{tables.length ? 'Таблица…' : 'В базе нет таблиц'}</option>}
-          {tables.map((t) => (
-            <option key={t.name} value={t.name}>
-              {t.kind === 'view' ? `${t.name} (представление)` : t.rows === null ? t.name : `${t.name} · ${groupNumber(t.rows)}`}
-            </option>
-          ))}
-        </select>
-        {busy && <IcSpinner size={16} className="spin" />}
-        <span className="spacer" />
-        {d && <span className="fv-note">{pageWords(d, 2000)}</span>}
-        {d && d.table !== null && (hasPrev || hasNext) && (
-          <span className="fv-db-pages">
-            <button type="button" className="btn icon ghost" onClick={() => page(-1)} disabled={!hasPrev || busy} aria-label="Предыдущие строки" title="Предыдущие строки">
-              <IcChevronLeft size={16} />
-            </button>
-            <button type="button" className="btn icon ghost" onClick={() => page(1)} disabled={!hasNext || busy} aria-label="Следующие строки" title="Следующие строки">
-              <IcChevronRight size={16} />
-            </button>
-          </span>
-        )}
-      </div>
+      {(!emptyDatabase || busy) && (
+        <div className="fv-db-head">
+          {tables.length > 0 && (
+            <select className="fv-db-tables" value={asking || !table ? '' : table} onChange={(e) => e.target.value && goTable(e.target.value)} aria-label="Таблица базы">
+              {(asking || !table) && <option value="">Таблица…</option>}
+              {tables.map((t) => (
+                <option key={t.name} value={t.name}>
+                  {t.kind === 'view' ? `${t.name} (представление)` : t.rows === null ? t.name : `${t.name} · ${groupNumber(t.rows)}`}
+                </option>
+              ))}
+            </select>
+          )}
+          {busy && <IcSpinner size={16} className="spin" />}
+          <span className="spacer" />
+          {d && !emptyDatabase && <span className="fv-note">{pageWords(d, 2000)}</span>}
+          {d && d.table !== null && (hasPrev || hasNext) && (
+            <span className="fv-db-pages">
+              <button type="button" className="btn icon ghost" onClick={() => page(-1)} disabled={!hasPrev || busy} aria-label="Предыдущие строки" title="Предыдущие строки">
+                <IcChevronLeft size={16} />
+              </button>
+              <button type="button" className="btn icon ghost" onClick={() => page(1)} disabled={!hasNext || busy} aria-label="Следующие строки" title="Следующие строки">
+                <IcChevronRight size={16} />
+              </button>
+            </span>
+          )}
+        </div>
+      )}
       {asking && (
         <div className="fv-db-ask">
           <textarea
@@ -190,7 +196,7 @@ export default function DbStage({ file, onFail }: StageProps) {
               </tbody>
             </table>
           ) : (
-            <div className="fv-db-empty fv-note">{d ? (d.table === null ? 'Запрос не вернул столбцов' : 'В таблице нет столбцов') : ''}</div>
+            <div className="fv-db-empty fv-note">{emptyDatabase ? 'В базе нет таблиц' : table === null ? 'Запрос не вернул столбцов' : 'В таблице нет столбцов'}</div>
           )}
         </div>
       </div>

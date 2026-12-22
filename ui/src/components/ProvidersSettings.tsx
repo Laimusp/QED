@@ -827,24 +827,10 @@ function ExtraRow({ p }: { p: Provider }) {
   if (!editing) {
     const b = extraLine(p.body);
     const h = extraLine(p.headers);
-    const hint = (
+    const hint = (b || h) && (
       <>
-        {b || h ? (
-          <>
-            {b && (
-              <span className="set-hint prov-json">
-                тело: <code>{b}</code>
-              </span>
-            )}
-            {h && (
-              <span className="set-hint prov-json">
-                заголовки: <code>{h}</code>
-              </span>
-            )}
-          </>
-        ) : (
-          <span className="set-hint">Нет</span>
-        )}
+        {b && <span className="set-hint prov-json">тело: <code>{b}</code></span>}
+        {h && <span className="set-hint prov-json">заголовки: <code>{h}</code></span>}
       </>
     );
     return (
@@ -857,7 +843,7 @@ function ExtraRow({ p }: { p: Provider }) {
             setEditing(true);
           }}
         >
-          Изменить
+          {b || h ? 'Изменить' : 'Добавить'}
         </button>
       </ProvRow>
     );
@@ -1002,7 +988,7 @@ function ProviderBody({ p, proxy, report, onReport }: { p: Provider; proxy: stri
       <ConnectionRow p={p} report={report} onReport={onReport} />
       <AiRow p={p} proxy={proxy} />
       <DocsRow p={p} />
-      <Caption>Модели · {p.models.length}</Caption>
+      <Caption>Модели</Caption>
       {p.models.map((m) => (
         <ModelRow key={m.id} p={p} m={m} />
       ))}
@@ -1268,11 +1254,12 @@ function AiRow({ p, proxy }: { p: Provider; proxy: string | null }) {
   const going = useStore((s) => s.aiSetups.some((j) => j.state === 'running' && j.provider === p.id));
   if (open) return <AiForm p={p} proxy={proxy} onClose={() => setOpen(false)} />;
   return (
-    <ProvRow label="Пояснить нейронке" hint={going ? <span className="set-hint">Нейросеть его настраивает…</span> : undefined}>
+    <div className="set-row prov-sub">
+      {going && <span className="set-hint">Нейросеть его настраивает…</span>}
       <button className="btn sm" disabled={going} onClick={() => setOpen(true)}>
         Пояснить нейронке
       </button>
-    </ProvRow>
+    </div>
   );
 }
 

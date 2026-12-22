@@ -211,12 +211,14 @@ describe('what the rows say', () => {
 
   it('a model: the window, the prices, the levels', () => {
     expect(windowWords(flash)).toBe('окно 1M · выход 393K');
-    expect(windowWords({ context: null, output: 32_000 })).toBe('окно ? · выход 32K');
+    expect(windowWords({ context: null, output: 32_000 })).toBe('выход 32K');
+    expect(windowWords({ context: 32_000, output: null })).toBe('окно 32K');
+    expect(windowWords({ context: null, output: null })).toBe('');
     expect(priceWords(flash.price, 'USD')).toBe('за 1M токенов: вход $0.15 · выход $0.60 · из кэша $0.0030');
     expect(priceWords({ input: 300, output: 1500, cache_read: 30, cache_write: 375 }, 'RUB')).toBe('за 1M токенов: вход 300,00 ₽ · выход 1500,00 ₽ · из кэша 30,00 ₽ · запись в кэш 375,00 ₽');
     expect(priceWords({ input: null, output: null, cache_read: null, cache_write: null }, 'USD')).toBe('цены неизвестны');
     expect(levelWords(flash)).toBe('уровни: без размышлений, низкая, высокая, максимальная · по умолчанию высокая');
-    expect(levelWords(kimi)).toBe('уровней размышлений нет');
+    expect(levelWords(kimi)).toBe('');
   });
 
   it('the check of a model: answered, its levels, the cache, when', () => {

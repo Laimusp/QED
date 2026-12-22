@@ -3,20 +3,23 @@
  * answers with the whole list, which lives in the store. «Сгенерировать условия» and the journal of the calls are asked
  * by the theme itself.
  */
-import type { RoleCallEntry, RoleRulesRequest, RoleRulesResponse, RoleSave } from '@shared/api';
+import type { RoleRulesRequest, RoleRulesResponse, RoleSave } from '@shared/api';
 import { ApiError, rest } from './api';
 import { setState } from './store';
 
-let inflight: Promise<void> | null = null;
+export type RolesError = 'unavailable' | 'failed';
+let inflight: Promise<RolesError | null> | null = null;
 
-/** Reads the list once per call in flight; a server older than the roles (404) has none; down — the last list stays. */
-export function loadRoles(): Promise<void> {
+// Share a request, never replace a previously read list with an empty one on failure.
+export function loadRoles(): Promise<RolesError | null> {
   inflight ??= rest
     .roles()
-    .then((r) => setState({ roles: r }))
-    .catch((e) => {
-      if (e instanceof ApiError && e.status === 404) setState({ roles: { roles: [], log: '' } });
+    .then((r) => {
+      if (!Array.isArray(r?.roles)) throw new Error();
+      setState({ roles: r });
+      return null;
     })
+    .catch((e): RolesError => e instanceof ApiError && e.status === 404 ? 'unavailable' : 'failed')
     .finally(() => (inflight = null));
   return inflight;
 }
@@ -56,11 +59,12 @@ export async function generateRules(req: RoleRulesRequest): Promise<{ ok: true; 
   }
 }
 
-/** The latest calls of the roles, newest first; [] when the server has none or is older. */
-export async function loadRoleLog(): Promise<{ entries: RoleCallEntry[]; file: string }> {
+// Only a successful read can say the log is empty.
+export async function loadRoleLog() {
   try {
-    return await rest.roleLog();
+    const log = await rest.roleLog();
+    return Array.isArray(log?.entries) ? log : null;
   } catch {
-    return { entries: [], file: '' };
+    return null;
   }
 }

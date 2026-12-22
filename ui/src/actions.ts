@@ -528,7 +528,7 @@ export async function acceptRecord(taskId: string, recordId: string): Promise<bo
   try {
     const r = await rest.patchTask(taskId, { action: 'accept', record: recordId });
     applyServer({ type: 'task', task: r.task });
-    if (r.messages?.length) addToast('info', r.messages[0]);
+    addToast('info', r.messages?.[0] || 'Запись принята');
     return true;
   } catch (e) {
     fail(e, `${recordRef(recordId)}: отметка «проверено» не поставлена`);

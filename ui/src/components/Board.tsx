@@ -30,13 +30,6 @@ export function useNow(intervalMs = 30_000): number {
 
 const COLUMNS: { status: BoardTab; title: string }[] = (['backlog', 'doing', 'done'] as const).map((status) => ({ status, title: TASK_COLUMN_LABEL[status] }));
 
-/** A tab of the phone's board with no cards in it (one line, DESIGN.md §«Правила» п.11). */
-const EMPTY_TAB: Record<BoardTab, string> = {
-  backlog: 'Очередь пуста',
-  doing: 'Задач в работе нет',
-  done: 'Закрытых задач нет',
-};
-
 /** The phone's columns before their cards come (`useDeferredValue` of the columns out of view, T-208). */
 const NO_CARDS: Record<TaskStatus, Task[]> = { backlog: [], doing: [], done: [], dropped: [] };
 /** Closed cards rendered initially in «Готово» (expands smoothly on scroll / tap; search shows all matches, T-282). */
@@ -326,6 +319,18 @@ export function Board() {
 
   const dropped = cols.dropped;
   const searching = search.trim().length > 0;
+  const onlyDropped = searching && COLUMNS.every((c) => !cols[c.status].length);
+  const searchResult = onlyDropped && (
+    !dropped.length ? <span role="status">Ничего не найдено</span> :
+    !showDropped || (phone && tab !== 'done') ? (
+      <button className="btn" onClick={() => {
+        if (phone) setBoardTab('done');
+        setShowDropped(true);
+      }}>
+        Показать отменённые · {dropped.length}
+      </button>
+    ) : null
+  );
   // Selecting a closed task past the current slice reveals up to it automatically.
   const selectedDoneIdx = selected ? cols.done.findIndex((t) => t.id === selected) : -1;
   const effectiveDoneLimit = searching ? cols.done.length : Math.max(doneLimit, selectedDoneIdx >= 0 ? selectedDoneIdx + 1 : 0);
@@ -397,7 +402,7 @@ export function Board() {
                   >
                     {renderCards(list)}
                     {c.status === 'done' && shownNow && renderDoneMore(list.length, full.length)}
-                    {list.length === 0 && (shownNow || !asideLate) && <div className="empty-line">{search ? 'ничего не найдено' : tasks.length ? EMPTY_TAB[c.status] : 'Задач пока нет — запиши первую кнопкой «Новая задача»'}</div>}
+                    {shownNow && searchResult && <div className="empty-line">{searchResult}</div>}
                     {c.status === 'done' && dropped.length > 0 && (shownNow || !asideLate) && (
                       <>
                         <button className="dropped-toggle" aria-expanded={showDropped} onClick={() => setShowDropped((v) => !v)}>
@@ -418,18 +423,11 @@ export function Board() {
     );
   }
 
-  if (!tasks.length) {
-    return (
-      <FlipGroup ref={flip} className="board">
-        <div className="empty-line" style={{ gridColumn: '1 / -1' }}>
-          Запиши первую задачу выше
-        </div>
-      </FlipGroup>
-    );
-  }
+  if (!tasks.length && !searching) return <FlipGroup ref={flip} className="board">{null}</FlipGroup>;
 
   return (
     <FlipGroup ref={flip} className={`board${drag ? ' dnd' : ''}${showDropped ? ' dropped-open' : ''}`} onPointerDown={onPointerDown} onDragStart={(e) => e.preventDefault()}>
+      {searchResult && <div className="search-result">{searchResult}</div>}
       {COLUMNS.map((c) => {
         const full = cols[c.status];
         const list = c.status === 'done' && effectiveDoneLimit < full.length ? full.slice(0, effectiveDoneLimit) : full;
@@ -444,7 +442,6 @@ export function Board() {
               {slot(c.status)}
               {renderCards(list)}
               {c.status === 'done' && renderDoneMore(list.length, full.length)}
-              {full.length === 0 && search && <div className="nothing">ничего не найдено</div>}
             </div>
           </section>
         );

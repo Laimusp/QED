@@ -43,8 +43,9 @@ export function readRoleCalls(file: string, max = ROLE_LOG_SHOWN): RoleCallEntry
   let raw = '';
   try {
     raw = fs.readFileSync(file, 'utf8');
-  } catch {
-    return [];
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw new Error('Не удалось прочитать журнал');
   }
   const out: RoleCallEntry[] = [];
   const lines = raw.split(/\r?\n/);

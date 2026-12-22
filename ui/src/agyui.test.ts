@@ -191,12 +191,13 @@ describe('settings: «Сессии» → «Antigravity»', () => {
     expect(words(h)).toEqual(expect.arrayContaining(['низкая', 'средняя', 'высокая', 'очень высокая']));
   });
 
-  it('a family and a level it lacks: the level a turn takes and why; a family without levels greys the slider', () => {
+  it('a family and a level it lacks: the level a turn takes and why; a family without levels leaves the reason alone', () => {
     const h = html(createElement(AgyRows, { settings: resp({ agy_model: 'gemini-3.8-flash', agy_effort: 'xhigh' }), problem: null, models: LIST, modelsError: null, onModel: noop, onEffort: noop }));
     expect(h).toContain('Нет «очень высокая» — будет «высокая»');
     expect(words(h)).not.toContain('очень высокая');
     const g = html(createElement(AgyRows, { settings: resp({ agy_model: 'gpt-oss-120b-medium' }), problem: null, models: LIST, modelsError: null, onModel: noop, onEffort: noop }));
     expect(g).toContain('У модели нет глубины');
+    expect(g).not.toContain('step-slider');
   });
 
   it('an old server — one line, the controls off; no list — agy’s reason', () => {
@@ -226,6 +227,19 @@ describe('«Второе мнение»: the Gemini card has its level (T-251)',
     expect(h).not.toContain('Не выбрана');
     const lacking = html(createElement(HelperRows, { helpers: [info({ model: 'gemini-3.8-flash', effort: 'xhigh' })], limits: null, now: 0, onAction: noop, onModel: noop, onEffort: noop, agyModels: MODELS }));
     expect(lacking).toContain('Нет «очень высокая» — будет «высокая»');
+  });
+
+  it('only a successful model list can hide the helper slider for a family without levels', () => {
+    const model = 'gpt-oss-120b-medium';
+    const props = { helpers: [info({ model, models: [model] })], limits: null, now: 0, onAction: noop, onModel: noop, onEffort: noop };
+    const known = html(createElement(HelperRows, { ...props, agyModels: MODELS }));
+    expect(known).toContain('У модели нет глубины');
+    expect(known).not.toContain('step-slider');
+    for (const pending of [props, { ...props, agyModels: MODELS, modelErrors: { antigravity: true } }]) {
+      const shown = html(createElement(HelperRows, pending));
+      expect(shown).not.toContain('У модели нет глубины');
+      expect(shown).toContain('step-slider');
+    }
   });
 
   it('before the list is read: the families out of the ids; an older server (no effort) — the model only', () => {

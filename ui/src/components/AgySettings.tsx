@@ -60,7 +60,7 @@ export interface AgyPickProps {
 /**
  * The model and the level of Antigravity: profiles and agy's families with «Как решит Antigravity», a group per quota
  * group; the slider over the chosen family's levels (nothing chosen — agy's default family's). A level the family lacks
- * shows as the one a turn takes (the deepest below it); a family without levels greys the slider out.
+ * shows as the one a turn takes (the deepest below it); a family without levels shows only the reason.
  */
 export function AgyPickRows({ ready, value, provider = null, profile = null, profiles, chosen, inherited = null, list, def, problem, onModel, onEffort, aria }: AgyPickProps) {
   const prof = profile ? profiles?.find((p) => p.id === profile && profileAgent(p) === 'antigravity') : undefined;
@@ -76,7 +76,8 @@ export function AgyPickRows({ ready, value, provider = null, profile = null, pro
   const shown = profile ? (prof?.name ?? (profiles ? 'Профиля больше нет' : 'Профиль')) : !pick.model ? AGY_MODEL_UNSET_LABEL : entry ? agyModelLabel(entry) : pick.model;
   const selectValue = ready ? (profile ? agyProfileKey(profile) : pick.model ? agyPickKey(pick.model, provider) : '') : null;
   const modelHint = problem ? <span className="set-err">{problem}</span> : undefined;
-  const effortHint = levels.noEffort
+  const noEffort = ready && !problem && levels.noEffort;
+  const effortHint = noEffort
     ? 'У модели нет глубины'
     : wanted && agyEffortLacking(wanted, levels)
       ? `Нет «${AGY_EFFORT_LABEL[wanted]}» — ${effort ? `будет «${AGY_EFFORT_LABEL[effort]}»` : 'Antigravity выберет сам'}`
@@ -87,7 +88,7 @@ export function AgyPickRows({ ready, value, provider = null, profile = null, pro
         <ModelSelect value={selectValue} groups={agyModelGroups(list, profiles)} shown={shown} unset={AGY_MODEL_UNSET_LABEL} onChange={onModel} label={aria.model} disabled={!ready} />
       </SettingRow>
       <SettingRow label="Глубина размышлений" hint={effortHint} wide>
-        <StepSlider steps={agyEffortSteps(levels.noEffort ? AGY_EFFORTS.slice(0, 4) : levels.levels)} value={effort} onChange={onEffort} label={aria.effort} disabled={!ready || levels.noEffort} />
+        {!noEffort && <StepSlider steps={agyEffortSteps(levels.noEffort ? AGY_EFFORTS.slice(0, 4) : levels.levels)} value={effort} onChange={onEffort} label={aria.effort} disabled={!ready || levels.noEffort} />}
       </SettingRow>
     </>
   );

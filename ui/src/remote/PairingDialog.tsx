@@ -147,10 +147,7 @@ export function PairingBody({
     return (
       <div className="pair-done" role="status">
         <IcCheck size={28} className="st-ok" />
-        <div>
-          <div className="pair-done-title">{ended.device.name} привязано</div>
-          <div className="pair-done-sub">Устройство уже видит доску.</div>
-        </div>
+        <div className="pair-done-title">{ended.device.name} привязано</div>
       </div>
     );
   }
@@ -191,13 +188,7 @@ export function PairingBody({
           )}
         </div>
       </div>
-      {live.requests.length ? (
-        <PairRequests requests={live.requests} />
-      ) : (
-        <div className="pair-wait">
-          <span className="rdot wait" aria-hidden /> Жду устройство — заявка появится здесь.
-        </div>
-      )}
+      {live.requests.length > 0 && <PairRequests requests={live.requests} />}
     </>
   );
 }

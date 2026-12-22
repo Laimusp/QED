@@ -36,7 +36,7 @@ import {
 import { AGENT_LABEL, profileLevelLabel } from '../shared/labels.js';
 import { roleLogNextTo } from '../shared/rolelog.js';
 import { presetRole, roleEntry, rolesFromRaw } from '../shared/roles.js';
-import { readProfiles, readSettingsRaw, readSettingsFile } from '../shared/settings.js';
+import { readProfiles, readSettingsFile } from '../shared/settings.js';
 import { writeFileAtomic } from '../shared/store.js';
 
 /** A role operation refused by the rules: the HTTP status and the words for the person. */
@@ -128,7 +128,7 @@ export function parseRoleSave(body: unknown, ctx: RoleSaveContext = {}): RoleSav
 }
 
 export function rolesResponse(file: string): RolesResponse {
-  return { roles: rolesFromRaw(readSettingsRaw(file)), log: roleLogNextTo(file) };
+  return { roles: rolesFromRaw(readSettingsFile(file)), log: roleLogNextTo(file) };
 }
 
 /** The roles of the file, whole; every other key of the file is kept, the write is atomic. */

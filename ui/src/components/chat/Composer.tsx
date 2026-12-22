@@ -986,7 +986,7 @@ ${text}` : back);
       {slashOpen && <SlashList rows={rows} pick={at} loading={slash.list === null && !slash.note} note={slash.note} onHover={setPick} onChoose={(c) => choose(c, 'enter')} />}
       {idleAsleep && (
         <div className="cmp-sleep" role="status">
-          <span className="cmp-sleep-text">Спит после простоя · напиши сообщение, чтобы продолжить</span>
+          <span className="cmp-sleep-text">Спит после простоя{text && ' · отправь сообщение, чтобы продолжить'}</span>
           <button type="button" className="btn sm ghost" onClick={() => actions.restart()}>
             <IcRetry size={14} /> Разбудить
           </button>

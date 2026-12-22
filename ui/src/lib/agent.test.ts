@@ -233,10 +233,11 @@ describe('T-289: agent context menu on «В работу» when creating a task'
   it('opens on mouse/keyboard contextmenu, ignores touch/disabled, and closes an open card menu', () => {
     resetStore();
     openCardMenu({ task: 'T-001', x: 10, y: 10, keys: false });
-    const fakeEvent = (over: { pointerType?: string; clientX?: number; clientY?: number } = {}) => {
+    const fakeEvent = (over: { pointerType?: string; button?: number; clientX?: number; clientY?: number } = {}) => {
       const preventDefault = vi.fn();
       const ev = {
         preventDefault,
+        button: over.button ?? 2,
         clientX: over.clientX ?? 240,
         clientY: over.clientY ?? 120,
         nativeEvent: { pointerType: over.pointerType ?? 'mouse' },
@@ -263,6 +264,8 @@ describe('T-289: agent context menu on «В работу» when creating a task'
     const atKbd = openAgentMenuFromEvent(kbd.ev, true);
     expect(kbd.preventDefault).toHaveBeenCalledTimes(1);
     expect(atKbd).toMatchObject({ x: 200, y: 90 + MENU_GAP, keys: true });
+    const shifted = fakeEvent({ pointerType: 'mouse', button: -1 });
+    expect(openAgentMenuFromEvent(shifted.ev, true)).toMatchObject({ x: 200, y: 90 + MENU_GAP, keys: true });
   });
 });
 

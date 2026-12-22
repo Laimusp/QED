@@ -18,7 +18,7 @@ import { IcClose, IcPlus, IcTerminal } from '../icons2';
 import { launchAgentChoices } from '../lib/agent';
 import { TOUCH_QUERY } from '../lib/mobile';
 import { plural } from '../lib/text';
-import { setBoardTab, setNewTaskOpen, useStore } from '../store';
+import { getState, setBoardTab, setNewTaskOpen, setView, useStore } from '../store';
 import { joinWords } from '../voice/audio';
 import { loadVoice } from '../voice/settings';
 import { AgentLaunchMenu, openAgentMenuFromEvent, type AgentMenuAt } from './AgentLaunchMenu';
@@ -151,6 +151,7 @@ export function NewTaskSheet() {
     setBusy(null);
     // refused: the lines say why, the text stays for another try
     if (!id || !ref.current) return;
+    if (getState().view === 'graph') setView('board');
     if (go === 'work') {
       // the terminal comes over the board once the session opens; back from it, the board shows the card in work
       setBoardTab('doing');
@@ -268,13 +269,14 @@ export function NewTaskSheet() {
           )}
         </div>
         <div className="modal-foot">
-          <span className="hint">
-            {extraLines > 0
-              ? `+ ${plural(extraLines, ['строка', 'строки', 'строк'])} → в описание`
-              : shots.length > 0
-                ? `К задаче: ${plural(shots.length, ['картинка', 'картинки', 'картинок'])}`
-                : 'Подробности можно добавить, когда начнёшь задачу'}
-          </span>
+          {(extraLines > 0 || shots.length > 0) && (
+            <span className="hint">
+              {[
+                extraLines > 0 && `+ ${plural(extraLines, ['строка', 'строки', 'строк'])} → в описание`,
+                shots.length > 0 && `К задаче: ${plural(shots.length, ['картинка', 'картинки', 'картинок'])}`,
+              ].filter(Boolean).join(' · ')}
+            </span>
+          )}
           <div className="nt-go">
             <button className="btn lg" disabled={!text.trim() || busy !== null || recording} onClick={() => void submit('queue')}>
               {busy === 'queue' ? 'Создаю…' : 'В очередь'}

@@ -1032,10 +1032,6 @@
     font-size: var(--fs-13);
     font-weight: 500;
   }
-  .ps-empty {
-    padding: 12px 10px;
-    color: var(--fg-2);
-  }
   /* a row: the glyph, the number and the title (two lines at most), under them Claude's question or the state; 52 and up
      for a finger; the session on screen — a step up, as a chosen row */
   .ps-row {

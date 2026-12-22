@@ -34,7 +34,6 @@ describe('the mini-agent in the settings', () => {
 
   it('the state in words; the time left of the line; the steps of each system', () => {
     const now = Date.parse('2026-12-16T12:00:00Z');
-    expect(agentLine(null, now)).toBe('не настроен');
     expect(agentLine({ online: true, os: 'macos', host: 'MacBook-Pro', version: 1, added: '', last_seen: null }, now)).toBe('на связи · MacBook-Pro');
     expect(agentLine({ online: false, os: 'windows', host: '', version: 1, added: '', last_seen: null }, now)).toMatch(/ещё не подключался/);
     expect(agentLine({ online: false, os: 'windows', host: '', version: 1, added: '', last_seen: '2026-12-16T11:55:00Z' }, now)).toMatch(/^был на связи 5 мин назад$/);

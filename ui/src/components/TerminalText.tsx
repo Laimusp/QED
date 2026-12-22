@@ -66,14 +66,16 @@ export function TerminalText({ id, onClose }: { id: string; onClose: () => void 
             <div className="empty-line">В терминале пока пусто</div>
           )}
         </div>
-        <div className="modal-foot">
-          <span className="hint">
-            {copied === true ? 'Скопировано' : copied === false ? 'Не скопировалось — выдели текст пальцем' : `До ${TEXT_LINES} последних строк: выдели пальцем или скопируй всё`}
-          </span>
-          <button className="btn primary" disabled={!text} onClick={() => void copyText(text, pre.current).then(setCopied)}>
-            Скопировать всё
-          </button>
-        </div>
+        {!!text && (
+          <div className="modal-foot">
+            <span className="hint">
+              {copied === true ? 'Скопировано' : copied === false ? 'Не скопировалось — выдели текст пальцем' : `До ${TEXT_LINES} последних строк: выдели пальцем или скопируй всё`}
+            </span>
+            <button className="btn primary" onClick={() => void copyText(text, pre.current).then(setCopied)}>
+              Скопировать всё
+            </button>
+          </div>
+        )}
       </div>
     </dialog>
   );

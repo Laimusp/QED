@@ -86,7 +86,7 @@ export interface SessBlock {
   headTitle?: string;
   /** a group's number of rows (by state) */
   count?: number;
-  /** the open project's tabs (empty — «Открытых сессий нет» under its name) */
+  /** The open project remains a drop target even without tabs. */
   home?: boolean;
   /**
    * by projects (T-200): a chat dropped on the block goes there — a project's root, null — «Без проекта»; undefined —
@@ -119,8 +119,6 @@ export interface SessionList {
   blocks: SessBlock[];
   /** other projects' rows without a project's head over them (by state, in one run): each row names its project */
   named: boolean;
-  /** «все проекты» on and no other project has a live session */
-  noneElsewhere: boolean;
 }
 
 /** Which group of «по состоянию» a row goes to. */
@@ -242,16 +240,15 @@ export function sessionBlocks(i: SessionListInput): SessionList {
     }
   }
   const byProject = all.filter((b) => b !== loose || b.rows.length || i.looseDrop);
-  const noneElsewhere = i.all && !groups.length;
-  if (i.order === 'project') return { blocks: byProject, named: false, noneElsewhere };
+  if (i.order === 'project') return { blocks: byProject, named: false };
   const rows = byProject.flatMap((b) => b.rows);
   // another project's rows among them (or no project's): without a project's head over them, each row names its project
   const named = rows.some((r) => r.away !== null || r.loose);
-  if (i.order === 'flat') return { blocks: rows.length ? [{ key: 'all', head: null, rows }] : [], named, noneElsewhere };
+  if (i.order === 'flat') return { blocks: rows.length ? [{ key: 'all', head: null, rows }] : [], named };
   const blocks: SessBlock[] = [];
   for (const g of GROUPS) {
     const mine = rows.filter((r) => groupOf(r.shown) === g);
     if (mine.length) blocks.push({ key: `group:${g}`, head: SESSIONS_GROUP_LABEL[g], count: mine.length, rows: mine });
   }
-  return { blocks, named, noneElsewhere };
+  return { blocks, named };
 }

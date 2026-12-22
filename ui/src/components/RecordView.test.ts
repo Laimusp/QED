@@ -62,6 +62,29 @@ function makeRecord(over: Partial<DecisionRecord> = {}): DecisionRecord {
 }
 
 describe('RecordBody', () => {
+  const show = (over: Partial<DecisionRecord>) =>
+    renderToStaticMarkup(createElement(RecordBody, { rec: makeRecord(over), stale: true, busy: false, onAccept: () => {} }));
+
+  it('keeps content and names missing required sections once before review', () => {
+    const draft = show({ status: 'draft', model: ' ', body: '## Решение\n\n## Проблема\nПричина\n## Не проверено\nНет доступа к сети\n## Опирался на\n' });
+    expect(draft).toContain('черновик');
+    expect(draft).toContain('Нет доступа к сети');
+    expect(draft).not.toContain('не заполнено');
+    expect(draft).not.toContain('Опирался на');
+    expect(draft).not.toContain('<dt>модель</dt>');
+    expect(draft).toContain('«Решение»');
+    expect(draft).toContain('«Доказательства»');
+    expect(draft).not.toContain('«Эксперимент»');
+    expect(draft).toContain('Принять');
+    expect(draft).toContain('устарела');
+    const blank = show({ status: 'draft', body: '## Решение\n<!-- пусто -->\n## Альтернативы\n### ЗАМЕНИ: вариант\nотвергнута: \nопровергло бы: ' });
+    expect(blank).toContain('Запись пока пуста');
+    expect(blank).not.toMatch(/ЗАМЕНИ|Для проверки не хватает/);
+    const reviewed = show({ body: '## Решение\nСохранить', human_reviewed: true });
+    expect(reviewed.match(/проверено тобой/g)).toHaveLength(1);
+    expect(reviewed).not.toMatch(/panel-actions|Принять|Для проверки не хватает/);
+  });
+
   it('places «На чём стоит» right after «Решение» and orders «Пересмотрено», «Пересматривает», «Опирался на»', () => {
     expect(READING_ORDER[0]).toEqual(['На чём стоит']);
     const html = renderToStaticMarkup(createElement(RecordBody, { rec: makeRecord(), stale: false, busy: false, onAccept: () => {} }));
