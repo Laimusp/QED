@@ -129,6 +129,71 @@ describe('agy server run', () => {
     }
   });
 
+  it('T-334: AgyHost keeps agy server run isolated in server.home while session mcp_config.json restores owner USERPROFILE for zendriver', async () => {
+    const dir = tmp();
+    const ownerProfile = path.join(dir, 'owner-home');
+    const ownerGemini = path.join(ownerProfile, '.gemini');
+    const qedSkills = path.join(dir, 'skills');
+    fs.mkdirSync(path.join(ownerGemini, 'config'), { recursive: true });
+    fs.mkdirSync(qedSkills, { recursive: true });
+    fs.writeFileSync(
+      path.join(ownerGemini, 'config', 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          zendriver: { command: 'uv', args: ['run', 'zendriver-mcp'], env: { ZD_MCP_HEADLESS: '0' } },
+          other: { serverUrl: 'http://127.0.0.1:9111/mcp' },
+        },
+      }),
+    );
+    const qedHome = path.join(dir, 'qed-home');
+    const env: NodeJS.ProcessEnv = {
+      QED_HOME: qedHome,
+      USERPROFILE: ownerProfile,
+      ...(process.platform !== 'win32' ? { HOME: ownerProfile } : {}),
+    };
+    vi.stubEnv('QED_HOME', qedHome);
+    vi.stubEnv('USERPROFILE', ownerProfile);
+    vi.stubEnv(AGY_LS_TOKEN_ENV, 'tok-334');
+    const serverHome = await prepareServerProfile('s-334', 4242, { cwd: dir, env, ownerGemini, qedSkills });
+    const daemonDir = path.join(serverHome, '.gemini', AGY_APP_DATA_DIR, 'daemon');
+    fs.mkdirSync(daemonDir, { recursive: true });
+    const observedFile = path.join(dir, 'observed-agy-env.json');
+    const fakeServer = `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(observedFile)}, JSON.stringify({ USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME }));
+      fs.writeFileSync(${JSON.stringify(path.join(daemonDir, 'cli-server.json'))}, JSON.stringify({ pid: process.pid, port: 44444, csrfToken: process.env.${AGY_LS_TOKEN_ENV} }));
+      setInterval(() => {}, 60000);
+    `;
+    const host = new AgyHost({
+      cwd: dir,
+      journal: path.join(dir, 'journal.jsonl'),
+      log: path.join(dir, 'agy.log'),
+      token: 'a'.repeat(64),
+      port: await freePort('Antigravity'),
+      acp: { file: process.execPath, args: ['--invalid'] },
+      server: { home: serverHome, args: ['-e', fakeServer], provider: false },
+      tui: { file: process.execPath, args: ['-e', ''], env: {} },
+    });
+    const running = host.run();
+    try {
+      await check(() => expect(fs.existsSync(observedFile)).toBe(true));
+      const agyEnv = JSON.parse(fs.readFileSync(observedFile, 'utf8')) as { USERPROFILE?: string; HOME?: string };
+      expect(agyEnv.USERPROFILE).toBe(serverHome);
+      expect(agyEnv.USERPROFILE).not.toBe(ownerProfile);
+      const mcp = JSON.parse(fs.readFileSync(path.join(serverHome, '.gemini', 'config', 'mcp_config.json'), 'utf8')) as {
+        mcpServers: Record<string, { env?: Record<string, string>; serverUrl?: string }>;
+      };
+      expect(mcp.mcpServers.zendriver.env?.USERPROFILE).toBe(ownerProfile);
+      expect(mcp.mcpServers.zendriver.env?.ZD_MCP_HEADLESS).toBe('0');
+      expect(mcp.mcpServers.other).toEqual({ serverUrl: 'http://127.0.0.1:9111/mcp' });
+      expect(mcp.mcpServers.qed.serverUrl).toBe('http://127.0.0.1:4242/mcp?session=s-334');
+    } finally {
+      host.stop(0);
+      await running;
+      dropServerProfile(serverHome, env);
+    }
+  });
+
   it('decodes fragmented Connect frames including split UTF-8 and bounds the frame size', async () => {
     const a = { update: { conversationId: 'первый' } };
     const b = { update: { conversationId: 'другой' } };

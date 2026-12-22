@@ -8,11 +8,16 @@ import { PACKAGE_ROOT } from '../../shared/self.js';
 import {
   PROFILE_CACHE_TTL_MS,
   clearProfileCache,
+  dropServerProfile,
   dropSubagentProfile,
+  mcpOwnerHomeEnv,
   prepareMainProfile,
   prepareMainProfileSerialized,
+  prepareServerProfile,
   prepareSubagentProfile,
+  prepareTerminalHome,
   pruneSubagentProfiles,
+  restoreMcpHomeEnv,
 } from './profile.js';
 
 describe('Antigravity profile serialization, cache and subagent isolation (T-275)', () => {
@@ -262,5 +267,105 @@ describe('Antigravity profile serialization, cache and subagent isolation (T-275
     };
     expect(Object.keys(subCfg.mcpServers).sort()).toEqual(['antigravity', 'codex', 'doc-tools']);
     expect(JSON.parse(fs.readFileSync(path.join(ownerGemini, 'config', 'mcp_config.json'), 'utf8'))).toEqual(mainCfg);
+  });
+
+  it('T-334: prepareServerProfile restores owner USERPROFILE for local stdio MCP servers while keeping explicit settings, remote MCPs, and agy isolation', async () => {
+    const cwd = path.join(tmp, 'proj-server-mcp');
+    const ownerProfile = path.join(tmp, 'owner-home');
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.mkdirSync(ownerProfile, { recursive: true });
+    const ownerConfig = {
+      mcpServers: {
+        zendriver: {
+          command: 'uv',
+          args: ['--directory', path.join(ownerProfile, 'zendriver-mcp'), 'run', 'zendriver-mcp'],
+          env: { ZD_MCP_HEADLESS: '0', ZD_MCP_PROFILE: path.join(ownerProfile, 'chrome-prof') },
+        },
+        'custom-home': {
+          command: 'node',
+          args: ['custom.js'],
+          env: { ...(process.platform === 'win32' ? { userprofile: 'D:\\custom-user' } : { HOME: '/custom-home' }), FLAG: '1' },
+        },
+        helper: {
+          command: 'node',
+          args: ['helper.js'],
+        },
+        remote: {
+          serverUrl: 'http://127.0.0.1:9999/mcp',
+        },
+        blocked: {
+          command: 'node',
+          args: ['blocked.js'],
+        },
+      },
+    };
+    const ownerFile = path.join(ownerGemini, 'config', 'mcp_config.json');
+    fs.writeFileSync(ownerFile, JSON.stringify(ownerConfig, null, 2));
+
+    const serverEnv: NodeJS.ProcessEnv = {
+      ...env,
+      USERPROFILE: ownerProfile,
+      ...(process.platform !== 'win32' ? { HOME: ownerProfile } : {}),
+    };
+    const serverHome = await prepareServerProfile('sess-334', 4242, {
+      cwd,
+      ownerGemini,
+      qedSkills,
+      env: serverEnv,
+      blockedMcps: ['blocked'],
+    });
+    try {
+      expect(serverHome).not.toBe(ownerProfile);
+      const written = JSON.parse(fs.readFileSync(path.join(serverHome, '.gemini', 'config', 'mcp_config.json'), 'utf8')) as {
+        mcpServers: Record<string, Record<string, unknown>>;
+      };
+      expect(Object.keys(written.mcpServers).sort()).toEqual(['custom-home', 'helper', 'qed', 'remote', 'zendriver']);
+      const zd = written.mcpServers.zendriver;
+      expect(zd.command).toBe('uv');
+      expect(zd.args).toEqual(ownerConfig.mcpServers.zendriver.args);
+      expect(zd.env).toMatchObject({
+        ZD_MCP_HEADLESS: '0',
+        ZD_MCP_PROFILE: path.join(ownerProfile, 'chrome-prof'),
+        ...(process.platform === 'win32' ? { USERPROFILE: ownerProfile } : { HOME: ownerProfile, USERPROFILE: ownerProfile }),
+      });
+      // Explicit userprofile/HOME on an MCP server is preserved without overwriting or duplicating keys
+      expect(written.mcpServers['custom-home'].env).toEqual(ownerConfig.mcpServers['custom-home'].env);
+      // Other local stdio MCP servers stay present and get the owner profile; remote HTTP servers stay untouched
+      expect(written.mcpServers.helper.env).toEqual(
+        process.platform === 'win32' ? { USERPROFILE: ownerProfile } : { HOME: ownerProfile, USERPROFILE: ownerProfile },
+      );
+      expect(written.mcpServers.remote).toEqual({ serverUrl: 'http://127.0.0.1:9999/mcp' });
+      expect(written.mcpServers.qed).toMatchObject({ serverUrl: 'http://127.0.0.1:4242/mcp?session=sess-334' });
+      // Owner's original config stays untouched
+      expect(JSON.parse(fs.readFileSync(ownerFile, 'utf8'))).toEqual(ownerConfig);
+
+      // Terminal home copies the same resolved MCP config
+      const termHome = prepareTerminalHome(serverHome, { pid: 123, csrfToken: 'tok' }, 4343);
+      expect(JSON.parse(fs.readFileSync(path.join(termHome, '.gemini', 'config', 'mcp_config.json'), 'utf8'))).toEqual(written);
+    } finally {
+      dropServerProfile(serverHome, serverEnv);
+    }
+  });
+
+  it('T-334: mcpOwnerHomeEnv skips isolated agy folders and restoreMcpHomeEnv handles Windows/POSIX casing cleanly', () => {
+    const isolated = path.join(qedHomeDir, 'agy-main', 'servers', 'session-abc123');
+    expect(mcpOwnerHomeEnv({ QED_HOME: qedHomeDir, USERPROFILE: isolated }, 'win32', 'C:\\Users\\dev')).toEqual({
+      USERPROFILE: 'C:\\Users\\dev',
+    });
+    expect(mcpOwnerHomeEnv({ QED_HOME: qedHomeDir, HOME: '/home/dev', USERPROFILE: isolated }, 'linux', '/home/dev')).toEqual({
+      HOME: '/home/dev',
+    });
+    const winRestored = restoreMcpHomeEnv(
+      {
+        zendriver: { command: 'uv', args: ['run'], env: { ZD_MCP_HEADLESS: '0' } },
+        explicitLower: { command: 'uv', env: { userprofile: 'D:\\explicit' } },
+        httpOnly: { url: 'https://mcp.example.invalid/mcp' },
+      },
+      { USERPROFILE: 'C:\\Users\\dev' },
+      'win32',
+    ) as Record<string, Record<string, unknown>>;
+    expect(winRestored.zendriver.env).toEqual({ USERPROFILE: 'C:\\Users\\dev', ZD_MCP_HEADLESS: '0' });
+    expect(winRestored.explicitLower.env).toEqual({ userprofile: 'D:\\explicit' });
+    expect(winRestored.httpOnly).toEqual({ url: 'https://mcp.example.invalid/mcp' });
   });
 });

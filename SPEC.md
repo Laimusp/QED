@@ -1652,6 +1652,7 @@ Antigravity — Antigravity CLI (`agy` 1.5.14 и 1.6.0, модели Gemini, в 
   При запуске `agy/profile.ts` готовит `antigravity-cli/settings.json`, `cache/onboarding.json` и `config/config.json` с учётом выбранных прав.
   Автоматическое разрешение действий и доступ вне рабочей папки требуют полного доступа.
   В `config/mcp_config.json` учитываются явные отключения серверов MCP.
+  В профиле общего сервера локальным серверам MCP (`command`) восстанавливаются системные `USERPROFILE` (и `HOME` вне Windows), если пользователь не задал их явно в `env` сервера, чтобы дочерние процессы (например Chrome) не наследовали временный каталог `agy-main/servers/session-…` (T-334).
   В `config/skills/` попадают навыки QED и навыки agy из `~/.gemini/config/skills`.
   agy берёт навык с SKILL.md не больше 24 КБ: у большего (qed-task, qed-done) SKILL.md — его шапка и указание прочитать целиком `FULL.md` рядом.
   Общие обработчики из `~/.gemini/config/hooks.json` в профиль не попадают. Для входа используется диспетчер учётных данных Windows.

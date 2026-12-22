@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { QED_MCP_SERVER_NAME, isOptionalSkill, qedMcpUrl, type OptionalSkillName } from '../../shared/api.js';
-import { AGY_APP_DATA_DIR, agyMainConfig, agyMainData, agyMainGeminiDir, agySubagentGeminiDir, agySubagentHome, agySubagentsDir } from '../../shared/agypaths.js';
+import { AGY_APP_DATA_DIR, agyMainConfig, agyMainData, agyMainGeminiDir, agyMainHome, agySubagentGeminiDir, agySubagentHome, agySubagentsDir } from '../../shared/agypaths.js';
 import { cmdSafeLine, PACKAGE_ROOT, shellToken } from '../../shared/self.js';
 import { writeFileAtomic } from '../../shared/store.js';
 
@@ -31,6 +31,99 @@ const SUBAGENT_PRUNE_AGE_MS = 24 * 60 * 60 * 1000;
 let tmpSeq = 0;
 
 const pathKey = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+
+function isInsideDir(root: string, candidate: string, caseInsensitive: boolean): boolean {
+  const r = path.resolve(root);
+  const c = path.resolve(candidate);
+  const rel = path.relative(caseInsensitive ? r.toLowerCase() : r, caseInsensitive ? c.toLowerCase() : c);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function envLookup(env: Record<string, unknown>, key: string, caseInsensitive: boolean): string | undefined {
+  if (!caseInsensitive) {
+    const v = env[key];
+    return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+  }
+  const target = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target && typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return undefined;
+}
+
+function hasEnvKey(env: Record<string, unknown>, key: string, caseInsensitive: boolean): boolean {
+  if (!caseInsensitive) return Object.hasOwn(env, key);
+  const target = key.toLowerCase();
+  return Object.keys(env).some((k) => k.toLowerCase() === target);
+}
+
+/**
+ * Owner home variables overridden by `host.ts` for `agy server run` (`USERPROFILE`, and `HOME` on POSIX).
+ * Restored on local stdio MCP servers so spawned tools (Chrome, uv, Playwright, etc.) never inherit the
+ * ephemeral `<QED_HOME>/agy-main/servers/session-*` profile directory (T-334).
+ */
+export function mcpOwnerHomeEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  fallbackHome: string = os.homedir(),
+): Record<string, string> {
+  const ci = platform === 'win32';
+  const isolatedRoots = [agyMainHome(env), agySubagentsDir(env)];
+  const usable = (value: string | undefined): string | undefined => {
+    const trimmed = value?.trim();
+    if (!trimmed) return undefined;
+    if (isolatedRoots.some((root) => isInsideDir(root, trimmed, ci))) return undefined;
+    return trimmed;
+  };
+  const out: Record<string, string> = {};
+  if (platform === 'win32') {
+    const profile = usable(envLookup(env, 'USERPROFILE', true)) ?? usable(fallbackHome);
+    if (profile) out.USERPROFILE = profile;
+  } else {
+    const home = usable(envLookup(env, 'HOME', false)) ?? usable(fallbackHome);
+    if (home) out.HOME = home;
+    const profile = usable(envLookup(env, 'USERPROFILE', false));
+    if (profile) out.USERPROFILE = profile;
+  }
+  return out;
+}
+
+/**
+ * Restores owner home variables on local stdio (`command`) MCP servers copied into a shared `agy server run`
+ * profile. Remote/HTTP servers (`serverUrl`/`url`) and any explicit user `env` keys stay untouched (T-334).
+ */
+export function restoreMcpHomeEnv(
+  servers: Record<string, unknown>,
+  homeEnv: Record<string, string>,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, unknown> {
+  const entries = Object.entries(homeEnv);
+  if (!entries.length) return { ...servers };
+  const ci = platform === 'win32';
+  const out: Record<string, unknown> = Object.create(null);
+  for (const [name, raw] of Object.entries(servers)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      out[name] = raw;
+      continue;
+    }
+    const entry = raw as Record<string, unknown>;
+    if (typeof entry.command !== 'string' || !entry.command.trim()) {
+      out[name] = entry;
+      continue;
+    }
+    if (entry.env !== undefined && (!entry.env || typeof entry.env !== 'object' || Array.isArray(entry.env))) {
+      out[name] = entry;
+      continue;
+    }
+    const currentEnv = (entry.env as Record<string, unknown> | undefined) ?? {};
+    const added: Record<string, string> = {};
+    for (const [key, value] of entries) {
+      if (!hasEnvKey(currentEnv, key, ci)) added[key] = value;
+    }
+    out[name] = Object.keys(added).length ? { ...entry, env: { ...added, ...currentEnv } } : entry;
+  }
+  return out;
+}
 
 interface CachedProfile {
   at: number;
@@ -492,7 +585,10 @@ export async function prepareServerProfile(id: string, port: number, o: ProfileO
     save(path.join(data, 'settings.json'), mainSettings({}, o.cwd, readJson(path.join(agyMainData(env), 'settings.json')), o));
     save(path.join(config, 'config.json'), mainConfig({}, o));
     const mcp = JSON.parse(mcpConfig(o.ownerGemini ?? path.join(os.homedir(), '.gemini'), o)) as Record<string, unknown>;
-    const servers = { ...(mcp.mcpServers as Record<string, unknown> | undefined) };
+    const rawServers = mcp.mcpServers && typeof mcp.mcpServers === 'object' && !Array.isArray(mcp.mcpServers)
+      ? (mcp.mcpServers as Record<string, unknown>)
+      : {};
+    const servers = restoreMcpHomeEnv(rawServers, mcpOwnerHomeEnv(env));
     if (port > 0) servers[QED_MCP_SERVER_NAME] = { serverUrl: qedMcpUrl(port, id), timeoutSeconds: AGY_QED_MCP_TIMEOUT_SEC };
     save(path.join(config, 'mcp_config.json'), { ...mcp, mcpServers: servers });
     return home;
