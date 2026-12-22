@@ -1,0 +1,95 @@
+/* Only the task panel. Its header, scrolling body and actions keep their usual layout. */
+.panel .task-version,
+.panel .task-return {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--ctl-xl);
+  flex: none;
+  color: var(--fg-1);
+  text-align: left;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.panel .task-version {
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+  padding: 0 20px;
+  outline-offset: -3px;
+}
+.panel .task-return {
+  margin: -8px -8px -12px;
+  padding: 4px 8px;
+  border-radius: var(--r-sm);
+}
+.panel .task-version:hover,
+.panel .task-return:hover {
+  background: var(--bg-3);
+  color: var(--fg-0);
+}
+.panel .task-caption {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  margin-bottom: 4px;
+}
+.panel .task-changes,
+.panel .task-links {
+  margin-inline: -8px;
+  overflow-wrap: anywhere;
+  line-height: var(--lh-tight);
+}
+.panel .task-changes .task-caption {
+  padding-inline: 8px;
+}
+.panel .task-changes > div + div {
+  margin-top: 8px;
+}
+.panel .task-change {
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  padding-block: 8px;
+}
+.panel .task-mark {
+  justify-self: center;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--r-full);
+  background: var(--warn);
+}
+.panel .fact .task-mark {
+  background: var(--basis-fact);
+}
+.panel .assumption .task-mark {
+  background: transparent;
+  border: 2px solid var(--basis-guess);
+}
+.panel .taste .task-mark {
+  background: var(--basis-choice-dot);
+}
+.panel .task-source {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 8px 8px 32px;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  line-height: var(--lh);
+}
+.panel .task-source .rowbtn {
+  margin-inline: -8px;
+  width: auto;
+  line-height: var(--lh-tight);
+}
+.panel .task-more {
+  padding-left: 32px;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+.panel .task-preview > :last-child {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}

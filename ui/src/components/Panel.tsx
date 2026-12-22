@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Activity, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { RecordSummary, Task, TaskStatus } from '@shared/api';
 import {
   ANSWER_SECTION,
@@ -17,6 +17,7 @@ import {
   TASK_KIND_LABEL,
   TASK_STATUS_LABEL,
   conflictMark,
+  shorten,
   standingLine,
   taskRef,
 } from '@shared/labels';
@@ -42,6 +43,7 @@ import { LaterChip } from './Later';
 import { Markdown, useRefs } from './Markdown';
 import { ChatMarkdown } from './chat/ChatMarkdown';
 import { TaskPictures } from './TaskPictures';
+import { TaskSummary, usePreview } from './TaskSummary';
 import { RecordView } from './RecordView';
 import { CANCEL_ORDER_TITLE, ReviewStatus } from './Review';
 import { useMedia } from './useMedia';
@@ -90,6 +92,8 @@ export function Panel({ fixed = false }: { fixed?: boolean }) {
   const selected = useStore((s) => s.selected);
   const panelRecord = useStore((s) => s.panelRecord);
   const tasks = useStore((s) => s.tasks);
+  const graph = useStore((s) => s.view === 'graph' && !s.panelInstant);
+  const context = useStore((s) => fixed ? s.dock.active : s.repo?.root);
   /** opened from the number over a phone's session (T-135): no entrance — fading in, it would show the board through */
   const instant = useStore((s) => s.panelInstant);
   const guard = useStrayClickGuard();
@@ -97,16 +101,50 @@ export function Panel({ fixed = false }: { fixed?: boolean }) {
   if (!task) return null;
   return (
     <aside className={`panel${instant ? ' instant' : ''}`} aria-label="Задача" onClickCapture={guard}>
-      {panelRecord ? (
+      {panelRecord && (
         <>
           <PanelHead task={task} back fixed={fixed} />
           <RecordView id={panelRecord} />
         </>
+      )}
+      {graph ? (
+        !panelRecord && <TaskDetail key={task.id} task={task} fixed={fixed} full onTask={selectTask} />
       ) : (
-        // keyed: the cancel-reason row, the busy state and ⋮ belong to one task, not to the panel
-        <TaskDetail key={task.id} task={task} fixed={fixed} />
+        // Returning from a source keeps the expanded row and scroll position.
+        <Activity mode={panelRecord ? 'hidden' : 'visible'}>
+          <TaskPages key={context} task={task} fixed={fixed} />
+        </Activity>
       )}
     </aside>
+  );
+}
+
+type Page = { id: string; full: boolean; from?: Page };
+
+/** Only a link followed inside the panel has a way back. A different card or session starts afresh. */
+function TaskPages({ task, fixed }: { task: Task; fixed: boolean }) {
+  const [page, setPage] = useState<Page>({ id: task.id, full: false });
+  if (page.id !== task.id) setPage({ id: task.id, full: false });
+  const from = page.from;
+  const previous = useStore((s) => from && tasksById(s.tasks).get(from.id));
+  const visit = (next: Page) => {
+    setPage(next);
+    selectTask(next.id);
+  };
+  return (
+    <TaskDetail
+      key={task.id}
+      task={task}
+      fixed={fixed}
+      full={page.full}
+      onToggle={() => setPage({ ...page, full: !page.full })}
+      onTask={(id) => visit({ id, full: false, from: page })}
+      back={from && previous && (
+        <button className="task-return" onClick={() => visit(from)} title="Назад к задаче">
+          <IcArrowLeft size={16} /> {taskRef(previous.id, previous.title)}
+        </button>
+      )}
+    />
   );
 }
 
@@ -298,7 +336,17 @@ function MoreMenu({ items, disabled, closeOn }: { items: MoreItem[]; disabled?: 
   );
 }
 
-function TaskDetail({ task: stored, fixed }: { task: Task; fixed: boolean }) {
+interface TaskDetailProps {
+  task: Task;
+  fixed: boolean;
+  full: boolean;
+  onToggle?: () => void;
+  onTask: (id: string) => void;
+  back?: React.ReactNode;
+}
+
+function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskDetailProps) {
+  const body = useRef<HTMLDivElement>(null);
   // a closed card comes in the state without its body (T-227): the panel loads it
   const { task, loading, error: bodyError } = useTaskBody(stored);
   const sessions = useStore((s) => s.sessions);
@@ -348,6 +396,7 @@ function TaskDetail({ task: stored, fixed }: { task: Task; fixed: boolean }) {
   const now = useNow(session?.state === 'starting' ? 1000 : 30_000);
   const waitsInTerminal = !!session && startingTooLong(session, now) && onScreen !== session.session_id;
   const recs: RecordSummary[] = recordsByTask(records).get(task.id) ?? [];
+  const decisions = usePreview(recs);
   const byId = tasksById(tasks);
   const relations = useMemo(() => recordRelations(records), [records]);
   const groups = useMemo(() => linkGroups(task, tasks, relations), [task, tasks, relations]);
@@ -399,7 +448,7 @@ function TaskDetail({ task: stored, fixed }: { task: Task; fixed: boolean }) {
       <button
         key={k}
         className={`rowbtn link${isRecord ? ' rec' : ''}${conflictCls}${title ? '' : ' static'}${row.closed ? ' closed' : ''}`}
-        onClick={() => title && (isRecord ? openRecord(row.id) : selectTask(row.id))}
+        onClick={() => title && (isRecord ? openRecord(row.id) : onTask(row.id))}
         title={tip}
         disabled={!title}
       >
@@ -494,22 +543,23 @@ function TaskDetail({ task: stored, fixed }: { task: Task; fixed: boolean }) {
       {/* a change of status or kind from the server closes the open menu — no item turns into another under the pointer;
           while the reason of a cancel is asked (or a deletion waits for its confirmation), that row is the only way on */}
       <PanelHead task={task} fixed={fixed} menu={<MoreMenu closeOn={`${task.status}:${kindOf(task)}`} items={more} disabled={!!busy || inflight || asking} />} />
-      <div className="panel-body">
-        <h2>{task.title}</h2>
-        {(showSessionState || task.tags.length > 0) && (
+      <div className="panel-body" ref={body}>
+        {back}
+        <h2>{full ? task.title : shorten(task.title, 80)}</h2>
+        {(showSessionState || (full && task.tags.length > 0)) && (
           <div className="state-line">
             {showSessionState && <IcState state={stateIcon} size={14} title={glyphTitle(session, stateIcon)} />}
             {showSessionState && <span className="label">{live && session ? shownLabel(session, review) : sessionTitle(session)}</span>}
             {session && <span className="dim">· {relTime(session.updated)}</span>}
-            {session?.worktree && <span className="chip">рабочая копия</span>}
-            {task.tags.map((t) => (
+            {full && session?.worktree && <span className="chip">рабочая копия</span>}
+            {full && task.tags.map((t) => (
               <span className="chip" key={t}>
                 {t}
               </span>
             ))}
           </div>
         )}
-        {task.status === 'backlog' && description}
+        {full && task.status === 'backlog' && description}
         {/* why the branch waits in the merge queue, in the merge command's words (T-193): whole, it wraps */}
         {mergeWait && <div className="mergewait-line">{mergeWaitLine(mergeWait)}</div>}
         {waitsInTerminal && session && (
@@ -546,7 +596,7 @@ function TaskDetail({ task: stored, fixed }: { task: Task; fixed: boolean }) {
         {/* the pictures pasted with the task (T-094): before «Связи», seen without scrolling to the description */}
         <TaskPictures task={task.id} />
 
-        {(linking || !!linkError || groups.length > 0) && (
+        {(linking || !!linkError || (full && groups.length > 0)) && (
           <div>
             <div className="section-label">Связи</div>
             {linking && <div className="note">ищу связи…</div>}
@@ -558,7 +608,7 @@ function TaskDetail({ task: stored, fixed }: { task: Task; fixed: boolean }) {
                 </button>
               </div>
             )}
-            {groups.map((g) => (
+            {full && groups.map((g) => (
               <div className="link-group" key={`${g.kind}${g.settled ? '-settled' : ''}`}>
                 <div className="glabel">{g.settled ? CONFLICT_SETTLED_GROUP : RELATION_GROUP_LABEL[g.kind]}</div>
                 <div className="rows">{g.rows.map((row) => linkRow(g, row))}</div>
@@ -567,11 +617,18 @@ function TaskDetail({ task: stored, fixed }: { task: Task; fixed: boolean }) {
           </div>
         )}
 
-        {recs.length > 0 && (
+        {!full && (
+          <>
+            <TaskSummary task={task} groups={groups} records={recordsById} tasks={byId} onTask={onTask} />
+            {(loading || bodyError) && <BodyWait error={bodyError} />}
+          </>
+        )}
+
+        {recs.length > 0 && (full || (!canAct && !answer)) && (
           <div>
             <div className="section-label">{plural(recs.length, ['запись решения', 'записи решений', 'записей решений'])}</div>
             <div className="rows">
-              {recs.map((r) => (
+              {(full ? recs : decisions.rows).map((r) => (
                 <button className="rowbtn" key={r.id} onClick={() => openRecord(r.id)} title={r.summary || r.id}>
                   <IcRecord />
                   <span className="main">
@@ -589,12 +646,26 @@ function TaskDetail({ task: stored, fixed }: { task: Task; fixed: boolean }) {
                   </span>
                 </button>
               ))}
+              {!full && decisions.more}
             </div>
           </div>
         )}
 
-        {task.status !== 'backlog' && description}
+        {full && task.status !== 'backlog' && description}
       </div>
+
+      {onToggle && (
+        <button
+          className="task-version"
+          onClick={() => {
+            if (body.current) body.current.scrollTop = 0;
+            onToggle();
+          }}
+        >
+          {full ? 'Краткая версия' : 'Полная версия'}
+          {full ? <IcArrowLeft size={16} /> : <IcChevronRight size={16} />}
+        </button>
+      )}
 
       <div className={`panel-actions${(canReview || reviewGoing) && task.status === 'doing' && !phone && !asking ? ' with-review' : ''}`}>
         {deleting ? (
