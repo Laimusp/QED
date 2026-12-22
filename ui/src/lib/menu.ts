@@ -56,23 +56,44 @@ export function menuPlace(col: ColumnBox, btn: { top: number; bottom: number; ri
 }
 
 /**
- * Where the menu of the right mouse button goes (CardActions.tsx, ui/design/card-menu.md): its corner at the pointer, as a menu
- * of the system opens — to the right and down; no room on the right — it opens to the left of the pointer, no room below
- * — above it. Fits on neither side — pressed to the right (bottom) edge of the window, as near to its own place as the
- * window lets; taller than the window — as high as the window and scrolls inside (`maxH`). `view` — the window
- * (`innerWidth/Height`), `at` — the pointer.
+ * Where the menu of the right mouse button or a touch double-tap goes (CardActions.tsx, RewindPoint.tsx,
+ * ui/design/card-menu.md, ui/design/chat-rewind.md): its corner at the pointer, as a menu of the system opens — to the
+ * right and down; no room on the right — it opens to the left of the pointer, no room below — above it. Fits on neither
+ * side — pressed to the right (bottom) edge of the window, as near to its own place as the window lets; taller than the
+ * window — as high as the window and scrolls inside (`maxH`). `view` — the window (`innerWidth/Height`) or
+ * `visibleViewport` (`left`/`top` offsets on Safari iOS); `opts.bottomEdge` keeps room off a phone's rounded corners
+ * (`PHONE_EDGE`), `opts.offsetY` clears the tapped point, and `opts.centerX` centres the menu around the tap horizontally.
  */
-export function pointMenuPlace(view: { width: number; height: number }, at: { x: number; y: number }, menu: { width: number; height: number }): { left: number; top: number; up: boolean; maxH?: number } {
-  // the start of a box of `size` along a side of `length`: after the pointer, before it, or pressed to the far edge
-  const along = (p: number, size: number, length: number): { start: number; back: boolean } => {
-    if (p + size <= length - MENU_AIR) return { start: p, back: false };
-    if (p - size >= MENU_AIR) return { start: p - size, back: true };
-    return { start: Math.max(MENU_AIR, length - MENU_AIR - size), back: false };
-  };
-  const left = along(at.x, menu.width, view.width).start;
-  if (menu.height > view.height - 2 * MENU_AIR) return { left, top: MENU_AIR, up: false, maxH: Math.max(0, view.height - 2 * MENU_AIR) };
-  const v = along(at.y, menu.height, view.height);
-  return { left, top: v.start, up: v.back };
+export function pointMenuPlace(
+  view: { width: number; height: number; top?: number; left?: number },
+  at: { x: number; y: number },
+  menu: { width: number; height: number },
+  opts?: { bottomEdge?: number; offsetY?: number; centerX?: boolean },
+): { left: number; top: number; up: boolean; maxH?: number } {
+  const vx = view.left ?? 0;
+  const vy = view.top ?? 0;
+  const bottomEdge = opts?.bottomEdge ?? MENU_AIR;
+  const offsetY = opts?.offsetY ?? 0;
+  const minLeft = vx + MENU_AIR;
+  const maxLeft = Math.max(minLeft, vx + view.width - MENU_AIR - menu.width);
+  let left: number;
+  if (opts?.centerX) {
+    left = Math.max(minLeft, Math.min(Math.round(at.x - menu.width / 2), maxLeft));
+  } else if (at.x + menu.width <= vx + view.width - MENU_AIR) {
+    left = Math.max(minLeft, at.x);
+  } else if (at.x - menu.width >= minLeft) {
+    left = at.x - menu.width;
+  } else {
+    left = maxLeft;
+  }
+  const ceiling = vy + MENU_AIR;
+  const floor = vy + view.height - bottomEdge;
+  if (menu.height > floor - ceiling) return { left, top: ceiling, up: false, maxH: Math.max(0, floor - ceiling) };
+  const below = Math.max(ceiling, at.y + offsetY);
+  if (below + menu.height <= floor) return { left, top: below, up: false };
+  const above = at.y - offsetY - menu.height;
+  if (above >= ceiling) return { left, top: above, up: true };
+  return { left, top: Math.max(ceiling, floor - menu.height), up: false };
 }
 
 /**

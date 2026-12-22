@@ -29,6 +29,7 @@ import { loadAgyModels, noAnswerStyle } from '../../settings';
 import { StyleSwitch } from './StyleSwitch';
 import { useStore } from '../../store';
 import { useChatEnv } from './env';
+import { rewindMenuHint } from './rewind';
 
 type Page = 'main' | 'model' | 'effort';
 
@@ -178,7 +179,7 @@ export function AgyModelPage({
 }
 
 export function AgyMenu({ model, onClose, onRewind }: { model: ChatModel; onClose: () => void; onRewind: (() => void) | null }) {
-  const { actions, phone } = useChatEnv();
+  const { actions, phone, touch } = useChatEnv();
   // the style of answers in the menu — on a phone, as Claude Code's (on the PC its buttons stand over the chat)
   const styles = useStore((st) => phone && !!st.settings && !noAnswerStyle(st.settings));
   const list = useStore((s) => s.agyModels);
@@ -291,7 +292,7 @@ export function AgyMenu({ model, onClose, onRewind }: { model: ChatModel; onClos
         >
           <span className="main">
             <span>Откатить разговор</span>
-            <span className="sub">Выбрать сообщение — оно и всё после него уйдут; Esc Esc в пустом поле</span>
+            <span className="sub">{rewindMenuHint(touch)}</span>
           </span>
           <IcChevronRight size={16} />
         </button>

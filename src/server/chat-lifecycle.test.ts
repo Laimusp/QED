@@ -129,11 +129,12 @@ describe('the chat of a session over HTTP and WebSocket: lifecycle and profiles'
 
   afterAll(async () => {
     await srv?.close();
+    await srv?.app.staleSettled();
     for (const k of ['QED_CLAUDE_HOME', 'QED_CLAUDE_BIN']) {
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
-    for (const dir of [root, home]) fs.rmSync(dir, { recursive: true, force: true });
+    for (const dir of [root, home]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   });
 
   const board = async (): Promise<Conn> => {
@@ -1338,11 +1339,12 @@ describe('the chat over the real journal side: a small journal written as Claude
   afterAll(async () => {
     for (const c of conns.splice(0)) c.close();
     await srv?.close();
+    await srv?.app.staleSettled();
     for (const k of ['QED_CLAUDE_HOME', 'QED_CLAUDE_BIN']) {
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
-    for (const dir of [root, home]) fs.rmSync(dir, { recursive: true, force: true });
+    for (const dir of [root, home]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   });
 
   it('the journal appears and grows: the board gets its lines, the printed text gives way to its block, a held question to the journal’s one', async () => {
@@ -1483,11 +1485,12 @@ describe('a task in work goes on with its last conversation (T-075)', () => {
 
   afterAll(async () => {
     await srv?.close();
+    await srv?.app.staleSettled();
     for (const k of ['QED_CLAUDE_HOME', 'QED_CLAUDE_BIN']) {
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
-    for (const dir of [root, home]) fs.rmSync(dir, { recursive: true, force: true });
+    for (const dir of [root, home]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   });
 
   it('the last written journal of the card’s sessions goes on under its id: no /qed-task again, the card and the file as they were', async () => {

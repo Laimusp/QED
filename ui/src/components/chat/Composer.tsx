@@ -51,7 +51,7 @@ import { AgyMenu, agyChipName } from './AgyMenu';
 import { ownStep } from './ask';
 import { useAgentProgram, useAgentWho, useAsk, useChatEnv } from './env';
 import { chatBlank, chipName, enterSends, isCurrentModel, profileSwitchable, profileWords } from './feed';
-import { EscPair, rewindOpen } from './rewind';
+import { EscPair, rewindMenuHint, rewindOpen } from './rewind';
 import { RewindMenu } from './RewindMenu';
 import { chosen, matchCommands, slashQuery } from './slash';
 import { SlashList, useSlashCommands } from './SlashList';
@@ -114,7 +114,7 @@ type Page = 'main' | 'model';
  * no word yet a plain model goes by a new launch too: `/model` would save it as Claude Code's default (2.1.316).
  */
 function CommandMenu({ model, onClose, onRewind }: { model: ChatModel; onClose: () => void; onRewind: (() => void) | null }) {
-  const { actions, phone } = useChatEnv();
+  const { actions, phone, touch } = useChatEnv();
   /** the phone has no room in its strip for «Обычный · Суть · СДВГ» (T-223): the row is here; a server from before the styles — none */
   const styles = useStore((s) => phone && !!s.settings && !noAnswerStyle(s.settings));
   const list = useStore((s) => s.models);
@@ -272,7 +272,7 @@ function CommandMenu({ model, onClose, onRewind }: { model: ChatModel; onClose: 
         >
           <span className="main">
             <span>Откатить разговор</span>
-            <span className="sub">Выбрать сообщение — оно и всё после него уйдут; Esc Esc в пустом поле</span>
+            <span className="sub">{rewindMenuHint(touch)}</span>
           </span>
           <IcChevronRight size={16} />
         </button>

@@ -12,7 +12,7 @@
  * Pure by props: the data side (`ui/src/chat/`) gives `model` and `actions`; the store is read only for names (the task's
  * title, Claude Code's model list) and the links of task numbers in the text.
  */
-import { Activity, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { Activity, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { AGENT_CAPS, agentOf, type ChatItem } from '@shared/api';
 import { RECORD_STATUS_LABEL, TASK_STATUS_LABEL } from '@shared/labels';
 import type { ChatActions, ChatModel } from '../../chat/types';
@@ -35,6 +35,7 @@ import {
   type ChatDropOverlayState,
   type ChatDropTarget,
 } from '../../lib/chatdrop';
+import { createDoubleTap, type DoubleTapController } from '../../lib/doubletap';
 import { motionMs } from '../../lib/motion';
 import { getState, openRecord, recordsById, selectTask, setDockOpen, tasksById, useStore } from '../../store';
 import type { RefResolver } from '../Markdown';
@@ -47,7 +48,7 @@ import { AskContext, ChatEnvContext, QuickAnswersContext, SessionStateContext, t
 import { buildFeed } from './feed';
 import { StartMarker, WorkingLine, showsWork } from './Messages';
 import { deriveQuickQuestionStates } from './quick';
-import { canRewindTo, currentConversation, rewindOpen } from './rewind';
+import { TOUCH_REWIND_SKIP, canRewindTo, currentConversation, rewindEntryItem, rewindOpen } from './rewind';
 import { RewindPoint, type RewindPointAt } from './RewindPoint';
 import { Scroller } from './Scroller';
 
@@ -313,37 +314,206 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
   ) : null;
 
   /**
-   * The right button on an item of the feed (T-212, ui/design/chat-rewind.md): its menu at the pointer, then the rewind's
-   * confirmation over the field. Text selected in that entry (to copy), a link, the agent's layer, a session over — the
-   * browser's own menu; an entry of several calls — the row under the pointer, the header — the last of them.
+   * The rewind menu on an item of the feed (T-212 right button, T-355 touch double-tap, ui/design/chat-rewind.md):
+   * its menu at the pointer or tap, then the rewind's confirmation over the field. Text selected in that entry (to
+   * copy), a link, interactive buttons on touch, the agent's layer, a session over — untouched; an entry of several
+   * calls — the row under the pointer, the header — the last of them.
    */
   const [ctx, setCtx] = useState<RewindPointAt | null>(null);
   const [rewindAt, setRewindAt] = useState<ChatItem | null>(null);
   const closeCtx = useCallback(() => setCtx(null), []);
+  const ctxSeq = useRef(0);
+  const ctxOpen = useRef(false);
+  ctxOpen.current = !!ctx;
+  const liveNow = useRef(live);
+  liveNow.current = live;
+  const visibleNow = useRef(visible);
+  visibleNow.current = visible;
   const entriesNow = useRef(entries);
   entriesNow.current = entries;
   const itemsNow = useRef(model.items);
   itemsNow.current = model.items;
+
+  const findFeedRewind = useCallback((t: Element | null, chatEl: HTMLElement | null, forTouch: boolean): { item: ChatItem; box: HTMLElement } | null => {
+    if (!liveNow.current || !visibleNow.current || !t || !chatEl) return null;
+    if (!t.closest('.chat-scroll') || t.closest('.chat-layer')) return null;
+    if (t.closest(forTouch ? TOUCH_REWIND_SKIP : 'a, input, textarea')) return null;
+    if (forTouch) {
+      if (ctxOpen.current || document.querySelector('dialog[open]')) return null;
+      if ([...document.querySelectorAll('.menu')].some((m) => !m.contains(chatEl))) return null;
+    }
+    const box = t.closest<HTMLElement>('.ce[data-id]');
+    if (!box) return null;
+    // text selected in this entry (or anywhere on touch): keep native copying / selection dismissal
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim()) {
+      if (forTouch || sel.containsNode(box, true)) return null;
+    }
+    const entry = entriesNow.current.find((x) => x.id === box.dataset.id);
+    const row = t.closest<HTMLElement>('[data-rw]')?.dataset.rw;
+    const item = rewindEntryItem(entry, row, { turns: turnsHere.current, items: itemsNow.current });
+    return item ? { item, box } : null;
+  }, []);
+
   const onFeedMenu = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
+    (e: ReactMouseEvent<HTMLDivElement>) => {
       const t = e.target instanceof Element ? e.target : null;
       // a long press of a finger stays the system's: it selects the text to copy (ui/design/card-menu.md does the same)
       if ((e.nativeEvent as PointerEvent).pointerType === 'touch') return;
-      if (!live || !t?.closest('.chat-scroll') || t.closest('.chat-layer, a, input, textarea')) return;
-      const box = t.closest<HTMLElement>('.ce[data-id]');
-      // text selected in this entry: the right button is for copying it
-      const sel = window.getSelection();
-      if (box && sel && !sel.isCollapsed && sel.toString().trim() && sel.containsNode(box, true)) return;
-      const entry = box && entriesNow.current.find((x) => x.id === box.dataset.id);
-      if (!entry || entry.k === 'local') return;
-      const row = t.closest<HTMLElement>('[data-rw]')?.dataset.rw;
-      const item: ChatItem | undefined = entry.k === 'item' ? entry.item : (entry.items.find((i) => i.id === row) ?? entry.items[entry.items.length - 1]);
-      if (!item || !canRewindTo(item, { turns: turnsHere.current, items: itemsNow.current })) return;
+      const hit = findFeedRewind(t, chatRef.current, false);
+      if (!hit) return;
       e.preventDefault();
-      setCtx({ x: e.clientX, y: e.clientY, item, el: box });
+      setCtx({ x: e.clientX, y: e.clientY, item: hit.item, el: hit.box, seq: ++ctxSeq.current });
     },
-    [live],
+    [findFeedRewind],
   );
+
+  // Touch double-tap on a chat message (T-355): opens RewindPoint without interfering with long-press selection, scrolling or buttons.
+  const doubleTapRef = useRef<DoubleTapController<string> | null>(null);
+  if (!doubleTapRef.current) doubleTapRef.current = createDoubleTap<string>();
+  const tapHitRef = useRef<{ item: ChatItem; box: HTMLElement } | null>(null);
+  const detachTapRef = useRef<(() => void) | null>(null);
+
+  const stopTapTracking = useCallback(() => {
+    detachTapRef.current?.();
+  }, []);
+
+  const ensureTapTracking = useCallback(() => {
+    if (detachTapRef.current) return;
+    const dt = doubleTapRef.current!;
+    const finishIfIdle = () => {
+      if (!dt.isActive() && !dt.hasFirst()) {
+        tapHitRef.current = null;
+        detachTapRef.current?.();
+      }
+    };
+    const cancelAll = () => {
+      dt.cancel();
+      tapHitRef.current = null;
+      detachTapRef.current?.();
+    };
+    const onMove = (ev: PointerEvent) => {
+      if (dt.move(ev)) finishIfIdle();
+    };
+    const onOtherDown = (ev: PointerEvent) => {
+      const box = chatRef.current;
+      // while a finger is down any second pointer is multitouch/pinch; between taps any press outside this chat cancels the pair
+      if (dt.isActive()) {
+        if (dt.otherDown(ev.pointerId)) finishIfIdle();
+        return;
+      }
+      if (dt.hasFirst() && (!box || !(ev.target instanceof Node) || !box.contains(ev.target))) {
+        dt.otherDown(ev.pointerId);
+        finishIfIdle();
+      }
+    };
+    const onUp = (ev: PointerEvent) => {
+      const trigger = dt.up(ev);
+      if (trigger) {
+        const saved = tapHitRef.current;
+        tapHitRef.current = null;
+        detachTapRef.current?.();
+        const sel = window.getSelection();
+        const hasSelection = !!(sel && !sel.isCollapsed && sel.toString().trim());
+        if (
+          saved &&
+          saved.item.id === trigger.target &&
+          saved.box.isConnected &&
+          liveNow.current &&
+          visibleNow.current &&
+          !ctxOpen.current &&
+          !hasSelection &&
+          canRewindTo(saved.item, { turns: turnsHere.current, items: itemsNow.current })
+        ) {
+          setCtx({ x: trigger.x, y: trigger.y, item: saved.item, el: saved.box, touch: true, seq: ++ctxSeq.current });
+        }
+        return;
+      }
+      finishIfIdle();
+    };
+    const onSelectionChange = () => {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim()) cancelAll();
+    };
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerdown', onOtherDown, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', cancelAll, true);
+    window.addEventListener('scroll', cancelAll, true);
+    window.addEventListener('blur', cancelAll);
+    document.addEventListener('selectionchange', onSelectionChange);
+    detachTapRef.current = () => {
+      detachTapRef.current = null;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerdown', onOtherDown, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', cancelAll, true);
+      window.removeEventListener('scroll', cancelAll, true);
+      window.removeEventListener('blur', cancelAll);
+      document.removeEventListener('selectionchange', onSelectionChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    setCtx(null);
+    tapHitRef.current = null;
+    stopTapTracking();
+    doubleTapRef.current?.reset();
+  }, [sid, stopTapTracking]);
+
+  useEffect(() => {
+    if (!live || !visible) {
+      setCtx(null);
+      tapHitRef.current = null;
+      stopTapTracking();
+      doubleTapRef.current?.cancel();
+    }
+  }, [live, visible, stopTapTracking]);
+
+  useEffect(() => {
+    if (ctx && !canRewindTo(ctx.item, { turns: turnsHere.current, items: model.items })) setCtx(null);
+  }, [ctx, model.items]);
+
+  useEffect(
+    () => () => {
+      stopTapTracking();
+      doubleTapRef.current?.reset();
+    },
+    [stopTapTracking],
+  );
+
+  const onFeedPointerDownCapture = useCallback(() => {
+    doubleTapRef.current?.clearSwallow();
+  }, []);
+
+  const onFeedPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      const dt = doubleTapRef.current!;
+      if (e.pointerType !== 'touch') {
+        dt.cancel();
+        tapHitRef.current = null;
+        stopTapTracking();
+        return;
+      }
+      const hit = findFeedRewind(e.target instanceof Element ? e.target : null, chatRef.current, true);
+      const tracked = dt.down(e.nativeEvent, hit ? hit.item.id : null);
+      if (!tracked || !hit) {
+        tapHitRef.current = null;
+        if (!dt.isActive() && !dt.hasFirst()) stopTapTracking();
+        return;
+      }
+      tapHitRef.current = hit;
+      ensureTapTracking();
+    },
+    [findFeedRewind, ensureTapTracking, stopTapTracking],
+  );
+
+  const swallowAfterDoubleTap = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!doubleTapRef.current?.isSwallowing()) return;
+    e.preventDefault();
+    e.stopPropagation();
+  }, []);
+
   const canRewind = rewindOpen({ state: model.session.state, canSend: model.canSend, pending: !!pending, stopping: model.stopping });
 
   const onChatKeyDown = useCallback(
@@ -591,6 +761,12 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
             data-session={sid}
             data-drop={dropState.phase !== 'idle' ? dropState.status : undefined}
             onContextMenu={onFeedMenu}
+            onPointerDownCapture={onFeedPointerDownCapture}
+            onPointerDown={onFeedPointerDown}
+            onMouseDownCapture={swallowAfterDoubleTap}
+            onClickCapture={swallowAfterDoubleTap}
+            onDoubleClickCapture={swallowAfterDoubleTap}
+            onKeyDownCapture={onFeedPointerDownCapture}
             onKeyDown={onChatKeyDown}
             onDragEnter={onChatDragEnter}
             onDragOver={onChatDragOver}
@@ -631,7 +807,7 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
                 />
               </div>
               <ChatDropOverlay state={dropState} />
-              {ctx && <RewindPoint key={`${ctx.item.id}:${ctx.x}:${ctx.y}`} at={ctx} can={canRewind} onPick={setRewindAt} onClose={closeCtx} />}
+              {ctx && <RewindPoint key={`${ctx.item.id}:${ctx.x}:${ctx.y}:${ctx.seq ?? 0}`} at={ctx} can={canRewind} onPick={setRewindAt} onClose={closeCtx} />}
               {layer &&
                 (topAgent?.session_id ? (
                   <LiveAgentLayer key={layer} sessionId={topAgent.session_id} agent={topAgent} nested={inLayer || stack.length > 1} phone={phone} touch={touch} onBack={closeTop} />

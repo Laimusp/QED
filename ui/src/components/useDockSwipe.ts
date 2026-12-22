@@ -163,7 +163,7 @@ export function useDockSwipe(enabled: boolean): (el: HTMLElement | null) => (() 
 /** A press the swipe leaves alone: in a field, or in something between it and the screen that scrolls sideways itself. */
 function ownsSideways(target: EventTarget | null, root: HTMLElement): boolean {
   if (!(target instanceof Element)) return false;
-  if (target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], .menu')) return true;
+  if (target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], .menu, .menu-shield')) return true;
   for (let n: Element | null = target; n && n !== root; n = n.parentElement) {
     if (n.scrollWidth > n.clientWidth + 1) {
       const x = getComputedStyle(n).overflowX;

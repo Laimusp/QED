@@ -4,9 +4,31 @@
  */
 import type { ChatItem, ChatUserItem } from '@shared/api';
 import { toolLabel } from '@shared/labels';
+import type { FeedEntry } from './feed';
 
 /** Claude Code's window of a double press: two Esc within this long (2.1.312). */
 export const REWIND_ESC_MS = 800;
+
+/** Interactive controls inside a feed entry whose taps run their own action and never trigger a touch double-tap rewind (T-355). */
+export const TOUCH_REWIND_SKIP = 'button, a, input, textarea, select, label, [role="button"], [contenteditable=""], [contenteditable="true"]';
+
+/** Subtitle for «Откатить разговор» in the model menu: Esc Esc on desktop, double-tap in the feed on touch screens (T-355). */
+export function rewindMenuHint(touch: boolean): string {
+  return touch
+    ? 'Выбрать сообщение — оно и всё после него уйдут; к любому — двойное касание'
+    : 'Выбрать сообщение — оно и всё после него уйдут; Esc Esc в пустом поле';
+}
+
+/** Resolves the rewindable item for a feed entry (or a `[data-rw]` row inside a tool/agent group); null if not rewindable. */
+export function rewindEntryItem(
+  entry: FeedEntry | undefined,
+  rowId: string | undefined,
+  opts?: { turns?: boolean; items?: readonly ChatItem[] },
+): ChatItem | null {
+  if (!entry || entry.k === 'local') return null;
+  const item = entry.k === 'item' ? entry.item : (entry.items.find((i) => i.id === rowId) ?? entry.items[entry.items.length - 1]);
+  return item && canRewindTo(item, opts) ? item : null;
+}
 
 /** Rows belonging to the current conversation (everything strictly after the latest `clear` / «Новый разговор» note, M1). */
 export function currentConversation(items: readonly ChatItem[]): readonly ChatItem[] {

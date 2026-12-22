@@ -1,6 +1,12 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { ChatItem } from '@shared/api';
-import { EscPair, REWIND_ESC_MS, canRewindTo, commandsAfter, currentConversation, filesAfter, isClaudeItem, rewindOpen, rewindQuote, rewindRows } from './rewind';
+import type { ChatActions } from '../../chat/types';
+import { ChatEnvContext, type ChatEnv } from './env';
+import type { FeedEntry } from './feed';
+import { EscPair, REWIND_ESC_MS, canRewindTo, commandsAfter, currentConversation, filesAfter, isClaudeItem, rewindEntryItem, rewindMenuHint, rewindOpen, rewindQuote, rewindRows } from './rewind';
+import { RewindPoint } from './RewindPoint';
 
 const items: ChatItem[] = [
   { kind: 'user', id: 'u1', at: '', text: 'раз' },
@@ -129,5 +135,63 @@ describe('the rewind points of turns-only vs item-level agents (T-229, T-326)', 
     ];
     expect(currentConversation(withOldAsk).map((i) => i.id)).toEqual(['new-u']);
     expect(currentConversation(withOldAsk).some((i) => i.kind === 'question' && !!i.ask)).toBe(false);
+  });
+});
+
+describe('touch double-tap rewind menu and entry resolution (T-355)', () => {
+  const noop = () => {};
+  const renderPoint = (agent: ChatEnv['agent'], item: ChatItem, opts: { touch?: boolean; can?: boolean } = {}) =>
+    renderToStaticMarkup(
+      createElement(
+        ChatEnvContext.Provider,
+        { value: { actions: {} as ChatActions, refs: () => null, phone: !!opts.touch, touch: !!opts.touch, openAgent: noop, agent } },
+        createElement(RewindPoint, {
+          at: { x: 180, y: 300, item, el: null, touch: opts.touch },
+          can: opts.can ?? true,
+          onPick: noop,
+          onClose: noop,
+        }),
+      ),
+    );
+
+  it('rewindEntryItem resolves single entries, grouped tool/agent rows, and skips local or ineligible items', () => {
+    const t1: ChatItem = { kind: 'tool', id: 'c1', at: '', name: 'Read', title: 'a.ts', status: 'ok' };
+    const t2: ChatItem = { kind: 'tool', id: 'c2', at: '', name: 'Edit', title: 'b.ts', status: 'ok' };
+    const group: FeedEntry = { k: 'tools', id: 'tools:c1', gap: 4, items: [t1, t2] };
+    const local: FeedEntry = { k: 'local', id: 'l1', gap: 4, msg: { id: 'l1', at: '', text: 'идёт' } };
+
+    expect(rewindEntryItem({ k: 'item', id: 'u1', gap: 0, item: items[0] }, undefined, { items })?.id).toBe('u1');
+    expect(rewindEntryItem({ k: 'item', id: 't1', gap: 4, item: items[1] }, undefined, { items })?.id).toBe('t1');
+    expect(rewindEntryItem({ k: 'item', id: 'u4', gap: 4, item: items[6] }, undefined, { items })).toBeNull();
+    expect(rewindEntryItem(local, undefined, { items })).toBeNull();
+    expect(rewindEntryItem(group, 'c1', { items: [t1, t2] })?.id).toBe('c1');
+    expect(rewindEntryItem(group, undefined, { items: [t1, t2] })?.id).toBe('c2');
+    expect(rewindEntryItem(group, 'c1', { turns: true, items: [t1, t2] })).toBeNull();
+  });
+
+  it('rewindMenuHint switches from Esc Esc on desktop to double-tap on touch', () => {
+    expect(rewindMenuHint(false)).toBe('Выбрать сообщение — оно и всё после него уйдут; Esc Esc в пустом поле');
+    expect(rewindMenuHint(true)).toBe('Выбрать сообщение — оно и всё после него уйдут; к любому — двойное касание');
+  });
+
+  it('RewindPoint renders a menu-shield before the menu on touch and names the active agent for all three agents', () => {
+    const desktopHtml = renderPoint('claude', items[1], { touch: false });
+    expect(desktopHtml).not.toContain('menu-shield');
+    expect(desktopHtml).toContain('Откатить сюда');
+
+    const touchClaude = renderPoint('claude', items[1], { touch: true });
+    expect(touchClaude.indexOf('menu-shield')).toBeGreaterThan(-1);
+    expect(touchClaude.indexOf('menu-shield')).toBeLessThan(touchClaude.indexOf('menu sm ctx-menu'));
+    expect(touchClaude).toContain('Откатить сюда');
+    expect(touchClaude).toContain('из памяти Claude');
+
+    const touchCodexUser = renderPoint('codex', items[0], { touch: true });
+    expect(touchCodexUser).toContain('menu-shield');
+    expect(touchCodexUser).toContain('Откатить до этого сообщения');
+
+    const touchAgyBusy = renderPoint('antigravity', items[1], { touch: true, can: false });
+    expect(touchAgyBusy).toContain('menu-shield');
+    expect(touchAgyBusy).toContain('disabled=""');
+    expect(touchAgyBusy).toContain('когда Antigravity закончит ход или получит ответ');
   });
 });

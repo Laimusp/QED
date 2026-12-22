@@ -2485,6 +2485,7 @@ button.ct-row:hover .ct-title,
   display: flex;
   flex-direction: column;
   max-height: min(420px, calc(100cqh - 150px));
+  overflow-y: auto;
   animation-name: pop-in-up;
 }
 .rw-head {
@@ -3584,6 +3585,10 @@ button.ct-row:hover .ct-title,
 .chat.phone .menu.cmp-menu {
   max-width: calc(100cqw - 32px);
 }
+.chat.phone .menu.sm.ctx-menu {
+  min-width: min(260px, calc(100vw - 8px));
+  max-width: min(320px, calc(100vw - 8px));
+}
 /* a file a row of its own: the name is read whole more often than not */
 .chat.phone .cf {
   flex: 1 1 100%;
@@ -3596,6 +3601,16 @@ button.ct-row:hover .ct-title,
 }
 
 /* ---------- a finger: targets of 40–44, presses answer with a step of the background, no hover -------------------- */
+/* double-tap opens the rewind menu without browser double-tap-to-zoom; panning, pinch-zoom and long-press selection stay intact (T-355) */
+.chat.touch .chat-scroll {
+  touch-action: manipulation;
+}
+.chat.touch .menu.ctx-menu .item:active {
+  background: var(--fill-2);
+}
+.chat.touch .rw-actions .btn {
+  min-height: var(--ctl-lg);
+}
 .chat.touch .ct-row {
   min-height: 40px;
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { anchorMenuPlace, menuPlace, menuWidth, photoMenuPlace, pointMenuPlace, visibleViewport, type ColumnBox } from './menu';
+import { PHONE_EDGE, anchorMenuPlace, menuPlace, menuWidth, photoMenuPlace, pointMenuPlace, visibleViewport, type ColumnBox } from './menu';
 
 // numbers of the stand: window 1220×800 with the panel, columns 260 (the box 259 wide, the thin bar 10 px)
 const queue: ColumnBox = { left: 0, top: 161, width: 249, height: 318, bar: 10 }; // scrolls: the bar is there
@@ -69,6 +69,24 @@ describe('menu at the pointer', () => {
 
   it('taller than the window: as high as the window, scrolls inside', () => {
     expect(pointMenuPlace({ width: 1440, height: 300 }, { x: 200, y: 150 }, menu)).toEqual({ left: 200, top: 4, up: false, maxH: 292 });
+  });
+
+  it('touch double-tap (T-355): centres around tap, offsets vertically, respects PHONE_EDGE and visualViewport', () => {
+    const phone = { left: 0, top: 0, width: 390, height: 844 };
+    const small = { width: 300, height: 80 };
+    const opts = { bottomEdge: PHONE_EDGE, offsetY: 8, centerX: true };
+    // centre tap: centred horizontally, opens 8 px below tap
+    expect(pointMenuPlace(phone, { x: 195, y: 300 }, small, opts)).toEqual({ left: 45, top: 308, up: false });
+    // tap near left edge: clamped 4 px from left
+    expect(pointMenuPlace(phone, { x: 40, y: 300 }, small, opts)).toEqual({ left: 4, top: 308, up: false });
+    // tap near right edge (user bubble): clamped 4 px from right
+    expect(pointMenuPlace(phone, { x: 350, y: 300 }, small, opts)).toEqual({ left: 86, top: 308, up: false });
+    // tap near bottom (inside PHONE_EDGE = 16): flips 8 px above tap
+    expect(pointMenuPlace(phone, { x: 195, y: 760 }, small, opts)).toEqual({ left: 45, top: 672, up: true });
+    // Safari iOS shifted visualViewport
+    const safari = { left: 0, top: 120, width: 390, height: 420 };
+    expect(pointMenuPlace(safari, { x: 195, y: 480 }, small, opts)).toEqual({ left: 45, top: 392, up: true });
+    expect(pointMenuPlace(safari, { x: 195, y: 130 }, small, opts)).toEqual({ left: 45, top: 138, up: false });
   });
 });
 
