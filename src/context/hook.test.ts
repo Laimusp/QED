@@ -16,6 +16,7 @@ import {
   BOARD_CHAT_CLOSE_RULE,
   BOARD_CHAT_START_RULE,
   FILE_RULE,
+  fileRule,
   LOOSE_TASK_RULE,
   CANDIDATES_RESERVE_CHARS,
   HINT_MAX_TASKS,
@@ -167,6 +168,24 @@ describe('hook session-start', () => {
     expect(FILE_RULE).toContain('/qed-visual');
     expect(ctx).not.toContain(root); // no absolute path
     expect(readSession(root, SID)).toMatchObject({ task: null, state: 'running' });
+  });
+
+  it('T-351: disabling qed-visual removes /qed-visual mention from FILE_RULE across card, project hint, loose chat and runHook', async () => {
+    const root = fixtureRepo();
+    const noVisualRule = fileRule(['qed-visual']);
+    expect(noVisualRule).toContain('автономный файл без CDN');
+    expect(noVisualRule).not.toMatch(/qed-visual/i);
+    expect(claimsDone(noVisualRule)).toBe(false);
+    expect(fileRule([])).toBe(FILE_RULE);
+    const qedHomeDir = tmpDir('qed-hook-skills-');
+    fs.writeFileSync(path.join(qedHomeDir, 'settings.json'), JSON.stringify({ disabled_skills: ['qed-visual'] }));
+    const rNoVis = await runHook('session-start', hookPayload('session-start', { cwd: root }), env({ QED_TASK: 'T-002', QED_HOME: qedHomeDir }));
+    const ctxNoVis: string = JSON.parse(rNoVis.stdout).hookSpecificOutput.additionalContext;
+    expect(ctxNoVis).toContain(noVisualRule);
+    expect(ctxNoVis).not.toMatch(/qed-visual/i);
+    const rHintNoVis = await runHook('session-start', hookPayload('session-start', { cwd: root }), env({ QED_HOME: qedHomeDir }));
+    expect(JSON.parse(rHintNoVis.stdout).hookSpecificOutput.additionalContext as string).not.toMatch(/qed-visual/i);
+    expect(looseChatHint(root, false, ['qed-visual'])).not.toMatch(/qed-visual/i);
   });
 
   it('T-225: a chat the board opened (QED_SESSION) starts a task by `qed open`, not in itself', async () => {

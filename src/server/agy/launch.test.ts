@@ -39,6 +39,17 @@ describe('Antigravity launch systemPrompt and style priority (T-276)', () => {
     expect(systemPrompt({ cwd, answer_style: 'default' }, home)).toBe([QED_RULES, 'Правила проекта (CLAUDE.md в корне папки):\nПравила проекта.'].join('\n\n'));
   });
 
+  it('T-351: omits /qed-visual references from SDVG systemPrompt when qed-visual is disabled', () => {
+    fs.writeFileSync(
+      path.join(home, 'output-styles', 'qed-sdvg.md'),
+      '---\nname: SDVG\ndescription: x\n---\n# Стиль «СДВГ»\nТихий старт.\n  - Предложить «живой конвейер» из `/qed-visual`.\n',
+    );
+    expect(systemPrompt({ cwd, answer_style: 'adhd' }, home)).toContain('/qed-visual');
+    const withoutVisual = sessionParams({ cwd, answer_style: 'adhd' }, home, { disabledSkills: ['qed-visual'] });
+    expect(withoutVisual.systemPrompt).toContain('Тихий старт.');
+    expect(withoutVisual.systemPrompt).not.toMatch(/qed-visual/i);
+  });
+
   it('sessionParams forwards cwd and systemPrompt', () => {
     expect(sessionParams({ cwd, answer_style: 'default' })).toEqual({ cwd, systemPrompt: QED_RULES });
   });

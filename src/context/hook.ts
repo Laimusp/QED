@@ -9,7 +9,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { HookEvent, HookIngest, LinkWaitResponse, SessionOriginResponse } from '../shared/api.js';
+import type { HookEvent, HookIngest, LinkWaitResponse, OptionalSkillName, SessionOriginResponse } from '../shared/api.js';
 import { DEFAULT_AGENT, LINK_WAIT_MAX_SEC, QED_SUBAGENT_RULE, ROUTES, SKILL_DONE, SKILL_TASK, agentOf, type AgentKind } from '../shared/api.js';
 import { answerOnPrompt, answerOnStop, readAnswer, writeAnswer, type AnswerFile } from '../shared/answer.js';
 import {
@@ -603,6 +603,13 @@ export const FILE_RULE =
   '«Сделай артефакт» — ссылка Artifact; «…и приложи в чат» — файл через `attach_file`/SendUserFile, без публикации; новый — в scratchpad, не в проект. ' +
   'HTML и отчёт — автономный файл без CDN, `localStorage` и `fetch`, адаптивный UI/UX в тёмной палитре QED под телефон (`viewport-fit=cover`, цели ≥ 44 px, таблицы с прокруткой), ноутбук и ПК; `/qed-visual`.';
 
+const FILE_RULE_VISUAL_SUFFIX_RE = /;\s*(?:для схем и отчётов бери шаблоны\s+)?`\/qed-visual`(?=\.)/;
+
+/** `FILE_RULE` without `/qed-visual` template references when `qed-visual` is disabled (T-351). */
+export function fileRule(disabledSkills: readonly OptionalSkillName[] = []): string {
+  return disabledSkills.includes('qed-visual') ? FILE_RULE.replace(FILE_RULE_VISUAL_SUFFIX_RE, '') : FILE_RULE;
+}
+
 /**
  * The rule of a task started at once on the person's word in a chat (T-207, `qed open --now`, the note `startedNow`):
  * the chat that made it gave the description, the criteria and the links, so its start asks nothing — no description,
@@ -647,6 +654,8 @@ export interface RenderCardOptions {
   max?: number;
   /** `conflictsSettled` of the card: «Связи» say which conflicts are settled already */
   settled?: Readonly<Record<string, string>>;
+  /** T-351: disabled built-in optional skills (suppresses `/qed-visual` mention in `FILE_RULE`) */
+  disabledSkills?: readonly OptionalSkillName[];
 }
 
 /**
@@ -673,7 +682,7 @@ export function renderCard(t: Task, titleOf: TitleOf = noTitles, opts: RenderCar
   ];
   const kind = taskKind(t);
   const now = startNowRule(t, titleOf);
-  const rules = [...(kind === 'analysis' ? [analysisRule(t.id)] : []), consentRule(kind), ...(now ? [now] : []), ASK_RULE, FILE_RULE];
+  const rules = [...(kind === 'analysis' ? [analysisRule(t.id)] : []), consentRule(kind), ...(now ? [now] : []), ASK_RULE, fileRule(opts.disabledSkills)];
   const head = [`# Карточка ${t.id}`, ...fields.map(([k, v]) => `${k}: ${fmt(v)}`), ...rules].join('\n');
   let body = bodyWithLinks(t, titleOf, opts.noteOf, opts.settled).trim();
   for (const section of CARD_GIVES_WAY) {
@@ -786,7 +795,7 @@ export const BOARD_CHAT_CLOSE_RULE =
  * Context without a known task (a chat from the board too): project, tasks in work, how to start one, the consent rule.
  * `board` — a terminal the board opened (env `QED_SESSION`): a task starts in its own session (`BOARD_CHAT_START_RULE`).
  */
-export function sessionStartHint(root: string, tasks: Task[], board = false): string {
+export function sessionStartHint(root: string, tasks: Task[], board = false, disabledSkills?: readonly OptionalSkillName[]): string {
   const doing = tasks.filter((t) => t.status === 'doing');
   const shown = doing.slice(0, HINT_MAX_TASKS).map((t) => taskRef(t.id, t.title));
   const more = doing.length > shown.length ? ` и ещё ${doing.length - shown.length}` : '';
@@ -798,7 +807,7 @@ export function sessionStartHint(root: string, tasks: Task[], board = false): st
     OUTSIDE_TASKS_RULE,
     consentRule(),
     ASK_RULE,
-    FILE_RULE,
+    fileRule(disabledSkills),
     ...(board ? [BOARD_CHAT_CLOSE_RULE] : []),
   ].join('\n');
 }
@@ -815,14 +824,14 @@ export const LOOSE_TASK_RULE =
  * hint of them; how it gets into a project; how a project's task is made and opened (T-225); the consent rule and the
  * questions, as in every chat.
  */
-export function looseChatHint(root: string, board = false): string {
+export function looseChatHint(root: string, board = false, disabledSkills?: readonly OptionalSkillName[]): string {
   return [
     `QED: чат без проекта — ты работаешь в папке ${root}: задач, записей решений и git здесь нет.`,
     'Нужен проект — человек перетащит строку этого чата в «Сессиях» доски на нужный проект: разговор продолжится в его папке.',
     LOOSE_TASK_RULE,
     consentRule(),
     ASK_RULE,
-    FILE_RULE,
+    fileRule(disabledSkills),
     ...(board ? [BOARD_CHAT_CLOSE_RULE] : []),
   ].join('\n');
 }
@@ -984,8 +993,15 @@ export function imagesBlock(root: string, t: Task): string {
  * nearby; at last the card's own tail (its fields and «Связи» alone over the limit). The footer — where the whole table
  * of contents is — always stays.
  */
-export function sessionStartContext(root: string, task: string | null, out: HookResult, card?: Task | null, board = false): string {
-  return sessionStart(root, task, out, card, board).text;
+export function sessionStartContext(
+  root: string,
+  task: string | null,
+  out: HookResult,
+  card?: Task | null,
+  board = false,
+  disabledSkills?: readonly OptionalSkillName[],
+): string {
+  return sessionStart(root, task, out, card, board, 0, disabledSkills).text;
 }
 
 /** The context of a session start (`sessionStartContext`) and the records its lines «Может касаться» showed. */
@@ -995,14 +1011,22 @@ export interface SessionStartShown {
   candidates: string[];
 }
 
-export function sessionStart(root: string, task: string | null, out: HookResult, card?: Task | null, board = false, reserve = 0): SessionStartShown {
+export function sessionStart(
+  root: string,
+  task: string | null,
+  out: HookResult,
+  card?: Task | null,
+  board = false,
+  reserve = 0,
+  disabledSkills?: readonly OptionalSkillName[],
+): SessionStartShown {
   let t: Task | null = card ?? null;
   if (card === undefined) {
     const read = readCard(root, task);
     if (read.error) out.stderr += `qed hook: карточка ${task} не читается (${read.error}), даю общую подсказку\n`;
     t = read.card;
   }
-  if (!t) return { text: isLooseRoot(root) ? looseChatHint(root, board) : sessionStartHint(root, listTasksSafe(root).tasks, board), candidates: [] };
+  if (!t) return { text: isLooseRoot(root) ? looseChatHint(root, board, disabledSkills) : sessionStartHint(root, listTasksSafe(root).tasks, board, disabledSkills), candidates: [] };
   const live = liveTasks(root, t);
   // in a task worktree the main checkout's records count too: an analysis closed there after the copy was made
   const { records } = listRecordsWithMain(root);
@@ -1050,10 +1074,10 @@ export function sessionStart(root: string, task: string | null, out: HookResult,
   const noteOf = openAnalysisNote(root);
   // the fullest form of the blocks that fits next to the card cut as far as it goes (the candidates may get no room)
   const sizeOf = ([n, f, d, c]: [string, string, string, string]) => pics.length + gist.length + n.length + f.length + d.length + c.length + footer.length;
-  const [nearby, feet, disputed, coord] = forms.find((v) => renderCard(t, titleOf, { noteOf, settled, max: cap - sizeOf(v) }).length + sizeOf(v) <= cap) ?? forms[forms.length - 1];
+  const [nearby, feet, disputed, coord] = forms.find((v) => renderCard(t, titleOf, { noteOf, settled, disabledSkills, max: cap - sizeOf(v) }).length + sizeOf(v) <= cap) ?? forms[forms.length - 1];
   const fixed = pics.length + gist.length + nearby.length + feet.length + disputed.length + coord.length + footer.length;
   const want = cands.length ? candHead.length + cands.join('\n').length : 0;
-  let text = renderCard(t, titleOf, { noteOf, settled, max: cap - fixed - Math.min(want, CANDIDATES_RESERVE_CHARS) });
+  let text = renderCard(t, titleOf, { noteOf, settled, disabledSkills, max: cap - fixed - Math.min(want, CANDIDATES_RESERVE_CHARS) });
   // поля карточки и «Связи» сами больше лимита — режем хвост карточки, лимит Claude Code (10 000) нарушать нельзя
   if (text.length + fixed > cap) text = `${text.slice(0, Math.max(0, cap - fixed - 2))} …`;
 
@@ -1535,6 +1559,15 @@ export function rolesBlock(env: NodeJS.ProcessEnv, out: HookResult): string {
   }
 }
 
+function disabledSkillsOf(env: NodeJS.ProcessEnv): OptionalSkillName[] {
+  try {
+    const file = settingsPath(env.QED_HOME ? env : process.env);
+    return readSettings(file).disabled_skills ?? [];
+  } catch {
+    return [];
+  }
+}
+
 export async function runHook(eventName: string, stdinText: string, env: NodeJS.ProcessEnv = process.env): Promise<HookResult> {
   const out: HookResult = { stdout: '', stderr: '' };
   try {
@@ -1642,8 +1675,9 @@ export async function runHook(eventName: string, stdinText: string, env: NodeJS.
     // the start's context before the session file: the file keeps which records its lines showed (T-244)
     let start: SessionStartShown | null = null;
     const roles = event === 'session-start' ? rolesBlock(env, out) : '';
+    const disabledSkills = event === 'session-start' ? disabledSkillsOf(env) : [];
     try {
-      if (event === 'session-start') start = sessionStart(root, task, out, told.card, !!env.QED_SESSION?.trim(), roles ? roles.length + 2 : 0);
+      if (event === 'session-start') start = sessionStart(root, task, out, told.card, !!env.QED_SESSION?.trim(), roles ? roles.length + 2 : 0, disabledSkills);
     } catch (e) {
       out.stderr += `qed hook: контекст старта: ${(e as Error).message}\n`;
     }

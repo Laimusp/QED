@@ -2,16 +2,16 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { EFFORT_LEVELS, clampEffort, isModelValue, type ModelOption } from '../shared/api.js';
-import { EFFORT_LABEL } from '../shared/labels.js';
-import { DEFAULT_CONFIG } from '../shared/schema.js';
+import { BUILTIN_SKILLS, CORE_SKILLS, EFFORT_LEVELS, OPTIONAL_SKILLS, clampEffort, isCoreSkill, isModelValue, isOptionalSkill, isSkillDisabled, type ModelOption, type OptionalSkillName } from '../shared/api.js';
+import { BUILTIN_SKILL_HINT, BUILTIN_SKILL_LABEL, CORE_SKILL_BADGE_LABEL, EFFORT_LABEL } from '../shared/labels.js';
+import { DEFAULT_CONFIG, claimsDone } from '../shared/schema.js';
 import { isDeferredTrusted, trustDeferred } from '../shared/deferred-trust.js';
 import { parseStartAt, startAtFull } from '../shared/startat.js';
 import { chatEffortEnv, chatModelEnv, inheritedEffort, parseSettingsUpdate, readSettings, settingsLog, settingsPath, settingsResponse, writeHelperSettings, writeSettings } from './settings.js';
 import { parseAgyModelList } from './agy/models.js';
 import { networkFile, networkFromRaw } from './voice/network.js';
 
-const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
+const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
 
 describe('board settings file (~/.qed/settings.json)', () => {
   let dir: string;
@@ -561,6 +561,52 @@ describe('what the server says and logs', () => {
       'Discord Application ID: не задан',
       'белый список проектов для Discord: пуст — названия скрыты',
     ]);
+  });
+
+  it('T-351: disabled_skills defaults to empty, protects core skills, validates, persists and logs', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-settings-skills-'));
+    try {
+      const file = path.join(dir, 'settings.json');
+      expect(readSettings(file)).toEqual(NONE);
+      // Hand-edited file with core skills & garbage: only optional skills survive
+      fs.writeFileSync(file, JSON.stringify({ disabled_skills: ['qed-visual', 'qed-task', 'qed-done', 'qed-visual', 'unknown', 42] }));
+      expect(readSettings(file).disabled_skills).toEqual(['qed-visual']);
+      expect(isSkillDisabled(readSettings(file), 'qed-visual')).toBe(true);
+      expect(isSkillDisabled(readSettings(file), 'qed-task')).toBe(false);
+      // Reject core skills, unknown names, non-arrays, non-strings
+      for (const core of CORE_SKILLS) {
+        expect(parseSettingsUpdate({ disabled_skills: [core] }), core).toMatch(/отключить нельзя/);
+        expect(isCoreSkill(core)).toBe(true);
+        expect(isOptionalSkill(core)).toBe(false);
+      }
+      for (const bad of ['qed-visual', null, 123, ['unknown'], ['qed-visual', 1]]) {
+        expect(parseSettingsUpdate({ disabled_skills: bad }), String(bad)).toBeTypeOf('string');
+      }
+      // Accept optional skills with deduplication
+      expect(parseSettingsUpdate({ disabled_skills: ['qed-visual', 'qed-later', 'qed-visual'] })).toEqual({
+        disabled_skills: ['qed-visual', 'qed-later'],
+      });
+      const saved = writeSettings({ disabled_skills: ['qed-visual', 'qed-later'] }, file);
+      expect(saved.disabled_skills).toEqual(['qed-visual', 'qed-later']);
+      expect(readSettings(file)).toEqual({ ...NONE, disabled_skills: ['qed-visual', 'qed-later'] });
+      expect(settingsLog({ disabled_skills: ['qed-visual', 'qed-later'] }, saved)).toEqual([
+        'отключённые встроенные скиллы: /qed-visual, /qed-later',
+      ]);
+      const restored = writeSettings({ disabled_skills: [] }, file);
+      expect(restored.disabled_skills).toEqual([]);
+      expect(settingsLog({ disabled_skills: [] }, restored)).toEqual(['отключённые встроенные скиллы: нет — все включены']);
+      // All skill labels and hints exist and never trigger Stop closing detection
+      for (const name of BUILTIN_SKILLS) {
+        expect(BUILTIN_SKILL_LABEL[name], name).toBeTruthy();
+        expect(BUILTIN_SKILL_HINT[name], name).toBeTruthy();
+        expect(claimsDone(BUILTIN_SKILL_LABEL[name]), name).toBe(false);
+        expect(claimsDone(BUILTIN_SKILL_HINT[name]), name).toBe(false);
+      }
+      expect(claimsDone(CORE_SKILL_BADGE_LABEL)).toBe(false);
+      expect(new Set([...CORE_SKILLS, ...OPTIONAL_SKILLS])).toEqual(new Set(BUILTIN_SKILLS));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('a line per changed setting, in words', () => {

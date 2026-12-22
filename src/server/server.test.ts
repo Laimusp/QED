@@ -90,7 +90,7 @@ import {
 } from './server-testkit.js';
 
 describe('qed serve (HTTP + WS)', () => {
-  const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default', chat_agent: 'claude', task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, discord_presence: false, discord_app_id: null, discord_project_whitelist: [], discord_games_extra: [], discord_games_ignore: [] };
+  const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [], git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default', chat_agent: 'claude', task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, discord_presence: false, discord_app_id: null, discord_project_whitelist: [], discord_games_extra: [], discord_games_ignore: [] };
   let root: string;
   let srv: RunningServer;
   let base: string;
@@ -806,6 +806,71 @@ human_reviewed: false
       expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({});
     } finally {
       fs.rmSync(file, { force: true });
+    }
+  });
+
+  it('T-351: PATCH /api/settings disabled_skills rejects core skills, syncs Claude/Codex skill files without touching skills/, clears command cache and restores on enable', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-skills-srv-'));
+    const claudeHome = path.join(tmp, 'claude');
+    const settingsFile = path.join(tmp, 'settings.json');
+    const { syncClaudeSkills } = await import('../shared/skills.js');
+    const { codexSkillRoots, qedSkillsDir } = await import('./codex/session.js');
+    const { PACKAGE_ROOT } = await import('../shared/self.js');
+    // Seed an installed Claude Code home as `qed install` does
+    syncClaudeSkills({ claudeHome, disabledSkills: [] });
+    expect(fs.existsSync(path.join(claudeHome, 'skills', 'qed-visual', 'SKILL.md'))).toBe(true);
+    expect(fs.readFileSync(path.join(claudeHome, 'output-styles', 'qed-sdvg.md'), 'utf8')).toContain('/qed-visual');
+
+    const s2 = await startServer({
+      root,
+      port: 0,
+      runner: fake,
+      staticDir: null,
+      watch: false,
+      mergeRetryMs: 0,
+      recentFile: path.join(tmp, 'recent.json'),
+      settingsFile,
+      claudeHome,
+      log: () => {},
+    });
+    const clearSpy = vi.spyOn(s2.app.commands, 'clear');
+    try {
+      expect((await api<SettingsResponse>(s2.url, 'GET', '/api/settings')).body.settings.disabled_skills).toEqual([]);
+
+      // Core skills cannot be disabled
+      const badCore = await api<ErrorResponse>(s2.url, 'PATCH', '/api/settings', { disabled_skills: ['qed-task'] });
+      expect(badCore.status).toBe(400);
+      expect(badCore.body.error).toContain('/qed-task');
+      expect(clearSpy).not.toHaveBeenCalled();
+
+      // Disable qed-visual: removed from Claude home + SDVG style + Codex stage, source skills/ untouched
+      const off = await api<SettingsResponse>(s2.url, 'PATCH', '/api/settings', { disabled_skills: ['qed-visual'] });
+      expect(off.status, off.text).toBe(200);
+      expect(off.body.settings.disabled_skills).toEqual(['qed-visual']);
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(path.join(claudeHome, 'skills', 'qed-visual'))).toBe(false);
+      expect(fs.existsSync(path.join(claudeHome, 'skills', 'qed-task', 'SKILL.md'))).toBe(true);
+      expect(fs.readFileSync(path.join(claudeHome, 'output-styles', 'qed-sdvg.md'), 'utf8')).not.toMatch(/qed-visual/i);
+      const codexStage = path.join(path.dirname(settingsFile), 'codex-skills');
+      expect(fs.existsSync(path.join(codexStage, 'qed-visual'))).toBe(false);
+      expect(fs.existsSync(path.join(codexStage, 'qed-task', 'SKILL.md'))).toBe(true);
+      // Package source files and templates are never deleted
+      expect(fs.existsSync(path.join(PACKAGE_ROOT, 'skills', 'qed-visual', 'SKILL.md'))).toBe(true);
+      expect(fs.existsSync(path.join(PACKAGE_ROOT, 'skills', 'qed-visual', 'templates'))).toBe(true);
+
+      // Re-enable qed-visual: restored in Claude home + SDVG style, Codex returns to package skills/, settings file empty
+      const on = await api<SettingsResponse>(s2.url, 'PATCH', '/api/settings', { disabled_skills: [] });
+      expect(on.status, on.text).toBe(200);
+      expect(on.body.settings.disabled_skills).toEqual([]);
+      expect(clearSpy).toHaveBeenCalledTimes(2);
+      expect(fs.existsSync(path.join(claudeHome, 'skills', 'qed-visual', 'SKILL.md'))).toBe(true);
+      expect(fs.readFileSync(path.join(claudeHome, 'output-styles', 'qed-sdvg.md'), 'utf8')).toContain('/qed-visual');
+      expect(codexSkillRoots(on.body.settings.disabled_skills, { stageDir: codexStage })).toEqual([qedSkillsDir()]);
+      expect(JSON.parse(fs.readFileSync(settingsFile, 'utf8'))).toEqual({ disabled_skills: [] });
+    } finally {
+      clearSpy.mockRestore();
+      await s2.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 

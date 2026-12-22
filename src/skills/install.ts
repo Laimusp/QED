@@ -22,14 +22,25 @@
  * Ours are recognised by `command` ending the CLI path with `dist/cli.js` or `src/cli.ts` followed by `hook <event>`
  * (path-independent, so a moved package updates its entries instead of duplicating them; both `/` and `\` accepted).
  */
-import { InstallFiles } from './install-files.js';
+import { BUILTIN_SKILLS, isOptionalSkill, type BuiltinSkillName, type OptionalSkillName } from '../shared/api.js';
+import { PACKAGE_ROOT, selfCommand } from '../shared/self.js';
+import { readSettings, serverLogPath, settingsPath as boardSettingsPath } from '../shared/settings.js';
+import {
+  InstallFiles,
+  STYLES_DIR,
+  STYLE_FILES,
+  claudeHomeDir,
+  renderStyleFile,
+  type SkillAction,
+  type SkillChange,
+  type StyleAction,
+  type StyleChange,
+} from '../shared/skills.js';
 import { LauncherFiles } from './launcher-files.js';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PACKAGE_ROOT, selfCommand } from '../shared/self.js';
-import { serverLogPath } from '../shared/settings.js';
 import {
   EXE_NAME,
   buildLauncherExe,
@@ -43,8 +54,9 @@ import {
   type ExeAction,
 } from './launcher.js';
 
-export const SKILL_NAMES = ['qed-task', 'qed-done', 'qed-release', 'qed-review', 'qed-agent', 'qed-notify', 'qed-later', 'qed-visual', 'qed-device'] as const;
-export type SkillName = (typeof SKILL_NAMES)[number];
+export const SKILL_NAMES = BUILTIN_SKILLS;
+export type SkillName = BuiltinSkillName;
+export { STYLE_FILES, STYLES_DIR, claudeHomeDir, type SkillAction, type SkillChange, type StyleAction, type StyleChange };
 
 export interface HookSpec {
   /** settings.json event key */
@@ -76,18 +88,6 @@ export const HOOK_SPECS: readonly HookSpec[] = [
 ];
 
 export const SETTINGS_FILE = 'settings.json';
-
-/** Both optional styles follow the same ownership checks as the skills. */
-export const STYLE_FILES = [
-  { file: 'qed-sdvg.md', label: 'СДВГ' },
-  { file: 'sut.md', label: 'Суть' },
-] as const;
-export const STYLES_DIR = 'output-styles';
-
-/** env QED_CLAUDE_HOME → env CLAUDE_CONFIG_DIR → ~/.claude */
-export function claudeHomeDir(env: NodeJS.ProcessEnv = process.env): string {
-  return path.resolve(env.QED_CLAUDE_HOME || env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
-}
 
 /** Characters that need no quoting in bash / cmd / PowerShell (conservative). */
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_./:+=@%,-]+$/;
@@ -131,21 +131,6 @@ export interface HookChange {
   timeout: number;
   matcher: string;
 }
-export type SkillAction = StyleAction;
-export interface SkillChange {
-  name: SkillName;
-  path: string;
-  action: SkillAction;
-}
-/** `kept` — a file of the person's own stays as it is (a starter style, `STYLE_FILES`). */
-export type StyleAction = 'copied' | 'updated' | 'unchanged' | 'kept' | 'removed' | 'absent';
-export interface StyleChange {
-  file: string;
-  /** the style's name for a person: «СДВГ», «Суть» */
-  label: string;
-  path: string;
-  action: StyleAction;
-}
 export interface InstallResult {
   mode: 'install' | 'uninstall';
   dryRun: boolean;
@@ -173,6 +158,8 @@ export interface InstallOptions extends LauncherOverrides {
   stylesSource?: string;
   /** override hookCommandLine (tests) */
   commandLine?: (arg: string) => string;
+  /** override disabled built-in optional skills (default: read from ~/.qed/settings.json) */
+  disabledSkills?: readonly OptionalSkillName[];
 }
 
 // ---------- Windows launcher: QED.exe + QED.lnk on the desktop + qed-serve.cmd in the package ----------------
@@ -675,20 +662,29 @@ function install(o: InstallOptions, home: string): InstallResult {
   const plan = planHooks(current, { uninstall, commandLine, file: settingsPath });
   const settingsChanged = JSON.stringify(plan.next) !== JSON.stringify(current);
 
+  const disabled = [...new Set((o.disabledSkills ?? readSettings(boardSettingsPath(o.env ?? process.env)).disabled_skills ?? []).filter(isOptionalSkill))];
+  const disabledSet = new Set<string>(disabled);
+
   const files = new InstallFiles(home, SKILL_NAMES, STYLE_FILES.map(s => STYLES_DIR + '/' + s.file), uninstall);
   const skillPlan: SkillChange[] = SKILL_NAMES.map(name => {
     const src = path.join(skillsSource, name);
-    if (!uninstall && !fs.statSync(path.join(src, 'SKILL.md'), { throwIfNoEntry: false })?.isFile()) {
+    const remove = uninstall || disabledSet.has(name);
+    if (!remove && !fs.statSync(path.join(src, 'SKILL.md'), { throwIfNoEntry: false })?.isFile()) {
       throw new Error(`навык ${name} не найден в пакете QED — ничего не изменено (${src})`);
     }
-    return { name, path: path.join(home, 'skills', name), action: files.skill(name, src) };
+    return { name, path: path.join(home, 'skills', name), action: files.skill(name, src, remove) };
   });
   const stylePlan: StyleChange[] = STYLE_FILES.map(({ file, label }) => {
     const src = path.join(stylesSource, file);
     if (!uninstall && !fs.statSync(src, { throwIfNoEntry: false })?.isFile()) {
       throw new Error(`стиль ответов «${label}» не найден в пакете QED — ничего не изменено (${src})`);
     }
-    return { file, label, path: path.join(home, STYLES_DIR, file), action: files.style(STYLES_DIR + '/' + file, src) };
+    return {
+      file,
+      label,
+      path: path.join(home, STYLES_DIR, file),
+      action: files.style(STYLES_DIR + '/' + file, src, (raw) => renderStyleFile(file, raw, disabled), uninstall),
+    };
   });
 
   let backup: string | null = null;

@@ -703,13 +703,20 @@ describe('the device listener', () => {
       expect(mePhone.body).toMatchObject({ where: 'device', device: { id: phone.id, permissions: { settings: false } } });
 
       // MacBook can now change settings and reach helpers, providers, voice, roles, profiles and update routes
-      const patched = await dreq<{ settings: { draft_sync: boolean; agent_permissions: string } }>(r.port, 'PATCH', '/api/settings', {
+      const patched = await dreq<{ settings: { draft_sync: boolean; agent_permissions: string; disabled_skills: string[] } }>(r.port, 'PATCH', '/api/settings', {
         cookie: mac.cookie,
         origin: ORIGIN,
-        body: { draft_sync: true, agent_permissions: 'full' },
+        body: { draft_sync: true, agent_permissions: 'full', disabled_skills: ['qed-visual'] },
       });
       expect(patched.status).toBe(200);
-      expect(patched.body.settings).toMatchObject({ draft_sync: true, agent_permissions: 'full' });
+      expect(patched.body.settings).toMatchObject({ draft_sync: true, agent_permissions: 'full', disabled_skills: ['qed-visual'] });
+      const restoredSkills = await dreq<{ settings: { disabled_skills: string[] } }>(r.port, 'PATCH', '/api/settings', {
+        cookie: mac.cookie,
+        origin: ORIGIN,
+        body: { disabled_skills: [] },
+      });
+      expect(restoredSkills.status).toBe(200);
+      expect(restoredSkills.body.settings.disabled_skills).toEqual([]);
 
       for (const [method, p, body] of [
         ['PATCH', '/api/helpers/codex', {}],

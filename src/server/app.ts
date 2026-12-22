@@ -41,6 +41,7 @@ import {
   type AgyModelsResponse,
   type AppState,
   type AwaySession,
+  type BoardSettings,
   type ChatFile,
   type ChatFileDbResponse,
   type ChatFileSaveResponse,
@@ -86,6 +87,7 @@ import {
 import { isDeferredTrusted } from '../shared/deferred-trust.js';
 import { isRepo, refusedRepo, trustArgs, trustableRepo } from '../shared/git.js';
 import { acquireMergeLock } from '../shared/mainlock.js';
+import { claudeHomeDir, syncClaudeSkills } from '../shared/skills.js';
 import { TRUST_STEP, commandWords, projectCommands, trustCommands, untrustedCommands } from '../shared/trust.js';
 import { AGENT_LABEL, AGENT_WHO, CHAT_REF, CHAT_UNTITLED, LOOSE_REF, REVIEWED_LABEL, TASK_ACTION_LABEL, TASK_STATUS_LABEL, idleSleepDuration, oneLine, plural, shorten, taskRef } from '../shared/labels.js';
 import {
@@ -220,14 +222,14 @@ import { cloudCodeUrl, geoProblem } from './agy/env.js';
 import { CodexSessions } from './codex/registry.js';
 import { CodexDriver, codexProfileText } from './codex/driver.js';
 import { AgyDriver, agyProfileText } from './agy/driver.js';
-import { dropSubagentProfile, pruneServerProfiles, pruneSubagentProfiles } from './agy/profile.js';
+import { clearProfileCache, dropSubagentProfile, pruneServerProfiles, pruneSubagentProfiles } from './agy/profile.js';
 import type { AgyTurnOutcome } from './agy/session.js';
 import { runQedHook } from './agent/hooks.js';
 import { AgentRegistry, type AgentHost } from './agent/driver.js';
 import { writeProviderCatalog } from './codex/catalog.js';
 import { hostEnv, threadParams } from './codex/launch.js';
 import { allowedCodexSandbox, isCodexSandbox, reconcileAdoptedSandbox, type CodexSandbox } from './codex/policy.js';
-import type { CodexApp } from './codex/session.js';
+import { codexSkillRoots, type CodexApp } from './codex/session.js';
 import { LimitSleepGate, sleepNoticeText, wakeNoticeText, type SleepHold, type SleepHost, type SleepLoad, type WakeReason } from './sleep.js';
 import {
   CONTINUING_END_REASONS,
@@ -297,6 +299,8 @@ export interface AppOptions {
   sessionOrderFile?: string;
   /** board settings (default `~/.qed/settings.json`, settings.ts); tests pass a temp file */
   settingsFile?: string;
+  /** override ~/.claude for built-in skill sync (tests) */
+  claudeHome?: string;
   log?: (line: string) => void;
   /** chokidar watcher on `.qed/` (default true) */
   watch?: boolean;
@@ -496,6 +500,7 @@ export class App extends EventEmitter {
   /** manual order of sessions per group (T-324, ~/.qed/session-order.json) */
   readonly sessionOrder: SessionOrderStore;
   readonly settingsFile: string;
+  readonly claudeHome?: string;
   /** the folder of the chats without a project (T-200, `looseChatsRoot`); made at the first such chat (`ensureLoose`) */
   readonly looseRoot: string;
   readonly picker: FolderPicker;
@@ -815,6 +820,7 @@ export class App extends EventEmitter {
     this.pty = opts.pty ?? new PtyManager();
     this.recentFile = opts.recentFile ?? recentPath();
     this.settingsFile = opts.settingsFile ?? settingsPath();
+    this.claudeHome = opts.claudeHome;
     if (process.env.VITEST) assertIsolatedTestHome(this.recentFile, this.settingsFile);
     this.projects = new ProjectPrefsStore(opts.projectsFile ?? projectsNextTo(this.recentFile));
     this.sessionOrder = new SessionOrderStore(opts.sessionOrderFile ?? sessionOrderNextTo(this.recentFile));
@@ -927,7 +933,7 @@ export class App extends EventEmitter {
     this.watchEnabled = opts.watch !== false;
     this.codex = new CodexSessions(this.codexApp());
     this.agents = new AgentRegistry();
-    this.agents.register(new CodexDriver(this.codex));
+    this.agents.register(new CodexDriver(this.codex, this.settingsFile));
     // agy names its conversations itself (T-253): its title is only a fallback of the chat's name (`agyChatTitle`); the
     // driver hands its host on to the sessions (`AgyApp.titled`)
     const agyDriver = new AgyDriver(
@@ -1170,6 +1176,36 @@ export class App extends EventEmitter {
   setDraftSync(on: boolean): void {
     if (!this.drafts.setEnabled(on)) return;
     this.broadcast({ type: 'drafts', ...this.drafts.snapshot() });
+  }
+
+  /**
+   * `disabled_skills` changed (PATCH /api/settings, T-351): syncs `~/.claude/skills/<name>` + `qed-sdvg.md` (when
+   * Claude Code has QED installed), drops the cached slash-command list, clears Antigravity's profile cache, and
+   * updates Codex's staged skills directory so every new session sees only enabled skills without deleting `skills/`.
+   */
+  syncBuiltinSkills(settings: BoardSettings): void {
+    const disabled = settings.disabled_skills ?? [];
+    clearProfileCache();
+    this.commands.clear();
+    const stageDir = path.join(path.dirname(this.settingsFile), 'codex-skills');
+    if (disabled.length) {
+      try {
+        codexSkillRoots(disabled, { stageDir });
+      } catch (e) {
+        this.log(`встроенные скиллы Codex не синхронизированы: ${(e as Error).message}`);
+      }
+    }
+    const targetClaudeHome = this.claudeHome ?? (process.env.VITEST ? process.env.QED_CLAUDE_HOME : claudeHomeDir());
+    if (targetClaudeHome) {
+      try {
+        const res = syncClaudeSkills({ claudeHome: targetClaudeHome, disabledSkills: disabled, onlyIfInstalled: true });
+        if (res.keptFiles.length) {
+          this.log(`встроенные скиллы Claude Code: изменённые вручную файлы оставлены как есть (${res.keptFiles.join(', ')})`);
+        }
+      } catch (e) {
+        this.log(`встроенные скиллы Claude Code не синхронизированы: ${(e as Error).message}`);
+      }
+    }
   }
 
   /** The phone's notifier listens here for calls that are no session's state (T-072, remote/notifier.ts); returns the unsubscribe. */
@@ -3961,8 +3997,13 @@ export class App extends EventEmitter {
       },
       threadParams: (info) => {
         const readOnly = !!info.parent_session && this.subagents.isReadOnly(info.session_id);
-        const sandbox = allowedCodexSandbox(readSettings(this.settingsFile), readOnly);
-        return threadParams(info, undefined, sandbox, this.profilePromptOf(info), this.rolesPromptOf(info), this.codexProviderCatalog(info));
+        const settings = readSettings(this.settingsFile);
+        const sandbox = allowedCodexSandbox(settings, readOnly);
+        return threadParams(info, undefined, sandbox, this.profilePromptOf(info), this.rolesPromptOf(info), this.codexProviderCatalog(info), settings.disabled_skills);
+      },
+      skillRoots: () => {
+        const disabled = readSettings(this.settingsFile).disabled_skills ?? [];
+        return codexSkillRoots(disabled, { stageDir: path.join(path.dirname(this.settingsFile), 'codex-skills') });
       },
       providerCatalog: (info) => this.codexProviderCatalog(info),
       // the sleep at Codex's limit (T-232): a turn a session would start waits at its gate

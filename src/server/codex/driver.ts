@@ -3,7 +3,7 @@
  * (`qed codex-host` in the pty, the thread once the app-server answers) and what the App asks of a live one — the
  * code app.ts and sessions.ts ran for `agent === 'codex'` before, with no change of behaviour.
  */
-import { SUBAGENT_DEPTH_MAX, isCodexEffort, profileAgent, profileCodexEffort, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type SessionInfo } from '../../shared/api.js';
+import { SUBAGENT_DEPTH_MAX, isCodexEffort, profileAgent, profileCodexEffort, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
 import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
 import type { SessionFile } from '../../shared/schema.js';
 import { selfCommand } from '../../shared/self.js';
@@ -44,8 +44,8 @@ export function codexLaunchModel(
 }
 
 /** The words Codex gets when the style of answers changes mid-conversation (T-223, T-229: no restart). */
-export function restyleText(style: AnswerStyle): string {
-  const text = styleInstructions(style);
+export function restyleText(style: AnswerStyle, disabledSkills: readonly OptionalSkillName[] = []): string {
+  const text = styleInstructions(style, undefined, disabledSkills);
   return text
     ? `QED: с этого сообщения пиши человеку в стиле «${ANSWER_STYLE_LABEL[style]}» — правила ниже заменяют прежние правила стиля.\n${text}`
     : 'QED: с этого сообщения пиши человеку как обычно — прежние правила стиля ответов больше не действуют.';
@@ -62,7 +62,10 @@ export function codexProfileText(next: ModelProfile | null, hadPrompt: boolean):
 export class CodexDriver implements AgentDriver {
   readonly agent = 'codex' as const;
 
-  constructor(readonly sessions: CodexSessions) {}
+  constructor(
+    readonly sessions: CodexSessions,
+    private readonly settingsFile?: string,
+  ) {}
 
   /**
    * A session on Codex (T-229): the pty runs `qed codex-host` — the session's app-server and Codex's terminal on one
@@ -157,7 +160,7 @@ export class CodexDriver implements AgentDriver {
     app.persistSession(info);
     app.startChat(info);
     const profilePrompt = opts.noPrompt || !profileUsesBackgroundPrompt(prof) ? undefined : prof?.prompt;
-    void this.sessions.start(id, threadParams(info, undefined, sandbox, profilePrompt, app.rolesPromptOf(info)), { thread, prompt: opts.prompt }).catch((e: unknown) => {
+    void this.sessions.start(id, threadParams(info, undefined, sandbox, profilePrompt, app.rolesPromptOf(info), undefined, chosen.disabled_skills), { thread, prompt: opts.prompt }).catch((e: unknown) => {
       const why = (e as Error).message;
       app.log(`${who}: разговор Codex не начат — ${why}`);
       if (info.parent_session) app.onSubagentStartFailed(id, why);
@@ -256,7 +259,8 @@ export class CodexDriver implements AgentDriver {
   }
 
   restyle(id: string, style: AnswerStyle): Promise<void> {
-    return this.live(id).restyle(restyleText(style));
+    const disabled = this.settingsFile ? readSettings(this.settingsFile).disabled_skills : [];
+    return this.live(id).restyle(restyleText(style, disabled));
   }
 
   commands(id: string): Promise<CommandsResponse> {

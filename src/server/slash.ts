@@ -223,6 +223,11 @@ export class CommandsService {
     this.log = opts.log ?? (() => {});
   }
 
+  /** Drops cached slash-command lists (e.g. after built-in skills are toggled in settings, T-351). */
+  clear(): void {
+    this.kept.clear();
+  }
+
   /**
    * The list of folder `cwd`: the kept one at once (a read starts in the background when it is due); with none kept —
    * waits for the read, one shared by all callers.

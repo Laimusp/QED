@@ -6,7 +6,7 @@
  * The model list of «Названия и связи задач» comes from GET /api/models — Claude Code's own list, kept by the server;
  * Codex's (T-229) from GET /api/codex/models.
  */
-import { EFFORT_LEVELS, clampEffort, isAgentKind, isAnswerStyle, isLaunchAgentSetting, type AgentKind, type AgyEffort, type AnswerStyle, type CodexEffort, type EffortLevel, type LaunchAgentSetting, type ModelOption, type SettingsResponse, type SettingsUpdate } from '@shared/api';
+import { EFFORT_LEVELS, OPTIONAL_SKILLS, clampEffort, isAgentKind, isAnswerStyle, isLaunchAgentSetting, type AgentKind, type AgyEffort, type AnswerStyle, type CodexEffort, type EffortLevel, type LaunchAgentSetting, type ModelOption, type OptionalSkillName, type SettingsResponse, type SettingsUpdate } from '@shared/api';
 import { ApiError, rest } from './api';
 import { validTimeZone } from '@shared/startat';
 import { linkAgentOf } from './lib/agent';
@@ -254,6 +254,25 @@ export function noDiscordPresence(s: SettingsResponse): boolean {
   return typeof s.settings.discord_presence !== 'boolean';
 }
 
+/** «Встроенные скиллы» (T-351): sets the full list of disabled optional skills. */
+export function setDisabledSkills(list: OptionalSkillName[]): void {
+  const unique = OPTIONAL_SKILLS.filter((name) => list.includes(name));
+  choose({ disabled_skills: unique });
+}
+
+/** «Встроенные скиллы» (T-351): toggles one optional skill on (`enabled = true`) or off (`enabled = false`). */
+export function toggleBuiltinSkill(name: OptionalSkillName, enabled: boolean): void {
+  const cur = getState().settings?.settings.disabled_skills;
+  if (!Array.isArray(cur)) return;
+  const next = enabled ? cur.filter((s) => s !== name) : cur.includes(name) ? cur : [...cur, name];
+  setDisabledSkills(next);
+}
+
+/** A server from before T-351: its settings have no `disabled_skills` array (it would refuse the field). */
+export function noDisabledSkills(s: SettingsResponse): boolean {
+  return !Array.isArray(s.settings.disabled_skills);
+}
+
 /** «Черновик на всех устройствах» (T-148): on — the text typed in a chat field and not sent shows on every board. */
 export function setDraftSync(on: boolean): void {
   choose({ draft_sync: on });
@@ -405,6 +424,7 @@ function whatFailed(u: SettingsUpdate): string {
   if ('agy_effort' in u) return 'Глубина размышлений Antigravity не сохранена';
   if ('answer_style' in u) return 'Стиль ответов не сохранён';
   if ('agent_permissions' in u || 'blocked_mcps' in u) return 'Ограничения агентов не сохранены';
+  if ('disabled_skills' in u) return 'Настройки встроенных скиллов не сохранены';
   if ('git_skip_hooks' in u || 'git_trust_directories' in u) return 'Настройки git не сохранены';
   if ('updates_enabled' in u || 'update_source' in u) return 'Настройки обновлений не сохранены';
   if ('time_zone' in u) return 'Часовой пояс не сохранён';

@@ -18,7 +18,7 @@ import { RELOAD_SERVER_HOLD_MS, ackFileOf, clearStaleReload, codexSpawnSpec, rea
 import { CODEX_READONLY_FEATURE_FLAGS, disabledMcpArgs, readOnlyMcpArgs, hostEnv, qedCodexMcpArgs, threadParams, TUI_ARGS, writeHostSpec } from './launch.js';
 import { CodexSessions } from './registry.js';
 import { CODEX_REWOUND_DIR, readThreadRolloutPath } from './rolloutcut.js';
-import { CodexSession, LIMIT_BACK_NOTE, READY_WAIT_MS, developerItem, failureKind, hostFiles, keptNote, OPENED_NOTE, qedSkillsDir, readHistory, recoverInterruptedRewind, turnInput, type CodexApp, type CodexHostReloadOps, type CodexTurnOutcome } from './session.js';
+import { CodexSession, LIMIT_BACK_NOTE, READY_WAIT_MS, codexSkillRoots, developerItem, failureKind, hostFiles, keptNote, OPENED_NOTE, qedSkillsDir, readHistory, recoverInterruptedRewind, turnInput, type CodexApp, type CodexHostReloadOps, type CodexTurnOutcome } from './session.js';
 import { approvalDedupeKey } from './approvals.js';
 import type { CodexSandbox } from './policy.js';
 import { App, parsePtyMeta } from '../app.js';
@@ -257,6 +257,58 @@ describe('turn input', () => {
       name: 'qed-visual',
       path: skillPath,
     });
+  });
+  it('T-351: codexSkillRoots exposes raw skills/ when none disabled, stages only enabled skills without deleting skills/, and CodexSession sends filtered extraRoots', async () => {
+    expect(codexSkillRoots([])).toEqual([qedSkillsDir()]);
+    const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-codex-skills-'));
+    try {
+      const roots = codexSkillRoots(['qed-visual', 'qed-later'], { stageDir });
+      expect(roots).toEqual([stageDir]);
+      expect(fs.existsSync(path.join(stageDir, 'qed-visual'))).toBe(false);
+      expect(fs.existsSync(path.join(stageDir, 'qed-later'))).toBe(false);
+      for (const core of ['qed-task', 'qed-done', 'qed-review', 'qed-release']) {
+        expect(fs.existsSync(path.join(stageDir, core, 'SKILL.md')), core).toBe(true);
+      }
+      expect(fs.existsSync(path.join(stageDir, 'qed-notify', 'SKILL.md'))).toBe(true);
+      // Original files in package skills/ are untouched
+      expect(fs.existsSync(path.join(qedSkillsDir(), 'qed-visual', 'SKILL.md'))).toBe(true);
+      expect(fs.existsSync(path.join(qedSkillsDir(), 'qed-visual', 'templates', 'conveyor.html'))).toBe(true);
+
+      // Re-enabling qed-later restores it in staged dir; re-enabling all returns raw skills/
+      codexSkillRoots(['qed-visual'], { stageDir });
+      expect(fs.existsSync(path.join(stageDir, 'qed-later', 'SKILL.md'))).toBe(true);
+      expect(fs.existsSync(path.join(stageDir, 'qed-visual'))).toBe(false);
+      expect(codexSkillRoots([], { stageDir })).toEqual([qedSkillsDir()]);
+
+      // CodexSession.connect() passes app.skillRoots() to skills/extraRoots/set
+      const srv = new FakeAppServer();
+      await srv.ready();
+      const s = new CodexSession(
+        {
+          log: () => undefined,
+          version: 'test',
+          info: () => ({ session_id: 's1', task: null, state: 'starting', started: '', updated: '', cwd: 'C:/repo', cols: 80, rows: 24, worktree: false, agent: 'codex' }),
+          changed: () => undefined,
+          hookEnv: () => ({}),
+          live: () => true,
+          markIdle: () => undefined,
+          runHook: async () => ({ context: '', block: null }),
+          threadParams: (i) => ({ cwd: i.cwd }),
+          skillRoots: () => [stageDir],
+        },
+        's1',
+        srv.port,
+      );
+      try {
+        await s.connect();
+        expect(srv.of('skills/extraRoots/set')).toEqual([{ method: 'skills/extraRoots/set', params: { extraRoots: [stageDir] } }]);
+      } finally {
+        s.close();
+        await srv.close();
+      }
+    } finally {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    }
   });
   it('an unknown /command and plain text go as text; pictures as local images', () => {
     expect(turnInput('/foo bar', [], skills)).toEqual([{ type: 'text', text: '/foo bar', text_elements: [] }]);

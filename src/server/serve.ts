@@ -56,6 +56,8 @@ export interface StartOptions {
   recentFile?: string;
   /** board settings file (default `~/.qed/settings.json`) */
   settingsFile?: string;
+  /** Claude Code home directory for syncing built-in skills on toggle (tests pass a temp folder; T-351) */
+  claudeHome?: string;
   log?: (line: string) => void;
   watch?: boolean;
   /** folder dialog for POST /api/repos/pick (tests inject a fake) */
@@ -148,6 +150,7 @@ export async function startServer(o: StartOptions): Promise<RunningServer> {
     pty: o.pty,
     recentFile: o.recentFile,
     settingsFile: o.settingsFile,
+    claudeHome: o.claudeHome,
     log,
     watch: o.watch,
     picker: o.picker,

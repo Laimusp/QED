@@ -23,12 +23,13 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ChatQuestion, ChatQuestionItem, ChatUserItem, CodexEffort, HookEvent, SessionInfo, SessionPermission } from '../../shared/api.js';
-import { PERMISSION_HOOK_TIMEOUT_S, isCodexEffort } from '../../shared/api.js';
+import type { ChatQuestion, ChatQuestionItem, ChatUserItem, CodexEffort, HookEvent, OptionalSkillName, SessionInfo, SessionPermission } from '../../shared/api.js';
+import { PERMISSION_HOOK_TIMEOUT_S, isCodexEffort, isOptionalSkill } from '../../shared/api.js';
 import { codexHome } from '../../shared/journal.js';
 import { shorten } from '../../shared/labels.js';
 import { LIMITS, nowIso } from '../../shared/schema.js';
 import { PACKAGE_ROOT } from '../../shared/self.js';
+import { qedHome } from '../../shared/settings.js';
 import { qedProviderOf } from '../providers/codex.js';
 import { writeFileAtomic } from '../../shared/store.js';
 import { ChatRefusal } from '../chat/asks.js';
@@ -118,6 +119,98 @@ const DEFAULT_APPROVAL_TIMEOUT_MS = PERMISSION_HOOK_TIMEOUT_S * 1_000;
 /** QED's skills in the package the server runs (`skills/<name>/SKILL.md`): Codex reads the same files Claude Code gets installed. */
 export function qedSkillsDir(): string {
   return path.join(PACKAGE_ROOT, 'skills');
+}
+
+/** Managed staging folder under `~/.qed/codex-skills` used when optional built-in skills are disabled (T-351). */
+export function codexSkillsStageDir(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(qedHome(env), 'codex-skills');
+}
+
+function copyTreeIfChanged(srcDir: string, dstDir: string): void {
+  const keep = new Set<string>();
+  const walk = (src: string, dst: string) => {
+    fs.mkdirSync(dst, { recursive: true });
+    for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+      const from = path.join(src, entry.name);
+      const to = path.join(dst, entry.name);
+      keep.add(to);
+      if (entry.isDirectory()) {
+        walk(from, to);
+      } else if (entry.isFile()) {
+        const data = fs.readFileSync(from);
+        let same = false;
+        try {
+          same = fs.readFileSync(to).equals(data);
+        } catch {
+          same = false;
+        }
+        if (!same) {
+          const tmp = `${to}.${process.pid}.${Date.now()}.tmp`;
+          fs.writeFileSync(tmp, data);
+          try {
+            fs.renameSync(tmp, to);
+          } catch {
+            fs.copyFileSync(tmp, to);
+            fs.rmSync(tmp, { force: true });
+          }
+        }
+      }
+    }
+  };
+  walk(srcDir, dstDir);
+  const prune = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (!keep.has(full)) fs.rmSync(full, { recursive: true, force: true });
+      else if (entry.isDirectory()) prune(full);
+    }
+  };
+  prune(dstDir);
+}
+
+/**
+ * Extra skill roots passed to Codex `skills/extraRoots/set` (T-351):
+ * - when all built-in skills are enabled, passes `<PACKAGE_ROOT>/skills` directly;
+ * - when any optional skill is disabled, syncs only the enabled skills into a dedicated staging directory
+ *   (`<QED_HOME>/codex-skills`) without deleting anything in `skills/`, and returns `[stageDir]`.
+ */
+export function codexSkillRoots(
+  disabledSkills: readonly OptionalSkillName[] = [],
+  opts: { skillsSource?: string; stageDir?: string; env?: NodeJS.ProcessEnv } = {},
+): string[] {
+  const srcRoot = opts.skillsSource ?? qedSkillsDir();
+  const disabled = new Set<string>(disabledSkills.filter(isOptionalSkill));
+  if (!disabled.size) return [srcRoot];
+
+  const stageDir = opts.stageDir ?? codexSkillsStageDir(opts.env);
+  fs.mkdirSync(stageDir, { recursive: true });
+  const enabled = new Set<string>();
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(srcRoot);
+  } catch {
+    return [srcRoot];
+  }
+  for (const name of names) {
+    if (disabled.has(name)) continue;
+    const dir = path.join(srcRoot, name);
+    try {
+      if (fs.statSync(dir).isDirectory() && fs.existsSync(path.join(dir, 'SKILL.md'))) {
+        enabled.add(name);
+        copyTreeIfChanged(dir, path.join(stageDir, name));
+      }
+    } catch {
+      /* unreadable entry */
+    }
+  }
+  try {
+    for (const existing of fs.readdirSync(stageDir)) {
+      if (!enabled.has(existing)) fs.rmSync(path.join(stageDir, existing), { recursive: true, force: true });
+    }
+  } catch {
+    /* cleaned up on next sync */
+  }
+  return [stageDir];
 }
 
 /** Where the server and the host of a session meet: the spec and the thread file (temp dir, per session). */
@@ -322,6 +415,8 @@ export interface CodexApp {
   runHook: HookRun;
   /** what a thread of the session starts with now: its folder, model, style (launch.ts `threadParams`) */
   threadParams(info: SessionInfo): ThreadParams;
+  /** extra skill roots for `skills/extraRoots/set` (T-351: filters disabled optional skills); omitted — `[qedSkillsDir()]` */
+  skillRoots?(): string[];
   /** per-session `model_catalog_json` path for a QED provider thread (T-323); undefined — built-in Codex models or no known window */
   providerCatalog?(info: SessionInfo): string | undefined;
   /**
@@ -805,7 +900,8 @@ export class CodexSession {
     // QED's own skills (/qed-task, /qed-done…) from the package this server runs: the session's app-server sees them in any
     // folder, the version always the server's (live 18.11: a task's worktree had none of the project's `.agents/skills`)
     try {
-      await rpc.request('skills/extraRoots/set', { extraRoots: [qedSkillsDir()] });
+      const extraRoots = this.app.skillRoots ? this.app.skillRoots() : [qedSkillsDir()];
+      await rpc.request('skills/extraRoots/set', { extraRoots });
     } catch (e) {
       if (!this.closed) this.app.log(`сессия ${this.id}: навыки QED не переданы Codex: ${(e as Error).message}`);
     }

@@ -5,8 +5,9 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { OUTPUT_STYLE_NAME, type AnswerStyle } from '../../shared/api.js';
+import { OUTPUT_STYLE_NAME, type AnswerStyle, type OptionalSkillName } from '../../shared/api.js';
 import { claudeHome } from '../../shared/journal.js';
+import { filterStyleForSkills } from '../../shared/skills.js';
 
 /** The ports `fetch` refuses («bad port», the Fetch standard): the readiness check of the agent's host must reach it. */
 const FETCH_BLOCKED = new Set([
@@ -41,7 +42,11 @@ export async function freePort(who = 'Codex'): Promise<number> {
  * (`~/.claude/output-styles/`, the frontmatter left out). `default` and a missing file — none: the agent writes in its
  * own way.
  */
-export function styleInstructions(style: AnswerStyle | undefined, home: string = claudeHome()): string | undefined {
+export function styleInstructions(
+  style: AnswerStyle | undefined,
+  home: string = claudeHome(),
+  disabledSkills: readonly OptionalSkillName[] = [],
+): string | undefined {
   if (!style || style === 'default') return undefined;
   const name = OUTPUT_STYLE_NAME[style];
   const dir = path.join(home, 'output-styles');
@@ -61,7 +66,11 @@ export function styleInstructions(style: AnswerStyle | undefined, home: string =
     const m = /^﻿?---\r?\n([\s\S]*?)\r?\n---[ \t]*\r?\n?([\s\S]*)$/.exec(text);
     const head = m ? m[1] : '';
     const nm = /^name:\s*["']?([^"'\r\n]+?)["']?\s*$/m.exec(head);
-    if (nm && nm[1] === name) return (m ? m[2] : text).trim() || undefined;
+    if (nm && nm[1] === name) {
+      const body = (m ? m[2] : text).trim();
+      if (!body) return undefined;
+      return filterStyleForSkills(body, disabledSkills).trim() || undefined;
+    }
   }
   return undefined;
 }
@@ -71,8 +80,12 @@ export function styleInstructions(style: AnswerStyle | undefined, home: string =
  * overrides global default styles in `CLAUDE.md`/`AGENTS.md`, and for «СДВГ» also overrides the 6-line start summary
  * template of `qed-task`. `default` and a missing file — none.
  */
-export function stylePrompt(style: AnswerStyle | undefined, home: string = claudeHome()): string | undefined {
-  const text = styleInstructions(style, home);
+export function stylePrompt(
+  style: AnswerStyle | undefined,
+  home: string = claudeHome(),
+  disabledSkills: readonly OptionalSkillName[] = [],
+): string | undefined {
+  const text = styleInstructions(style, home, disabledSkills);
   if (!text) return undefined;
   const overrides = style === 'adhd' ? 'стили по умолчанию из CLAUDE.md/AGENTS.md и шаблон 6-строчного старта' : 'стили по умолчанию из CLAUDE.md/AGENTS.md';
   return `Стиль ответов человеку (QED — отменяет ${overrides}):\n${text}`;

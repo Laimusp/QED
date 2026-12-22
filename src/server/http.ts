@@ -988,6 +988,8 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
       'discord_games_ignore' in update
     )
       app.presence.poke();
+    // Built-in skills sync across Claude Code, Codex and Antigravity for new sessions (T-351)
+    if ('disabled_skills' in update) app.syncBuiltinSkills(settings);
     noteBoard();
     sendJson(res, 200, boardSettings(app, settings));
     return;

@@ -5,7 +5,7 @@
  * a missing, broken or hand-edited file never stops them: a value this server does not know reads as «not chosen»,
  * keys it does not know are kept on write.
  */
-import { AGENT_KINDS, AGY_EFFORTS, ANSWER_STYLES, CODEX_EFFORTS, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, EFFORT_LEVELS, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LAUNCH_AGENT_SETTINGS, LIMIT_SLEEP_AT, PROFILE_ID_RE, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isEffortLevel, isLaunchAgentSetting, isModelValue, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, type AgentKind, type AgyEffort, type AgyModel, type BoardSettings, type CodexModel, type EffortLevel, type HelperId, type ModelOption, type QedConfig, type SettingsResponse, type SettingsUpdate } from '../shared/api.js';
+import { AGENT_KINDS, AGY_EFFORTS, ANSWER_STYLES, CODEX_EFFORTS, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, EFFORT_LEVELS, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LAUNCH_AGENT_SETTINGS, LIMIT_SLEEP_AT, PROFILE_ID_RE, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isCoreSkill, isEffortLevel, isLaunchAgentSetting, isModelValue, isOptionalSkill, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, type AgentKind, type AgyEffort, type AgyModel, type BoardSettings, type CodexModel, type EffortLevel, type HelperId, type ModelOption, type OptionalSkillName, type QedConfig, type SettingsResponse, type SettingsUpdate } from '../shared/api.js';
 import { AGENT_LABEL, AGY_EFFORT_LABEL, ANSWER_STYLE_LABEL, CODEX_EFFORT_LABEL, EFFORT_LABEL, LAUNCH_AGENT_LABEL, idleSleepDuration } from '../shared/labels.js';
 import { agyChoiceProblem, agySplitChoice } from './agy/models.js';
 import { linkAi } from '../shared/schema.js';
@@ -54,6 +54,20 @@ export function parseSettingsUpdate(
       if (!Array.isArray(v) || v.length > 100 || !v.every(validMcpName))
         return 'укажи до 100 имён MCP из латинских букв, цифр, дефиса и подчёркивания. Встроенный MCP QED отключить нельзя';
       out[k] = [...new Set(v)];
+    } else if (k === 'disabled_skills') {
+      if (!Array.isArray(v)) return 'отключённые встроенные скиллы — нужен список имён';
+      const seen = new Set<OptionalSkillName>();
+      const list: OptionalSkillName[] = [];
+      for (const item of v) {
+        if (typeof item !== 'string') return 'отключённые встроенные скиллы — каждое имя должно быть строкой';
+        if (isCoreSkill(item)) return `базовый скилл /${item} отключить нельзя — на нём держатся кнопки доски`;
+        if (!isOptionalSkill(item)) return `неизвестный встроенный скилл ${JSON.stringify(item)}`;
+        if (!seen.has(item)) {
+          seen.add(item);
+          list.push(item);
+        }
+      }
+      out.disabled_skills = list;
     } else if (k === 'git_skip_hooks' || k === 'git_trust_directories' || k === 'updates_enabled') {
       if (typeof v !== 'boolean') return 'выбери, включить настройку или выключить';
       out[k] = v;
@@ -279,6 +293,8 @@ export function settingsLog(update: SettingsUpdate, s: BoardSettings, nameOf: (i
   const out: string[] = [];
   if ('agent_permissions' in update) out.push(s.agent_permissions === 'full' ? 'агентам разрешён полный доступ' : 'доступ агентов ограничен');
   if ('blocked_mcps' in update) out.push(`отключено серверов MCP — ${s.blocked_mcps?.length ?? 0}`);
+  if ('disabled_skills' in update)
+    out.push(`отключённые встроенные скиллы: ${s.disabled_skills?.length ? s.disabled_skills.map((n) => `/${n}`).join(', ') : 'нет — все включены'}`);
   if ('git_skip_hooks' in update) out.push(s.git_skip_hooks ? 'проверки git пропускаются' : 'проверки git включены');
   if ('git_trust_directories' in update) out.push(s.git_trust_directories ? 'включено автоматическое доверие папкам git' : 'автоматическое доверие папкам git отключено');
   if ('updates_enabled' in update) out.push(s.updates_enabled ? 'проверка обновлений включена' : 'проверка обновлений отключена');

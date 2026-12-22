@@ -246,6 +246,7 @@ describe('the themes of the app (T-102 → T-188)', () => {
       'app:Сессии',
       'app:Модели',
       'app:Роли агентов',
+      'app:Встроенные скиллы',
       'app:Названия и связи',
       'app:Второе мнение',
       'app:Голосовой ввод',
@@ -259,6 +260,7 @@ describe('the themes of the app (T-102 → T-188)', () => {
     ]);
     expect(SETTINGS_THEMES.find((t) => t.id === 'models')?.sections.map((s) => s.title)).toEqual(['Провайдеры', 'Профили']);
     expect(SETTINGS_THEMES.find((t) => t.id === 'roles')?.sections.map((s) => s.title)).toEqual(['Готовые', 'Свои', 'Контекст сессии', 'Журнал вызовов']);
+    expect(SETTINGS_THEMES.find((t) => t.id === 'skills')?.sections.map((s) => s.title)).toEqual(['Дополнительные', 'Базовые']);
     // T-300: no line under a list's title anywhere — the titles say it
     expect(SETTINGS_THEMES.every((t) => t.sections.every((s) => !s.note))).toBe(true);
   });
@@ -277,6 +279,94 @@ describe('the themes of the app (T-102 → T-188)', () => {
     const voiceRows = words(html({ themes: pick, current: 'voice' }));
     expect(voiceRows).toContain('Ключ OpenRouter');
     expect(voiceRows).not.toContain('Прокси');
+  });
+
+  it('T-351: «Встроенные скиллы» shows segmented toggles for optional skills, static badges for core skills, adapts for phone, paired devices and old server', () => {
+    const skillsOnly = SETTINGS_THEMES.filter((t) => t.id === 'skills');
+    const settings = {
+      settings: {
+        disabled_skills: ['qed-visual'],
+      },
+    } as unknown as SettingsResponse;
+    setState({ settings });
+
+    // PC: optional skills have Выкл/Вкл radios (5 skills * 2 buttons = 10), core skills have static «Всегда включён» (4 badges)
+    const pc = html({ themes: skillsOnly, current: 'skills' });
+    expect(pc).toContain('Встроенные скиллы');
+    expect(pc).toContain('Дополнительные');
+    expect(pc).toContain('Базовые');
+    expect(pc).toContain('/qed-visual');
+    expect(pc).toContain('/qed-notify');
+    expect(pc).toContain('/qed-device');
+    expect(pc).toContain('/qed-later');
+    expect(pc).toContain('/qed-agent');
+    expect(pc).toContain('/qed-task');
+    expect(pc).toContain('/qed-done');
+    expect(pc).toContain('/qed-review');
+    expect(pc).toContain('/qed-release');
+    expect(count(pc, /role="radiogroup"/g)).toBe(5);
+    expect(count(pc, /role="radio"/g)).toBe(10);
+    expect(count(pc, /Всегда включён/g)).toBe(4);
+    expect(pc).not.toContain('type="range"');
+    // qed-visual has Выкл checked, qed-notify has Вкл checked
+    expect(pc).toMatch(/aria-label="Макеты и HTML-отчёты"[^>]*><button[^>]*aria-checked="true"[^>]*>Выкл<\/button>/);
+    expect(pc).toMatch(/aria-label="Уведомления на телефон"[^>]*><button[^>]*aria-checked="false"[^>]*>Выкл<\/button><button[^>]*aria-checked="true"[^>]*>Вкл<\/button>/);
+
+    // Phone layout: listed under «Вся программа» and opens under back-header
+    const phoneList = html({ themes: skillsOnly, narrow: true });
+    expect(words(phoneList)).toEqual(['Настройки', 'Вся программа', 'Встроенные скиллы']);
+    const phoneOpen = html({ themes: skillsOnly, narrow: true, current: 'skills' });
+    expect(phoneOpen).toContain('aria-label="Назад к темам настроек"');
+    expect(phoneOpen).toContain('/qed-visual');
+
+    // Paired device without settings right: points to PC
+    resetAccess({
+      phase: 'board',
+      me: {
+        where: 'device',
+        remote_url: 'https://board.example.org',
+        device: {
+          id: 'phone',
+          name: 'Телефон',
+          added: '',
+          last_seen: null,
+          online: true,
+          push: false,
+          permissions: { board: true, files: false, commands: false, settings: false },
+        },
+      },
+    });
+    const denied = html({ themes: skillsOnly, current: 'skills' });
+    expect(denied).toContain('Открой на компьютере «Настройки» → «Встроенные скиллы»');
+    expect(denied).not.toContain('/qed-visual');
+
+    // Paired device WITH settings right: full controls available
+    resetAccess({
+      phase: 'board',
+      me: {
+        where: 'device',
+        remote_url: 'https://board.example.org',
+        device: {
+          id: 'mac',
+          name: 'MacBook',
+          added: '',
+          last_seen: null,
+          online: true,
+          push: false,
+          permissions: { board: true, files: false, commands: false, settings: true },
+        },
+      },
+    });
+    const allowed = html({ themes: skillsOnly, current: 'skills' });
+    expect(allowed).toContain('/qed-visual');
+    expect(count(allowed, /role="radiogroup"/g)).toBe(5);
+
+    // Old server without disabled_skills: disables optional toggles and shows restart hint
+    resetAccess();
+    setState({ settings: { settings: {} } as unknown as SettingsResponse });
+    const oldSrv = html({ themes: skillsOnly, current: 'skills' });
+    expect(oldSrv).toContain('role="alert"');
+    expect(count(oldSrv, /disabled=""/g)).toBe(10);
   });
 });
 

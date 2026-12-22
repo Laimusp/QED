@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_AGENT, DEFAULT_ANSWER_STYLE, DEFAULT_PROFILE_SEND_MODE, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, IDLE_SLEEP_MINUTES_DEFAULT, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isEffortLevel, isModelValue, isProfileLevel, isProfilePromptMode, isProfileSendMode, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, PROFILE_ID_RE, PROFILE_NAME_MAX, PROFILES_MAX, providerModelProfileId, type AgentRole, type AgyEffort, type BoardSettings, type CodexEffort, type EffortLevel, type ModelProfile } from './api.js';
+import { DEFAULT_AGENT, DEFAULT_ANSWER_STYLE, DEFAULT_PROFILE_SEND_MODE, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, IDLE_SLEEP_MINUTES_DEFAULT, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isEffortLevel, isModelValue, isOptionalSkill, isProfileLevel, isProfilePromptMode, isProfileSendMode, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, PROFILE_ID_RE, PROFILE_NAME_MAX, PROFILES_MAX, providerModelProfileId, type AgentRole, type AgyEffort, type BoardSettings, type CodexEffort, type EffortLevel, type ModelProfile } from './api.js';
 import { rolesFromRaw } from './roles.js';
 import { setStartAtTimeZoneReader, validTimeZone } from './startat.js';
 
@@ -94,6 +94,7 @@ export function settingsFromRaw(raw: Record<string, unknown>): BoardSettings {
   return {
     agent_permissions: raw.agent_permissions === 'full' ? 'full' : 'safe',
     blocked_mcps: Array.isArray(raw.blocked_mcps) ? [...new Set(raw.blocked_mcps.filter(validMcpName))].slice(0, 100) : [],
+    disabled_skills: Array.isArray(raw.disabled_skills) ? [...new Set(raw.disabled_skills.filter(isOptionalSkill))] : [],
     git_skip_hooks: raw.git_skip_hooks === true,
     git_trust_directories: raw.git_trust_directories === true,
     updates_enabled: raw.updates_enabled !== false,

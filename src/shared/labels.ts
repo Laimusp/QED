@@ -8,6 +8,7 @@
 import type {
   AgentKind,
   AgentOs,
+  BuiltinSkillName,
   DeviceJobKind,
   DiscordRpcStatus,
   PresenceClientKind,
@@ -1125,6 +1126,37 @@ export function formatWorkDuration(ms: number): string {
   if (!m) return `${h} ч`;
   return `${h} ч ${m} мин`;
 }
+
+// ---------- встроенные скиллы (T-351) -----------------------------------------
+
+/** Короткие названия встроенных скиллов QED в настройках («Вся программа» → «Встроенные скиллы»). */
+export const BUILTIN_SKILL_LABEL: Record<BuiltinSkillName, string> = {
+  'qed-task': 'Старт и ведение задач',
+  'qed-done': 'Закрытие задач',
+  'qed-review': 'Второе мнение',
+  'qed-release': 'Выкладка проекта',
+  'qed-visual': 'Макеты и HTML-отчёты',
+  'qed-notify': 'Уведомления на телефон',
+  'qed-device': 'Файлы и команды на устройстве',
+  'qed-later': 'Отложенные задачи',
+  'qed-agent': 'Субагенты в других средах',
+};
+
+/** Краткое пояснение к каждому встроенному скиллу (без слов-маркеров закрытия задачи). */
+export const BUILTIN_SKILL_HINT: Record<BuiltinSkillName, string> = {
+  'qed-task': 'Открытие карточки, опоры и сводка на старте',
+  'qed-done': 'Запись решения, слияние ветки и кнопка «Готово»',
+  'qed-review': 'Разбор замечаний других моделей',
+  'qed-release': 'Настройка выкладки после слияния ветки',
+  'qed-visual': 'Схемы, интервью и адаптивные HTML-файлы',
+  'qed-notify': 'Сообщения от агента на привязанные устройства',
+  'qed-device': 'Передача файлов и запуск команд через мини-агента',
+  'qed-later': 'Запуск задач из очереди по расписанию',
+  'qed-agent': 'Запуск Claude Code, Codex, Antigravity и ролей',
+};
+
+/** Пометка защищённых базовых скиллов, на которых держатся кнопки карточек и доски. */
+export const CORE_SKILL_BADGE_LABEL = 'Всегда включён';
 
 // ---------- текст -------------------------------------------------------------
 

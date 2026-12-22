@@ -1069,6 +1069,8 @@ export function isModelValue(v: unknown): v is string {
 export interface BoardSettings extends Record<LaunchAgentSetting, AgentKind | null> {
   agent_permissions?: 'safe' | 'full';
   blocked_mcps?: string[];
+  /** T-351: optional built-in QED skills disabled across Claude Code, Codex and Antigravity; core skills can never be disabled */
+  disabled_skills?: OptionalSkillName[];
   git_skip_hooks?: boolean;
   git_trust_directories?: boolean;
   updates_enabled?: boolean;
@@ -4009,6 +4011,42 @@ export function sessionEnvFor(task: string | null, sessionId: string, port: numb
 /** Skill names as installed in ~/.claude/skills (Claude Code resolves `/<folder>`), SPEC §«Навыки». */
 export const SKILL_TASK = 'qed-task';
 export const SKILL_DONE = 'qed-done';
+
+/**
+ * Built-in QED skills (T-351): core board skills power cards, reviews, closing and releases and can never be disabled;
+ * optional skills can be toggled off in Settings → «Встроенные скиллы» without deleting their files in `skills/`.
+ */
+export const CORE_SKILLS = ['qed-task', 'qed-done', 'qed-review', 'qed-release'] as const;
+export type CoreSkillName = (typeof CORE_SKILLS)[number];
+export const OPTIONAL_SKILLS = ['qed-visual', 'qed-notify', 'qed-device', 'qed-later', 'qed-agent'] as const;
+export type OptionalSkillName = (typeof OPTIONAL_SKILLS)[number];
+/** Canonical order of all built-in skills (matches `SKILL_NAMES` of `qed install`). */
+export const BUILTIN_SKILLS = [
+  'qed-task',
+  'qed-done',
+  'qed-release',
+  'qed-review',
+  'qed-agent',
+  'qed-notify',
+  'qed-later',
+  'qed-visual',
+  'qed-device',
+] as const;
+export type BuiltinSkillName = (typeof BUILTIN_SKILLS)[number];
+
+export function isCoreSkill(v: unknown): v is CoreSkillName {
+  return typeof v === 'string' && (CORE_SKILLS as readonly string[]).includes(v);
+}
+export function isOptionalSkill(v: unknown): v is OptionalSkillName {
+  return typeof v === 'string' && (OPTIONAL_SKILLS as readonly string[]).includes(v);
+}
+export function isBuiltinSkill(v: unknown): v is BuiltinSkillName {
+  return typeof v === 'string' && (BUILTIN_SKILLS as readonly string[]).includes(v);
+}
+/** Core skills are always enabled, even if hand-edited into `settings.json`. */
+export function isSkillDisabled(settings: Pick<BoardSettings, 'disabled_skills'> | null | undefined, name: BuiltinSkillName): boolean {
+  return isOptionalSkill(name) && Array.isArray(settings?.disabled_skills) && settings.disabled_skills.includes(name);
+}
 
 /** Only names explicitly blocked in the local board settings. */
 export function mcpDenyRules(names: readonly string[] = []): string[] {

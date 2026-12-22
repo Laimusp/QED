@@ -88,6 +88,7 @@ import { StepSlider, type Step } from './StepSlider';
 import { useMedia } from './useMedia';
 import { ProxyRow, VoiceSettings, useVoiceShown } from './VoiceSettings';
 import { DiscordSettings } from './DiscordSettings';
+import { CoreSkillsRows, OptionalSkillsRows } from './SkillsSettings';
 import { isVoiceHotkeyCapturing } from '../voice/hotkey';
 import { loadVoice, loadVoiceModels } from '../voice/settings';
 
@@ -1295,6 +1296,16 @@ export const SETTINGS_THEMES: SettingsTheme[] = [
       { id: 'own', title: 'Свои', Body: OwnRoles },
       { id: 'context', title: 'Контекст сессии', Body: RolesContextPreview },
       { id: 'log', title: 'Журнал вызовов', Body: RoleCallLog },
+    ],
+  },
+  // built-in QED skills: temporary off/on switch for optional skills without deleting files, core skills protected (T-351)
+  {
+    id: 'skills',
+    title: 'Встроенные скиллы',
+    scope: 'app',
+    sections: [
+      { id: 'optional', title: 'Дополнительные', Body: OptionalSkillsRows },
+      { id: 'core', title: 'Базовые', Body: CoreSkillsRows },
     ],
   },
   { id: 'link', title: 'Названия и связи', scope: 'app', sections: [{ id: 'link', Body: LinkAi }] },

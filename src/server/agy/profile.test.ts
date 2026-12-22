@@ -199,6 +199,37 @@ describe('Antigravity profile serialization, cache and subagent isolation (T-275
     }
   });
 
+  it('T-351: prepareMainProfile filters disabled optional skills, protects core skills, invalidates cache cleanly, and restores on re-enable', () => {
+    const cwd = path.join(tmp, 'proj-disabled-skills');
+    fs.mkdirSync(cwd, { recursive: true });
+    const shipped = path.join(PACKAGE_ROOT, 'skills');
+    const dstSkills = path.join(agyMainConfig(env), 'skills');
+
+    // Initial sync: qed-visual is present
+    const full = prepareMainProfile({ cwd, ownerGemini, qedSkills: shipped, env, force: true });
+    expect(full.skills).toContain('qed-visual');
+    expect(fs.existsSync(path.join(dstSkills, 'qed-visual', 'SKILL.md'))).toBe(true);
+
+    // Disable qed-visual without force: distinct disabledSkills bypasses stale cache entry and deletes qed-visual from agy-main
+    const disabled = prepareMainProfile({ cwd, ownerGemini, qedSkills: shipped, env, disabledSkills: ['qed-visual'] });
+    expect(disabled.skills).not.toContain('qed-visual');
+    expect(disabled.skills).toContain('qed-task');
+    expect(fs.existsSync(path.join(dstSkills, 'qed-visual'))).toBe(false);
+    // Original shipped skills/ files stay intact
+    expect(fs.existsSync(path.join(shipped, 'qed-visual', 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(shipped, 'qed-visual', 'templates', 'report.html'))).toBe(true);
+
+    // Core skills cannot be disabled even if forced through the type boundary
+    const coreAttempt = prepareMainProfile({ cwd, ownerGemini, qedSkills: shipped, env, disabledSkills: ['qed-task' as never], force: true });
+    expect(coreAttempt.skills).toContain('qed-task');
+
+    // clearProfileCache() + re-enable brings qed-visual and its templates back immediately
+    clearProfileCache();
+    const restored = prepareMainProfile({ cwd, ownerGemini, qedSkills: shipped, env, disabledSkills: [] });
+    expect(restored.skills).toContain('qed-visual');
+    expect(fs.existsSync(path.join(dstSkills, 'qed-visual', 'templates', 'conveyor.html'))).toBe(true);
+  });
+
   it('filters the copied MCP list by explicit settings only, including after a cache hit', async () => {
     const cwd = path.join(tmp, 'proj-mcp');
     fs.mkdirSync(cwd, { recursive: true });

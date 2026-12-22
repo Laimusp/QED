@@ -6,7 +6,7 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { QED_MCP_SERVER_NAME, QED_SUBAGENT_RULE, SUBAGENT_DEPTH_MAX, qedMcpUrl, sessionEnvFor, type SessionInfo } from '../../shared/api.js';
+import { QED_MCP_SERVER_NAME, QED_SUBAGENT_RULE, SUBAGENT_DEPTH_MAX, qedMcpUrl, sessionEnvFor, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
 import { AGY_APP_DATA_DIR, agyMainGeminiDir, agyMainHome } from '../../shared/agypaths.js';
 import { selfCommand } from '../../shared/self.js';
 import { qedHome } from '../../shared/settings.js';
@@ -202,7 +202,7 @@ export const SUBAGENT_READONLY_RULE =
 export function systemPrompt(
   info: Pick<SessionInfo, 'cwd' | 'answer_style' | 'parent_session'>,
   home?: string,
-  opts?: { readOnly?: boolean; profilePrompt?: string; rolesPrompt?: string },
+  opts?: { readOnly?: boolean; profilePrompt?: string; rolesPrompt?: string; disabledSkills?: readonly OptionalSkillName[] },
 ): string {
   const rules = projectRules(info.cwd);
   const profileBlock = opts?.profilePrompt?.trim() ? `Дополнительные инструкции профиля (QED):\n${opts.profilePrompt.trim()}` : '';
@@ -216,7 +216,7 @@ export function systemPrompt(
       .filter(Boolean)
       .join('\n\n');
   }
-  const style = stylePrompt(info.answer_style, home);
+  const style = stylePrompt(info.answer_style, home, opts?.disabledSkills);
   // the agent roles (T-293): in the added system prompt they live through agy's compaction
   const roles = opts?.rolesPrompt?.trim() ?? '';
   return [QED_RULES, rules && `Правила проекта (CLAUDE.md в корне папки):\n${rules}`, style, profileBlock, roles].filter(Boolean).join('\n\n');
@@ -242,7 +242,7 @@ export function agyMcpServersFor(
 export function sessionParams(
   info: Pick<SessionInfo, 'cwd' | 'answer_style' | 'parent_session'>,
   home?: string,
-  opts?: { readOnly?: boolean; profilePrompt?: string; rolesPrompt?: string; mcpServers?: readonly AgyMcpServer[] },
+  opts?: { readOnly?: boolean; profilePrompt?: string; rolesPrompt?: string; mcpServers?: readonly AgyMcpServer[]; disabledSkills?: readonly OptionalSkillName[] },
 ): AgySessionParams {
   return {
     cwd: info.cwd,

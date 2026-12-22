@@ -7,7 +7,7 @@
  * skills and the owner's MCP servers) and any configured local proxy is checked (env.ts): one that does not
  * answer refuses the start with the reason and how to bring it up — not agy's own error minutes later.
  */
-import { isAgyEffort, profileAgent, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type SessionInfo } from '../../shared/api.js';
+import { isAgyEffort, profileAgent, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
 import { agySubagentData } from '../../shared/agypaths.js';
 import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
 import type { SessionFile } from '../../shared/schema.js';
@@ -37,8 +37,8 @@ import type { AgyApp, AgyTurnOutcome } from './session.js';
 export const AGY_START_STAGGER_MS = 500;
 
 /** The words agy gets when the style of answers changes mid-conversation (T-223): with the next prompt, no restart. */
-export function restyleText(style: AnswerStyle): string {
-  const text = styleInstructions(style);
+export function restyleText(style: AnswerStyle, disabledSkills: readonly OptionalSkillName[] = []): string {
+  const text = styleInstructions(style, undefined, disabledSkills);
   return text
     ? `QED: с этого сообщения пиши человеку в стиле «${ANSWER_STYLE_LABEL[style]}» — правила ниже заменяют прежние правила стиля.\n${text}`
     : 'QED: с этого сообщения пиши человеку как обычно — прежние правила стиля ответов больше не действуют.';
@@ -92,6 +92,7 @@ export class AgyDriver implements AgentDriver {
           profilePrompt: host.profilePrompt?.(info),
           rolesPrompt: host.rolesPrompt?.(info),
           mcpServers: agyMcpServersFor(info, host.port(), readOnly),
+          disabledSkills: readSettings(host.settingsFile).disabled_skills,
         }),
     };
     this.sessions = new AgySessions(app);
@@ -150,7 +151,7 @@ export class AgyDriver implements AgentDriver {
     const readOnly = opts.sandbox === 'read-only';
     const fullAccess = !readOnly && chosen.agent_permissions === 'full';
     const readAutoExec = readOnly && chosen.agent_permissions === 'full';
-    const policy = { fullAccess, blockedMcps: chosen.blocked_mcps };
+    const policy = { fullAccess, blockedMcps: chosen.blocked_mcps, disabledSkills: chosen.disabled_skills };
     let port: number;
     let spec: string;
     let token: string;
@@ -217,6 +218,7 @@ export class AgyDriver implements AgentDriver {
       profilePrompt: opts.noPrompt || !profileUsesBackgroundPrompt(prof) ? undefined : prof?.prompt,
       rolesPrompt: app.rolesPromptOf(info),
       mcpServers: agyMcpServersFor(info, app.port, readOnly),
+      disabledSkills: chosen.disabled_skills,
     });
     void this.sessions.start(id, params, { conversation: opts.conversation, prompt: opts.prompt }).catch((e: unknown) => {
       // The same QED id may already belong to a replacement. Only stop our own empty holder.
@@ -316,7 +318,8 @@ export class AgyDriver implements AgentDriver {
   }
 
   restyle(id: string, style: AnswerStyle): Promise<void> {
-    return this.live(id).restyle(restyleText(style), 'style', { answer_style: style });
+    const disabled = readSettings(this.host.settingsFile).disabled_skills;
+    return this.live(id).restyle(restyleText(style, disabled), 'style', { answer_style: style });
   }
 
   async commands(id: string): Promise<CommandsResponse> {

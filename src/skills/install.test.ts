@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { claimsDone } from '../shared/schema.js';
 import { OUTPUT_STYLE_NAME } from '../shared/api.js';
+import { filterStyleForSkills, syncClaudeSkills } from '../shared/skills.js';
 import { PACKAGE_ROOT, selfCommand } from '../shared/self.js';
 import {
   CMD_NAME,
@@ -1182,5 +1183,82 @@ describe('skill files', () => {
     expect(r3.skills.find((s) => s.name === 'qed-visual')?.action).toBe('removed');
     expect(fs.readFileSync(stale, 'utf8')).toBe('old');
     expect(fs.existsSync(path.join(dst, 'SKILL.md'))).toBe(false);
+  });
+
+  it('T-351: disabling optional skills removes them from ~/.claude/skills, strips /qed-visual from managed qed-sdvg.md, protects user edits/skills, and restores on re-enable', () => {
+    // Clean install with all skills enabled
+    const r1 = runInstall({ ...base(), disabledSkills: [] });
+    expect(r1.skills.find((s) => s.name === 'qed-visual')?.action).toBe('copied');
+    const visualDir = path.join(home, 'skills', 'qed-visual');
+    const customDir = path.join(home, 'skills', 'my-custom-skill');
+    fs.mkdirSync(customDir, { recursive: true });
+    fs.writeFileSync(path.join(customDir, 'SKILL.md'), '---\nname: my-custom-skill\n---\nuser skill\n');
+    const sdvgFile = path.join(home, STYLES_DIR, 'qed-sdvg.md');
+    expect(fs.readFileSync(sdvgFile, 'utf8')).toContain('/qed-visual');
+
+    // Disable qed-visual via syncClaudeSkills (live toggle path)
+    const off = syncClaudeSkills({ claudeHome: home, skillsSource: SKILLS_SRC, disabledSkills: ['qed-visual'] });
+    expect(off.skipped).toBe(false);
+    expect(off.skills.find((s) => s.name === 'qed-visual')?.action).toBe('removed');
+    expect(off.styles.find((s) => s.file === 'qed-sdvg.md')?.action).toBe('updated');
+    expect(fs.existsSync(visualDir)).toBe(false);
+    // Source files in package skills/ are untouched
+    expect(fs.existsSync(path.join(SKILLS_SRC, 'qed-visual', 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(SKILLS_SRC, 'qed-visual', 'templates', 'conveyor.html'))).toBe(true);
+    // User's custom skill is untouched
+    expect(fs.readFileSync(path.join(customDir, 'SKILL.md'), 'utf8')).toContain('my-custom-skill');
+    // Managed qed-sdvg.md has no /qed-visual mention while disabled
+    expect(fs.readFileSync(sdvgFile, 'utf8')).not.toMatch(/qed-visual/i);
+    expect(fs.readFileSync(sdvgFile, 'utf8')).toContain('**режим понимания на один ответ**');
+
+    // Re-run qed install while qed-visual is disabled via settings.json → stays absent
+    const qedDir = path.join(home, 'qed-home');
+    fs.mkdirSync(qedDir, { recursive: true });
+    fs.writeFileSync(path.join(qedDir, 'settings.json'), JSON.stringify({ disabled_skills: ['qed-visual'] }));
+    const rDisabled = runInstall({ ...base(), env: { ...process.env, QED_HOME: qedDir } });
+    expect(rDisabled.skills.find((s) => s.name === 'qed-visual')?.action).toBe('absent');
+    expect(fs.existsSync(visualDir)).toBe(false);
+    expect(fs.readFileSync(sdvgFile, 'utf8')).not.toMatch(/qed-visual/i);
+
+    // Re-enable qed-visual → skill + templates + full qed-sdvg.md are restored cleanly
+    const on = syncClaudeSkills({ claudeHome: home, skillsSource: SKILLS_SRC, disabledSkills: [] });
+    expect(on.skills.find((s) => s.name === 'qed-visual')?.action).toBe('copied');
+    expect(on.styles.find((s) => s.file === 'qed-sdvg.md')?.action).toBe('updated');
+    expect(fs.existsSync(path.join(visualDir, 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(visualDir, 'templates', 'report.html'))).toBe(true);
+    expect(fs.readFileSync(sdvgFile, 'utf8')).toContain('/qed-visual');
+
+    // User-modified skill and style are kept untouched on disable
+    fs.writeFileSync(path.join(visualDir, 'SKILL.md'), 'моя правка навыка');
+    fs.writeFileSync(sdvgFile, '---\nname: SDVG\n---\nмоя правка с /qed-visual\n');
+    const kept = syncClaudeSkills({ claudeHome: home, skillsSource: SKILLS_SRC, disabledSkills: ['qed-visual'] });
+    expect(kept.skills.find((s) => s.name === 'qed-visual')?.action).toBe('kept');
+    expect(kept.styles.find((s) => s.file === 'qed-sdvg.md')?.action).toBe('kept');
+    expect(fs.readFileSync(path.join(visualDir, 'SKILL.md'), 'utf8')).toBe('моя правка навыка');
+    expect(fs.readFileSync(sdvgFile, 'utf8')).toContain('моя правка с /qed-visual');
+  });
+
+  it('T-351: syncClaudeSkills skips non-Claude PCs (onlyIfInstalled) and handles pre-manifest upgrades safely', () => {
+    const emptyClaude = path.join(home, 'no-claude');
+    const skipped = syncClaudeSkills({ claudeHome: emptyClaude, skillsSource: SKILLS_SRC, disabledSkills: ['qed-visual'], onlyIfInstalled: true });
+    expect(skipped.skipped).toBe(true);
+    expect(fs.existsSync(emptyClaude)).toBe(false);
+
+    // Pre-manifest upgrade: exact shipped qed-visual and qed-sdvg.md without .qed-install.json
+    const legacy = path.join(home, 'legacy-claude');
+    fs.cpSync(path.join(SKILLS_SRC, 'qed-visual'), path.join(legacy, 'skills', 'qed-visual'), { recursive: true });
+    fs.mkdirSync(path.join(legacy, STYLES_DIR), { recursive: true });
+    fs.copyFileSync(path.join(PACKAGE_ROOT, STYLES_DIR, 'qed-sdvg.md'), path.join(legacy, STYLES_DIR, 'qed-sdvg.md'));
+    const res = syncClaudeSkills({ claudeHome: legacy, skillsSource: SKILLS_SRC, disabledSkills: ['qed-visual'], onlyIfInstalled: true });
+    expect(res.skipped).toBe(false);
+    expect(res.skills.find((s) => s.name === 'qed-visual')?.action).toBe('removed');
+    expect(fs.existsSync(path.join(legacy, 'skills', 'qed-visual'))).toBe(false);
+    expect(fs.readFileSync(path.join(legacy, STYLES_DIR, 'qed-sdvg.md'), 'utf8')).not.toMatch(/qed-visual/i);
+
+    // Pure filterStyleForSkills preserves text byte-for-byte when qed-visual is enabled
+    const shipped = fs.readFileSync(path.join(PACKAGE_ROOT, STYLES_DIR, 'qed-sdvg.md'), 'utf8');
+    expect(filterStyleForSkills(shipped, [])).toBe(shipped);
+    expect(filterStyleForSkills(shipped, ['qed-notify'])).toBe(shipped);
+    expect(filterStyleForSkills(shipped, ['qed-visual'])).not.toMatch(/qed-visual/i);
   });
 });

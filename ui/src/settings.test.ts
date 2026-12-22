@@ -29,6 +29,7 @@ import {
   loadSettings,
   noChatAgent,
   noClaudeNotify,
+  noDisabledSkills,
   noHeaderLimits,
   noIdleSleep,
   oldServer,
@@ -41,6 +42,7 @@ import {
   setClaudeNotify,
   setCodexEffort,
   setCodexModel,
+  setDisabledSkills,
   setIdleSleep,
   setIdleSleepMinutes,
   setLimitsAgent,
@@ -51,6 +53,7 @@ import {
   setLinkEffort,
   setLinkModel,
   setLinkPick,
+  toggleBuiltinSkill,
 } from './settings';
 import { getState, resetStore } from './store';
 
@@ -624,5 +627,40 @@ describe('T-211: the model of linking and of the sessions — the chat menu’s 
     setIdleSleepMinutes(60);
     await tick();
     expect(getState().toasts.at(-1)?.message).toBe('Сон при простое не сохранён: плохое число');
+  });
+
+  it('T-351: toggleBuiltinSkill and setDisabledSkills patch disabled_skills, detect old server, and surface failure toasts', async () => {
+    const full = resp(null, 'max', { disabled_skills: [] });
+    get.mockResolvedValueOnce(full);
+    await loadSettings();
+    expect(noDisabledSkills(full)).toBe(false);
+    const { disabled_skills: _ds, ...older } = full.settings;
+    expect(noDisabledSkills({ ...full, settings: older as BoardSettings })).toBe(true);
+
+    patch.mockImplementation(async (u: SettingsUpdate) => ({ ...full, settings: { ...full.settings, ...u } }));
+    toggleBuiltinSkill('qed-visual', false);
+    expect(patch).toHaveBeenLastCalledWith({ disabled_skills: ['qed-visual'] });
+    await tick();
+    expect(getState().settings?.settings.disabled_skills).toEqual(['qed-visual']);
+
+    toggleBuiltinSkill('qed-notify', false);
+    expect(patch).toHaveBeenLastCalledWith({ disabled_skills: ['qed-visual', 'qed-notify'] });
+    await tick();
+    expect(getState().settings?.settings.disabled_skills).toEqual(['qed-visual', 'qed-notify']);
+
+    toggleBuiltinSkill('qed-visual', true);
+    expect(patch).toHaveBeenLastCalledWith({ disabled_skills: ['qed-notify'] });
+    await tick();
+    expect(getState().settings?.settings.disabled_skills).toEqual(['qed-notify']);
+
+    setDisabledSkills([]);
+    expect(patch).toHaveBeenLastCalledWith({ disabled_skills: [] });
+    await tick();
+    expect(getState().settings?.settings.disabled_skills).toEqual([]);
+
+    patch.mockRejectedValueOnce(new ApiError(400, 'базовый скилл нельзя выключить'));
+    toggleBuiltinSkill('qed-visual', false);
+    await tick();
+    expect(getState().toasts.at(-1)?.message).toBe('Настройки встроенных скиллов не сохранены: базовый скилл нельзя выключить');
   });
 });

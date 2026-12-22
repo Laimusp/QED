@@ -198,6 +198,19 @@ describe('the style of answers as instructions of Codex', () => {
     expect(threadParams({ cwd: 'C:/r', answer_style: 'default' }, home).developerInstructions).toBe(QED_SUBAGENT_RULE);
   });
 
+  it('T-351: omits /qed-visual lines from SDVG instructions when qed-visual is disabled', () => {
+    fs.writeFileSync(
+      path.join(home, 'output-styles', 'qed-sdvg.md'),
+      '---\nname: SDVG\ndescription: x\n---\n# Стиль «СДВГ»\n- Коротко.\n  - Предложить макет из `/qed-visual`.\n',
+    );
+    expect(styleInstructions('adhd', home, [])).toContain('/qed-visual');
+    expect(styleInstructions('adhd', home, ['qed-visual'])).not.toMatch(/qed-visual/i);
+    expect(styleInstructions('adhd', home, ['qed-visual'])).toContain('- Коротко.');
+    const tp = threadParams({ cwd: 'C:/r', answer_style: 'adhd' }, home, undefined, undefined, undefined, undefined, ['qed-visual']);
+    expect(tp.developerInstructions).toContain('# Стиль «СДВГ»');
+    expect(tp.developerInstructions).not.toMatch(/qed-visual/i);
+  });
+
   it('T-231: a model of a QED provider — the thread names Codex own id of that provider; a provider without a model — none', () => {
     expect(threadParams({ cwd: 'C:/r', codex_model: 'deepseek/x', codex_provider: 'f7a238d9', answer_style: 'default' })).toMatchObject({ model: 'deepseek/x', modelProvider: 'qed-f7a238d9' });
     expect(threadParams({ cwd: 'C:/r', codex_provider: 'f7a238d9', answer_style: 'default' }).modelProvider).toBeUndefined();

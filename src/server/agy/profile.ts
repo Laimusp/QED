@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { QED_MCP_SERVER_NAME, qedMcpUrl } from '../../shared/api.js';
+import { QED_MCP_SERVER_NAME, isOptionalSkill, qedMcpUrl, type OptionalSkillName } from '../../shared/api.js';
 import { AGY_APP_DATA_DIR, agyMainConfig, agyMainData, agyMainGeminiDir, agySubagentGeminiDir, agySubagentHome, agySubagentsDir } from '../../shared/agypaths.js';
 import { cmdSafeLine, PACKAGE_ROOT, shellToken } from '../../shared/self.js';
 import { writeFileAtomic } from '../../shared/store.js';
@@ -49,6 +49,7 @@ export function clearProfileCache(): void {
 interface AccessOptions {
   fullAccess?: boolean;
   blockedMcps?: readonly string[];
+  disabledSkills?: readonly OptionalSkillName[];
   readOnly?: boolean;
 }
 
@@ -257,14 +258,25 @@ function syncSkill(src: string, dst: string): void {
   }
 }
 
-/** QED's skills and the owner's in `config/skills`; the ones QED put there before and gone from their source go. */
-export function syncSkills(dstRoot: string, sources: readonly string[], log?: (line: string) => void): string[] {
+/** QED's skills and the owner's in `config/skills`; disabled optional skills and skills gone from their source go (T-351). */
+export function syncSkills(
+  dstRoot: string,
+  sources: readonly string[],
+  log?: (line: string) => void,
+  disabledSkills: readonly OptionalSkillName[] = [],
+): string[] {
   fs.mkdirSync(dstRoot, { recursive: true });
   const managedFile = path.join(dstRoot, MANAGED_FILE);
   const before = new Set(Array.isArray(readJson(managedFile).skills) ? (readJson(managedFile).skills as unknown[]).filter((x): x is string => typeof x === 'string') : []);
+  const disabled = new Set<string>(disabledSkills.filter(isOptionalSkill));
   const now = new Map<string, string>();
   // QED's first: a skill of the owner's of the same name does not take its place
-  for (const src of sources) for (const [name, dir] of skillsIn(src)) if (!now.has(name)) now.set(name, dir);
+  for (const src of sources) {
+    for (const [name, dir] of skillsIn(src)) {
+      if (disabled.has(name)) continue;
+      if (!now.has(name)) now.set(name, dir);
+    }
+  }
   for (const [name, dir] of now) {
     try {
       syncSkill(dir, path.join(dstRoot, name));
@@ -272,7 +284,7 @@ export function syncSkills(dstRoot: string, sources: readonly string[], log?: (l
       log?.(`профиль Antigravity: навык ${name} не скопирован: ${(e as Error).message}`);
     }
   }
-  for (const name of before) {
+  for (const name of new Set([...before, ...disabled])) {
     if (now.has(name)) continue;
     try {
       fs.rmSync(path.join(dstRoot, name), { recursive: true, force: true });
@@ -380,7 +392,7 @@ function prepareProfileFiles(opts: AccessOptions & {
   step('навыки', () => {
     const dstSkills = path.join(opts.config, 'skills');
     if (opts.skillsMode.kind === 'sync') {
-      skills = syncSkills(dstSkills, opts.skillsMode.sources, opts.log);
+      skills = syncSkills(dstSkills, opts.skillsMode.sources, opts.log, opts.disabledSkills);
       return;
     }
     fs.mkdirSync(opts.config, { recursive: true });
@@ -401,7 +413,7 @@ function prepareProfileFiles(opts: AccessOptions & {
       }
     }
     if (!linked) {
-      skills = syncSkills(dstSkills, opts.skillsMode.fallbackSources, opts.log);
+      skills = syncSkills(dstSkills, opts.skillsMode.fallbackSources, opts.log, opts.disabledSkills);
     }
   });
   return skills;
@@ -415,13 +427,15 @@ export function prepareMainProfile(o: ProfileOptions): { geminiDir: string; skil
   const owner = o.ownerGemini ?? path.join(os.homedir(), '.gemini');
   const qedSkills = o.qedSkills ?? path.join(PACKAGE_ROOT, 'skills');
   const now = (o.now ?? Date.now)();
-  const cacheKey = `${pathKey(gemini)}|${pathKey(owner)}|${pathKey(qedSkills)}`;
+  const disabledKey = [...new Set((o.disabledSkills ?? []).filter(isOptionalSkill))].sort().join(',');
+  const cacheKey = `${pathKey(gemini)}|${pathKey(owner)}|${pathKey(qedSkills)}|${disabledKey}`;
   const cached = !o.force ? profileCache.get(cacheKey) : undefined;
   const cachedSkills = cached && now - cached.at < PROFILE_CACHE_TTL_MS && fs.existsSync(path.join(config, 'skills')) ? cached.skills : undefined;
   const skills = prepareProfileFiles({
     cachedSkills,
     fullAccess: o.fullAccess && !o.readOnly,
     blockedMcps: o.blockedMcps,
+    disabledSkills: o.disabledSkills,
     data,
     config,
     cwd: o.cwd,
@@ -576,6 +590,7 @@ export function prepareSubagentProfile(
       readOnly: o.readOnly,
       fullAccess: o.fullAccess,
       blockedMcps: o.blockedMcps,
+      disabledSkills: o.disabledSkills,
       skillsMode: {
         kind: 'link',
         target: path.join(agyMainConfig(env), 'skills'),

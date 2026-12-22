@@ -4495,6 +4495,13 @@ body.card-drag.card-drag-no * {
 .set-err {
   color: var(--err);
 }
+/* built-in skill row label (T-351): human title with its /command chip inline, wrapping cleanly on narrow screens */
+.skill-name {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
 /* rows one step in under the row that opened them («Адрес и сертификат» → «Подробнее», T-188), parted by the same seams */
 .set-row + .set-sub,
 .set-sub + .set-row {
