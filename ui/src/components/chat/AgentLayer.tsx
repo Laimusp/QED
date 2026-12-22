@@ -9,7 +9,9 @@ import { toolLabel } from '@shared/labels';
 import type { AgentConversation } from '../../chat/types';
 import { IcArrowLeft, IcSpinner } from '../../icons2';
 import { AgentGlyph, AgentMeta } from './Agents';
+import { QuickAnswersContext } from './env';
 import { agentTime, buildFeed, duration } from './feed';
+import { deriveQuickQuestionStates } from './quick';
 import { Scroller } from './Scroller';
 import { useAgentEscape } from './useAgentEscape';
 import { useNow } from './useNow';
@@ -19,6 +21,10 @@ export function AgentLayer({ id, agent, chat, agents, onBack, focus, nested = fa
   const back = useRef<HTMLButtonElement>(null);
   const items = chat?.items;
   const entries = useMemo(() => buildFeed(items ?? []), [items]);
+  const quickStates = useMemo(
+    () => deriveQuickQuestionStates(items ?? [], [], { canSend: false, inAgent: true }),
+    [items],
+  );
   const running = agent?.state === 'running';
   const now = useNow(running);
   const ms = agent ? agentTime(agent, now) : 0;
@@ -56,25 +62,27 @@ export function AgentLayer({ id, agent, chat, agents, onBack, focus, nested = fa
           <span className="cl-sub">{sub}</span>
         </div>
       </div>
-      <Scroller
-        resetKey={id}
-        inAgent
-        entries={entries}
-        agents={agents}
-        top={chat?.more ? <div className="cs quiet">Показаны последние шаги агента</div> : null}
-        empty={items == null ? <div className="chat-empty">Загружаю разговор агента…</div> : null}
-        tail={
-          running ? (
-            <div className="cw">
-              <IcSpinner size={14} className="spin" />
-              <span className="cw-word">Агент работает</span>
-              <span className="cw-time">{duration(ms)}</span>
-            </div>
-          ) : (
-            <div className="cw idle" aria-hidden="true" />
-          )
-        }
-      />
+      <QuickAnswersContext.Provider value={quickStates}>
+        <Scroller
+          resetKey={id}
+          inAgent
+          entries={entries}
+          agents={agents}
+          top={chat?.more ? <div className="cs quiet">Показаны последние шаги агента</div> : null}
+          empty={items == null ? <div className="chat-empty">Загружаю разговор агента…</div> : null}
+          tail={
+            running ? (
+              <div className="cw">
+                <IcSpinner size={14} className="spin" />
+                <span className="cw-word">Агент работает</span>
+                <span className="cw-time">{duration(ms)}</span>
+              </div>
+            ) : (
+              <div className="cw idle" aria-hidden="true" />
+            )
+          }
+        />
+      </QuickAnswersContext.Provider>
     </div>
   );
 }

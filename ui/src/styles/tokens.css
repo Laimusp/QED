@@ -234,6 +234,7 @@
   --chat-mark: #df8d6d; /* list markers, the turning ring «идёт», an agent's glyph and its type: 7.1:1 on bg-0, 6.3 on bg-2 */
   --chat-code: #e9c39e; /* code in a line, on --chat-code-bg: 9.6:1 */
   --chat-code-bg: rgba(223, 141, 109, 0.1);
+  --chat-choice-hover: rgba(223, 141, 109, 0.18); /* quick-answer / question choice button under the pointer (T-353) */
   --chat-quote: rgba(223, 141, 109, 0.55); /* the bar of a quote */
   --chat-bubble: #342620; /* the person's message: fg-0 on it 12.0:1 */
   --chat-th-bg: #2f231e; /* the table's head */

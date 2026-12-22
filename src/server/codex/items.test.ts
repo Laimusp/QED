@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { ChatAgentItem, ChatTextItem, ChatToolItem, ChatUserItem } from '../../shared/api.js';
+import { formatCodexQuestionReply } from '../../shared/quick-reply.js';
 import { COMPACT_TEXT, INTERRUPTED_TEXT, agentTaskName, cleanOutput, collabState, lastLine, mapItem, parseDiff, shellSplit, tokenCount, turnNote, unwrapShell, type MapContext } from './items.js';
 
 interface Line {
@@ -158,6 +159,87 @@ describe('messages', () => {
     const compact = completed('dddddddd-0000-4000-8000-000000500025');
     expect(mapItem(started('dddddddd-0000-4000-8000-000000500025'), ctx({ done: false }))).toEqual([]);
     expect(mapItem(compact, ctx())).toEqual([{ kind: 'note', id: compact.id, at: new Date(1794981954103).toISOString(), note: 'compact', text: COMPACT_TEXT }]);
+  });
+
+  it('T-353: async agentMessage with structured questions extracts options without duplicating list and ignores plain lists', () => {
+    const asyncItem = {
+      type: 'agentMessage',
+      id: 'msg_async_1',
+      delivery: 'async',
+      text: 'Собрать сборку сейчас?\n- Да, собери\n- Позже',
+      questions: [{ title: 'Собрать сборку сейчас?', options: ['Да, собери', 'Позже'] }],
+    };
+    expect(one<ChatTextItem>(asyncItem)).toEqual({
+      kind: 'text',
+      id: 'msg_async_1',
+      at: '2026-11-18T00:00:00.000Z',
+      text: '',
+      questions: [{ index: 0, title: 'Собрать сборку сейчас?', options: ['Да, собери', 'Позже'] }],
+    });
+    expect(lastLine(one<ChatTextItem>(asyncItem))).toBe('Собрать сборку сейчас?');
+
+    // Empty text with structured questions is still kept; freeform question without options has no options array
+    const freeform = one<ChatTextItem>({
+      type: 'agentMessage',
+      id: 'msg_async_2',
+      delivery: 'async',
+      text: '',
+      questions: [{ title: 'Назови ветку', options: null }],
+    });
+    expect(freeform).toEqual({
+      kind: 'text',
+      id: 'msg_async_2',
+      at: '2026-11-18T00:00:00.000Z',
+      text: '',
+      questions: [{ index: 0, title: 'Назови ветку' }],
+    });
+
+    // Ordinary markdown list without delivery=async is NEVER turned into buttons
+    const plain = one<ChatTextItem>({
+      type: 'agentMessage',
+      id: 'msg_plain_1',
+      delivery: null,
+      text: 'Собрать сборку сейчас?\n- Да, собери\n- Позже',
+      questions: [{ title: 'Собрать сборку сейчас?', options: ['Да, собери', 'Позже'] }],
+    });
+    expect(plain.questions).toBeUndefined();
+    expect(plain.text).toBe('Собрать сборку сейчас?\n- Да, собери\n- Позже');
+  });
+
+  it('T-353: userMessage with <send_user_message_question_reply> renders clean answer and keeps arbitrary text', () => {
+    const reply = { itemId: 'msg_async_1', index: 0, question: 'Собрать сборку сейчас?', answer: 'Да, собери' };
+    const u = one<ChatUserItem>({
+      type: 'userMessage',
+      id: 'u_reply_1',
+      content: [{ type: 'text', text: formatCodexQuestionReply([reply]) }],
+    });
+    expect(u).toEqual({
+      kind: 'user',
+      id: 'u_reply_1',
+      at: '2026-11-18T00:00:00.000Z',
+      text: 'Да, собери',
+      questionReplies: [reply],
+    });
+
+    // Slash-like quick answer is not treated as a slash command
+    const slashOpt = { itemId: 'msg_async_1', index: 0, question: 'Команда?', answer: '/check' };
+    const uSlash = one<ChatUserItem>({
+      type: 'userMessage',
+      id: 'u_reply_2',
+      content: [{ type: 'text', text: formatCodexQuestionReply([slashOpt]) }],
+    });
+    expect(uSlash.command).toBeUndefined();
+    expect(uSlash.text).toBe('/check');
+
+    // Arbitrary text with invalid tag stays untouched
+    const raw = 'Комментарий <send_user_message_question_reply>не json</send_user_message_question_reply>';
+    const uRaw = one<ChatUserItem>({
+      type: 'userMessage',
+      id: 'u_raw_1',
+      content: [{ type: 'text', text: raw }],
+    });
+    expect(uRaw.text).toBe(raw);
+    expect(uRaw.questionReplies).toBeUndefined();
   });
 });
 

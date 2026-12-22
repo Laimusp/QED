@@ -284,6 +284,86 @@ export const QUESTION: ChatQuestionItem = {
   ],
 };
 
+export const QUESTION_SINGLE: ChatQuestionItem = {
+  kind: 'question',
+  id: 'toolu_question_single',
+  at: ago(18),
+  ask: 'ask-single',
+  questions: [
+    {
+      question: 'Установить недостающие пакеты в основную папку и повторить сборку?',
+      header: 'Пакеты',
+      multiSelect: false,
+      options: [
+        { label: 'Установить и повторить', description: 'Добавит зависимости и сразу прогонит проверку.' },
+        { label: 'Поставлю сам', description: 'Оставит ветку как есть и дождётся команды.' },
+      ],
+    },
+  ],
+};
+
+export const QUESTION_MULTI: ChatQuestionItem = {
+  kind: 'question',
+  id: 'toolu_question_multi',
+  at: ago(16),
+  ask: 'ask-multi',
+  questions: [
+    {
+      question: 'Где проверить вид перед выкаткой?',
+      header: 'Проверка',
+      multiSelect: true,
+      options: [
+        { label: 'Телефон', description: '' },
+        { label: 'MacBook', description: '' },
+        { label: 'ПК', description: '' },
+      ],
+    },
+  ],
+};
+
+export function codexQuickItems(): ChatItem[] {
+  return [
+    { kind: 'user', id: 'cx-u1', at: ago(180), text: 'Проверь раскладку чата и при необходимости подправь отступы.' },
+    {
+      kind: 'text',
+      id: 'cx-q1',
+      at: ago(150),
+      text: 'Наткнулся на два набора стилей для кнопок. Какой оставить базовым?',
+      questions: [
+        {
+          index: 0,
+          title: 'Какой оставить базовым?',
+          options: ['Тёплая подсветка', 'Нейтральные рамки'],
+          inlineTitle: true,
+        },
+      ],
+    },
+    {
+      kind: 'user',
+      id: 'cx-u2',
+      at: ago(140),
+      text: 'Тёплая подсветка',
+      questionReplies: [{ itemId: 'cx-q1', index: 0, question: 'Какой оставить базовым?', answer: 'Тёплая подсветка' }],
+    },
+    { kind: 'tool', id: 'cx-t1', at: ago(90), name: 'Read', title: 'ui/src/styles/chat.css', status: 'ok', ms: 120 },
+    {
+      kind: 'text',
+      id: 'cx-q2',
+      at: ago(30),
+      text: 'Перед запуском проверки можно включить подробный лог в консоли. Включать его сейчас?',
+      questions: [
+        {
+          index: 0,
+          title: 'Включать его сейчас?',
+          options: ['Да, включить', 'Оставить только краткий итог'],
+          inlineTitle: true,
+        },
+      ],
+    },
+    { kind: 'tool', id: 'cx-t2', at: ago(12), name: 'Bash', title: 'npm run typecheck', status: 'running' },
+  ];
+}
+
 export const PLAN_TEXT = `## План: чат вместо терминала
 
 ### 1. Сервер

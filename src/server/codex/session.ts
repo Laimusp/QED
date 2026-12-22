@@ -27,6 +27,7 @@ import type { ChatQuestion, ChatQuestionItem, ChatUserItem, CodexEffort, HookEve
 import { PERMISSION_HOOK_TIMEOUT_S, isCodexEffort, isOptionalSkill } from '../../shared/api.js';
 import { codexHome } from '../../shared/journal.js';
 import { shorten } from '../../shared/labels.js';
+import { parseCodexQuestionReplyText } from '../../shared/quick-reply.js';
 import { LIMITS, nowIso } from '../../shared/schema.js';
 import { PACKAGE_ROOT } from '../../shared/self.js';
 import { qedHome } from '../../shared/settings.js';
@@ -1205,7 +1206,8 @@ export class CodexSession {
     // asleep at Codex's limit with no turn to take it in (T-232): its prompt hook runs now, as Claude Code's does next to
     // the gate (the state, the context), and the message waits as a queued row until they wake
     const asleep = !this.active && this.park();
-    const h = await this.hook('user-prompt-submit', { prompt: text });
+    const parsedReply = parseCodexQuestionReplyText(text);
+    const h = await this.hook('user-prompt-submit', { prompt: parsedReply.replies.length ? parsedReply.text : text });
     await this.inject(h.context);
     const clientUserMessageId = randomUUID();
     this.sent.add(clientUserMessageId);
@@ -3053,7 +3055,17 @@ export class CodexSession {
   private holdMessage(text: string, input: Array<Record<string, unknown>>, client: string, images: number): void {
     const row = `${WAIT_ROW_PREFIX}${randomUUID()}`;
     this.parked.push({ text, input, client, row });
-    const item: ChatUserItem = { kind: 'user', id: row, at: new Date().toISOString(), text, queued: true, ...(text.trim().startsWith('/') ? { command: true } : {}), ...(images ? { images } : {}) };
+    const parsed = parseCodexQuestionReplyText(text);
+    const item: ChatUserItem = {
+      kind: 'user',
+      id: row,
+      at: new Date().toISOString(),
+      text: parsed.text,
+      queued: true,
+      ...(parsed.replies.length ? { questionReplies: parsed.replies } : {}),
+      ...(!parsed.replies.length && parsed.text.trim().startsWith('/') ? { command: true } : {}),
+      ...(images ? { images } : {}),
+    };
     this.chatRef?.putItem(item);
   }
 

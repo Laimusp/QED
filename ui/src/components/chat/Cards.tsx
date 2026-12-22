@@ -8,8 +8,8 @@
  */
 import { memo, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { ChatPlanItem, ChatQuestion, ChatQuestionItem } from '@shared/api';
-import { IcCheck, IcChevronDown, IcEdit, IcRetry, IcStop, IcTerminal } from '../../icons2';
-import { answerOf, answersOf, emptyDraft, mainAction, nextUnanswered, withPick, type AskDraft } from './ask';
+import { IcCheck, IcChevronDown, IcEdit, IcEnter, IcRetry, IcSpinner, IcStop, IcTerminal } from '../../icons2';
+import { answerOf, answersOf, emptyDraft, instantSingleChoice, mainAction, nextUnanswered, withPick, type AskDraft } from './ask';
 import { ChatMarkdown } from './ChatMarkdown';
 import { useAgentWho, useAsk, useChatEnv, useSessionState } from './env';
 
@@ -19,12 +19,12 @@ const over = (state: string | null) => state === 'ended' || state === 'crashed';
  * The draft and the «waiting» of an ask: the shared ones when it is the session's pending ask (the main field takes
  * part), its own otherwise (an older ask still held — answered by its card alone).
  */
-function useAnswering(ask: string): { shared: boolean; draft: AskDraft; setDraft: (f: (d: AskDraft) => AskDraft) => void; busy: boolean; run: (p: Promise<boolean>) => void } {
+function useAnswering(ask: string): { shared: boolean; draft: AskDraft; setDraft: (f: (d: AskDraft) => AskDraft) => void; busy: boolean; run: (p: Promise<boolean>) => Promise<boolean> } {
   const env = useAsk();
   const shared = env.pending?.ask === ask;
   const [local, setLocal] = useState<AskDraft>(() => emptyDraft(ask));
   const [localBusy, setLocalBusy] = useState(false);
-  if (shared) return { shared, draft: env.draft, setDraft: env.setDraft, busy: env.busy, run: (p) => void env.run(p) };
+  if (shared) return { shared, draft: env.draft, setDraft: env.setDraft, busy: env.busy, run: (p) => env.run(p) };
   return {
     shared,
     draft: local,
@@ -32,44 +32,81 @@ function useAnswering(ask: string): { shared: boolean; draft: AskDraft; setDraft
     busy: localBusy,
     run: (p) => {
       setLocalBusy(true);
-      void p.finally(() => setLocalBusy(false));
+      return p.finally(() => setLocalBusy(false));
     },
   };
 }
 
 /** «ответить в терминале»: lets the question or the plan go to Claude Code's own window, and opens the terminal. */
-function InTerminal({ ask, busy, run }: { ask: string; busy: boolean; run: (p: Promise<boolean>) => void }) {
+function InTerminal({ ask, busy, run }: { ask: string; busy: boolean; run: (p: Promise<boolean>) => Promise<boolean> }) {
   const { actions } = useChatEnv();
   return (
-    <button type="button" className="linklike dim cq-term" disabled={busy} onClick={() => run(actions.answerInTerminal(ask))}>
+    <button type="button" className="linklike dim cq-term" disabled={busy} onClick={() => void run(actions.answerInTerminal(ask))}>
       ответить в терминале
     </button>
   );
 }
 
-function Options({ q, draft, onPick }: { q: ChatQuestion; draft: AskDraft; onPick: (label: string) => void }) {
+function Options({
+  q,
+  draft,
+  instant,
+  busy,
+  sendingLabel,
+  onPick,
+}: {
+  q: ChatQuestion;
+  draft: AskDraft;
+  instant: boolean;
+  busy: boolean;
+  sendingLabel: string | null;
+  onPick: (label: string) => void;
+}) {
+  if (!q.options.length) return null;
   const ownOn = (draft.own[q.question] ?? '').trim() !== '';
   const picked = draft.picked[q.question] ?? [];
   return (
-    <div className="cq-options" role={q.multiSelect ? 'group' : 'radiogroup'} aria-label={q.question}>
-      {q.options.map((o) => {
-        const on = !ownOn && picked.includes(o.label);
+    <div className={`cq-quick${q.multiSelect ? ' multi' : ''}`} role={instant || q.multiSelect ? 'group' : 'radiogroup'} aria-label={q.question}>
+      {q.options.map((o, oi) => {
+        const on = !instant && !ownOn && picked.includes(o.label);
+        const sending = instant && busy && sendingLabel === o.label;
+        const radioOrCheck = q.multiSelect ? 'checkbox' : !instant ? 'radio' : undefined;
         return (
           <button
-            key={o.label}
+            key={`${oi}:${o.label}`}
             type="button"
-            className={`cq-opt${on ? ' on' : ''}`}
-            role={q.multiSelect ? 'checkbox' : 'radio'}
-            aria-checked={on}
+            className={`cq-choice${on ? ' on' : ''}`}
+            role={radioOrCheck}
+            aria-checked={radioOrCheck ? on : undefined}
+            data-picked={sending ? '' : undefined}
+            data-sending={sending ? '' : undefined}
+            aria-busy={sending || undefined}
+            disabled={busy}
+            title={instant && !busy ? 'Ответить одним нажатием' : undefined}
             onClick={() => onPick(o.label)}
           >
-            <span className={`cq-mark${q.multiSelect ? ' box' : ''}`} aria-hidden="true">
-              {on && (q.multiSelect ? <IcCheck size={12} strokeWidth={2.5} /> : <span className="cq-dot" />)}
+            {q.multiSelect ? (
+              <span className="cq-box" aria-hidden="true">
+                {on && <IcCheck size={12} strokeWidth={2.5} />}
+              </span>
+            ) : sending ? (
+              <span className="cq-choice-lead" aria-hidden="true">
+                <IcSpinner size={14} className="spin" />
+              </span>
+            ) : on ? (
+              <span className="cq-choice-lead" aria-hidden="true">
+                <IcCheck size={16} />
+              </span>
+            ) : null}
+            <span className="cq-choice-text">
+              <span className="cq-choice-label">{o.label}</span>
+              {o.description && <span className="cq-choice-desc">{o.description}</span>}
             </span>
-            <span className="cq-text">
-              <span className="cq-label">{o.label}</span>
-              {o.description && <span className="cq-desc">{o.description}</span>}
-            </span>
+            {!q.multiSelect && !sending && !on && (
+              <span className="cq-choice-tail" aria-hidden="true">
+                <IcEnter size={16} />
+              </span>
+            )}
           </button>
         );
       })}
@@ -77,22 +114,31 @@ function Options({ q, draft, onPick }: { q: ChatQuestion; draft: AskDraft; onPic
   );
 }
 
-/** A question Claude waits on: one at a time (a phone shows one screen of options), own words in the main field. */
+/** A question Claude waits on (Variant Б «Подсветка», T-353): compact clay choices in flow, own words in the main field. */
 function QuestionAsk({ item, ask }: { item: ChatQuestionItem; ask: string }) {
   const { actions } = useChatEnv();
   const who = useAgentWho();
   const env = useAsk();
   const { shared, draft, setDraft, busy, run } = useAnswering(ask);
+  const [sendingLabel, setSendingLabel] = useState<string | null>(null);
   const qs = item.questions;
   const step = Math.min(draft.step, qs.length - 1);
   const q = qs[step];
   if (!q) return null;
+  const instant = instantSingleChoice(qs, step);
   const answered = (x: ChatQuestion) => answerOf(x, draft) !== '';
   // words in the main field: the main button takes them as the answer to the question shown, as Enter does
   const typed = shared && env.words;
   const main = mainAction(qs, draft, step, typed);
   const own = (draft.own[q.question] ?? '').trim();
-  const pick = (label: string) =>
+  const showSubmit = !instant || typed || own !== '' || q.options.length === 0;
+  const pick = (label: string) => {
+    if (busy) return;
+    if (instant) {
+      setSendingLabel(label);
+      void run(actions.answer(ask, { [q.question]: label })).finally(() => setSendingLabel(null));
+      return;
+    }
     setDraft((d) => {
       const next = withPick(d, q, label);
       if (q.multiSelect) return next;
@@ -100,50 +146,55 @@ function QuestionAsk({ item, ask }: { item: ChatQuestionItem; ask: string }) {
       const n = nextUnanswered(qs, next, step);
       return n >= 0 ? { ...next, step: n } : next;
     });
+  };
   const press = () => {
     if (busy) return;
     if (main.field) env.sendField();
     else if (main.word === 'Далее') setDraft((d) => ({ ...d, step: step + 1 }));
     else {
       const answers = answersOf(qs, draft);
-      if (answers) run(actions.answer(ask, answers));
+      if (answers) void run(actions.answer(ask, answers));
     }
   };
+  const fieldHint = shared ? (typed ? 'ответом станут слова из поля внизу' : !own && q.options.length === 0 ? 'напиши свой ответ в поле внизу' : '') : '';
   return (
-    <div className="cc ask" role="group" aria-label={`Вопрос ${who}`}>
-      <div className="cc-head">
-        <span className="cc-kind">Вопрос {who}</span>
-      </div>
+    <div className="cq-ask" role="group" aria-label={`Вопрос ${who}`}>
       {qs.length > 1 && (
         <div className="cq-steps" role="tablist">
           {qs.map((x, i) => (
-            <button key={x.question} type="button" role="tab" aria-selected={i === step} className={`cq-step${i === step ? ' on' : ''}`} onClick={() => setDraft((d) => ({ ...d, step: i }))}>
+            <button key={x.question} type="button" role="tab" aria-selected={i === step} className={`cq-step${i === step ? ' on' : ''}`} disabled={busy} onClick={() => setDraft((d) => ({ ...d, step: i }))}>
               {answered(x) && <IcCheck size={12} strokeWidth={2.5} />}
               {x.header || `Вопрос ${i + 1}`}
             </button>
           ))}
         </div>
       )}
-      <div className="cq-q">{q.question}</div>
-      {q.multiSelect && <div className="cq-hint">можно выбрать несколько</div>}
-      <Options q={q} draft={draft} onPick={pick} />
+      <div className="cmd cq-prompt">
+        <p>{q.question}</p>
+      </div>
+      {q.multiSelect && <div className="cq-sub">можно выбрать несколько</div>}
+      <Options q={q} draft={draft} instant={instant} busy={busy} sendingLabel={sendingLabel} onPick={pick} />
       {own && (
         // own words sent from the main field: they are the answer to this question; a tap brings the field back
-        <button type="button" className="cq-opt on own" onClick={() => env.focusField()}>
-          <span className="cq-mark own" aria-hidden="true">
-            <IcEdit size={16} />
-          </span>
-          <span className="cq-text">
-            <span className="cq-label">Свой ответ</span>
-            <span className="cq-desc">{own}</span>
-          </span>
-        </button>
+        <div className="cq-own-row">
+          <button type="button" className="cq-choice on own" disabled={busy} onClick={() => env.focusField()}>
+            <span className="cq-choice-lead" aria-hidden="true">
+              <IcEdit size={16} />
+            </span>
+            <span className="cq-choice-text">
+              <span className="cq-choice-label">Свой ответ</span>
+              <span className="cq-choice-desc">{own}</span>
+            </span>
+          </button>
+        </div>
       )}
-      {shared && (typed ? <div className="cq-hint">ответом станут слова из поля внизу</div> : !own && <div className="cq-hint">или напиши свой ответ в поле внизу</div>)}
-      <div className="cc-actions">
-        <button type="button" className={`btn${main.word === 'Ответить' ? ' primary' : ''}`} disabled={!main.on || busy} onClick={press}>
-          {main.word}
-        </button>
+      {fieldHint && <div className={`cq-sub${q.options.length > 0 || own ? ' after' : ''}`}>{fieldHint}</div>}
+      <div className={`cq-actions-lite${showSubmit ? '' : ' single'}`}>
+        {showSubmit && (
+          <button type="button" className={`btn${main.word === 'Ответить' ? ' primary' : ''}`} disabled={!main.on || busy} onClick={press}>
+            {main.word}
+          </button>
+        )}
         <InTerminal ask={ask} busy={busy} run={run} />
       </div>
     </div>
@@ -283,7 +334,7 @@ function PlanAsk({ item, ask }: { item: ChatPlanItem; ask: string }) {
       </div>
       <PlanText text={item.plan} />
       <div className="cc-actions">
-        <button type="button" className="btn primary" disabled={busy} onClick={() => run(actions.approvePlan(ask))}>
+        <button type="button" className="btn primary" disabled={busy} onClick={() => void run(actions.approvePlan(ask))}>
           Утвердить
         </button>
         <button

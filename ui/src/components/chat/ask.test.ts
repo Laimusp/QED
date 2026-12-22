@@ -1,7 +1,7 @@
 // The answer to Claude's question made by the card (options, steps) and the main field (own words) together.
 import { describe, expect, it } from 'vitest';
 import type { ChatQuestion } from '@shared/api';
-import { answerOf, answersOf, emptyDraft, mainAction, nextUnanswered, ownStep, withOwn, withPick } from './ask';
+import { answerOf, answersOf, emptyDraft, instantSingleChoice, mainAction, nextUnanswered, ownStep, withOwn, withPick } from './ask';
 
 const q = (question: string, multiSelect = false): ChatQuestion => ({ question, header: question.slice(0, 5), multiSelect, options: [{ label: 'a', description: '' }, { label: 'b', description: '' }] });
 const qs = [q('Срок?'), q('Что?', true), q('Где?')];
@@ -66,5 +66,12 @@ describe('own words from the main field (Enter, or the card button while the fie
     expect(mainAction(qs, withPick(none, qs[2], 'a'), 2, false)).toEqual({ word: 'Ответить', on: false, field: false });
     const all = withPick(withPick(withPick(none, qs[0], 'a'), qs[1], 'b'), qs[2], 'a');
     expect(mainAction(qs, all, 0, false)).toEqual({ word: 'Ответить', on: true, field: false });
+  });
+
+  it('T-353: instantSingleChoice is true only for a single question with single choice', () => {
+    expect(instantSingleChoice([qs[0]], 0)).toBe(true);
+    expect(instantSingleChoice([qs[1]], 0)).toBe(false);
+    expect(instantSingleChoice(qs, 0)).toBe(false);
+    expect(instantSingleChoice(qs, 2)).toBe(false);
   });
 });

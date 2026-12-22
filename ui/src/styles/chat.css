@@ -1485,92 +1485,218 @@ button.ct-row:hover .ct-title,
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
-.cq-hint {
-  margin-top: -6px;
-  color: var(--fg-2);
-  font-size: var(--fs-13);
-}
-.cq-options {
+/* ---------- quick answers & Claude's questions: Variant Б «Подсветка» (T-353) ------------------------------------ */
+.cq-quick-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 14px;
+  min-width: 0;
 }
-.cq-opt {
+.cq-quick-list.after-text {
+  margin-top: 12px;
+}
+.cq-quick-list.after-text.inline-first {
+  margin-top: 10px;
+}
+.cq-quick-item {
+  min-width: 0;
+}
+.cq-quick {
   display: flex;
+  flex-direction: column;
   align-items: flex-start;
-  gap: 12px;
+  gap: 6px;
   width: 100%;
-  min-height: var(--ctl-xl);
-  padding: 10px 14px 10px 12px;
-  border: 1px solid transparent;
+  min-width: 0;
+}
+.cq-quick-item > .cmd + .cq-quick,
+.cq-ask > .cq-quick {
+  margin-top: 10px;
+}
+.cq-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 100%;
+  min-width: 0;
+  min-height: var(--ctl);
+  padding: 7px 12px;
   border-radius: var(--r-md);
-  background: var(--bg-2);
-  box-shadow: var(--raise);
+  background: var(--chat-code-bg);
+  color: var(--chat-head);
+  font-size: var(--fs-15);
+  line-height: var(--lh);
   text-align: left;
+  overflow-wrap: anywhere;
+  touch-action: manipulation;
   transition:
     background var(--t-fast) var(--ease),
-    border-color var(--t-fast) var(--ease);
+    color var(--t-fast) var(--ease);
 }
-.cq-opt:hover {
-  background: var(--bg-3);
+.cq-choice:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
-/* chosen: a step of the background and a brighter edge — not the accent (it is the «Ответить» of this card) */
-.cq-opt.on {
-  background: var(--fill-2);
-  border-color: var(--fg-2);
+.cq-choice-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
 }
-.cq-mark {
-  flex: none;
-  width: 18px;
-  height: 18px;
+.cq-choice-label {
+  display: block;
+}
+.cq-choice-desc {
+  display: block;
   margin-top: 1px;
-  border: 1px solid var(--mark-line);
-  border-radius: 50%;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  line-height: var(--lh-tight);
+}
+.cq-choice-tail,
+.cq-choice-lead {
+  flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition:
-    border-color var(--t-fast) var(--ease),
-    background var(--t-fast) var(--ease);
+  color: var(--chat-mark);
+  transition: color var(--t-fast) var(--ease);
 }
-.cq-mark.box {
+.cq-quick.multi .cq-choice {
+  min-height: 38px;
+  min-width: 126px;
+}
+.cq-box {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  border: 1px solid var(--mark-line);
   border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+  transition:
+    background var(--t-fast) var(--ease),
+    border-color var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
 }
-.cq-opt.on .cq-mark {
-  border-color: var(--fg-0);
+.cq-choice.on {
+  background: var(--fill-2);
+  color: var(--fg-0);
 }
-.cq-opt.on .cq-mark.box {
-  background: var(--fg-0);
-  color: var(--bg-1);
+.cq-choice.on .cq-box {
+  background: var(--chat-head);
+  border-color: transparent;
+  color: var(--bg-0);
 }
-/* own words typed in the main field: a chosen row of their own, the pencil instead of the mark */
-.cq-mark.own,
-.cq-opt.on .cq-mark.own {
-  border: 0;
+.cq-choice.on .cq-choice-lead {
+  color: var(--chat-head);
+}
+.cq-choice.own .cq-choice-lead {
   color: var(--fg-1);
 }
-.cq-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--fg-0);
+@media (hover: hover) {
+  .cq-choice:enabled:hover {
+    background: var(--chat-choice-hover);
+    color: var(--chat-head);
+  }
+  .cq-choice:enabled:hover .cq-choice-tail {
+    color: var(--chat-head);
+  }
+  .cq-choice.on:enabled:hover {
+    background: var(--fill-2);
+    color: var(--fg-0);
+  }
 }
-.cq-text {
-  min-width: 0;
+.cq-choice:enabled:active {
+  background: var(--fill-2);
+}
+/* answered, sending or stale: non-chosen options quiet down without shifting width; chosen keeps ✓ */
+.cq-choice:disabled {
+  background: none;
+  color: var(--fg-2);
+  cursor: default;
+}
+.cq-choice:disabled .cq-choice-desc {
+  color: var(--fg-2);
+}
+.cq-choice:disabled .cq-choice-tail {
+  visibility: hidden;
+}
+.cq-choice.on:disabled {
+  background: var(--fill-1);
+  color: var(--fg-1);
+}
+.cq-choice.on:disabled .cq-box {
+  background: var(--chat-head);
+  border-color: transparent;
+  color: var(--bg-0);
+  opacity: 0.7;
+}
+.cq-choice[data-picked] {
+  background: var(--fill-1);
+  color: var(--fg-0);
+}
+.cq-choice[data-picked] .cq-choice-desc {
+  color: var(--fg-1);
+}
+.cq-choice[data-picked] .cq-choice-lead {
+  color: var(--ok);
+}
+.cq-choice[data-sending] .cq-choice-lead {
+  color: var(--chat-mark);
+}
+.cq-ask {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  min-width: 0;
 }
-.cq-label {
-  color: var(--fg-0);
-  font-weight: var(--fw-chat-label);
-  line-height: 20px;
-  overflow-wrap: anywhere;
+.cq-ask .cq-steps {
+  margin: 0 0 10px;
 }
-.cq-desc {
-  color: var(--fg-1);
+.cq-prompt p {
+  white-space: pre-wrap;
+}
+.cq-sub {
+  margin-top: 6px;
+  color: var(--fg-2);
   font-size: var(--fs-13);
-  overflow-wrap: anywhere;
+}
+.cq-sub.after {
+  margin-top: 8px;
+}
+.cq-own-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  margin-top: 6px;
+}
+.cq-actions-lite {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: var(--ctl);
+  margin-top: 12px;
+}
+.cq-actions-lite:not(.single) {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  margin-top: 4px;
+  padding: 8px 0 4px;
+  background: var(--bg-0);
+}
+.cq-actions-lite.single {
+  margin-top: 6px;
+}
+.cq-actions-lite .btn {
+  flex: none;
+}
+.cq-actions-lite .cq-term {
+  font-size: var(--fs-13);
 }
 .cq-pair + .cq-pair {
   margin-top: 4px;
@@ -2765,6 +2891,13 @@ button.ct-row:hover .ct-title,
     --cc-b: 14px;
     --cc-l: 16px;
   }
+  .cq-choice {
+    gap: 8px;
+    padding-inline: 10px;
+  }
+  .cq-quick.multi .cq-choice {
+    min-width: 0;
+  }
 }
 
 /* ---------- files Claude named (T-206, ui/design/chat-files.md): a row of buttons under its text ---------------------- */
@@ -3456,6 +3589,11 @@ button.ct-row:hover .ct-title,
   flex: 1 1 100%;
   max-width: 100%;
 }
+.chat.phone .cq-choice,
+.chat.phone .cq-actions-lite .btn,
+.chat.phone .cq-term {
+  min-height: var(--ctl-xl);
+}
 
 /* ---------- a finger: targets of 40–44, presses answer with a step of the background, no hover -------------------- */
 .chat.touch .ct-row {
@@ -3470,8 +3608,9 @@ button.ct-row:hover .ct-title,
 .chat.touch .ca-row {
   min-height: 60px;
 }
-.chat.touch .cq-opt {
-  min-height: 48px;
+.chat.touch .cq-choice,
+.chat.touch .cq-actions-lite .btn {
+  min-height: var(--ctl-xl);
 }
 .chat.touch :is(.cmp-btn, .cmp-chip, .cmp-stash-main, .cmp-stash-x) {
   height: var(--ctl-lg);
@@ -3495,19 +3634,19 @@ button.ct-row:hover .ct-title,
   height: var(--ctl-lg);
 }
 .chat.touch .cq-step {
-  height: var(--ctl-lg);
+  height: var(--ctl-xl);
   padding: 0 14px;
 }
 .chat.touch .cq-term {
-  min-height: var(--ctl-lg);
-  margin: -4px 0;
+  min-height: var(--ctl-xl);
+  margin-block: -4px;
 }
 .chat.touch .chat-down {
   width: var(--ctl-lg);
   height: var(--ctl-lg);
 }
 /* a press is a step of the background for any pointer, not only a finger (§«Правила» п.5) */
-.chat :is(button.ct-row, .cq-opt, .cp-more, .ca-row):active {
+.chat :is(button.ct-row, .cp-more, .ca-row):active {
   background: var(--fill-2);
 }
 @media (hover: none) {
@@ -3515,9 +3654,6 @@ button.ct-row:hover .ct-title,
   .chat .cmp-stash-main:hover,
   .chat .cmp-stash-x:hover {
     background: transparent;
-  }
-  .chat .cq-opt:not(.on):hover {
-    background: var(--bg-2);
   }
   .chat .ca-row:hover {
     background: transparent;
@@ -3549,6 +3685,11 @@ button.ct-row:hover .ct-title,
   .dock-tabs .tab.on .x {
     width: var(--ctl-lg);
     height: 38px;
+  }
+  .cq-choice,
+  .cq-actions-lite .btn,
+  .cq-term {
+    min-height: var(--ctl-xl);
   }
 }
 

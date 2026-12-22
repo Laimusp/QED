@@ -15,7 +15,7 @@ function ItemView({ item, agent, inAgent }: { item: ChatItem; agent?: ChatAgent;
     case 'user':
       return <UserMessage item={item} task={inAgent} />;
     case 'text':
-      return <TextBlock item={item} />;
+      return <TextBlock item={item} inAgent={inAgent} />;
     case 'tool':
       return <ToolRow item={item} />;
     case 'agent':

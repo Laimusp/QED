@@ -14,6 +14,7 @@ import fsp from 'node:fs/promises';
 import type { ChatAgent, ChatAgentState, ChatFile, ChatItem, ChatJournalState, ChatOp, ChatUsage, TokenCount } from '../../shared/api.js';
 import { CHAT_IMAGES_BYTES_MAX, CHAT_TEXT_MAX } from '../../shared/api.js';
 import { shorten } from '../../shared/labels.js';
+import { extractAsyncQuestions } from '../../shared/quick-reply.js';
 import { findFiles, sentFiles } from '../chat/files.js';
 import { imagePayload } from '../chat/images.js';
 import { CHAT_MESSAGE_MAX, clip } from '../chat/parse.js';
@@ -1041,7 +1042,8 @@ export class CodexChat implements JournalChat {
   }
 
   private trackText(turn: string, item: Obj): void {
-    const text = str(item.text);
+    const rawText = str(item.text);
+    const text = rawText.trim() ? rawText : extractAsyncQuestions(item).map((q) => q.title).join('\n');
     if (!turn || !text.trim()) return;
     let t = this.turnInfo.get(turn);
     if (!t) {
@@ -1209,8 +1211,9 @@ export class CodexChat implements JournalChat {
         return;
       }
     }
-    // a text being written: its deltas show it; whole once it ends
-    if (raw.type === 'agentMessage' && !r.done) {
+    // a text being written: its deltas show it; whole once it ends. Async questions already carry structured fields:
+    // render them directly so the chat never flashes a raw fallback bullet list before `item/completed`.
+    if (raw.type === 'agentMessage' && !r.done && !extractAsyncQuestions(raw).length) {
       const text = str(raw.text);
       const cur = view.store.get(id);
       if (text && (!cur || (cur.kind === 'text' && cur.live && cur.text !== text))) this.place(view, r, [{ kind: 'text', id, at: itemAt(raw, r.at), text, live: true }]);

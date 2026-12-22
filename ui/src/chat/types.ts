@@ -3,7 +3,7 @@
  * open session from the server's snapshot and changes, and gives the view (`ui/src/components/chat/`) a `ChatModel` and
  * `ChatActions`; the view draws it for its screen and never talks to the server itself.
  */
-import type { AnswerStyle, ChatAgent, ChatFileDbResponse, ChatItem, ChatJournalState, ChatRewindResponse, ChatUsage, CommandsResponse, SessionAgyRequest, SessionCodexRequest, SessionInfo } from '@shared/api';
+import type { AnswerStyle, ChatAgent, ChatFileDbResponse, ChatItem, ChatJournalState, ChatQuestionReply, ChatRewindResponse, ChatUsage, CommandsResponse, SessionAgyRequest, SessionCodexRequest, SessionInfo } from '@shared/api';
 
 /** How a save of a file of the chat ended (T-309): its new `ETag`, or why not — `changed` on the disk since, `busy` (a program holds it). */
 export type ChatSaveOutcome = { ok: true; etag: string; size: number } | { ok: false; error: string; code?: 'changed' | 'busy' | 'gone' };
@@ -23,6 +23,8 @@ export interface LocalMessage {
   pictures?: readonly string[];
   /** the server refused it or the connection was down: why, one line — the view offers to send it again */
   failed?: string;
+  /** structured target when this outgoing message is a Codex quick-question reply (T-353) */
+  questionReply?: ChatQuestionReply;
 }
 
 /**
@@ -80,6 +82,8 @@ export interface ChatActions {
    * a notice
    */
   send(text: string, pictures?: readonly string[]): Promise<boolean>;
+  /** sends a native Codex quick-answer reply (`<send_user_message_question_reply>`) over the regular chat path (T-353) */
+  replyQuestion(reply: ChatQuestionReply): Promise<boolean>;
   /** what Claude Code takes after «/» in the session's folder (T-078); rejects when the server does not answer */
   commands(): Promise<CommandsResponse>;
   /**

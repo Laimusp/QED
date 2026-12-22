@@ -68,6 +68,14 @@ export function ownStep(qs: readonly ChatQuestion[], d: AskDraft, step: number, 
 }
 
 /**
+ * Single question with single choice (Variant Б «Подсветка», T-353): clicking an option immediately submits the answer
+ * without a separate «Ответить» confirmation button.
+ */
+export function instantSingleChoice(qs: readonly ChatQuestion[], step: number): boolean {
+  return qs.length === 1 && !qs[step]?.multiSelect;
+}
+
+/**
  * The card's main button on the question shown. Words in the main field (`typed`): the button takes them as that
  * question's answer (`field`), as Enter does — «Ответить» when they complete the answer, «Далее» otherwise. No words:
  * «Ответить» on the last question or with the answer whole, «Далее» once the question shown is answered.

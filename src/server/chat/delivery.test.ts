@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { ChatItem, ChatOp, ChatUserItem, DrivenAgent, SessionInfo } from '../../shared/api.js';
 import { initTestRepo } from '../../shared/git.js';
 import { promptKey } from '../../shared/prompt.js';
+import { formatCodexQuestionReply } from '../../shared/quick-reply.js';
 import type { AgentDriver } from '../agent/driver.js';
 import { App } from '../app.js';
 import { createProfile } from '../profiles.js';
@@ -427,6 +428,14 @@ describe('App.sendChat end-to-end across Claude Code, Codex and Antigravity (T-3
       // Rewind returns original Russian text back to composer
       const rw = await app.rewindChat(codexId, { to: 'codex-u-1' });
       expect(rw.text).toBe('Привет Кодекс 99!');
+
+      // Native Codex quick-answer XML reply MUST bypass both layout_switch and send_mode=file (T-353)
+      const nativeReply = formatCodexQuestionReply([
+        { itemId: 'msg-async-1', index: 0, question: 'Включить лог?', answer: 'Да, включить' },
+      ]);
+      await app.sendChat(codexId, { text: nativeReply });
+      expect(codexStub.sent).toHaveLength(2);
+      expect(codexStub.sent[1]!.text).toBe(nativeReply);
 
       // Antigravity session (queued driver)
       const agyId = '33333333-3333-4333-8333-333333333333';

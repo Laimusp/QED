@@ -141,6 +141,7 @@ import {
 } from '../shared/store.js';
 import { profileFile, profilesDir, providerNameOf, qedHome, readProfiles, readProviderModelProfiles, readRoles } from '../shared/settings.js';
 import { rolesContext, type SessionChoice } from '../shared/roles.js';
+import { isCodexQuestionReplyText } from '../shared/quick-reply.js';
 import { DEV_UI_PORT } from './origin.js';
 import { AgentRows } from './agents.js';
 import { ChatRefusal, LET_GO, heldAskLine, parseAskInput, parsePermissionInput, parsePlanPermission, permissionAllowedBody, type HookAnswer } from './chat/asks.js';
@@ -3935,7 +3936,7 @@ export class App extends EventEmitter {
     originalText: string,
   ): Promise<{ text: string; rollback: () => Promise<void> }> {
     const noop = { text: originalText, rollback: async () => {} };
-    if (!originalText.trim() || isChatCommand(originalText)) return noop;
+    if (!originalText.trim() || isChatCommand(originalText) || isCodexQuestionReplyText(originalText)) return noop;
     const prof = this.activeProfileOf(info);
     if (!prof) return noop;
     const layout = profileLayoutSwitch(prof);

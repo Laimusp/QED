@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { ChatItem, SessionInfo } from '../../shared/api.js';
 import type { HookEvent } from '../../shared/api.js';
+import { formatCodexQuestionReply } from '../../shared/quick-reply.js';
 import type { HookOutput } from './hooks.js';
 import { LimitSleepGate } from '../sleep.js';
 import { CodexLimits } from './limits.js';
@@ -465,6 +466,94 @@ describe('a session on Codex over a fake app-server', () => {
     expect(srv.of('turn/start')).toHaveLength(0);
     await s.interrupt();
     expect(srv.of('turn/interrupt')[0].params).toEqual({ threadId: 'thr-1', turnId: 'turn-9' });
+    s.close();
+  });
+
+  it('request_user_input_async stays non-blocking and sends native quick reply via turn/steer with clean hook prompt and echo (T-353)', async () => {
+    const s = new CodexSession(app(), id, srv.port);
+    const chat = new CodexChat({ file: 'codex:t353-async', cwd: 'C:/repo', onOps: () => undefined, source: s.source, thread: null });
+    s.bindChat(chat);
+    await chat.start();
+    await s.connect();
+    await s.begin({ cwd: 'C:/repo', model: 'gpt-x' }, {});
+    srv.note('turn/started', { threadId: 'thr-1', turn: { id: 'turn-async', status: 'inProgress' } });
+    await waitFor(() => s.isWorking());
+    info.state = 'running';
+    srv.note('item/started', {
+      threadId: 'thr-1',
+      turnId: 'turn-async',
+      item: {
+        type: 'agentMessage',
+        id: 'msg-async-1',
+        delivery: 'async',
+        phase: 'commentary',
+        text: 'Нужен быстрый выбор. Продолжить?\n\n- Да, продолжить\n- Подождать',
+        questions: [{ title: 'Продолжить?', options: ['Да, продолжить', 'Подождать'] }],
+      },
+    });
+    expect(await waitFor(() => chat.items().some((i) => i.id === 'msg-async-1'))).toBe(true);
+    // Async question does NOT switch session to needs_input or block turn execution
+    expect(info.state).toBe('running');
+    expect(s.isWorking()).toBe(true);
+    const qItem = chat.items().find((i) => i.id === 'msg-async-1');
+    expect(qItem).toMatchObject({
+      kind: 'text',
+      text: 'Нужен быстрый выбор. Продолжить?',
+      questions: [{ index: 0, title: 'Продолжить?', options: ['Да, продолжить', 'Подождать'], inlineTitle: true }],
+    });
+
+    const wire = formatCodexQuestionReply([
+      { itemId: 'msg-async-1', index: 0, question: 'Продолжить?', answer: 'Да, продолжить' },
+    ]);
+    await s.send(wire, []);
+    // Native XML goes intact into turn/steer while user-prompt-submit hook receives clean human answer
+    expect(srv.of('turn/steer')).toHaveLength(1);
+    expect(srv.of('turn/steer')[0].params).toMatchObject({
+      threadId: 'thr-1',
+      expectedTurnId: 'turn-async',
+      input: [{ type: 'text', text: wire, text_elements: [] }],
+    });
+    const promptHook = hooks.filter((h) => h.event === 'user-prompt-submit').at(-1);
+    expect(promptHook?.payload.prompt).toBe('Да, продолжить');
+
+    // Echoed userMessage item renders clean answer with structured questionReplies
+    srv.note('item/completed', {
+      threadId: 'thr-1',
+      turnId: 'turn-async',
+      item: { type: 'userMessage', id: 'u-async-1', content: [{ type: 'text', text: wire }] },
+    });
+    expect(await waitFor(() => chat.items().some((i) => i.id === 'u-async-1'))).toBe(true);
+    expect(chat.items().find((i) => i.id === 'u-async-1')).toMatchObject({
+      kind: 'user',
+      text: 'Да, продолжить',
+      questionReplies: [{ itemId: 'msg-async-1', index: 0, question: 'Продолжить?', answer: 'Да, продолжить' }],
+    });
+    chat.stop();
+    s.close();
+  });
+
+  it('quick reply held during Codex limit sleep renders clean queued text and questionReplies (T-353)', async () => {
+    const appWithSleep: CodexApp = {
+      ...app(),
+      sleepHold: () => ({ drop: () => undefined }),
+    };
+    const s = new CodexSession(appWithSleep, id, srv.port);
+    const chat: FakeChat = { items: [], notes: [], final: '', thread: null };
+    s.bindChat(fakeChat(chat) as never);
+    await s.connect();
+    await s.begin({ cwd: 'C:/repo', model: 'gpt-x' }, {});
+    const wire = formatCodexQuestionReply([
+      { itemId: 'msg-async-2', index: 0, question: 'Запустить тесты?', answer: 'Да' },
+    ]);
+    await s.send(wire, []);
+    expect(srv.of('turn/start')).toHaveLength(0);
+    const held = chat.items.find((i) => i.kind === 'user' && i.queued);
+    expect(held).toMatchObject({
+      kind: 'user',
+      text: 'Да',
+      queued: true,
+      questionReplies: [{ itemId: 'msg-async-2', index: 0, question: 'Запустить тесты?', answer: 'Да' }],
+    });
     s.close();
   });
 

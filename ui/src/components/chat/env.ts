@@ -9,6 +9,7 @@ import type { ChatActions } from '../../chat/types';
 import { agentProgram, agentWho } from '../../lib/agent';
 import type { RefResolver } from '../Markdown';
 import { emptyDraft, type AskDraft } from './ask';
+import type { QuickQuestionState } from './quick';
 
 export interface ChatEnv {
   actions: ChatActions;
@@ -29,6 +30,7 @@ const nothing = () => Promise.resolve(false);
 export const ChatEnvContext = createContext<ChatEnv>({
   actions: {
     send: nothing,
+    replyQuestion: nothing,
     stop: noop,
     takeReturned: noop,
     commands: () => Promise.resolve({ commands: [], fetched_at: null }),
@@ -111,3 +113,7 @@ export const AskContext = createContext<AskEnv>({
   sendField: noop,
 });
 export const useAsk = (): AskEnv => useContext(AskContext);
+
+/** Derived states of Codex non-blocking quick questions (T-353); subscribed only by text items that carry `questions`. */
+export const QuickAnswersContext = createContext<ReadonlyMap<string, QuickQuestionState>>(new Map());
+export const useQuickAnswers = (): ReadonlyMap<string, QuickQuestionState> => useContext(QuickAnswersContext);

@@ -4,8 +4,9 @@
  * notices with its words, as other actions of the board (ui/src/actions.ts); a message that did not go stays in the
  * chat with the reason (send it again / drop it).
  */
-import { CHAT_IMAGES_BYTES_MAX, CHAT_IMAGES_MAX, CHAT_SEND_MAX, agentOf, chatFileUrl, chatImageUrl, isIdleAsleep, type AnswerStyle, type ChatAnswerRequest, type ChatRewindResponse, type ChatSendRequest, type SessionAgyRequest, type SessionCodexRequest, type SessionInfo } from '@shared/api';
+import { CHAT_IMAGES_BYTES_MAX, CHAT_IMAGES_MAX, CHAT_SEND_MAX, agentOf, chatFileUrl, chatImageUrl, isIdleAsleep, type AnswerStyle, type ChatAnswerRequest, type ChatQuestionReply, type ChatRewindResponse, type ChatSendRequest, type SessionAgyRequest, type SessionCodexRequest, type SessionInfo } from '@shared/api';
 import { CHAT_REF, taskRef } from '@shared/labels';
+import { formatCodexQuestionReply, formatQuickRepliesDisplay } from '@shared/quick-reply';
 import { closeTabAsking, exclusive, openSession, resumeBusy, resumeChat, wakeSession } from '../actions';
 import { agentProgram, agentWho } from '../lib/agent';
 import { ApiError, rest } from '../api';
@@ -94,7 +95,7 @@ export function picturesRefusal(count: number, bytes: number): string | null {
 
 async function post(sessionId: string, local: PendingMessage): Promise<void> {
   try {
-    await rest.chat(sessionId, sendBody(local.text, local.pictures));
+    await rest.chat(sessionId, sendBody(local.sendText ?? local.text, local.pictures));
     awaitEcho(sessionId, local.id);
   } catch (e) {
     // the chat closed meanwhile (its tab): only a notice is left to tell it
@@ -152,6 +153,44 @@ export async function sendMessage(
   } catch (e) {
     if (local) chatHub.dropLocal(sessionId, local.id);
     addToast('error', `${label()}: сообщение не отправлено: ${reason(e)}`);
+    return false;
+  }
+}
+
+/**
+ * Sends a structured Codex quick-answer reply (`request_user_input_async`, T-353) over the regular chat send route.
+ * Shows only the clean readable answer in the local bubble while sending the native `<send_user_message_question_reply>`
+ * text to Codex (including mid-turn `turn/steer`); retry reuses the exact native payload.
+ */
+export async function sendQuestionReply(sessionId: string, reply: ChatQuestionReply): Promise<boolean> {
+  const answer = reply.answer.trim();
+  if (!answer || !reply.itemId || !Number.isInteger(reply.index) || reply.index < 0) return false;
+  const clean: ChatQuestionReply = { ...reply, answer };
+  const wireText = formatCodexQuestionReply([clean]);
+  const displayText = formatQuickRepliesDisplay([clean]);
+  const label = () => who(sessionId);
+  if (wireText.length > CHAT_SEND_MAX) {
+    addToast('error', `${label()}: сообщение длиннее ${CHAT_SEND_MAX.toLocaleString('ru-RU')} знаков — сократи его`);
+    return false;
+  }
+  const no = sendRefusal(sessionOf(sessionId));
+  if (no) {
+    addToast('info', `${label()}: ${no}`);
+    return false;
+  }
+  clearAttention(sessionId);
+  if (chatHub.hasPendingQuestionReply(sessionId, clean.itemId, clean.index) || chatHub.justSent(sessionId, wireText, 0)) return true;
+  chatHub.dropFailedQuestionReply(sessionId, clean.itemId, clean.index);
+  const local = chatHub.addLocal(sessionId, displayText, [], { sendText: wireText, questionReply: clean });
+  if (local) {
+    void post(sessionId, local);
+    return true;
+  }
+  try {
+    await rest.chat(sessionId, sendBody(wireText, undefined));
+    return true;
+  } catch (e) {
+    addToast('error', `${label()}: ответ не отправлен: ${reason(e)}`);
     return false;
   }
 }
@@ -411,6 +450,7 @@ export function chatActions(sessionId: string): ChatActions {
   if (a) return a;
   a = {
     send: (text, pictures) => sendMessage(sessionId, text, pictures),
+    replyQuestion: (reply) => sendQuestionReply(sessionId, reply),
     stop: () => void stopClaude(sessionId),
     takeReturned: (id) => chatHub.takeReturned(sessionId, id),
     commands: () => rest.commands(sessionId),

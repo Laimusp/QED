@@ -43,9 +43,10 @@ import { ChatDropOverlay } from './ChatDropOverlay';
 import { LiveAgentLayer } from './LiveAgentLayer';
 import { Composer } from './Composer';
 import { emptyDraft, type AskDraft } from './ask';
-import { AskContext, ChatEnvContext, SessionStateContext, type AskEnv, type ChatEnv, type PendingAsk } from './env';
+import { AskContext, ChatEnvContext, QuickAnswersContext, SessionStateContext, type AskEnv, type ChatEnv, type PendingAsk } from './env';
 import { buildFeed } from './feed';
 import { StartMarker, WorkingLine, showsWork } from './Messages';
+import { deriveQuickQuestionStates } from './quick';
 import { canRewindTo, currentConversation, rewindOpen } from './rewind';
 import { RewindPoint, type RewindPointAt } from './RewindPoint';
 import { Scroller } from './Scroller';
@@ -83,12 +84,19 @@ function useLater(on: boolean, ms: number): boolean {
 }
 
 /** The data side may build new actions on every change: the chat keeps one object that calls the latest ones. */
-function useStableActions(actions: ChatActions): ChatActions {
+function useStableActions(actions: ChatActions, onQuickSent?: () => void): ChatActions {
   const latest = useRef(actions);
   latest.current = actions;
+  const quickSent = useRef(onQuickSent);
+  quickSent.current = onQuickSent;
   return useMemo<ChatActions>(
     () => ({
       send: (t, p) => latest.current.send(t, p),
+      replyQuestion: async (r) => {
+        const ok = await latest.current.replyQuestion(r);
+        if (ok) quickSent.current?.();
+        return ok;
+      },
       stop: () => latest.current.stop(),
       takeReturned: (id) => latest.current.takeReturned(id),
       commands: () => latest.current.commands(),
@@ -158,14 +166,14 @@ function useChatRefs(phone: boolean): RefResolver {
 }
 
 export function ChatView({ model, actions, phone, touch, visible = true, inLayer = false, onLayerBack }: ChatViewProps) {
-  const stable = useStableActions(actions);
+  /** sends of the person: each takes the feed to its bottom (Scroller `stickKey`) */
+  const [sent, setSent] = useState(0);
+  const onSent = useCallback(() => setSent((n) => n + 1), []);
+  const stable = useStableActions(actions, onSent);
   const refs = useChatRefs(phone);
   const sid = model.session.session_id;
   /** opened agent conversations, the top one shown (an agent's agent opens over its parent's) */
   const [stack, setStack] = useState<string[]>([]);
-  /** sends of the person: each takes the feed to its bottom (Scroller `stickKey`) */
-  const [sent, setSent] = useState(0);
-  const onSent = useCallback(() => setSent((n) => n + 1), []);
   const shownSid = useRef(sid);
   if (shownSid.current !== sid) {
     shownSid.current = sid;
@@ -249,6 +257,10 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
   const answering = useMemo<AskEnv>(
     () => ({ pending, draft, setDraft, busy, run, focusField, words, sendField }),
     [pending, draft, setDraft, busy, run, focusField, words, sendField],
+  );
+  const quickStates = useMemo(
+    () => deriveQuickQuestionStates(model.items, model.local, { canSend: model.canSend, hasPendingAsk: !!pending }),
+    [model.items, model.local, model.canSend, pending],
   );
 
   /**
@@ -572,7 +584,8 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
     <ChatEnvContext.Provider value={env}>
       <SessionStateContext.Provider value={model.session.state}>
         <AskContext.Provider value={answering}>
-          <div
+          <QuickAnswersContext.Provider value={quickStates}>
+            <div
             ref={chatRef}
             className={`chat${phone ? ' phone' : ''}${touch ? ' touch' : ''}${dropState.phase !== 'idle' ? ' dropping' : ''}`}
             data-session={sid}
@@ -626,7 +639,8 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
                   <AgentLayer key={layer} id={layer} nested={inLayer || stack.length > 1} agent={topAgent} chat={model.agentChats[layer]} agents={model.agents} onBack={closeTop} focus={!touch} />
                 ))}
             </Activity>
-          </div>
+            </div>
+          </QuickAnswersContext.Provider>
         </AskContext.Provider>
       </SessionStateContext.Provider>
     </ChatEnvContext.Provider>

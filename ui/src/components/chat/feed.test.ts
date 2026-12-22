@@ -68,6 +68,12 @@ describe('feed', () => {
     expect(feed.map((e) => e.gap)).toEqual([0, 8, 8]);
   });
 
+  it('keeps an async-question text item even when its text body is empty (T-353)', () => {
+    const q: ChatItem = { kind: 'text', id: 'q1', at, text: '', questions: [{ index: 0, title: 'Продолжать?', options: ['Да', 'Нет'] }] };
+    const feed = buildFeed([tool('a'), q, tool('b')]);
+    expect(feed.map((e) => e.id)).toEqual(['a', 'q1', 'b']);
+  });
+
   it('local messages come last, after the conversation', () => {
     const feed = buildFeed([text('t1')], [{ id: 'x', text: 'привет', at }]);
     expect(feed.map((e) => e.k)).toEqual(['item', 'local']);

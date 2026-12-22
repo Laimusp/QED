@@ -8,20 +8,22 @@
  * A small in-memory data side answers the actions (send, stop, answer, plan, older pages, agents) without a server.
  */
 import { useMemo, useRef, useState, type ReactNode } from 'react';
-import type { AnswerStyle, ChatAgent, ChatItem, ChatPlanItem, ChatQuestionItem, ChatToolItem, ChatUsage, LimitWindow, SessionInfo, SessionPermission, SessionState } from '@shared/api';
+import type { AgentKind, AnswerStyle, ChatAgent, ChatItem, ChatPlanItem, ChatQuestionItem, ChatToolItem, ChatUsage, LimitWindow, SessionInfo, SessionPermission, SessionState } from '@shared/api';
 import type { AgentConversation, ChatActions, ChatModel, LocalMessage, ReturnedMessage } from '../chat/types';
 import { AgentCall, AgentGroup, AgentsMenu } from '../components/chat/Agents';
 import { PlanCard, QuestionCard } from '../components/chat/Cards';
 import { ChatMarkdown } from '../components/chat/ChatMarkdown';
 import { ChatView, TerminalAskBar, ViewSwitch, type SessionView } from '../components/chat';
-import { LocalBubble, NoteLine, UserMessage, WorkingLine } from '../components/chat/Messages';
+import { QuickAnswersContext } from '../components/chat/env';
+import { LocalBubble, NoteLine, TextBlock, UserMessage, WorkingLine } from '../components/chat/Messages';
+import { deriveQuickQuestionStates } from '../components/chat/quick';
 import { ToolGroup, ToolRow } from '../components/chat/Tools';
 import { LimitsView } from '../components/Limits';
 import { useMedia } from '../components/useMedia';
 import * as I from '../icons2';
 import { PHONE_QUERY, TOUCH_QUERY } from '../lib/mobile';
 import { setState } from '../store';
-import { AGENTS, PLAN, PLAN_TEXT, QUESTION, SESSION, SLASH_COMMANDS, agentConversation, ago, longItems, workItems } from './chatSamples';
+import { AGENTS, PLAN, PLAN_TEXT, QUESTION, QUESTION_MULTI, QUESTION_SINGLE, SESSION, SLASH_COMMANDS, agentConversation, ago, codexQuickItems, longItems, workItems } from './chatSamples';
 import { PROVIDER_PROFILE, PROVIDER_SAMPLES, SAMPLE_USAGE } from './providerSamples';
 
 // names the chat takes from the store: the task's title and Claude Code's models
@@ -83,6 +85,7 @@ interface Initial {
   /** the model profile the session runs on (T-081) and the tokens of its conversation (T-134) */
   profile?: string;
   usage?: ChatUsage;
+  agent?: AgentKind;
 }
 
 /** A permission for a command, as the server makes it (`toolTitle` + `toolDetail` of the call). */
@@ -109,6 +112,12 @@ function scenario(name: string): Initial {
   switch (name) {
     case 'question':
       return { state: 'waiting', items: [...finished, QUESTION], agents: agentsDone };
+    case 'question-single':
+      return { state: 'waiting', items: [...finished, QUESTION_SINGLE], agents: agentsDone };
+    case 'question-multi':
+      return { state: 'waiting', items: [...finished, QUESTION_MULTI], agents: agentsDone };
+    case 'codex-quick':
+      return { state: 'running', items: codexQuickItems(), agent: 'codex' };
     case 'plan':
       return { state: 'waiting', items: [...finished, PLAN], agents: agentsDone };
     case 'answered':
@@ -185,6 +194,7 @@ function useFakeChat(init: Initial): { model: ChatModel; actions: ChatActions; v
   const session: SessionInfo = useMemo(
     () => ({
       ...SESSION,
+      ...(init.agent && init.agent !== 'claude' ? { agent: init.agent } : {}),
       task: init.task === undefined ? SESSION.task : init.task,
       state,
       updated: ago(state === 'running' ? 47 : 5),
@@ -200,7 +210,17 @@ function useFakeChat(init: Initial): { model: ChatModel; actions: ChatActions; v
   const echo = (m: LocalMessage) => {
     setTimeout(() => {
       setLocal((l) => l.filter((x) => x.id !== m.id));
-      setItems((it) => [...it, { kind: 'user', id: `u-${m.id}`, at: new Date().toISOString(), text: m.text, command: m.text.startsWith('/') }]);
+      setItems((it) => [
+        ...it,
+        {
+          kind: 'user',
+          id: `u-${m.id}`,
+          at: new Date().toISOString(),
+          text: m.text,
+          command: !m.questionReply && m.text.startsWith('/'),
+          ...(m.questionReply ? { questionReplies: [m.questionReply] } : {}),
+        },
+      ]);
       setSt('running');
       setTimeout(() => {
         setItems((it) => [...it, { kind: 'text', id: `r-${m.id}`, at: new Date().toISOString(), text: m.text.startsWith('/') ? 'Принял команду.' : `Принял: «${m.text}». Начинаю с поиска нужного места.` }]);
@@ -225,6 +245,12 @@ function useFakeChat(init: Initial): { model: ChatModel; actions: ChatActions; v
       if (/ошибк/i.test(text)) m.failed = 'нет связи с ПК — проверь, что QED запущен';
       setLocal((l) => [...l, m]);
       if (!m.failed) echo(m);
+      return true;
+    },
+    replyQuestion: async (reply) => {
+      const m: LocalMessage = { id: `m${++n.current}`, text: reply.answer, at: new Date().toISOString(), questionReply: reply };
+      setLocal((l) => [...l, m]);
+      echo(m);
       return true;
     },
     stop: () => {
@@ -489,6 +515,8 @@ function ChatScenarioBody({ name }: { name: string }) {
 
 export function ChatSheet() {
   const work = workItems();
+  const codexQuick = codexQuickItems();
+  const codexQuickStates = deriveQuickQuestionStates(codexQuick, [], { canSend: true });
   const edit = work.find((i) => i.id === 't8') as ChatToolItem;
   const fail = work.find((i) => i.id === 't10') as ChatToolItem;
   const group = work.filter((i): i is ChatToolItem => ['t3', 't4', 't5', 't6', 't7'].includes(i.id));
@@ -589,11 +617,25 @@ export function ChatSheet() {
         </Frame>
       </div>
       <div className="sc-floating">
-        <Frame label="вопрос: ждёт ответа (по одному, шаги сверху)">
-          <QuestionCard item={QUESTION} />
+        <Frame label="вопрос Claude: одиночный (сразу) · множественный · серия с шагами">
+          <QuestionCard item={QUESTION_SINGLE} />
+          <div style={{ marginTop: 20 }}>
+            <QuestionCard item={QUESTION_MULTI} />
+          </div>
+          <div style={{ marginTop: 20 }}>
+            <QuestionCard item={QUESTION} />
+          </div>
         </Frame>
-        <Frame label="вопрос: отвечен · без ответа (ход остановлен) · открыт в терминале">
-          <QuestionCard item={{ ...QUESTION, ask: undefined, answers: { [QUESTION.questions[0].question]: 'Над полем ввода', [QUESTION.questions[1].question]: 'По нажатию', [QUESTION.questions[2].question]: 'Телефон, MacBook' } }} />
+        <Frame label="быстрые ответы Codex (отвеченный и активный) · итоги вопросов Claude">
+          <QuickAnswersContext.Provider value={codexQuickStates}>
+            <TextBlock item={codexQuick[1] as never} />
+            <div style={{ marginTop: 14 }}>
+              <TextBlock item={codexQuick[4] as never} />
+            </div>
+          </QuickAnswersContext.Provider>
+          <div style={{ marginTop: 20 }}>
+            <QuestionCard item={{ ...QUESTION, ask: undefined, answers: { [QUESTION.questions[0].question]: 'Над полем ввода', [QUESTION.questions[1].question]: 'По нажатию', [QUESTION.questions[2].question]: 'Телефон, MacBook' } }} />
+          </div>
           <div style={{ marginTop: 16 }}>
             <QuestionCard item={{ ...QUESTION, questions: QUESTION.questions.slice(0, 2), ask: undefined, declined: true }} />
           </div>

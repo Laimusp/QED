@@ -706,3 +706,51 @@ describe('T-312: chatModel allows sending to idle-asleep top-level sessions so t
     expect(chatModel(undefined, baseSession({ end_reason: END_REASON_IDLE, parent_session: 'p1' })).canSend).toBe(false);
   });
 });
+
+describe('T-353: local quick-question replies keep sendText across retry and reconcile with parsed echo', () => {
+  it('reconciles display local bubble with server echo and preserves native wire payload on retry', () => {
+    const hub = new ChatHub(() => true, () => T0 + 2000);
+    hub.want(['s1']);
+    hub.receive({ type: 'chat', snapshot: snap([text('msg_1', '')], 1) });
+    const reply = { itemId: 'msg_1', index: 0, question: 'Запустить?', answer: 'Да' };
+    const wire = '<send_user_message_question_reply>[{"answer":"Да","question":"Запустить?","questionItemId":"[\\"request_user_input_async\\",\\"msg_1\\",0]"}]</send_user_message_question_reply>';
+
+    const loc = hub.addLocal('s1', 'Да', [], { sendText: wire, questionReply: reply })!;
+    expect(loc.text).toBe('Да');
+    expect(loc.sendText).toBe(wire);
+    expect(hub.hasPendingQuestionReply('s1', 'msg_1', 0)).toBe(true);
+
+    // Failure frees pending lock and retry preserves sendText + questionReply
+    expect(hub.failLocal('s1', loc.id, 'нет связи')).toBe(true);
+    expect(hub.hasPendingQuestionReply('s1', 'msg_1', 0)).toBe(false);
+    const retried = hub.retryLocal('s1', loc.id)!;
+    expect(retried.text).toBe('Да');
+    expect(retried.sendText).toBe(wire);
+    expect(retried.questionReply).toEqual(reply);
+    expect(hub.hasPendingQuestionReply('s1', 'msg_1', 0)).toBe(true);
+
+    // Server echo (already cleaned by items.ts) drops local bubble cleanly
+    hub.receive({
+      type: 'chat-ops',
+      session: 's1',
+      seq: 2,
+      ops: [{ op: 'put', item: user('u_echo', 'Да', T0 + 2500, { questionReplies: [reply] }) }],
+    });
+    expect(hub.get('s1')!.local).toEqual([]);
+    expect(hub.hasPendingQuestionReply('s1', 'msg_1', 0)).toBe(false);
+  });
+
+  it('dropFailedQuestionReply clears only failed attempts for that question', () => {
+    const hub = new ChatHub(() => true, () => T0 + 2000);
+    hub.want(['s1']);
+    hub.receive({ type: 'chat', snapshot: snap([], 1) });
+    const r0 = { itemId: 'msg_1', index: 0, question: 'Q0', answer: 'A' };
+    const r1 = { itemId: 'msg_1', index: 1, question: 'Q1', answer: 'B' };
+    const l0 = hub.addLocal('s1', 'A', [], { sendText: 'wire0', questionReply: r0 })!;
+    const l1 = hub.addLocal('s1', 'B', [], { sendText: 'wire1', questionReply: r1 })!;
+    hub.failLocal('s1', l0.id, 'сбой');
+    hub.failLocal('s1', l1.id, 'сбой');
+    hub.dropFailedQuestionReply('s1', 'msg_1', 0);
+    expect(hub.get('s1')!.local.map((m) => m.id)).toEqual([l1.id]);
+  });
+});

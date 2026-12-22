@@ -25,6 +25,7 @@ import type {
   TokenCount,
 } from '../../shared/api.js';
 import { oneLine, shorten, toolLabel } from '../../shared/labels.js';
+import { extractAsyncQuestions, parseCodexQuestionReplyText, stripAsyncQuestionEcho } from '../../shared/quick-reply.js';
 import { CHAT_MESSAGE_MAX, TITLE_MAX, clip, head, personText, relPath, resultText, toolDetail, toolTitle, withoutImageMarks } from '../chat/parse.js';
 
 type Obj = Record<string, unknown>;
@@ -75,7 +76,22 @@ export function mapItem(raw: unknown, ctx: MapContext): ChatItem[] {
       const u = userItem(raw, id, at);
       return u ? [u] : [];
     }
-    case 'agentMessage':
+    case 'agentMessage': {
+      const rawText = str(raw.text);
+      const asyncQuestions = extractAsyncQuestions(raw);
+      if (asyncQuestions.length) {
+        const cleaned = stripAsyncQuestionEcho(rawText, asyncQuestions);
+        const files = ctx.files?.(rawText, ctx.cwd) ?? [];
+        const t: ChatTextItem = { kind: 'text', id, at, text: clip(cleaned.text, CHAT_MESSAGE_MAX), questions: cleaned.questions };
+        if (files.length) t.files = files;
+        return [t];
+      }
+      if (!rawText.trim()) return [];
+      const files = ctx.files?.(rawText, ctx.cwd) ?? [];
+      const t: ChatTextItem = { kind: 'text', id, at, text: clip(rawText, CHAT_MESSAGE_MAX) };
+      if (files.length) t.files = files;
+      return [t];
+    }
     case 'plan': {
       // `plan` — the plan Codex proposes in its plan mode (markdown), not a list of steps: a text of its own
       const text = str(raw.text);
@@ -148,10 +164,13 @@ function userItem(raw: Obj, id: string, at: string): ChatUserItem | null {
   if (images) text = withoutImageMarks(text);
   // a skill the board sent as «/name …» goes to Codex as `$name …`: the chat shows it as the person typed it, as Claude's
   if (skill && SKILL_RE.test(text)) text = `/${text.slice(1)}`;
+  const parsed = parseCodexQuestionReplyText(text);
+  text = parsed.text;
   // an empty input (the turn QED starts after a Stop's block: `input: []`) is no message of the person
   if (!text && !images) return null;
   const u: ChatUserItem = { kind: 'user', id, at, text: clip(text, CHAT_MESSAGE_MAX) };
-  if (skill || text.startsWith('/') || SKILL_RE.test(text)) u.command = true;
+  if (parsed.replies.length) u.questionReplies = parsed.replies;
+  if (!parsed.replies.length && (skill || text.startsWith('/') || SKILL_RE.test(text))) u.command = true;
   if (images) u.images = images;
   return u;
 }
@@ -570,7 +589,7 @@ export function lastLine(item: ChatItem): string | undefined {
     case 'agent':
       return item.description ? `${toolLabel('Agent')} · ${item.description}` : toolLabel('Agent');
     case 'text':
-      return shorten(item.text, 120) || undefined;
+      return shorten(item.text || item.questions?.[0]?.title || '', 120) || undefined;
     default:
       return undefined;
   }

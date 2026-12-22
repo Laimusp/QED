@@ -3207,6 +3207,30 @@ interface ChatItemBase {
   at: string;
 }
 
+/** One non-blocking quick question attached to an async agent message (Codex `request_user_input_async`, T-353). */
+export interface ChatQuickQuestion {
+  /** 0-based index in the message's `questions` array (used in Codex `questionItemId`) */
+  index: number;
+  /** question text shown above the options (or alone when freeform without options) */
+  title: string;
+  /** suggested quick-answer options; absent when freeform without options */
+  options?: string[];
+  /** true when the item's `text` already ends with this single question's title inline (avoid repeating `title`) */
+  inlineTitle?: boolean;
+}
+
+/** One structured answer to a non-blocking quick question parsed from a person's message (T-353). */
+export interface ChatQuestionReply {
+  /** id of the `ChatTextItem` containing the question */
+  itemId: string;
+  /** 0-based index of the question inside that item */
+  index: number;
+  /** question text recorded in the reply */
+  question: string;
+  /** readable answer chosen by the person */
+  answer: string;
+}
+
 /** A message of the person: typed in the chat or in the terminal, delivered in the middle of a turn, or still queued. */
 export interface ChatUserItem extends ChatItemBase {
   kind: 'user';
@@ -3221,6 +3245,8 @@ export interface ChatUserItem extends ChatItemBase {
   queued?: boolean;
   /** pictures the message carries (the chat shows only their number) */
   images?: number;
+  /** structured quick-question replies parsed from Codex `<send_user_message_question_reply>` (T-353) */
+  questionReplies?: ChatQuestionReply[];
 }
 
 /** Claude's text: markdown. */
@@ -3234,6 +3260,11 @@ export interface ChatTextItem extends ChatItemBase {
    * under the text. Only the journal's block has them, never the text being printed; ≤ CHAT_FILES_MAX
    */
   files?: ChatFile[];
+  /**
+   * non-blocking quick-answer questions of an async message (Codex `agentMessage.delivery === 'async'` with
+   * `questions`, T-353); shown under the text as warm buttons without blocking the turn or composer
+   */
+  questions?: ChatQuickQuestion[];
 }
 
 /**

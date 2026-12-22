@@ -5,7 +5,7 @@
  * connection, and tells the view (useChat.ts) when a chat changed. The view draws a `ChatModel` and never talks to the
  * server itself.
  */
-import { isIdleAsleep, type ChatAgent, type ChatItem, type ChatJournalState, type ChatOp, type ChatSnapshot, type ChatUsage, type ClientMessage, type SessionInfo, type TokenCount } from '@shared/api';
+import { isIdleAsleep, type ChatAgent, type ChatItem, type ChatJournalState, type ChatOp, type ChatQuestionReply, type ChatSnapshot, type ChatUsage, type ClientMessage, type SessionInfo, type TokenCount } from '@shared/api';
 import { promptKey } from '@shared/prompt';
 import { ws, type ChatServerMessage } from '../api';
 import { PHONE_QUERY, matches } from '../lib/mobile';
@@ -45,6 +45,8 @@ export interface PendingMessage extends LocalMessage {
   before: string[];
   /** its pictures in base64 (T-064): «Повторить» sends them again */
   pictures?: readonly string[];
+  /** raw wire payload when different from display `text` (e.g. Codex `<send_user_message_question_reply>`, T-353) */
+  sendText?: string;
 }
 
 export interface SessionChat {
@@ -224,6 +226,16 @@ export function withAgentChat(chat: SessionChat, agent: string, items: readonly 
   return { ...chat, agentChats: { ...chat.agentChats, [agent]: { items: Array.isArray(items) ? items.slice() : [], more: !!more } } };
 }
 
+function matchesLocalEcho(m: PendingMessage, x: ChatItem): boolean {
+  if (x.kind !== 'user') return false;
+  if (m.questionReply && x.questionReplies?.length) {
+    const r = m.questionReply;
+    const ans = normalizeText(r.answer);
+    if (x.questionReplies.some((e) => e.itemId === r.itemId && e.index === r.index && normalizeText(e.answer) === ans)) return true;
+  }
+  return normalizeText(x.text) === normalizeText(m.text);
+}
+
 /**
  * Drops the board's messages the conversation now shows: a message of the person with the same text (whitespace
  * aside) that was not in the chat when it was sent, not dated well before the sending; one echo per message, oldest
@@ -233,10 +245,9 @@ export function reconcile(chat: SessionChat): SessionChat {
   if (!chat.local.length) return chat;
   const used = new Set<string>();
   const left = chat.local.filter((m) => {
-    const text = normalizeText(m.text);
     const sent = Date.parse(m.at);
     const echo = chat.items.find(
-      (x) => x.kind === 'user' && !used.has(x.id) && !m.before.includes(x.id) && normalizeText(x.text) === text && !(Date.parse(x.at) < sent - CLOCK_SKEW_MS),
+      (x) => x.kind === 'user' && !used.has(x.id) && !m.before.includes(x.id) && matchesLocalEcho(m, x) && !(Date.parse(x.at) < sent - CLOCK_SKEW_MS),
     );
     if (!echo) return true;
     used.add(echo.id);
@@ -247,15 +258,28 @@ export function reconcile(chat: SessionChat): SessionChat {
 
 let localSeq = 0;
 
+export interface LocalMessageOptions {
+  sendText?: string;
+  questionReply?: ChatQuestionReply;
+}
+
 /** A message being sent, shown at once (its echo replaces it, `reconcile`); `pictures` — in base64. */
-export function withLocal(chat: SessionChat, text: string, at: string, pictures: readonly string[] = []): { chat: SessionChat; local: PendingMessage } {
-  const want = normalizeText(text);
+export function withLocal(
+  chat: SessionChat,
+  text: string,
+  at: string,
+  pictures: readonly string[] = [],
+  opts?: LocalMessageOptions,
+): { chat: SessionChat; local: PendingMessage } {
   const local: PendingMessage = {
     id: `local:${Date.now().toString(36)}:${++localSeq}`,
     text,
     at,
-    before: chat.items.filter((x) => x.kind === 'user' && normalizeText(x.text) === want).map((x) => x.id),
+    before: [],
+    ...(opts?.sendText !== undefined ? { sendText: opts.sendText } : {}),
+    ...(opts?.questionReply ? { questionReply: opts.questionReply } : {}),
   };
+  local.before = chat.items.filter((x) => matchesLocalEcho(local, x)).map((x) => x.id);
   if (pictures.length) {
     local.images = pictures.length;
     local.pictures = pictures;
@@ -630,18 +654,33 @@ export class ChatHub {
   }
 
   /** A message being sent: on screen at once. null — the chat is not open (nothing to show it in). */
-  addLocal(session: string, text: string, pictures: readonly string[] = []): PendingMessage | null {
+  addLocal(session: string, text: string, pictures: readonly string[] = [], opts?: LocalMessageOptions): PendingMessage | null {
     const chat = this.chats.get(session);
     if (!chat) return null;
-    const r = withLocal(chat, text, new Date(this.now()).toISOString(), pictures);
+    const r = withLocal(chat, text, new Date(this.now()).toISOString(), pictures, opts);
     this.set(session, r.chat);
     return r.local;
+  }
+
+  /** True while an outgoing quick-question reply for `(itemId, index)` is still in flight (prevents duplicate clicks). */
+  hasPendingQuestionReply(session: string, itemId: string, index: number): boolean {
+    const chat = this.chats.get(session);
+    if (!chat) return false;
+    return chat.local.some((m) => !m.failed && m.questionReply?.itemId === itemId && m.questionReply.index === index);
+  }
+
+  /** Removes failed local quick-reply attempts for `(itemId, index)` when the person clicks a quick option again. */
+  dropFailedQuestionReply(session: string, itemId: string, index: number): void {
+    const chat = this.chats.get(session);
+    if (!chat) return;
+    const next = chat.local.filter((m) => !(m.failed && m.questionReply?.itemId === itemId && m.questionReply.index === index));
+    if (next.length !== chat.local.length) this.set(session, { ...chat, local: next });
   }
 
   /** The same text (and as many pictures) sent a moment ago and still on its way: a double press, not a second message. */
   justSent(session: string, text: string, pictures = 0): boolean {
     const last = this.chats.get(session)?.local.at(-1);
-    return !!last && !last.failed && last.text === text && (last.images ?? 0) === pictures && this.now() - Date.parse(last.at) < DOUBLE_SEND_MS;
+    return !!last && !last.failed && (last.sendText ?? last.text) === text && (last.images ?? 0) === pictures && this.now() - Date.parse(last.at) < DOUBLE_SEND_MS;
   }
 
   /** The request failed: the message stays with the reason. false — it is gone (the chat closed, discarded). */
@@ -655,7 +694,10 @@ export class ChatHub {
     const m = chat?.local.find((x) => x.id === id);
     if (!chat || !m) return null;
     const rest = { ...chat, local: chat.local.filter((x) => x !== m) };
-    const r = withLocal(rest, m.text, new Date(this.now()).toISOString(), m.pictures);
+    const r = withLocal(rest, m.text, new Date(this.now()).toISOString(), m.pictures, {
+      ...(m.sendText !== undefined ? { sendText: m.sendText } : {}),
+      ...(m.questionReply ? { questionReply: m.questionReply } : {}),
+    });
     this.set(session, r.chat);
     return r.local;
   }

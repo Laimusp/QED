@@ -7,7 +7,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { agentOf, type ChatNoteItem, type ChatTextItem, type ChatUserItem, type SessionInfo } from '@shared/api';
 import { CHAT_LABEL, agentRunningLabel, plural, sessionStateLabel, taskRef } from '@shared/labels';
 import type { LocalMessage } from '../../chat/types';
-import { IcClose, IcImage, IcInfo, IcRetry, IcSpinner, IcStateBackground, IcWarning } from '../../icons2';
+import { IcCheck, IcClose, IcEnter, IcImage, IcInfo, IcRetry, IcSpinner, IcStateBackground, IcWarning } from '../../icons2';
 import { agentProgram, agentWho } from '../../lib/agent';
 import { messagePhotoItems, resolveMessageImages } from '../../lib/photoview';
 import { base64ImageDataUrl } from '../../lib/pictures';
@@ -15,8 +15,9 @@ import { clock } from '../../lib/time';
 import { PhotoViewer } from '../PhotoViewer';
 import { ChatMarkdown } from './ChatMarkdown';
 import { ChatFiles } from './Files';
-import { useChatEnv } from './env';
+import { useChatEnv, useQuickAnswers } from './env';
 import { duration, since } from './feed';
+import { isPickedOption, quickQuestionKey } from './quick';
 import { useNow } from './useNow';
 
 /** The words of a message; a long paste stands folded to twelve lines with «Показать всё». */
@@ -168,7 +169,7 @@ function PicturesBubble({ n }: { n: number }) {
 /** A message of this board not in the journal yet: dimmed until its echo; refused — why, and «Повторить» / «Убрать». */
 export const LocalBubble = memo(function LocalBubble({ msg }: { msg: LocalMessage }) {
   const { actions } = useChatEnv();
-  const command = /^\/\S/.test(msg.text.trim());
+  const command = !msg.questionReply && /^\/\S/.test(msg.text.trim());
   const urls = useMemo(() => (msg.pictures?.length ? msg.pictures.map(base64ImageDataUrl) : []), [msg.pictures]);
   const { resolved, onBroken } = useMessageImages(urls);
   const fallbackPics = !!msg.images && !resolved.showGrid;
@@ -207,14 +208,92 @@ export const LocalBubble = memo(function LocalBubble({ msg }: { msg: LocalMessag
   );
 });
 
-/** Claude's text; the files it names that are on the disk (T-206) — a row of buttons under it (Files.tsx). */
-export const TextBlock = memo(function TextBlock({ item }: { item: ChatTextItem }) {
+/**
+ * Non-blocking quick-answer choices under Codex's `request_user_input_async` message (Variant Б «Подсветка», T-353).
+ * Subscribes to `QuickAnswersContext` only when an item carries `questions` so ordinary text blocks never re-render.
+ */
+function QuickQuestions({ item, inAgent }: { item: ChatTextItem; inAgent: boolean }) {
+  const { actions, refs } = useChatEnv();
+  const states = useQuickAnswers();
+  const questions = item.questions;
+  if (!questions?.length) return null;
+  const inlineFirst = !!questions[0]?.inlineTitle;
+  return (
+    <div className={`cq-quick-list${item.text ? ' after-text' : ''}${item.text && inlineFirst ? ' inline-first' : ''}`}>
+      {questions.map((q) => {
+        const key = quickQuestionKey(item.id, q.index);
+        const st = states.get(key) ?? { status: 'stale' as const };
+        const effective = inAgent && st.status === 'active' ? ({ status: 'stale' as const }) : st;
+        const active = effective.status === 'active';
+        const pickedAnswer = effective.status === 'answered' || effective.status === 'sending' ? effective.answer : null;
+        const opts = q.options ?? [];
+        const pickedIdx = pickedAnswer !== null ? opts.findIndex((opt) => isPickedOption(opt, pickedAnswer)) : -1;
+        return (
+          <div key={q.index} className="cq-quick-item">
+            {!q.inlineTitle && <ChatMarkdown text={q.title} refs={refs} />}
+            {opts.length > 0 && (
+              <div className="cq-quick" role="group" aria-label={q.title}>
+                {opts.map((opt, oi) => {
+                  const picked = oi === pickedIdx;
+                  const sending = picked && effective.status === 'sending';
+                  return (
+                    <button
+                      key={`${oi}:${opt}`}
+                      type="button"
+                      className="cq-choice"
+                      disabled={!active}
+                      data-picked={picked ? '' : undefined}
+                      data-sending={sending ? '' : undefined}
+                      aria-busy={sending || undefined}
+                      title={active ? 'Ответить одним нажатием' : undefined}
+                      onClick={
+                        active
+                          ? () => {
+                              void actions.replyQuestion({
+                                itemId: item.id,
+                                index: q.index,
+                                question: q.title,
+                                answer: opt,
+                              });
+                            }
+                          : undefined
+                      }
+                    >
+                      {picked && (
+                        <span className="cq-choice-lead" aria-hidden="true">
+                          {sending ? <IcSpinner size={14} className="spin" /> : <IcCheck size={16} />}
+                        </span>
+                      )}
+                      <span className="cq-choice-text">
+                        <span className="cq-choice-label">{opt}</span>
+                      </span>
+                      {!picked && (
+                        <span className="cq-choice-tail" aria-hidden="true">
+                          <IcEnter size={16} />
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Claude's text; optional Codex async quick questions (T-353) and files it names on disk (T-206) under it. */
+export const TextBlock = memo(function TextBlock({ item, inAgent = false }: { item: ChatTextItem; inAgent?: boolean }) {
   const { refs } = useChatEnv();
-  if (!item.files?.length) return <ChatMarkdown text={item.text} refs={refs} />;
+  const hasQuestions = !!item.questions?.length;
+  if (!hasQuestions && !item.files?.length) return <ChatMarkdown text={item.text} refs={refs} />;
   return (
     <>
-      <ChatMarkdown text={item.text} refs={refs} />
-      <ChatFiles files={item.files} itemId={item.id} />
+      {item.text && <ChatMarkdown text={item.text} refs={refs} />}
+      {hasQuestions && <QuickQuestions item={item} inAgent={inAgent} />}
+      {item.files?.length ? <ChatFiles files={item.files} itemId={item.id} /> : null}
     </>
   );
 });

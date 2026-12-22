@@ -84,7 +84,7 @@ export function buildFeed(items: readonly ChatItem[], local: readonly LocalMessa
     agents = [];
   };
   for (const it of items) {
-    if (it.kind === 'text' && blankRichText(it.text)) continue;
+    if (it.kind === 'text' && blankRichText(it.text) && !it.questions?.length) continue;
     // a call that sent files (SendUserFile, T-221) is a row of its own: folded into a group, its files would be hidden
     if (it.kind === 'tool' && it.files?.length) {
       flushTools();

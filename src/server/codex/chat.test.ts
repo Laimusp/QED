@@ -952,3 +952,58 @@ describe('item-level rewind planning, pruning, and same-turn noteNow anchor (T-3
     expect(h.chat.items().find((i) => i.id === 'spawn-1')).toMatchObject({ kind: 'agent', agent: ag, status: 'error' });
   });
 });
+
+describe('T-353: async quick questions in live events and history', () => {
+  it('renders structured async questions immediately on item/started, preserves across reload, and parses terminal replies', async () => {
+    const qItem = {
+      type: 'agentMessage',
+      id: 'msg_async_live',
+      delivery: 'async',
+      text: 'Проверять на телефоне?\n- Да, на телефоне и ПК\n- Только на ПК',
+      questions: [{ title: 'Проверять на телефоне?', options: ['Да, на телефоне и ПК', 'Только на ПК'] }],
+    };
+    const replyText =
+      '<send_user_message_question_reply>[{"answer":"Да, на телефоне и ПК","question":"Проверять на телефоне?","questionItemId":"[\\"request_user_input_async\\",\\"msg_async_live\\",0]"}]</send_user_message_question_reply>';
+    const uReply = {
+      type: 'userMessage',
+      id: 'u_term_reply',
+      content: [{ type: 'text', text: replyText }],
+    };
+    const hist: CodexHistory = {
+      turns: [{ id: 'turn_1', status: 'completed', startedAt: 100, completedAt: 105 }],
+      items: [
+        { turnId: 'turn_1', item: qItem },
+        { turnId: 'turn_1', item: uReply },
+      ],
+    };
+    const h = harness({ history: async () => ({ turns: [], items: [] }) });
+    await h.chat.start();
+    // Live item/started already shows structured questions (no raw list flash)
+    h.chat.notify('item/started', { threadId: MAIN, turnId: 'turn_1', item: qItem });
+    expect(h.chat.items()).toMatchObject([
+      { kind: 'text', id: 'msg_async_live', text: '', questions: [{ index: 0, title: 'Проверять на телефоне?', options: ['Да, на телефоне и ПК', 'Только на ПК'] }] },
+    ]);
+    h.chat.notify('item/completed', { threadId: MAIN, turnId: 'turn_1', item: qItem });
+    h.chat.notify('item/completed', { threadId: MAIN, turnId: 'turn_1', item: uReply });
+    expect(h.chat.items()).toMatchObject([
+      { kind: 'text', id: 'msg_async_live', questions: [{ index: 0, title: 'Проверять на телефоне?' }] },
+      {
+        kind: 'user',
+        id: 'u_term_reply',
+        text: 'Да, на телефоне и ПК',
+        questionReplies: [{ itemId: 'msg_async_live', index: 0, question: 'Проверять на телефоне?', answer: 'Да, на телефоне и ПК' }],
+      },
+    ]);
+    // Reload from history preserves identical structured items
+    h.chat.applyDirectHistory(MAIN, hist);
+    expect(h.chat.items()).toMatchObject([
+      { kind: 'text', id: 'msg_async_live', text: '', questions: [{ index: 0, title: 'Проверять на телефоне?', options: ['Да, на телефоне и ПК', 'Только на ПК'] }] },
+      {
+        kind: 'user',
+        id: 'u_term_reply',
+        text: 'Да, на телефоне и ПК',
+        questionReplies: [{ itemId: 'msg_async_live', index: 0, question: 'Проверять на телефоне?', answer: 'Да, на телефоне и ПК' }],
+      },
+    ]);
+  });
+});
