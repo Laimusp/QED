@@ -1,7 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { VOICE_AUDIO_BYTES_MAX } from '@shared/api';
 import { WAV_HEADER_BYTES, levelOf } from './audio';
-import { MicError, PCM_WORKLET_NAME, PCM_WORKLET_SOURCE, audioConstraints, isMacSafari, startRecording, toWav } from './recorder';
+import {
+  MicError,
+  PCM_WORKLET_NAME,
+  PCM_WORKLET_SOURCE,
+  audioConstraints,
+  isAndroid,
+  isMacSafari,
+  pickAndroidBuiltInMic,
+  startRecording,
+  toWav,
+  type AudioDeviceLike,
+} from './recorder';
 
 interface FakeTrack {
   stopped: boolean;
@@ -50,6 +61,7 @@ interface EnvOptions {
   initialState?: AudioContextState;
   resumeGate?: () => Promise<void>;
   getUserMedia?: (c: MediaStreamConstraints) => Promise<MediaStream>;
+  enumerateDevices?: () => Promise<AudioDeviceLike[]>;
   workletModule?: 'ok' | 'fail' | 'missing';
   autoFlush?: boolean;
   mediaRecorder?: boolean;
@@ -208,6 +220,7 @@ function installEnv(opts: EnvOptions = {}) {
   }
 
   vi.stubGlobal('isSecureContext', true);
+  const enumerateDevices = opts.enumerateDevices ? vi.fn(opts.enumerateDevices) : undefined;
   vi.stubGlobal('navigator', {
     userAgent: opts.userAgent ?? '',
     maxTouchPoints: opts.maxTouchPoints ?? 0,
@@ -219,6 +232,7 @@ function installEnv(opts: EnvOptions = {}) {
         streams.push(s);
         return s.stream;
       }),
+      ...(enumerateDevices ? { enumerateDevices } : {}),
     },
   });
   vi.stubGlobal('AudioContext', FakeAudioContext);
@@ -250,6 +264,7 @@ function installEnv(opts: EnvOptions = {}) {
   return {
     ctx,
     constraintsSeen,
+    enumerateDevices,
     streams,
     createdUrls,
     revokedUrls,
@@ -782,5 +797,394 @@ describe('macOS Safari WebKit 320452 workaround and capture parity (T-330)', () 
       { audio: { echoCancellation: true, channelCount: 1 } },
       { audio: { echoCancellation: true, channelCount: 1 } },
     ]);
+  });
+});
+
+const UA_ANDROID_TABLET = 'Mozilla/5.0 (Linux; Android 14; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+const UA_ANDROID_FIREFOX = 'Mozilla/5.0 (Android 14; Mobile; rv:131.0) Gecko/131.0 Firefox/131.0';
+const UA_LINUX_CHROME = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+
+const dev = (deviceId: string, label: string, kind: MediaDeviceKind = 'audioinput'): AudioDeviceLike => ({
+  kind,
+  deviceId,
+  label,
+});
+
+describe('Android Bluetooth built-in mic selection (T-340)', () => {
+  it('detects Android UAs only and attaches exact deviceId to audioConstraints only when given', () => {
+    expect(isAndroid({ userAgent: UA_ANDROID_CHROME, maxTouchPoints: 5 })).toBe(true);
+    expect(isAndroid({ userAgent: UA_ANDROID_TABLET, maxTouchPoints: 5 })).toBe(true);
+    expect(isAndroid({ userAgent: UA_ANDROID_FIREFOX, maxTouchPoints: 5 })).toBe(true);
+
+    expect(isAndroid({ userAgent: UA_WIN_CHROME, maxTouchPoints: 0 })).toBe(false);
+    expect(isAndroid({ userAgent: UA_MAC_SAFARI_26, maxTouchPoints: 0 })).toBe(false);
+    expect(isAndroid({ userAgent: UA_MAC_SAFARI_26, maxTouchPoints: 5 })).toBe(false);
+    expect(isAndroid({ userAgent: UA_IPHONE_SAFARI, maxTouchPoints: 5 })).toBe(false);
+    expect(isAndroid({ userAgent: UA_LINUX_CHROME, maxTouchPoints: 0 })).toBe(false);
+    expect(isAndroid(undefined)).toBe(false);
+
+    expect(audioConstraints({ userAgent: UA_ANDROID_CHROME, maxTouchPoints: 5 }, 'spk-1')).toEqual({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 1,
+        deviceId: { exact: 'spk-1' },
+      },
+    });
+    expect(audioConstraints({ userAgent: UA_ANDROID_CHROME, maxTouchPoints: 5 }, '')).toEqual({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 1,
+      },
+    });
+    expect(audioConstraints({ userAgent: UA_MAC_SAFARI_26, maxTouchPoints: 0 }, 'mic-1')).toEqual({
+      audio: {
+        echoCancellation: true,
+        channelCount: 1,
+        deviceId: { exact: 'mic-1' },
+      },
+    });
+  });
+
+  it('pickAndroidBuiltInMic prefers Speakerphone, falls back to Headset earpiece, and skips wired/USB/no-BT/unlabelled lists', () => {
+    // Typical Android Chrome list with Bluetooth headset: prefers Speakerphone even if earpiece appears first.
+    expect(
+      pickAndroidBuiltInMic([
+        dev('default', 'Default'),
+        dev('ear-1', 'Headset earpiece'),
+        dev('spk-1', 'Speakerphone'),
+        dev('bt-1', 'Bluetooth headset'),
+        dev('out-1', 'Wired headset', 'audiooutput'),
+      ]),
+    ).toBe('spk-1');
+
+    // Falls back to Headset earpiece when Speakerphone is absent.
+    expect(
+      pickAndroidBuiltInMic([dev('default', 'Default'), dev('ear-1', 'Headset earpiece'), dev('bt-1', 'Bluetooth SCO')]),
+    ).toBe('ear-1');
+
+    // Skips virtual 'default'/'communications' entries and ignores Bluetooth speakerphone labels.
+    expect(
+      pickAndroidBuiltInMic([
+        dev('default', 'Default - Speakerphone'),
+        dev('communications', 'Speakerphone'),
+        dev('bt-spk', 'Bluetooth Speakerphone'),
+        dev('ear-2', 'Headset earpiece'),
+      ]),
+    ).toBe('ear-2');
+
+    // Wired headset present alongside Bluetooth → keep default routing.
+    expect(
+      pickAndroidBuiltInMic([
+        dev('default', 'Default'),
+        dev('spk-1', 'Speakerphone'),
+        dev('wired-1', 'Wired headset'),
+        dev('bt-1', 'Bluetooth headset'),
+      ]),
+    ).toBeNull();
+
+    // USB audio present alongside Bluetooth → keep default routing.
+    expect(
+      pickAndroidBuiltInMic([
+        dev('default', 'Default'),
+        dev('spk-1', 'Speakerphone'),
+        dev('usb-1', 'USB audio'),
+        dev('bt-1', 'Bluetooth headset'),
+      ]),
+    ).toBeNull();
+
+    // No Bluetooth input (or Bluetooth only in audiooutput) → keep default routing.
+    expect(
+      pickAndroidBuiltInMic([
+        dev('default', 'Default'),
+        dev('spk-1', 'Speakerphone'),
+        dev('ear-1', 'Headset earpiece'),
+        dev('bt-out', 'Bluetooth headset', 'audiooutput'),
+      ]),
+    ).toBeNull();
+
+    // Empty labels before first permission grant → null.
+    expect(pickAndroidBuiltInMic([dev('', ''), dev('', '')])).toBeNull();
+
+    // Bluetooth present but no built-in mic entry → null.
+    expect(pickAndroidBuiltInMic([dev('default', 'Default'), dev('bt-1', 'Bluetooth headset')])).toBeNull();
+  });
+
+  it('on Android with Bluetooth headphones keeps AudioContext + ctx.resume() synchronous before enumerateDevices and selects Speakerphone', async () => {
+    let resolveEnum!: (list: AudioDeviceLike[]) => void;
+    const enumGate = new Promise<AudioDeviceLike[]>((r) => (resolveEnum = r));
+    const env = installEnv({
+      sampleRate: 48000,
+      initialState: 'suspended',
+      userAgent: UA_ANDROID_CHROME,
+      maxTouchPoints: 5,
+      enumerateDevices: () => enumGate,
+    });
+
+    const recPromise = startRecording({ signalTimeoutMs: 1800 });
+
+    // AudioContext.resume() MUST have been invoked synchronously in the press gesture, before enumerateDevices settles.
+    expect(env.resumeCalls).toBe(1);
+    expect(env.enumerateDevices).toHaveBeenCalledTimes(1);
+    expect(env.constraintsSeen).toHaveLength(0);
+
+    resolveEnum([
+      dev('default', 'Default'),
+      dev('spk-1', 'Speakerphone'),
+      dev('ear-1', 'Headset earpiece'),
+      dev('bt-1', 'Bluetooth headset'),
+    ]);
+    await flushMicrotasks();
+
+    expect(env.constraintsSeen).toEqual([
+      {
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 1,
+          deviceId: { exact: 'spk-1' },
+        },
+      },
+    ]);
+    expect(env.nodes).toHaveLength(1);
+    env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.3), signal: true });
+    const rec = await recPromise;
+    const blob = await rec.stop();
+    expect(blob.type).toBe('audio/wav');
+    expect(readWavHeader(await blob.arrayBuffer()).samples.length).toBe(100);
+  });
+
+  it('on Android selects Headset earpiece when Speakerphone is absent and keeps default when wired/USB or no Bluetooth', async () => {
+    // 1) Earpiece fallback when Speakerphone is not listed.
+    const envEar = installEnv({
+      initialState: 'running',
+      userAgent: UA_ANDROID_CHROME,
+      maxTouchPoints: 5,
+      enumerateDevices: async () => [dev('default', 'Default'), dev('ear-7', 'Headset earpiece'), dev('bt-1', 'Bluetooth headset')],
+    });
+    const pEar = startRecording({ signalTimeoutMs: 1800 });
+    await flushMicrotasks();
+    expect(envEar.constraintsSeen).toEqual([
+      {
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 1,
+          deviceId: { exact: 'ear-7' },
+        },
+      },
+    ]);
+    envEar.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+    (await pEar).cancel();
+
+    // 2) Wired headset present with Bluetooth → default constraints (no deviceId).
+    const envWired = installEnv({
+      initialState: 'running',
+      userAgent: UA_ANDROID_CHROME,
+      maxTouchPoints: 5,
+      enumerateDevices: async () => [
+        dev('default', 'Default'),
+        dev('spk-1', 'Speakerphone'),
+        dev('wired-1', 'Wired headset'),
+        dev('bt-1', 'Bluetooth headset'),
+      ],
+    });
+    const pWired = startRecording({ signalTimeoutMs: 1800 });
+    await flushMicrotasks();
+    expect(envWired.constraintsSeen).toEqual([
+      { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } },
+    ]);
+    envWired.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+    (await pWired).cancel();
+
+    // 3) USB audio present with Bluetooth → default constraints (no deviceId).
+    const envUsb = installEnv({
+      initialState: 'running',
+      userAgent: UA_ANDROID_CHROME,
+      maxTouchPoints: 5,
+      enumerateDevices: async () => [
+        dev('default', 'Default'),
+        dev('spk-1', 'Speakerphone'),
+        dev('usb-1', 'USB audio'),
+        dev('bt-1', 'Bluetooth headset'),
+      ],
+    });
+    const pUsb = startRecording({ signalTimeoutMs: 1800 });
+    await flushMicrotasks();
+    expect(envUsb.constraintsSeen).toEqual([
+      { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } },
+    ]);
+    envUsb.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+    (await pUsb).cancel();
+  });
+
+  it('falls back safely to default getUserMedia on OverconstrainedError, NotFoundError, missing/failing enumerateDevices, or empty labels', async () => {
+    for (const errName of ['OverconstrainedError', 'NotFoundError'] as const) {
+      let calls = 0;
+      const fallbackStream = makeStream();
+      const env = installEnv({
+        initialState: 'running',
+        userAgent: UA_ANDROID_CHROME,
+        maxTouchPoints: 5,
+        enumerateDevices: async () => [dev('spk-1', 'Speakerphone'), dev('bt-1', 'Bluetooth headset')],
+        getUserMedia: async (c) => {
+          calls++;
+          if (calls === 1) {
+            expect((c.audio as MediaTrackConstraints).deviceId).toEqual({ exact: 'spk-1' });
+            throw Object.assign(new Error('device unavailable'), { name: errName });
+          }
+          return fallbackStream.stream;
+        },
+      });
+      const p = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks();
+      expect(env.constraintsSeen).toEqual([
+        {
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: 1,
+            deviceId: { exact: 'spk-1' },
+          },
+        },
+        {
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: 1,
+          },
+        },
+      ]);
+      env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+      const rec = await p;
+      rec.cancel();
+      expect(fallbackStream.track.stopped).toBe(true);
+    }
+
+    // NotAllowedError must NOT retry getUserMedia a second time.
+    const envDenied = installEnv({
+      initialState: 'running',
+      userAgent: UA_ANDROID_CHROME,
+      maxTouchPoints: 5,
+      enumerateDevices: async () => [dev('spk-1', 'Speakerphone'), dev('bt-1', 'Bluetooth headset')],
+      getUserMedia: async () => {
+        throw Object.assign(new Error('denied'), { name: 'NotAllowedError' });
+      },
+    });
+    await expect(startRecording()).rejects.toMatchObject({ problem: 'denied' });
+    expect(envDenied.constraintsSeen).toHaveLength(1);
+    expect(envDenied.ctxClosed).toBe(true);
+
+    // enumerateDevices missing, rejecting, or returning empty labels → default getUserMedia without deviceId.
+    for (const enumerateDevices of [
+      undefined,
+      async () => {
+        throw new Error('enumerate failed');
+      },
+      async () => [dev('', ''), dev('', '')],
+    ]) {
+      const env = installEnv({
+        initialState: 'running',
+        userAgent: UA_ANDROID_CHROME,
+        maxTouchPoints: 5,
+        enumerateDevices,
+      });
+      const p = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks();
+      expect(env.constraintsSeen).toEqual([
+        { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } },
+      ]);
+      env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+      (await p).cancel();
+    }
+  });
+
+  it('cancels cleanly during enumerateDevices and during targeted getUserMedia without fallback calls or leaked tracks', async () => {
+    // 1) Abort while enumerateDevices() is pending: AudioContext closes and getUserMedia is never called.
+    let resolveEnum!: (list: AudioDeviceLike[]) => void;
+    const env1 = installEnv({
+      initialState: 'running',
+      userAgent: UA_ANDROID_CHROME,
+      maxTouchPoints: 5,
+      enumerateDevices: () => new Promise<AudioDeviceLike[]>((r) => (resolveEnum = r)),
+    });
+    const ac1 = new AbortController();
+    const p1 = startRecording({ signal: ac1.signal });
+    ac1.abort();
+    await expect(p1).rejects.toMatchObject({ name: 'AbortError' });
+    expect(env1.ctxClosed).toBe(true);
+    resolveEnum([dev('spk-1', 'Speakerphone'), dev('bt-1', 'Bluetooth headset')]);
+    await flushMicrotasks();
+    expect(env1.constraintsSeen).toHaveLength(0);
+
+    // 2) Abort while getUserMedia(deviceId) is pending: stops late stream and does not retry default getUserMedia.
+    let resolveGum!: (s: MediaStream) => void;
+    const late = makeStream();
+    const env2 = installEnv({
+      initialState: 'running',
+      userAgent: UA_ANDROID_CHROME,
+      maxTouchPoints: 5,
+      enumerateDevices: async () => [dev('spk-1', 'Speakerphone'), dev('bt-1', 'Bluetooth headset')],
+      getUserMedia: () => new Promise<MediaStream>((r) => (resolveGum = r)),
+    });
+    const ac2 = new AbortController();
+    const p2 = startRecording({ signal: ac2.signal });
+    await flushMicrotasks();
+    expect(env2.constraintsSeen).toHaveLength(1);
+    ac2.abort();
+    await expect(p2).rejects.toMatchObject({ name: 'AbortError' });
+    expect(env2.ctxClosed).toBe(true);
+    expect(env2.constraintsSeen).toHaveLength(1);
+    resolveGum(late.stream);
+    await flushMicrotasks();
+    expect(late.track.stopped).toBe(true);
+  });
+
+  it('does not call enumerateDevices or change constraints on Windows, macOS Safari, iPhone or iPad', async () => {
+    const btList = async () => [dev('spk-1', 'Speakerphone'), dev('bt-1', 'Bluetooth headset')];
+    const cases = [
+      {
+        userAgent: UA_WIN_CHROME,
+        maxTouchPoints: 0,
+        expected: { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } },
+      },
+      {
+        userAgent: UA_MAC_SAFARI_26,
+        maxTouchPoints: 0,
+        expected: { audio: { echoCancellation: true, channelCount: 1 } },
+      },
+      {
+        userAgent: UA_IPHONE_SAFARI,
+        maxTouchPoints: 5,
+        expected: { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } },
+      },
+      {
+        userAgent: UA_MAC_SAFARI_26,
+        maxTouchPoints: 5,
+        expected: { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } },
+      },
+    ];
+    for (const c of cases) {
+      const env = installEnv({
+        initialState: 'running',
+        userAgent: c.userAgent,
+        maxTouchPoints: c.maxTouchPoints,
+        enumerateDevices: btList,
+      });
+      const p = startRecording({ signalTimeoutMs: 1800 });
+      // Non-Android must invoke getUserMedia synchronously without awaiting enumerateDevices.
+      expect(env.enumerateDevices).not.toHaveBeenCalled();
+      expect(env.constraintsSeen).toEqual([c.expected]);
+      await flushMicrotasks();
+      env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+      (await p).cancel();
+    }
   });
 });

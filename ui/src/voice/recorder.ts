@@ -1,8 +1,11 @@
 /**
- * The microphone of the voice input (T-105, T-315, T-330):
+ * The microphone of the voice input (T-105, T-315, T-330, T-340):
  * - Opens `getUserMedia` with echoCancellation, noiseSuppression and autoGainControl disabled on Chrome, Firefox and
  *   mobile browsers; on desktop macOS Safari uses standard `echoCancellation: true` to work around WebKit bug 320452
  *   (unconditional CoreAudio VPIO prewarm + 3 s deallocateStoredVPIOUnit interrupting HALOutput mid-dictation).
+ * - On Android, when `enumerateDevices()` reports a Bluetooth audio input without a wired/USB headset, targets the
+ *   phone's built-in microphone (`Speakerphone`, fallback `Headset earpiece`) via `deviceId` so Chromium does not
+ *   switch Bluetooth headphones from A2DP stereo into HFP/SCO call mode; falls back safely to default constraints.
  * - Prefers direct PCM capture through an AudioWorklet resampled incrementally to 16 kHz mono WAV (no Safari AAC/MP4
  *   muxer priming delay and no decodeAudioData roundtrip), bounded by VOICE_AUDIO_BYTES_MAX, with automatic fallback
  *   to MediaRecorder + `toWav`.
@@ -643,6 +646,18 @@ export interface RecorderEnv {
   maxTouchPoints?: number;
 }
 
+export type AudioDeviceLike = Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>;
+
+const BT_LABEL_RE = /bluetooth/i;
+const WIRED_OR_USB_LABEL_RE = /(?:^|[^a-z0-9])(wired|usb)(?:$|[^a-z0-9])/i;
+const SPEAKERPHONE_LABEL_RE = /speakerphone/i;
+const EARPIECE_LABEL_RE = /earpiece/i;
+
+function isConcreteDeviceId(deviceId: string): boolean {
+  const id = deviceId.trim().toLowerCase();
+  return id.length > 0 && id !== 'default' && id !== 'communications';
+}
+
 /**
  * Desktop macOS Safari (excluding iPhone, iPad desktop UA with touch, and non-Safari browsers on Mac).
  * Affected by WebKit bug 320452: GPUConnectionToWebProcess prewarms a VPIO unit unconditionally on macOS capture
@@ -654,24 +669,61 @@ export function isMacSafari(env?: RecorderEnv | null): boolean {
   return deviceOs({ ua, touch: env?.maxTouchPoints ?? 0 }) === 'Mac' && deviceBrowser(ua) === 'Safari';
 }
 
+/** Android browsers (`deviceOs === 'Android'`); excludes desktop OSes, iPhone and iPad. */
+export function isAndroid(env?: RecorderEnv | null): boolean {
+  const ua = env?.userAgent ?? '';
+  if (!ua) return false;
+  return deviceOs({ ua, touch: env?.maxTouchPoints ?? 0 }) === 'Android';
+}
+
+/**
+ * Picks the phone's built-in microphone (`Speakerphone`, fallback `Headset earpiece`) on Android when a Bluetooth
+ * audio input is present and no wired/USB headset is attached, keeping Bluetooth headphones in A2DP stereo instead of
+ * Chromium's `CommunicationDeviceSelector.selectDefaultDevice` switching them to HFP/SCO call mode.
+ * Returns `null` if labels are unavailable (before permission), no Bluetooth input exists, a wired/USB headset is
+ * present, or no concrete built-in microphone id is found.
+ */
+export function pickAndroidBuiltInMic(devices: readonly AudioDeviceLike[]): string | null {
+  if (!Array.isArray(devices)) return null;
+  const inputs = devices.filter((d) => d.kind === 'audioinput');
+  let hasBluetooth = false;
+  for (const d of inputs) {
+    const label = d.label ?? '';
+    if (!label) continue;
+    if (WIRED_OR_USB_LABEL_RE.test(label)) return null;
+    if (BT_LABEL_RE.test(label)) hasBluetooth = true;
+  }
+  if (!hasBluetooth) return null;
+
+  let earpieceId: string | null = null;
+  for (const d of inputs) {
+    const id = d.deviceId ?? '';
+    if (!isConcreteDeviceId(id)) continue;
+    const label = d.label ?? '';
+    if (!label || BT_LABEL_RE.test(label) || WIRED_OR_USB_LABEL_RE.test(label)) continue;
+    if (SPEAKERPHONE_LABEL_RE.test(label)) return id;
+    if (!earpieceId && EARPIECE_LABEL_RE.test(label)) earpieceId = id;
+  }
+  return earpieceId;
+}
+
 /** `getUserMedia` constraints: standard echo cancellation on desktop macOS Safari; raw mono capture elsewhere. */
-export function audioConstraints(env?: RecorderEnv | null): MediaStreamConstraints {
-  if (isMacSafari(env)) {
-    return {
-      audio: {
+export function audioConstraints(env?: RecorderEnv | null, deviceId?: string | null): MediaStreamConstraints {
+  const audio: MediaTrackConstraints = isMacSafari(env)
+    ? {
         echoCancellation: true,
         channelCount: 1,
-      },
-    };
+      }
+    : {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 1,
+      };
+  if (deviceId && deviceId.trim().length > 0) {
+    audio.deviceId = { exact: deviceId };
   }
-  return {
-    audio: {
-      echoCancellation: false,
-      noiseSuppression: false,
-      autoGainControl: false,
-      channelCount: 1,
-    },
-  };
+  return { audio };
 }
 
 /**
@@ -709,15 +761,45 @@ export async function startRecording(options?: StartRecordingOptions): Promise<R
   }
   const workletReady = ctx ? loadWorkletModule(ctx) : Promise.resolve(false);
 
-  let stream: MediaStream;
-  try {
-    stream = await raceAbort(
-      g.navigator.mediaDevices.getUserMedia(audioConstraints(g.navigator)),
+  const mediaDevices = g.navigator.mediaDevices;
+  let preferredDeviceId: string | null = null;
+  if (isAndroid(g.navigator) && typeof mediaDevices.enumerateDevices === 'function') {
+    try {
+      const devices = await raceAbort(mediaDevices.enumerateDevices(), signal);
+      preferredDeviceId = pickAndroidBuiltInMic(devices);
+    } catch {
+      if (signal?.aborted) {
+        void ctx?.close().catch(() => {});
+        throw abortError();
+      }
+      preferredDeviceId = null;
+    }
+  }
+
+  const openStream = (deviceId?: string | null): Promise<MediaStream> =>
+    raceAbort(
+      mediaDevices.getUserMedia(audioConstraints(g.navigator, deviceId)),
       signal,
       (late) => {
         for (const t of late.getTracks()) t.stop();
       },
     );
+
+  let stream: MediaStream;
+  try {
+    if (preferredDeviceId) {
+      try {
+        stream = await openStream(preferredDeviceId);
+      } catch (e) {
+        const name = (e as { name?: string } | null)?.name ?? '';
+        if (signal?.aborted || (name !== 'OverconstrainedError' && name !== 'NotFoundError')) {
+          throw e;
+        }
+        stream = await openStream();
+      }
+    } else {
+      stream = await openStream();
+    }
   } catch (e) {
     void ctx?.close().catch(() => {});
     if (signal?.aborted) throw abortError();
