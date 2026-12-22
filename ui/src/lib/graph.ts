@@ -1,21 +1,11 @@
-/**
- * Pure helpers of the task graph (components/Graph.tsx): focus on the selected node, tooltips, text of the plates,
- * label placement.
- *
- * Text lives in screen space — 13 px at any zoom. Inside a plate it takes as many lines as the plate's height on screen
- * holds (`plateLines`), the title wrapped at spaces (`wrapText`). A plate too small for a line gets an outside label
- * only when it matters: labels are placed greedily by importance (selected → neighbours → search matches → tasks
- * waiting for the user → the rest), each tries below, above, right and left of its node; where it would cover a placed
- * label or another node it drops its title and tries again, then is hidden. The selected label is always shown; the
- * hovered one is added on top last and moves nothing. No DOM here: text width comes from the caller.
- */
-import type { AgentKind, GraphEdgeKind } from '@shared/api';
-import { GRAPH_EDGE_LABEL, RECORD_STATUS_LABEL, REVIEW_WAIT_LABEL, SESSION_STATE_LABEL, TASK_STATUS_LABEL, oneLine, sessionStateLabel, shorten, taskRef } from '@shared/labels';
+import type { AgentKind } from '@shared/api';
+import type { EdgeKind } from './layout';
+import { GRAPH_EDGE_LABEL, RELATION_LABEL, RECORD_STATUS_LABEL, REVIEW_WAIT_LABEL, SESSION_STATE_LABEL, TASK_STATUS_LABEL, oneLine, sessionStateLabel, taskRef } from '@shared/labels';
 
 export interface GraphLink {
   from: string;
   to: string;
-  kind: GraphEdgeKind;
+  kind: EdgeKind;
 }
 
 // ---------- focus ------------------------------------------------------------------------------------------------
@@ -66,8 +56,8 @@ export type ReasonsOf = (task: string) => Readonly<Record<string, string>> | und
 export interface TitledPair {
   up: string;
   down: string;
-  kinds: readonly GraphEdgeKind[];
-  back?: readonly GraphEdgeKind[];
+  kinds: readonly EdgeKind[];
+  back?: readonly EdgeKind[];
   loop?: boolean;
 }
 
@@ -77,9 +67,9 @@ export interface TitledPair {
  * задачи T-… «…»». A loop adds «связи по кругу».
  */
 export function pairTitle(p: TitledPair, ref: (id: string) => string, reasonsOf?: ReasonsOf): string {
-  const line = (owner: string, other: string, kinds: readonly GraphEdgeKind[]) => {
+  const line = (owner: string, other: string, kinds: readonly EdgeKind[]) => {
     if (!kinds.length) return '';
-    const verbs = kinds.map((k) => GRAPH_EDGE_LABEL[k]).join(' и ');
+    const verbs = kinds.map((k) => k === 'conflict' || k === 'builds_on' ? RELATION_LABEL[k] : GRAPH_EDGE_LABEL[k]).join(' и ');
     const head = kinds[0] === 'decision' ? `${ref(owner)} — ${verbs} ${ref(other)}` : `${ref(owner)} ${verbs} ${ref(other)}`;
     const why = oneLine(reasonsOf?.(owner)?.[other] ?? '');
     return why ? `${head}: ${why}` : head;
@@ -97,225 +87,14 @@ export function nodeTitle(n: { id: string; kind: 'task' | 'record'; label: strin
   return `${head} — ${label(TASK_STATUS_LABEL, n.status)}${live ? `, ${live}` : ''}`;
 }
 
-// ---------- labels -----------------------------------------------------------------------------------------------
-
-/** Why a node gets a label, strongest first; `hover` is not a node's role — `placeLabels` adds that label on top. */
-export type NodeRole = 'focus' | 'near' | 'match' | 'waiting' | 'other';
-export type LabelRole = 'hover' | NodeRole;
-const RANK: Record<NodeRole, number> = { focus: 0, near: 1, match: 2, waiting: 3, other: 4 };
-
-export function labelRole(id: string, c: { focus: Focus; isMatch: ((id: string) => boolean) | null; waiting: boolean }): NodeRole {
-  if (id === c.focus.id) return 'focus';
-  if (c.focus.near.has(id)) return 'near';
-  if (c.isMatch?.(id)) return 'match';
-  return c.waiting ? 'waiting' : 'other';
-}
-
-export const LABEL = {
-  /** below this zoom a task keeps its number only when it matters (hovered, selected, neighbour, match, waiting) */
-  idMinK: 0.6,
-  /** record titles are many and alike: for everyone only once zoomed in */
-  recordTitleMinK: 1.2,
-  /** title line length (`shorten`, cut at a word) */
-  titleChars: 32,
-  /** line box, px (13 px text) */
-  lineH: 16,
-  /** baseline inside a line box, px */
-  ascent: 12,
-  /** node edge → label box, px */
-  gap: 3,
-  /** air around a label box in the overlap test (the halo is 2 px) */
-  pad: 2,
-} as const;
-
-/** 13 px: mono for numbers, sans 400 / 500 (plate titles) / 600 (the selected label). */
-export type LabelFont = 'mono' | 'sans' | 'sans-medium' | 'sans-bold';
-/** Width in px of `text` at 13 px. */
+export type LabelFont = 'sans' | 'sans-medium' | 'sans-bold';
 export type Measure = (text: string, font: LabelFont) => number;
-
-/** Rough width when there is no canvas (tests): Segoe UI ≈ 0.55 em, Cascadia Mono 0.6 em. */
-export const estimateWidth: Measure = (text, font) => text.length * 13 * (font === 'mono' ? 0.6 : font === 'sans-bold' ? 0.59 : font === 'sans-medium' ? 0.57 : 0.55);
-
-export interface LabelNode {
-  id: string;
-  kind: 'task' | 'record';
-  title: string;
-  role: NodeRole;
-  faded: boolean;
-  /** node centre on screen, px */
-  x: number;
-  y: number;
-  /** a round node: its outer radius on screen (stroke and session ring included), px */
-  ext: number;
-  /** a plate: half its width and height on screen, px (then `ext` is not used) */
-  hw?: number;
-  hh?: number;
-  /** an obstacle only: the node shows its text itself (a plate tall enough for a line) */
-  skip?: boolean;
-}
-
-export interface LabelLine {
-  kind: 'id' | 'title';
-  text: string;
-  /** baseline on screen, px */
-  y: number;
-}
 export interface Box {
   x0: number;
   y0: number;
   x1: number;
   y1: number;
 }
-/** Where the label sits relative to its node, in the order they are tried. */
-export type LabelSide = 'below' | 'above' | 'right' | 'left';
-const SIDES: readonly LabelSide[] = ['below', 'above', 'right', 'left'];
-
-export interface PlacedLabel {
-  id: string;
-  nodeKind: 'task' | 'record';
-  role: LabelRole;
-  faded: boolean;
-  side: LabelSide;
-  /** text x on screen, px; `anchor` is its SVG text-anchor */
-  x: number;
-  anchor: 'middle' | 'start' | 'end';
-  lines: LabelLine[];
-  /** occupied area: the lines plus `LABEL.pad`, `LABEL.gap` away from the node */
-  box: Box;
-}
-
-interface Want {
-  kind: 'id' | 'title';
-  text: string;
-  font: LabelFont;
-}
-
-/** The lines a node asks for at zoom `k`, top to bottom. */
-function wanted(n: LabelNode, role: LabelRole, k: number): Want[] {
-  const named = role === 'hover' || role === 'focus' || role === 'near' || role === 'match';
-  const title = oneLine(n.title) ? shorten(n.title, LABEL.titleChars) : '';
-  const titleLine: Want = { kind: 'title', text: title, font: role === 'focus' ? 'sans-bold' : 'sans' };
-  if (n.kind === 'record') return title && (named || k >= LABEL.recordTitleMinK) ? [titleLine] : [];
-  if (k < LABEL.idMinK && role === 'other') return [];
-  const id: Want = { kind: 'id', text: n.id, font: 'mono' };
-  return named && title ? [id, titleLine] : [id];
-}
-
-interface Spot {
-  side: LabelSide;
-  box: Box;
-  /** top of the first line box */
-  top: number;
-  x: number;
-  anchor: PlacedLabel['anchor'];
-}
-
-/** The label's box on `side`: centred under / over the node, or level with it to the right / left. */
-function spot(n: LabelNode, lines: Want[], side: LabelSide, measure: Measure): Spot {
-  const { pad, gap } = LABEL;
-  const w = Math.max(...lines.map((l) => measure(l.text, l.font)));
-  const h = lines.length * LABEL.lineH;
-  const ex = n.hw ?? n.ext;
-  const ey = n.hh ?? n.ext;
-  if (side === 'below' || side === 'above') {
-    const top = side === 'below' ? n.y + ey + gap + pad : n.y - ey - gap - pad - h;
-    return { side, top, x: n.x, anchor: 'middle', box: { x0: n.x - w / 2 - pad, x1: n.x + w / 2 + pad, y0: top - pad, y1: top + h + pad } };
-  }
-  const top = n.y - h / 2;
-  const y0 = top - pad;
-  const y1 = top + h + pad;
-  if (side === 'right') {
-    const x0 = n.x + ex + gap;
-    return { side, top, x: x0 + pad, anchor: 'start', box: { x0, x1: x0 + w + 2 * pad, y0, y1 } };
-  }
-  const x1 = n.x - ex - gap;
-  return { side, top, x: x1 - pad, anchor: 'end', box: { x0: x1 - w - 2 * pad, x1, y0, y1 } };
-}
-
-const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
-/** Does box `b` cover node `n` — its disc, or its plate? */
-function covers(b: Box, n: LabelNode): boolean {
-  if (n.hw !== undefined && n.hh !== undefined) return overlaps(b, { x0: n.x - n.hw, x1: n.x + n.hw, y0: n.y - n.hh, y1: n.y + n.hh });
-  const dx = Math.max(b.x0, Math.min(n.x, b.x1)) - n.x;
-  const dy = Math.max(b.y0, Math.min(n.y, b.y1)) - n.y;
-  return dx * dx + dy * dy < n.ext * n.ext;
-}
-
-function placed(n: LabelNode, role: LabelRole, faded: boolean, s: Spot, lines: Want[]): PlacedLabel {
-  return {
-    id: n.id,
-    nodeKind: n.kind,
-    role,
-    faded,
-    side: s.side,
-    x: s.x,
-    anchor: s.anchor,
-    lines: lines.map((l, i) => ({ kind: l.kind, text: l.text, y: s.top + i * LABEL.lineH + LABEL.ascent })),
-    box: s.box,
-  };
-}
-
-/**
- * Greedy placement in screen space (see the file header). Returns labels in paint order, the most important last.
- * Placed labels never overlap each other or a bright node other than their own (a bright label may cover a dimmed
- * node); the exception is a selected label with no free spot — it goes below its node anyway.
- *
- * `hover` (the node under the cursor) is placed after the others and never moves them: it takes the side of the
- * node's own label (below: the number stays put, the title appears under it) or another free side, else covers
- * what is there. Hovering across the graph thus changes one label at a time, nothing jumps around.
- */
-export function placeLabels(nodes: readonly LabelNode[], k: number, opts: { hover?: string | null; measure?: Measure } = {}): PlacedLabel[] {
-  const measure = opts.measure ?? estimateWidth;
-  const order = [...nodes].sort(
-    (a, b) => RANK[a.role] - RANK[b.role] || (a.kind === b.kind ? 0 : a.kind === 'task' ? -1 : 1) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-  );
-  const out: PlacedLabel[] = [];
-  // a dimmed node may sit under a bright label; a dimmed label never covers a bright node
-  const free = (n: LabelNode, faded: boolean, b: Box) =>
-    !out.some((l) => l.id !== n.id && overlaps(l.box, b)) && !nodes.some((o) => o.id !== n.id && (!o.faded || faded) && covers(b, o));
-  for (const n of order) {
-    if (n.skip) continue;
-    const lines = wanted(n, n.role, k);
-    if (!lines.length) continue;
-    const forced = n.role === 'focus';
-    // the others may drop the title: the number is shorter and still names the node
-    const variants = forced || lines.length === 1 ? [lines] : [lines, lines.slice(0, 1)];
-    let pick: (Spot & { lines: Want[] }) | null = null;
-    for (const v of variants) {
-      const s = SIDES.map((side) => spot(n, v, side, measure)).find((c) => free(n, n.faded, c.box));
-      if (s) {
-        pick = { ...s, lines: v };
-        break;
-      }
-    }
-    if (!pick && forced) pick = { ...spot(n, lines, 'below', measure), lines };
-    if (pick) out.push(placed(n, n.role, n.faded, pick, pick.lines));
-  }
-  out.reverse();
-
-  const h = opts.hover ? nodes.find((n) => n.id === opts.hover && !n.skip) : undefined;
-  const lines = h && h.role !== 'focus' ? wanted(h, 'hover', k) : [];
-  if (h && lines.length) {
-    const own = out.findIndex((l) => l.id === h.id);
-    const side = own >= 0 ? out[own].side : 'below';
-    if (own >= 0) out.splice(own, 1);
-    const spots = [side, ...SIDES.filter((s) => s !== side)].map((s) => spot(h, lines, s, measure));
-    out.push(placed(h, 'hover', false, spots.find((c) => free(h, false, c.box)) ?? spots[0], lines));
-  } else if (h) {
-    // the selected node under the cursor keeps its label; it just paints last
-    const own = out.findIndex((l) => l.id === h.id);
-    if (own >= 0) out.push(...out.splice(own, 1));
-  }
-  return out;
-}
-
-// ---------- text inside plates -----------------------------------------------------------------------------------
-
-/** How many 16 px lines of 13 px text a plate `h` scene px tall holds at zoom `k` (4 px of air above and below). */
-export function plateLines(h: number, k: number): number {
-  return Math.max(0, Math.floor((h * k - 8) / LABEL.lineH));
-}
-
 /**
  * `text` in at most `max` lines no wider than `width` px, broken at spaces; a word longer than a line is cut. What
  * does not fit goes into the last line, which then ends with «…» (cut at a word when that keeps most of the line).
@@ -357,6 +136,80 @@ export function wrapText(text: string, width: number, max: number, font: LabelFo
       if (sp > cut.length / 2) cut = cut.slice(0, sp);
       cut = cut.replace(/[\s,.;:—–-]+$/u, '');
       out.push(`${cut}…`);
+    }
+  }
+  return out;
+}
+
+export interface ScreenNode {
+  id: string;
+  x: number;
+  y: number;
+  r: number;
+  priority: number;
+  faded: boolean;
+}
+
+export interface Caption extends Box {
+  id: string;
+  lines: string[];
+  bold: boolean;
+  leader?: { x: number; y: number };
+}
+
+export const contains = (b: Box, x: number, y: number) => x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1;
+
+/** Screen-space occupancy grid. Try several sides before dropping a name. Never shorten a title into an unhelpful id. */
+export function captions(
+  nodes: readonly ScreenNode[], width: number, height: number, zoom: number,
+  label: (id: string, width: number, lines: number, bold: boolean) => { lines: string[]; width: number },
+  obstacle?: Box,
+): Caption[] {
+  const cells = new Map<number, Box[]>();
+  const check = (box: Box, insert: boolean) => {
+    for (let y = Math.floor(box.y0 / 32); y <= Math.floor(box.y1 / 32); y++) {
+      for (let x = Math.floor(box.x0 / 64); x <= Math.floor(box.x1 / 64); x++) {
+        const key = y * 65536 + x;
+        const here = cells.get(key);
+        if (insert) {
+          if (here) here.push(box);
+          else cells.set(key, [box]);
+        } else if (here?.some((o) => box.x0 < o.x1 && o.x0 < box.x1 && box.y0 < o.y1 && o.y0 < box.y1)) return false;
+      }
+    }
+    return true;
+  };
+  if (obstacle) check(obstacle, true);
+  const order = nodes.filter((n) => !n.faded && n.x >= 0 && n.x <= width && n.y >= 0 && n.y <= height);
+  order.sort((a, b) => b.priority - a.priority);
+  for (const { x, y, r } of order) check({ x0: x - r, x1: x + r, y0: y - r, y1: y + r }, true);
+  const out: Caption[] = [];
+  const crowded = order.length > 22;
+  const budget = Math.max(2, Math.ceil(width * height * Math.min(zoom, 3) / (crowded ? 34000 : 10000)));
+  for (const [i, n] of order.entries()) {
+    if (out.length >= budget || i > budget * 10) break;
+    const bold = n.priority >= 1000;
+    const max = Math.min(width - 18, bold || !crowded ? 195 : 132);
+    const { lines, width: text } = label(n.id, max, bold || !crowded ? 2 : 1, bold);
+    if (!lines.length) continue;
+    const w = Math.ceil(text) + 10;
+    const h = lines.length * 17 + 6;
+    const gap = n.r + 4;
+    const cx = Math.max(1, Math.min(n.x - w / 2, width - w - 1));
+    const cy = n.y - h / 2;
+    const spots = [[cx, n.y + gap], [cx, n.y - gap - h], [n.x + gap, cy], [n.x - gap - w, cy]];
+    // On a very dense screen even the most important nodes may have no adjacent gap. Use the clear margin
+    // above/below the map and draw a leader back to the node. Only the first few titles may use this space.
+    if (i < 3 && zoom === 1 && crowded) {
+      const y = n.y < height / 2 ? 3 : height - h - 3;
+      spots.push([cx, y], [4, y], [width - w - 4, y]);
+    }
+    for (const [side, [x0, y0]] of spots.entries()) {
+      const box = { x0, y0, x1: x0 + w, y1: y0 + h };
+      if (x0 < 0 || y0 < 0 || box.x1 > width || box.y1 > height || !check(box, false)) continue;
+      out.push({ ...box, id: n.id, lines, bold, leader: side < 4 ? undefined : { x: n.x, y: n.y } });
+      check(box, true);
+      break;
     }
   }
   return out;

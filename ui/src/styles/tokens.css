@@ -123,8 +123,11 @@
 
   /* ---- their own colours (they took the lines' ones before T-088) ------------------------------------------------ */
   --scroll-thumb: rgba(255, 255, 255, 0.2);
-  --graph-line: rgba(255, 255, 255, 0.12); /* a plate's frame, a link */
-  --graph-line-strong: rgba(255, 255, 255, 0.2); /* a task in work, a plate under the pointer, «входит в» */
+  /* Task network: more neighbours → a larger, lighter disc. Diamonds are decision records. */
+  --graph-quiet: #6083b0;
+  --graph-link: #8eb6e2;
+  --graph-hub: #d3e6fb;
+  --graph-record: #c1a8e8;
 
   /* ---- text: 3 steps ------------------------------------------------------------------------------ */
   --fg-0: #ebe9e6; /* primary */

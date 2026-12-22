@@ -168,6 +168,7 @@ export function Header() {
   const repo = useStore((s) => s.repo);
   const recent = useStore((s) => s.recent);
   const view = useStore((s) => s.view);
+  const graphVisible = useStore((s) => s.graphVisible);
   const search = useStore((s) => s.search);
   const sessions = useStore((s) => s.sessions);
   const away = useStore((s) => s.away);
@@ -297,9 +298,11 @@ export function Header() {
         <button className={shown === 'board' ? 'on' : ''} onClick={() => setView('board')} role="tab" aria-selected={shown === 'board'} title={phone ? undefined : 'Доска (Ctrl+Tab — к сессиям и обратно)'}>
           <IcBoard size={16} /> Доска
         </button>
-        <button className={shown === 'graph' ? 'on' : ''} onClick={() => setView('graph')} role="tab" aria-selected={shown === 'graph'}>
-          <IcGraph size={16} /> Граф
-        </button>
+        {graphVisible && (
+          <button className={shown === 'graph' ? 'on' : ''} onClick={() => setView('graph')} role="tab" aria-selected={shown === 'graph'}>
+            <IcGraph size={16} /> Граф
+          </button>
+        )}
         {/* «Сессии» (T-108): the list of sessions, the chat or terminal, the task — under the header. The phone (T-135,
             ui/design/phone-sessions.md): straight to the session shown last, the yellow number of the sessions that wait
             for the person — every project's — instead of «Ждут · N» */}

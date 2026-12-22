@@ -76,7 +76,7 @@ import { liveToClose, stopQuestion, stopServer } from '../shutdown';
 import { PHONE_QUERY } from '../lib/mobile';
 import { styleTitle } from './chat/StyleSwitch';
 import type { DockPlace } from '../lib/dockplace';
-import { setBoardOnSwitch, setDockPlace, setSettingsOpen, setSettingsTheme, setSound, useStore, type UiState } from '../store';
+import { setBoardOnSwitch, setDockPlace, setGraphVisible, setSettingsOpen, setSettingsTheme, setSound, useStore, type UiState } from '../store';
 import { OtherModels, useOtherModelsShown } from './Helpers';
 import { AgyPickRows, AgySessions } from './AgySettings';
 import { agyModelGone, agyModelsProblem } from '../lib/agy';
@@ -177,17 +177,7 @@ export function DockPlaceRow({ place, onChange }: { place: DockPlace; onChange: 
  * «Сессии» is shown opens the board — the sessions of every project are seen there, a change is made on the board.
  */
 export function BoardOnSwitchRow({ on, onChange }: { on: boolean; onChange: (on: boolean) => void }) {
-  return (
-    <SettingRow label="Смена проекта ведёт на доску">
-      <div className="seg" role="radiogroup" aria-label="Смена проекта ведёт на доску">
-        {ON_OFF_STEPS.map((p) => (
-          <button key={String(p.value)} role="radio" aria-checked={on === p.value} className={on === p.value ? 'on' : ''} onClick={() => onChange(p.value)}>
-            {p.label}
-          </button>
-        ))}
-      </div>
-    </SettingRow>
-  );
+  return <DisplaySwitch label="Смена проекта ведёт на доску" on={on} onChange={onChange} />;
 }
 
 /**
@@ -195,9 +185,17 @@ export function BoardOnSwitchRow({ on, onChange }: { on: boolean; onChange: (on:
  * board plays when a session starts waiting for the person (notify.ts). The phone hides that button: this row is its only one.
  */
 export function SoundRow({ on, onChange }: { on: boolean; onChange: (on: boolean) => void }) {
+  return <DisplaySwitch label="Звук, когда сессия ждёт" on={on} onChange={onChange} />;
+}
+
+export function GraphRow({ on, onChange }: { on: boolean; onChange: (on: boolean) => void }) {
+  return <DisplaySwitch label="Вкладка «Граф»" on={on} onChange={onChange} />;
+}
+
+function DisplaySwitch({ label, on, onChange }: { label: string; on: boolean; onChange: (on: boolean) => void }) {
   return (
-    <SettingRow label="Звук, когда сессия ждёт">
-      <div className="seg" role="radiogroup" aria-label="Звук, когда сессия ждёт">
+    <SettingRow label={label}>
+      <div className="seg" role="radiogroup" aria-label={label}>
         {ON_OFF_STEPS.map((p) => (
           <button key={String(p.value)} role="radio" aria-checked={on === p.value} className={on === p.value ? 'on' : ''} onClick={() => onChange(p.value)}>
             {p.label}
@@ -212,12 +210,14 @@ export function SoundRow({ on, onChange }: { on: boolean; onChange: (on: boolean
 function ViewSettings() {
   const place = useStore((s) => s.dock.place);
   const boardOnSwitch = useStore((s) => s.boardOnSwitch);
+  const graphVisible = useStore((s) => s.graphVisible);
   const sound = useStore((s) => s.sound);
   const pc = usePcShown();
   return (
     <>
       {pc && <DockPlaceRow place={place} onChange={setDockPlace} />}
       {pc && <BoardOnSwitchRow on={boardOnSwitch} onChange={setBoardOnSwitch} />}
+      <GraphRow on={graphVisible} onChange={setGraphVisible} />
       <SoundRow on={sound} onChange={setSound} />
     </>
   );

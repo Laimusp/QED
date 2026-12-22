@@ -37,6 +37,7 @@ import { ServerStopped } from '../components/ServerStopped';
 import {
   AgentRow,
   BoardOnSwitchRow,
+  GraphRow,
   ChatModelRow,
   CodexRows,
   DockPlaceRow,
@@ -1765,6 +1766,7 @@ function ThemeClaudeRows() {
   );
 }
 function ThemeViewRows() {
+  const [graph, setGraph] = useState(true);
   const [place, setPlace] = useState<DockPlace>('bottom');
   const [board, setBoard] = useState(false);
   const [sound, setSound] = useState(true);
@@ -1772,6 +1774,7 @@ function ThemeViewRows() {
     <>
       <DockPlaceRow place={place} onChange={setPlace} />
       <BoardOnSwitchRow on={board} onChange={setBoard} />
+      <GraphRow on={graph} onChange={setGraph} />
       <SoundRow on={sound} onChange={setSound} />
     </>
   );

@@ -3164,246 +3164,161 @@ body.card-drag.card-drag-no * {
   overflow: hidden;
   background: var(--bg-0);
 }
-/* the scene only: a bare `.graph svg` also stretched the legend samples and the toolbar icons */
-.graph > svg {
+.graph-empty,
+.graph-busy {
+  display: grid;
+  place-items: center;
+  color: var(--fg-1);
+  text-align: center;
+}
+.graph-stage {
   flex: 1;
   min-height: 0;
-  width: 100%;
-  display: block;
-  cursor: grab;
-  /* a finger pans the graph, not the page */
-  touch-action: none;
+  position: relative;
+  overflow: hidden;
 }
-.graph > svg.panning {
+.graph canvas,
+.graph-busy,
+.graph-fallback {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.graph-busy,
+.graph-fallback {
+  background: var(--bg-0);
+  overflow: auto;
+}
+.graph-fallback button {
+  display: block;
+}
+.graph canvas {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  outline-offset: -2px;
+}
+.graph canvas.panning {
   cursor: grabbing;
 }
-.graph .tools {
-  flex: none;
-  padding: 12px 16px 0;
+.graph-tip {
+  position: absolute;
+  max-width: min(390px, calc(100% - 8px));
+  max-height: calc(100% - 8px);
+  overflow: hidden;
+  background: var(--bg-float);
+  color: var(--fg-0);
+  box-shadow: var(--shadow-float);
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  font-size: var(--fs-14);
+  line-height: 1.45;
+}
+.graph-tools,
+.graph-foot,
+.graph-pick {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  align-items: center;
+  padding: 12px 16px;
 }
-.graph .tools .dim {
-  font-size: var(--fs-14);
+.graph-tools {
+  padding-bottom: 0;
 }
-/* a switched-on toggle: filled and framed, not the accent (the accent is the selected plate's) */
-.graph .tools .btn.on {
-  background: var(--fill-2);
-  border-color: var(--fg-2);
-  color: var(--fg-0);
-}
-.graph .legend {
-  flex: none;
-  padding: 8px 16px 12px;
-  display: flex;
-  gap: 16px;
-  flex-wrap: wrap;
+.graph-tools .seg button:disabled {
   color: var(--fg-2);
-  font-size: var(--fs-13);
-  z-index: 2;
-  user-select: none;
 }
-.graph .legend span {
-  display: inline-flex;
+.graph-decisions.on {
+  color: var(--fg-0);
+  border-color: var(--fg-2);
+  background: var(--fill-2);
+}
+.graph-decisions.on .ic {
+  color: var(--graph-record);
+}
+.graph-count,
+.graph-legend {
+  font-size: var(--fs-13);
+  color: var(--fg-1);
+  font-variant-numeric: tabular-nums;
+}
+.graph-count,
+.graph-scale {
+  margin-left: auto;
+}
+.graph-foot {
+  padding-top: 0;
+  flex-wrap: nowrap;
+}
+.graph-scale button {
+  justify-content: center;
+  width: 34px;
+  padding: 0;
+}
+.graph-legend,
+.graph-legend span {
+  display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 9px;
 }
-/* legend samples: the scene's .link classes drawn at 1:1 (20 × 10) */
-.graph .legend .sample {
-  flex: none;
-  width: 20px;
-  height: 10px;
-  overflow: visible;
+.graph-legend {
+  flex-wrap: wrap;
+  gap: 6px 20px;
 }
-/* plates and links are drawn in screen px (Graph.tsx maps the layout through pan and zoom): 1 px stays 1 px */
-.graph .plate {
-  cursor: pointer;
+.graph-dot {
+  width: 9px;
+  height: 9px;
+  background: var(--graph-link);
+  border-radius: 50%;
 }
-/* the graph keeps its light frames and links (their own tokens since T-088): a link is a line by nature */
-.graph .plate rect.body {
-  fill: var(--bg-2);
-  stroke: var(--graph-line);
-  stroke-width: 1;
-  transition:
-    fill var(--t-fast) var(--ease),
-    stroke var(--t-fast) var(--ease);
+.graph-dot.doing,
+.graph-dot.waiting {
+  background: var(--accent);
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
 }
-.graph .plate.doing rect.body {
-  stroke: var(--graph-line-strong);
+.graph-dot.waiting {
+  outline-color: var(--warn);
 }
-/* closed: the canvas colour inside (lines do not show through), the frame stays */
-.graph .plate.closed rect.body,
-.graph .plate.more rect.body {
-  fill: var(--bg-0);
+.graph-dot.backlog {
+  background: transparent;
+  border: 2px solid var(--graph-hub);
 }
-.graph .plate.dropped rect.body,
-.graph .plate.more rect.body {
-  stroke-dasharray: 4 3;
+.graph-dot.record {
+  border-radius: 0;
+  transform: rotate(45deg);
+  background: var(--graph-record);
 }
-.graph .plate.record rect.body {
-  fill: var(--bg-1);
+.graph-line.conflict {
+  width: 16px;
+  border-top: 2px dashed var(--err);
 }
-.graph .plate.record.provisional rect.body {
-  stroke: var(--warn);
+.graph-arrow {
+  width: 16px;
+  height: 2px;
+  background: var(--warn);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
 }
-.graph .plate.record.rejected rect.body {
-  stroke: var(--err);
+.graph-arrow.replaced {
+  background: transparent;
+  border-top: 2px dashed var(--graph-record);
 }
-.graph .plate.record.superseded rect.body,
-.graph .plate.record.draft rect.body {
-  stroke-dasharray: 4 3;
+.graph-arrow.replaced::after {
+  border-left-color: var(--graph-record);
+  margin-top: -2px;
 }
-/* hover and selection after the statuses: they win over any of them; a record keeps its status frame on hover */
-.graph .plate:hover rect.body,
-.graph .plate.hover rect.body {
-  fill: var(--bg-3);
-  stroke: var(--graph-line-strong);
-}
-.graph .plate.record:hover rect.body,
-.graph .plate.record.hover rect.body {
-  fill: var(--bg-3);
-}
-/* «ждёт тебя» / «нужен твой ответ»: the card's 3 px bar on the left */
-.graph .plate rect.bar {
-  fill: var(--warn);
-}
-/* selected: the card's double accent line */
-.graph .plate.selected rect.body,
-.graph .plate.record.selected rect.body {
-  stroke: var(--accent);
-  stroke-width: 2;
-}
-/* focus (selected node + neighbours) and search dim the rest */
-.graph .plate.faded,
-.graph .ptext .faded {
-  opacity: 0.18;
-}
-.graph .plate,
-.graph .link,
-.graph .ptext > g,
-.graph .labels > g {
-  transition: opacity var(--t-base) var(--ease);
-}
-/* text inside the plates: 13 px at any zoom; the plate under it takes the pointer */
-.graph .ptext {
-  pointer-events: none;
-  user-select: none;
-}
-.graph .ptext text {
-  font-size: var(--fs-13);
-}
-.graph .ptext .id {
-  font-family: var(--mono);
-  fill: var(--fg-1);
-}
-.graph .ptext .st {
-  font-family: var(--font);
-  fill: var(--fg-1);
-}
-.graph .ptext .title {
-  font-family: var(--font);
-  font-weight: 500;
-  fill: var(--fg-0);
-}
-.graph .ptext .closed .id,
-.graph .ptext .closed .st,
-.graph .ptext .closed .title,
-.graph .ptext .more .title {
-  fill: var(--fg-2);
-}
-.graph .ptext .record .title {
-  font-weight: 400;
-  fill: var(--fg-1);
-}
-/* «ещё N закрытых подзадач» is a quiet hint: regular weight (measured as such) */
-.graph .ptext .more .title {
-  font-weight: 400;
-}
-/* links: under the plates; «входит в» / «зависит от» thin, «зависит от» an open task 2 px with an arrow */
-.graph .link .line {
-  fill: none;
-  stroke: var(--graph-line-strong);
-  stroke-width: 1;
-}
-.graph .link.hot .line {
-  stroke: var(--fg-1);
-}
-.graph .link.blocking .line {
-  stroke: var(--fg-1);
-  stroke-width: 2;
-}
-.graph .link .tip {
-  fill: var(--fg-1);
-}
-.graph .link.related .line {
-  stroke: var(--fg-2);
-  stroke-dasharray: 5 4;
-}
-.graph .link.related.hot .line {
-  stroke: var(--fg-1);
-}
-.graph .link.decision .line {
-  stroke: var(--fg-2);
-  stroke-dasharray: 2 4;
-}
-.graph .link.supersedes .line,
-.graph .link.loop .line {
-  stroke: var(--warn);
-}
-.graph .link.supersedes .line {
-  stroke-dasharray: 5 4;
-}
-.graph .link.supersedes .tip {
-  fill: var(--warn);
-}
-/* the link's tooltip target: a transparent stroke 12 px wide */
-.graph .link .hit {
-  fill: none;
-  stroke: transparent;
-  stroke-width: 12px;
-  pointer-events: stroke;
-}
-.graph .link.faded {
-  opacity: 0.12;
-}
-.graph .link.faded .hit {
-  pointer-events: none;
-}
-/* labels: a screen-space layer over the scene — 13 px at any zoom. The stroke in the canvas colour (--bg-0, not a
-   glow) cuts edges out from under the text; placement keeps labels off each other and off other nodes. */
-.graph .labels {
-  pointer-events: none;
-  user-select: none;
-}
-.graph .labels text {
-  font-size: var(--fs-13);
-  paint-order: stroke;
-  stroke: var(--bg-0);
-  stroke-width: 4px;
-  stroke-linejoin: round;
-}
-.graph .labels .id {
-  font-family: var(--mono);
-  fill: var(--fg-1);
-}
-.graph .labels .title {
-  font-family: var(--font);
-  fill: var(--fg-1);
-}
-.graph .labels .record.other .title {
-  fill: var(--fg-2);
-}
-.graph .labels .focus text,
-.graph .labels .hover text {
-  fill: var(--fg-0);
-}
-.graph .labels .focus .title {
-  font-weight: 600;
-}
-.graph .labels .faded {
-  opacity: 0.18;
+.graph-arrow::after {
+  content: '';
+  border: 4px solid transparent;
+  border-left: 7px solid var(--warn);
+  border-right: 0;
 }
 
 /* ---------- dock ---------------------------------------------------------------------------------------- */

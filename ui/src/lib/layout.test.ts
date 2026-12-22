@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { PLATE, cmpId, hiddenLinks, layoutGraph, moreId, pairKey, routeBetween, routePath, visibleTasks, type GraphLayout, type LayoutTask, type Plate } from './layout';
+import { cmpId, taskNetwork, pairKey, visibleTasks, type LayoutTask } from './layout';
+import { arrange } from './network';
+import { captions, type ScreenNode } from './graph';
+import { frameGroup, home, pick, project, zoomAt } from './graphCanvas';
 
 type Spec = Partial<LayoutTask> & Pick<LayoutTask, 'id' | 'status'>;
 const task = (t: Spec): LayoutTask => ({ parent: null, depends_on: [], related: [], ...t });
@@ -54,43 +57,6 @@ function generated(n: number, seed = 7): LayoutTask[] {
   return out;
 }
 
-const plates = (l: GraphLayout) => [...l.plates.values()];
-const bottom = (p: Plate) => p.y + p.h;
-function overlaps(l: GraphLayout): string[] {
-  const out: string[] = [];
-  const ps = plates(l);
-  for (let i = 0; i < ps.length; i++) {
-    for (let j = i + 1; j < ps.length; j++) {
-      const a = ps[i];
-      const b = ps[j];
-      if (a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h) out.push(`${a.id}/${b.id}`);
-    }
-  }
-  return out;
-}
-/** Runs of the ways inside crossed columns that go through a plate. */
-function runsThroughPlates(l: GraphLayout): string[] {
-  const out: string[] = [];
-  for (const [key, r] of l.routes) {
-    for (let i = 1; i + 1 < r.points.length - 1; i += 2) {
-      const a = r.points[i];
-      const b = r.points[i + 1];
-      for (const p of l.plates.values()) if (p.x < b.x && a.x < p.x + p.w && a.y > p.y && a.y < p.y + p.h) out.push(`${key} through ${p.id}`);
-    }
-  }
-  return out;
-}
-const shuffle = <T,>(arr: readonly T[], seed: number): T[] => {
-  let s = seed;
-  const a = [...arr];
-  for (let i = a.length - 1; i > 0; i--) {
-    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
-    const j = s % (i + 1);
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
-};
-
 describe('layout: what is visible', () => {
   it('ids in reading order', () => {
     expect(['T-10', 'T-9', 'T-100', 'D-2026-10-22-T009', 'D-2026-10-21-T010'].sort(cmpId)).toEqual(['D-2026-10-21-T010', 'D-2026-10-22-T009', 'T-9', 'T-10', 'T-100']);
@@ -118,218 +84,137 @@ describe('layout: what is visible', () => {
   });
 });
 
-describe('layout: the real project', () => {
-  const l = layoutGraph({ tasks: REAL });
-
-  it('13 tasks: 3 branches and 6 single tasks; the hidden closed subtasks of T-006 as one plate', () => {
-    expect(l.hiddenClosed).toBe(13);
-    expect(plates(l).filter((p) => p.kind === 'task')).toHaveLength(13);
-    expect(l.plates.get(moreId('T-006'))).toMatchObject({ kind: 'more', of: 'T-006', hidden: ['T-007', 'T-021'] });
-    expect(overlaps(l)).toEqual([]);
-    expect(runsThroughPlates(l)).toEqual([]);
+describe('task network', () => {
+  it('starts with the whole project, including closed components and unrelated tasks', () => {
+    expect(taskNetwork({ tasks: REAL }).taskCount).toBe(26);
+    expect(taskNetwork({ tasks: REAL, showClosed: false }).taskCount).toBe(13);
+    const closed = [task({ id: 'T-001', status: 'done' }), task({ id: 'T-002', status: 'dropped' })];
+    const net = taskNetwork({ tasks: closed });
+    expect(net.degree).toEqual([0, 0]);
+    expect(arrange(net.key)[0]).not.toEqual(arrange(net.key)[1]);
+    expect(arrange(taskNetwork({ tasks: [] }).key)).toEqual([]);
   });
 
-  it('one link per pair, its kinds in the order of «Связи»; the base on the left, the continuation on the right', () => {
-    const pair = (a: string, b: string) => l.pairs.find((p) => p.key === pairKey(a, b))!;
-    expect(pair('T-015', 'T-024')).toMatchObject({ up: 'T-015', down: 'T-024', kinds: ['parent', 'depends_on', 'related'], back: [], structural: true, wait: null, loop: false });
-    // T-025 waits for T-024 (closed — no arrow), and T-024 lists T-025 as «связана с»: each kind with its own card
-    expect(pair('T-024', 'T-025')).toMatchObject({ up: 'T-024', down: 'T-025', kinds: ['depends_on'], back: ['related'], structural: true, wait: null });
-    expect(pair('T-010', 'T-008')).toMatchObject({ up: 'T-008', down: 'T-010', kinds: ['related'], back: [], structural: false });
-    expect(l.pairs.filter((p) => p.structural)).toHaveLength(6); // 5 links of tasks + the stand-in
-    const x = (id: string) => l.plates.get(id)!.x;
-    const step = PLATE.w + PLATE.colGap;
-    // T-025 waits for T-024, which is a part of T-015: three columns
-    expect([x('T-015'), x('T-024'), x('T-025')]).toEqual([0, step, 2 * step]);
-    expect([x('T-005'), x('T-017'), x('T-006'), x('T-008'), x(moreId('T-006'))]).toEqual([0, step, 0, step, step]);
-    // the tree link T-015 → T-025 runs in its own lane past T-024
-    const r = l.routes.get(pairKey('T-015', 'T-025'))!;
-    expect(r.points).toHaveLength(4);
-    expect(r.points[1].y).toBe(r.points[3].y);
+  it('one edge per pair, no dangling, duplicate or wrong-kind links, correct ownership and arrow', () => {
+    const tasks = [
+      task({ id: 'T-010', status: 'backlog', depends_on: ['T-011', 'T-011', 'T-010'], related: ['T-011', 'T-404'] }),
+      task({ id: 'T-011', status: 'doing', parent: 'T-010', related: ['T-010', 'D-1'] }),
+    ];
+    const net = taskNetwork({ tasks, records: [{ id: 'D-1', task: 'T-010' }, { id: 'D-orphan', task: 'T-404' }] });
+    expect(net.degree).toEqual([2, 1, 1]);
+    expect(net.edges[0].pair).toEqual({
+      key: 'T-010|T-011', up: 'T-010', down: 'T-011', kinds: ['parent', 'related'], back: ['depends_on', 'related'],
+      structural: true, wait: 'T-010', loop: false,
+    });
+    tasks[0].status = 'done';
+    expect(taskNetwork({ tasks }).edges[0].pair.wait).toBeNull();
   });
 
-  it('branches: the one with a task in work first; single tasks in a grid of 6 below — in work, then by number', () => {
-    const y = (id: string) => l.plates.get(id)!.y;
-    const branch = (ids: string[]) => ({ top: Math.min(...ids.map(y)), bottom: Math.max(...ids.map((id) => bottom(l.plates.get(id)!))) });
-    const b1 = branch(['T-015', 'T-024', 'T-025']);
-    const b2 = branch(['T-005', 'T-017']);
-    const b3 = branch(['T-006', 'T-008', moreId('T-006')]);
-    expect(b1.bottom).toBeLessThan(b2.top);
-    expect(b2.bottom).toBeLessThan(b3.top);
-    const grid = ['T-026', 'T-010', 'T-013', 'T-016', 'T-018', 'T-020'].map((id) => l.plates.get(id)!);
-    for (const p of grid) expect(p.y).toBeGreaterThan(b3.bottom);
-    const cell = PLATE.w + PLATE.cellGap;
-    expect(grid.map((p) => [p.x / cell, p.y === grid[0].y ? 0 : 1])).toEqual([
-      [0, 0],
-      [1, 0],
-      [2, 0],
-      [3, 0],
-      [4, 0],
-      [5, 0],
-    ]);
+  it('does not draw a blocking arrow on a loop', () => {
+    const tasks = ['T-003', 'T-001', 'T-002', 'T-005', 'T-004'].map((other, i) =>
+      task({ id: 'T-00' + (i + 1), status: 'doing', depends_on: [other] }));
+    const pairs = taskNetwork({ tasks }).edges.map((e) => e.pair);
+    expect(pairs.filter((p) => p.loop).map((p) => p.key)).toEqual([pairKey('T-001', 'T-003'), pairKey('T-004', 'T-005')]);
+    expect(pairs.filter((p) => p.loop).every((p) => !p.wait)).toBe(true);
+    expect(pairs.find((p) => p.up === 'T-001')?.wait).toBe('T-002');
   });
 
-  it('«закрытые»: all 26, no stand-in; closed single tasks start their own row', () => {
-    const all = layoutGraph({ tasks: REAL, showClosed: true });
-    expect(plates(all)).toHaveLength(26);
-    expect(all.hiddenClosed).toBe(13);
-    expect(overlaps(all)).toEqual([]);
-    const lastOpen = Math.max(...['T-026', 'T-010', 'T-013', 'T-016', 'T-018', 'T-020'].map((id) => all.plates.get(id)!.y));
-    for (const id of ['T-001', 'T-009', 'T-022']) expect(all.plates.get(id)!.y).toBeGreaterThan(lastOpen);
+  it('decisions follow their owners without moving tasks, include foundations, and omit settled conflicts', () => {
+    const tasks = [
+      task({ id: 'T-001', status: 'done' }),
+      task({ id: 'T-002', status: 'doing', builds_on: [{ decision: 'D-2' }], link_conflicts: [{ decision: 'D-1' }, { decision: 'D-3' }] }),
+    ];
+    const records = ['D-1', 'D-2', 'D-3'].map((id) => ({ id, task: 'T-001', supersedes: id === 'D-2' ? ['D-1'] : [] }));
+    const net = taskNetwork({ tasks, records });
+    expect(arrange(net.key).slice(0, 2)).toEqual(arrange(taskNetwork({ tasks }).key));
+    expect(net.edges.map((e) => e.pair.kinds[0]).sort()).toEqual(['builds_on', 'conflict', 'decision', 'decision', 'decision', 'supersedes']);
+    const open = taskNetwork({ tasks, records, showClosed: false });
+    expect(open.ids).toEqual(['T-002', 'D-2', 'D-3']);
+    expect(arrange(open.key)).toHaveLength(3);
   });
 
-  it('links to hidden tasks are counted for the selected one', () => {
-    expect(hiddenLinks(REAL, l.plates, 'T-026')).toBe(2); // T-021 and T-022 are closed and hidden
-    expect(hiddenLinks(REAL, l.plates, 'T-020')).toBe(0); // T-015 is on the graph
-  });
-});
-
-describe('layout: properties', () => {
-  it('the same cards in any order give the same picture', () => {
-    const a = layoutGraph({ tasks: generated(120) });
-    const shuffled = shuffle(generated(120), 3).map((t) => ({ ...t, related: [...t.related].reverse() }));
-    const b = layoutGraph({ tasks: shuffled });
-    expect([...b.plates.entries()].sort()).toEqual([...a.plates.entries()].sort());
-    expect([...b.routes.entries()].sort()).toEqual([...a.routes.entries()].sort());
-  });
-
-  it('200 tasks: no plate over another, no way through a plate, quick', () => {
-    const tasks = generated(200);
-    const t0 = performance.now();
-    const l = layoutGraph({ tasks, showClosed: true });
-    const ms = performance.now() - t0;
-    expect(overlaps(l)).toEqual([]);
-    expect(runsThroughPlates(l)).toEqual([]);
-    expect(overlaps(layoutGraph({ tasks }))).toEqual([]);
-    expect(ms).toBeLessThan(500);
-    for (const p of l.plates.values()) expect(Number.isFinite(p.x) && Number.isFinite(p.y)).toBe(true);
-  });
-
-  it('a new single task moves nothing; a new subtask moves only its branch and pushes the ones below down', () => {
-    const before = layoutGraph({ tasks: REAL });
-    const single = layoutGraph({ tasks: [...REAL, task({ id: 'T-027', status: 'backlog' })] });
-    for (const [id, p] of before.plates) expect(single.plates.get(id)).toEqual(p);
-
-    const sub = layoutGraph({ tasks: [...REAL, task({ id: 'T-027', status: 'backlog', parent: 'T-005' })] });
-    expect(overlaps(sub)).toEqual([]);
-    // the branch above stays, everything below moves straight down by one and the same step
-    for (const id of ['T-015', 'T-024', 'T-025']) expect(sub.plates.get(id)).toEqual(before.plates.get(id));
-    const below = ['T-006', 'T-008', moreId('T-006'), 'T-026', 'T-010', 'T-020'];
-    const dy = sub.plates.get('T-006')!.y - before.plates.get('T-006')!.y;
-    expect(dy).toBeGreaterThan(0);
-    for (const id of below) {
-      expect(sub.plates.get(id)!.x).toBe(before.plates.get(id)!.x);
-      expect(sub.plates.get(id)!.y - before.plates.get(id)!.y).toBe(dy);
+  it('same topology after a reorder or status update, finite, separated positions on a dense board', () => {
+    const tasks = generated(354);
+    const net = taskNetwork({ tasks });
+    const moved = taskNetwork({ tasks: tasks.reverse().map((t) => ({ ...t, status: 'doing' })) });
+    expect(moved.key).toBe(net.key);
+    const points = arrange(net.key);
+    expect(points).toEqual(arrange(net.key));
+    let min = Infinity;
+    for (const [i, p] of points.entries()) for (let j = 0; j < i; j++)
+      min = Math.min(min, Math.hypot(p.x - points[j].x, p.y - points[j].y));
+    expect(min).toBeGreaterThanOrEqual(0.99999);
+    for (const [w, h] of [[1440, 244], [390, 612], [1200, 710]]) {
+      const fit = project(points, w, h);
+      expect(fit.points.every((p) => Math.abs(p.x) < w / 2 && Math.abs(p.y) < h / 2)).toBe(true);
     }
   });
 
-  it('cycles: one link of each turns over and is marked «по кругу»; the picture stays finite', () => {
-    const tasks = [
-      task({ id: 'T-001', status: 'doing', depends_on: ['T-003'] }),
-      task({ id: 'T-002', status: 'backlog', depends_on: ['T-001'] }),
-      task({ id: 'T-003', status: 'backlog', depends_on: ['T-002'] }),
-      // two cards that wait for each other
-      task({ id: 'T-006', status: 'backlog', depends_on: ['T-007'] }),
-      task({ id: 'T-007', status: 'backlog', depends_on: ['T-006'] }),
-    ];
-    const l = layoutGraph({ tasks });
-    const pair = (a: string, b: string) => l.pairs.find((p) => p.key === pairKey(a, b))!;
-    expect(l.pairs.filter((p) => p.loop).map((p) => p.key)).toEqual([pairKey('T-001', 'T-003'), pairKey('T-006', 'T-007')]);
-    expect(overlaps(l)).toEqual([]);
-    for (const p of l.plates.values()) expect(Number.isFinite(p.x) && Number.isFinite(p.y)).toBe(true);
-    // the open task each one waits for: an arrow at the waiting one; none on a loop
-    expect(pair('T-001', 'T-002').wait).toBe('T-002');
-    expect(pair('T-001', 'T-003').wait).toBeNull();
-    expect(pair('T-006', 'T-007').wait).toBeNull();
-  });
-
-  it('a parent waiting for its subtask is no loop: each kind keeps its card, the arrow points at the parent', () => {
-    const l = layoutGraph({ tasks: [task({ id: 'T-010', status: 'backlog', depends_on: ['T-011'] }), task({ id: 'T-011', status: 'doing', parent: 'T-010' })] });
-    expect(l.pairs).toEqual([{ key: 'T-010|T-011', up: 'T-010', down: 'T-011', kinds: ['parent'], back: ['depends_on'], structural: true, wait: 'T-010', loop: false }]);
-    expect(l.plates.get('T-010')!.x).toBeLessThan(l.plates.get('T-011')!.x);
-  });
-
-  it('a closed task waiting for an open one gets no arrow', () => {
-    const l = layoutGraph({ tasks: [task({ id: 'T-001', status: 'backlog' }), task({ id: 'T-002', status: 'dropped', depends_on: ['T-001'] })], showClosed: true });
-    expect(l.pairs[0]).toMatchObject({ structural: true, wait: null });
-  });
-
-  it('a record number in a card\'s links is not a link (hand edit): no crash, no pair', () => {
-    const tasks = [
-      task({ id: 'T-001', status: 'doing' }),
-      task({ id: 'T-002', status: 'backlog', parent: 'D-2026-10-20-T001', depends_on: ['D-2026-10-20-T001'], related: ['D-2026-10-20-T001'] }),
-    ];
-    const l = layoutGraph({ tasks, records: [{ id: 'D-2026-10-20-T001', task: 'T-001' }] });
-    expect(l.pairs.map((p) => p.key)).toEqual([pairKey('T-001', 'D-2026-10-20-T001')]);
-  });
-
-  it('with records, branches of one status still go by the smallest task number', () => {
-    const tasks = [task({ id: 'T-001', status: 'backlog' }), task({ id: 'T-002', status: 'backlog', parent: 'T-001' }), task({ id: 'T-005', status: 'backlog' })];
-    const records = [
-      { id: 'D-2026-10-25-T001', task: 'T-001' },
-      { id: 'D-2026-10-20-T005', task: 'T-005' },
-    ];
-    const l = layoutGraph({ tasks, records });
-    expect(l.plates.get('T-001')!.y).toBeLessThan(l.plates.get('T-005')!.y);
-  });
-
-  it('long chains and wide stars: no stack overflow, quick', () => {
-    const id = (i: number) => `T-${i}`;
-    const chain = Array.from({ length: 5000 }, (_, i) => task({ id: id(i + 1), status: 'backlog', ...(i ? { parent: id(i) } : {}) }));
-    let t0 = performance.now();
-    const c = layoutGraph({ tasks: chain });
-    expect(performance.now() - t0).toBeLessThan(2000);
-    expect(c.plates.get(id(5000))!.x).toBe(4999 * (PLATE.w + PLATE.colGap));
-    const star = Array.from({ length: 3000 }, (_, i) => task({ id: id(i + 1), status: 'backlog', ...(i ? { parent: id(1) } : {}) }));
-    t0 = performance.now();
-    const s = layoutGraph({ tasks: star });
-    expect(performance.now() - t0).toBeLessThan(2000);
-    expect(overlaps(s)).toEqual([]);
-  });
-
-  it('records hang right of their task; «заменяет» only links them', () => {
-    const tasks = [task({ id: 'T-001', status: 'doing' }), task({ id: 'T-002', status: 'done' })];
-    const records = [
-      { id: 'D-2026-10-20-T001', task: 'T-001' },
-      { id: 'D-2026-10-21-T001', task: 'T-001' },
-      { id: 'D-2026-10-21-T002', task: 'T-002' }, // its task is hidden
-    ];
-    const l = layoutGraph({ tasks, records, supersedes: [{ from: 'D-2026-10-21-T001', to: 'D-2026-10-20-T001' }] });
-    expect(plates(l).map((p) => p.id).sort(cmpId)).toEqual(['D-2026-10-20-T001', 'D-2026-10-21-T001', 'T-001']);
-    for (const id of ['D-2026-10-20-T001', 'D-2026-10-21-T001']) expect(l.plates.get(id)).toMatchObject({ kind: 'record', x: PLATE.w + PLATE.colGap, h: PLATE.smallH });
-    const sup = l.pairs.find((p) => p.kinds.includes('supersedes'))!;
-    expect(sup).toMatchObject({ up: 'D-2026-10-20-T001', down: 'D-2026-10-21-T001', structural: false });
-  });
-
-  it('nothing to show: no tasks; every task closed', () => {
-    expect(layoutGraph({ tasks: [] })).toMatchObject({ width: 0, height: 0, hiddenClosed: 0 });
-    const closed = layoutGraph({ tasks: [task({ id: 'T-001', status: 'done' }), task({ id: 'T-002', status: 'dropped' })] });
-    expect(closed.plates.size).toBe(0);
-    expect(closed.hiddenClosed).toBe(2);
+  it('walks deep chains and large stars without recursion', () => {
+    for (const star of [false, true]) {
+      const tasks = Array.from({ length: star ? 3000 : 5000 }, (_, i) =>
+        task({ id: 'T-' + (i + 1), status: 'backlog', parent: i ? 'T-' + (star ? 1 : i) : null }));
+      const net = taskNetwork({ tasks, showClosed: false });
+      expect(net.edges.length).toBe(tasks.length - 1);
+      expect(arrange(net.key).every((p) => Number.isFinite(p.x) && Number.isFinite(p.y))).toBe(true);
+    }
   });
 });
 
-describe('layout: drawn ways', () => {
-  const p = (id: string, x: number, y: number, h = PLATE.h): Plate => ({ id, kind: 'task', x, y, w: PLATE.w, h });
-
-  it('side by side — over the sides; one above the other — straight down; with a plate in between — around it', () => {
-    expect(routeBetween(p('a', 0, 0), p('b', 400, 100)).shape).toBe('h');
-    expect(routeBetween(p('a', 400, 0), p('b', 0, 0)).points).toEqual([
-      { x: 400, y: 32 },
-      { x: 240, y: 32 },
-    ]);
-    const a = p('a', 0, 0);
-    const b = p('b', 0, 160);
-    expect(routeBetween(a, b, [a, b]).shape).toBe('v');
-    expect(routeBetween(a, b, [a, b, p('c', 0, 80)]).shape).toBe('side');
+describe('network interaction', () => {
+  it('zoom is anchored on the cursor and clamped', () => {
+    const point = { x: 0.3, y: -0.5 };
+    const c = zoomAt(home(), 2, point);
+    expect(c).toEqual({ x: -0.3, y: 0.5, k: 2 });
+    expect(zoomAt(c, 0.5, point)).toEqual(home());
+    expect(zoomAt(c, 1000, point).k).toBe(24);
+    expect(zoomAt(c, 0, point).k).toBeGreaterThan(0);
   });
 
-  it('path: curves between columns, straight inside them; the arrow tip sits on the end', () => {
-    const r = { from: 'a', to: 'b', shape: 'h' as const, points: [{ x: 240, y: 32 }, { x: 312, y: 100 }, { x: 552, y: 100 }, { x: 624, y: 100 }] };
-    const { d, tip } = routePath(r, (q) => q);
-    expect(d).toBe('M240 32C276 32 276 100 312 100L552 100C588 100 588 100 624 100');
-    expect(tip).toBeNull();
-    const withTip = routePath(r, (q) => q, 'end');
-    expect(withTip.tip).toBe('M624 100L616 104.5L616 95.5Z');
-    expect(withTip.d.endsWith('617 100')).toBe(true);
+  it('frames both incoming and outgoing neighbours without zooming onto an isolated task', () => {
+    const net = taskNetwork({ tasks: [
+      task({ id: 'T-001', status: 'doing', related: ['T-003'] }),
+      task({ id: 'T-002', status: 'done', parent: 'T-001' }),
+      task({ id: 'T-003', status: 'done' }),
+      task({ id: 'T-004', status: 'done' }),
+    ] });
+    const w = 390, h = 610;
+    const layout = project([{ x: 0, y: 0 }, { x: 2, y: 0 }, { x: 1, y: 4 }, { x: 10, y: 30 }], w, h);
+    const c = frameGroup(layout, net, 'T-001', w, h);
+    expect(c.k).toBeGreaterThan(1);
+    for (const p of layout.points.slice(0, 3)) {
+      expect(Math.abs(c.x * w + p.x * c.k)).toBeLessThan(w / 2);
+      expect(Math.abs(c.y * h + p.y * c.k)).toBeLessThan(h / 2);
+    }
+    expect(frameGroup(layout, net, 'T-004', w, h)).toEqual(home());
+  });
+
+  it('leads a dense overview label to the margin without covering a tooltip', () => {
+    const nodes = Array.from({ length: 25 }, (_, i) => ({
+      id: String(i), x: 155 + i % 5 * 16, y: 112 + Math.floor(i / 5) * 16,
+      r: 7, priority: i === 12 ? 5000 : 0, faded: false,
+    }));
+    const obstacle = { x0: 115, y0: 0, x1: 265, y1: 42 };
+    const labels = captions(nodes, 390, 580, 1, (id) => ({ width: 90, lines: [id] }), obstacle);
+    expect(labels[0]).toMatchObject({ id: '12', leader: { x: 187, y: 144 } });
+    expect(labels.every((b) => b.x1 <= obstacle.x0 || b.x0 >= obstacle.x1 || b.y0 >= obstacle.y1)).toBe(true);
+  });
+
+  it('keeps captions on screen, prefers focus, drops collisions and supports picking the label and the link', () => {
+    const nodes: ScreenNode[] = [
+      { id: 'T-001', x: 20, y: 85, r: 7, priority: 1, faded: false },
+      { id: 'T-002', x: 190, y: 85, r: 7, priority: 5000, faded: false },
+      { id: 'T-003', x: 189, y: 86, r: 5, priority: 5, faded: true },
+    ];
+    const labels = captions(nodes, 220, 100, 1, (id) => ({ width: 110, lines: [id] }));
+    expect(labels[0].id).toBe('T-002');
+    expect(labels.every((b) => b.x0 >= 0 && b.y0 >= 0 && b.y1 <= 100 && b.x1 <= 220)).toBe(true);
+    expect(labels.some((b) => b.id === 'T-003')).toBe(false);
+    const { x0, y0 } = labels[0];
+    const net = taskNetwork({ tasks: [task({ id: 'T-001', status: 'doing' }), task({ id: 'T-002', status: 'doing', parent: 'T-001' })] });
+    expect(pick(nodes, labels, net.edges, { x: x0 + 1, y: y0 + 1 }, false)).toEqual({ node: 1 });
+    expect(pick(nodes, labels, net.edges, { x: 100, y: 85 }, false)).toEqual({ edge: net.edges[0] });
+    expect(pick(nodes, labels, net.edges, { x: 1, y: 85 }, true)).toEqual({ node: 0 });
+    expect(pick(nodes, labels, net.edges, { x: 1, y: 1 }, false)).toBeNull();
   });
 });

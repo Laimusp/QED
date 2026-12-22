@@ -29,6 +29,7 @@ import {
   setDockPlace,
   setView,
   setBoardOnSwitch,
+  setGraphVisible,
   setState,
   projectOpened,
   shownSession,
@@ -1102,5 +1103,43 @@ describe('ended tabs on phone and closed-session sync (T-277)', () => {
       session_order: { 'c:\\a': ['p2', 'p1'], loose: ['l2', 'l1'] },
     });
     expect(getState().dock.tabs).toEqual(['p2', 'p1', 'l2', 'l1']);
+  });
+});
+
+describe('the graph tab belongs to this device', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    resetStore();
+  });
+
+  it('keeps an existing graph view, hides it immediately, persists the choice and keeps sessions accessible', () => {
+    const data = new Map([['qed.view', 'graph']]);
+    vi.stubGlobal('localStorage', { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => data.set(k, v) });
+    resetStore();
+    expect(getState()).toMatchObject({ graphVisible: true, view: 'graph' });
+    setGraphVisible(false);
+    expect(getState()).toMatchObject({ graphVisible: false, view: 'board' });
+    expect(data.get('qed.view')).toBe('board');
+    data.set('qed.view', 'graph');
+    resetStore();
+    setView('graph');
+    expect(getState()).toMatchObject({ graphVisible: false, view: 'board' });
+    toggleSessions();
+    setGraphVisible(true);
+    setGraphVisible(false);
+    resetStore();
+    expect(getState()).toMatchObject({ graphVisible: false, view: 'sessions' });
+    setGraphVisible(true);
+    setView('graph');
+    expect(getState().view).toBe('graph');
+  });
+
+  it('works on a clean installation and with storage denied for the current page', () => {
+    vi.stubGlobal('localStorage', { getItem() { throw Error('denied'); }, setItem() { throw Error('denied'); } });
+    resetStore();
+    expect(getState()).toMatchObject({ graphVisible: true, view: 'board' });
+    setView('graph');
+    setGraphVisible(false);
+    expect(getState()).toMatchObject({ graphVisible: false, view: 'board' });
   });
 });

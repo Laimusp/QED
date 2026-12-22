@@ -187,6 +187,7 @@ export interface UiState {
   /** task id → 409 lines from PATCH done */
   doneErrors: ReadonlyMap<string, string[]>;
   view: View;
+  graphVisible: boolean;
   /** «все проекты» in «Сессии» (T-112): the list shows the other projects' live sessions too; kept by the browser */
   sessionsAll: boolean;
   /** the order of the list of «Сессии» (T-180, lib/sessionlist.ts): by state, by projects, in one run; kept by the browser */
@@ -311,6 +312,7 @@ const LS = {
   /** `2`: the saved height was looked at once after the chat came (T-053) — a low one raised, the ones after it kept */
   dockHeightVersion: 'qed.dockHeight.v',
   view: 'qed.view',
+  graphVisible: 'qed.graphVisible',
   dockPlace: 'qed.dockPlace',
   dockWidth: 'qed.dockWidth',
   order: 'qed.order',
@@ -368,6 +370,7 @@ function initial(): UiState {
   // from now on a saved height is the person's: the next start keeps it, however low
   if (version !== DOCK_HEIGHT_VERSION) lsSet(LS.dockHeightVersion, DOCK_HEIGHT_VERSION);
   const view = lsGet(LS.view);
+  const graphVisible = lsGet(LS.graphVisible) !== '0';
   return {
     conn: 'connecting',
     loaded: false,
@@ -407,7 +410,8 @@ function initial(): UiState {
     helperLimitsAt: 0,
     linkErrors: new Map(),
     doneErrors: new Map(),
-    view: view === 'graph' || view === 'sessions' ? view : 'board',
+    graphVisible,
+    view: (graphVisible && view === 'graph') || view === 'sessions' ? view : 'board',
     sessionsAll: lsGet(LS.sessionsAll) === '1',
     sessionsOrder: parseSessionsOrder(lsGet(LS.sessionsOrder)),
     sessListWidth: startSessListWidth(lsGet(LS.sessListWidth)),
@@ -1204,7 +1208,18 @@ function panelFor(s: UiState, view: View, active: string | null): Partial<UiStat
   return selected === s.selected ? {} : { selected, panelRecord: null, dropAsk: null, deleteAsk: null };
 }
 
+function applyGraphVisibility(graphVisible: boolean): void {
+  setState((s) => !graphVisible && s.view === 'graph' ? { graphVisible, view: 'board' } : { graphVisible });
+}
+
+export function setGraphVisible(visible: boolean): void {
+  lsSet(LS.graphVisible, visible ? '1' : '0');
+  if (!visible && lsGet(LS.view) === 'graph') lsSet(LS.view, 'board');
+  applyGraphVisibility(visible);
+}
+
 export function setView(view: View): void {
+  if (view === 'graph' && !state.graphVisible) return;
   lsSet(LS.view, view);
   setState((s) => ({ view, ...(view !== s.view ? panelFor(s, view, s.dock.active) : {}) }));
 }
@@ -1243,6 +1258,7 @@ export function setNewTaskOpen(newTaskOpen: boolean): void {
 // from other windows): this one follows; key null — the browser's data was cleared
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (e) => {
+    if (e.key === LS.graphVisible || e.key === null) applyGraphVisibility(lsGet(LS.graphVisible) !== '0');
     if (e.key === LS.order || e.key === null) setState({ order: parseOrders(lsGet(LS.order)) });
     // the place of the panel is this PC's: a board window that chose it moves the others' panel too
     if (e.key === LS.dockPlace || e.key === null) {

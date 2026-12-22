@@ -1291,29 +1291,56 @@
     min-height: 52px;
   }
 
-  /* the graph: its switches in one row (it scrolls sideways when it does not fit), framed — a finger sees buttons */
-  .graph .tools {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    padding: 8px 12px;
-    scrollbar-width: none;
+  .graph-tools,
+  .graph-foot,
+  .graph-pick {
+    padding: 8px;
+    gap: 6px;
   }
-  .graph .tools::-webkit-scrollbar {
-    display: none;
+  .graph-tools .seg,
+  .graph-scale {
+    height: 48px;
   }
-  .graph .tools > * {
-    flex: none;
+  .graph-tools .seg button,
+  .graph-decisions {
+    padding: 0 8px;
   }
-  .graph .tools .btn.ghost {
-    background: var(--bg-ctl);
-    box-shadow: var(--raise);
+  .graph .btn,
+  .graph-scale button {
+    min-height: 44px;
+    min-width: 44px;
   }
-  .graph .tools .btn.ghost.on {
-    background: var(--fill-2);
+  .graph-tools input,
+  .graph-pick .btn:first-child {
+    flex: 1;
+    min-width: 0;
   }
-  .graph .legend {
-    gap: 4px 16px;
-    padding: 8px 12px 12px;
+  .graph-tools .btn.icon {
+    margin-left: auto;
+  }
+  .graph-pick .btn:first-child {
+    height: auto;
+    text-align: left;
+    white-space: normal;
+    padding: 8px;
+  }
+  .graph-pick span {
+    flex: 1;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+  @media (max-width: 400px) {
+    .graph-tools .seg button,
+    .graph-decisions {
+      padding: 0 6px;
+      font-size: var(--fs-13);
+    }
+    .graph-decisions .ic {
+      display: none;
+    }
   }
   .term-host {
     padding: 8px 0 4px 8px;
