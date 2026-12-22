@@ -226,6 +226,7 @@ import { runQedHook } from './agent/hooks.js';
 import { AgentRegistry, type AgentHost } from './agent/driver.js';
 import { writeProviderCatalog } from './codex/catalog.js';
 import { hostEnv, threadParams } from './codex/launch.js';
+import { allowedCodexSandbox, isCodexSandbox, reconcileAdoptedSandbox, type CodexSandbox } from './codex/policy.js';
 import type { CodexApp } from './codex/session.js';
 import { LimitSleepGate, sleepNoticeText, wakeNoticeText, type SleepHold, type SleepHost, type SleepLoad, type WakeReason } from './sleep.js';
 import {
@@ -1466,7 +1467,7 @@ export class App extends EventEmitter {
       this.needsSince.set(id, Date.now());
       const before = this.shownState.get(id);
       if (before) this.needsFrom.set(id, before);
-      if (this.sessions.isOwned(id)) this.windows.watch(id);
+      if (this.sessions.isOwned(id) && !isDrivenAgent(info.agent)) this.windows.watch(id);
     }
     this.shownState.set(id, { state: info.state, ...(info.background_kinds && { background_kinds: [...info.background_kinds] }) });
   }
@@ -3233,13 +3234,15 @@ export class App extends EventEmitter {
     const lastActive = this.idleSleep.lastActiveAt(id);
     if (lastActive !== undefined) out.last_active = lastActive;
     if (this.sessionCrons.has(id)) out.has_crons = true;
-    // a session of a driven agent (T-229, T-249): the port of its host — the next server connects there
+    // a session of a driven agent (T-229, T-249, T-348): its host port and trusted sandbox policy for the next server
     for (const d of this.agents.all()) {
       const port = d.port(id);
       if (!port) continue;
       out.agent_port = port;
       // a server from before T-249 reads only this one
       if (d.agent === 'codex') out.codex_port = port;
+      const sandbox = d.sandbox?.(id);
+      if (sandbox) out.agent_sandbox = sandbox;
       break;
     }
     return out;
@@ -3306,12 +3309,21 @@ export class App extends EventEmitter {
       const driver = this.agents.of(info);
       const port = m.agent_port ?? m.codex_port;
       if (driver && port) {
-        // a session of a driven agent (T-229, T-249): its host runs on in the pty — connect again, then the chat follows its conversation
+        // a session of a driven agent (T-229, T-249, T-348): its host runs on in the pty — connect again, then the chat follows its conversation.
+        // Restore sandbox strictly from trusted ptyhost metadata intersected with current owner & read-only caps.
+        const readOnly = !!info.parent_session && this.subagents.isReadOnly(info.session_id);
+        const ownerCap = allowedCodexSandbox(readSettings(this.settingsFile), readOnly);
+        const sandbox =
+          driver.agent === 'codex'
+            ? reconcileAdoptedSandbox({ trusted: m.agent_sandbox, ownerCap, readOnly })
+            : undefined;
         const who2 = who;
         driver.adopt(a.id, port, info, {
           log: (line) => this.log(`${who2}: ${line}`),
           openChat: () => this.withChat('подхват после перезапуска', () => this.chat.open(a.id, { cwd: info.cwd, file: driver.chatFile(a.id), follow: true, pty: true })),
+          ...(sandbox ? { sandbox } : {}),
         });
+        if (sandbox && sandbox !== m.agent_sandbox) this.pty.setMeta?.(a.id, this.ptyMeta(a.id));
       } else
         this.withChat('подхват после перезапуска', () =>
           this.chat.open(a.id, { cwd: info.cwd, file: m.transcript || journalFile(info.cwd, a.id), follow: true, pty: true }),
@@ -3939,10 +3951,16 @@ export class App extends EventEmitter {
       live: host.live,
       markIdle: host.markIdle,
       runHook: host.runHook,
+      policyCeiling: (info) => {
+        const readOnly = !!info.parent_session && this.subagents.isReadOnly(info.session_id);
+        return allowedCodexSandbox(readSettings(this.settingsFile), readOnly);
+      },
+      onPolicyChanged: (id) => {
+        if (this.pty.isLive(id)) this.pty.setMeta?.(id, this.ptyMeta(id));
+      },
       threadParams: (info) => {
-        const sandbox = info.parent_session && this.subagents.isReadOnly(info.session_id)
-          ? 'read-only'
-          : 'workspace-write';
+        const readOnly = !!info.parent_session && this.subagents.isReadOnly(info.session_id);
+        const sandbox = allowedCodexSandbox(readSettings(this.settingsFile), readOnly);
         return threadParams(info, undefined, sandbox, this.profilePromptOf(info), this.rolesPromptOf(info), this.codexProviderCatalog(info));
       },
       providerCatalog: (info) => this.codexProviderCatalog(info),
@@ -4567,7 +4585,7 @@ export class App extends EventEmitter {
           if (this.starting.has(owner)) return;
           throw new ChatRefusal(409, SEND_NOT_LIVE);
         }
-        const refused = this.chatInputBlock(owner);
+        const refused = this.chatInputBlock(owner, true);
         if (refused) throw new ChatRefusal(409, refused);
         if (!d0?.has(owner)) throw new ChatRefusal(409, SEND_NOT_LIVE);
         await d0.interrupt(owner);
@@ -5227,11 +5245,32 @@ export class App extends EventEmitter {
     };
     if (isDrivenAgent(info?.agent)) {
       const ask = typeof body.ask === 'string' ? body.ask : '';
+      if (body.terminal !== undefined && typeof body.terminal !== 'boolean') throw new HttpError(400, { error: 'ответ: поле terminal — true или false' });
       const d = this.agents.of(info);
       const closed = `вопрос уже закрыт: ${AGENT_WHO[agentOf(info)]} его больше не ждёт`;
-      // the terminal of the agent has the same question: the chat lets it go, the first answer there counts
+      // the terminal of the agent has the same question/permission: the chat lets it go, the first answer there counts
       if (body.terminal === true) {
-        if (!d?.toTerminal(owner, ask)) throw new HttpError(409, { error: closed });
+        try {
+          if (!d?.toTerminal(owner, ask)) throw new HttpError(409, { error: closed });
+        } catch (e) {
+          throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
+        }
+        this.noteActivity(owner);
+        noteHumanAnswer();
+        return;
+      }
+      if (body.approve !== undefined) {
+        if (!ask) throw new HttpError(400, { error: 'ответ на разрешение: не указан запрос (поле ask)' });
+        if (typeof body.approve !== 'boolean') throw new HttpError(400, { error: 'ответ на разрешение: поле approve — true (разрешить) или false (запретить)' });
+        if (body.feedback !== undefined && typeof body.feedback !== 'string') throw new HttpError(400, { error: 'ответ на разрешение: поле feedback — строка' });
+        const feedback = typeof body.feedback === 'string' ? body.feedback : '';
+        if (feedback.length > CHAT_SEND_MAX) throw new HttpError(400, { error: 'ответ на разрешение слишком длинный' });
+        const permClosed = `разрешение уже не нужно: ${AGENT_WHO[agentOf(info)]} его больше не ждёт`;
+        try {
+          if (!d?.permit || !(await d.permit(owner, ask, body.approve, feedback))) throw new HttpError(409, { error: permClosed });
+        } catch (e) {
+          throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
+        }
         this.noteActivity(owner);
         noteHumanAnswer();
         return;
@@ -5411,7 +5450,7 @@ export class App extends EventEmitter {
    */
   private onChatProgress(id: string, at: string): void {
     const info = this.sessions.get(id);
-    if (!info || info.state !== 'needs_input' || this.stopping || info.exit_code !== undefined) return;
+    if (!info || info.state !== 'needs_input' || this.stopping || info.exit_code !== undefined || isDrivenAgent(info.agent)) return;
     if (this.chat.asks.ofSession(id).length) return;
     const since = this.needsSince.get(id);
     if (since === undefined) {
@@ -5436,7 +5475,7 @@ export class App extends EventEmitter {
    */
   private onWindowClosed(id: string, at: number): void {
     const info = this.sessions.get(id);
-    if (!info || info.state !== 'needs_input' || this.stopping || info.exit_code !== undefined || !this.pty.isLive(id)) return;
+    if (!info || info.state !== 'needs_input' || this.stopping || info.exit_code !== undefined || !this.pty.isLive(id) || isDrivenAgent(info.agent)) return;
     this.chat.windowClosed(id, at);
     if (info.state !== 'needs_input' || this.chat.permissionOf(id)) return;
     this.afterWindow(info);
@@ -5446,15 +5485,23 @@ export class App extends EventEmitter {
   }
 
   /** Why the session takes no message now (the board's state of it, SPEC §«Сессии, обработчики, живое состояние»); null — it takes one. */
-  private chatInputBlock(id: string): string | null {
+  private chatInputBlock(id: string, allowWhenNeedsInput = false): string | null {
     const info = this.sessions.get(id);
     // a session of a driven agent being made (T-213): its agent is on its way, as just after its start
     if (isDrivenAgent(info?.agent) && this.starting.has(id)) return agentNotReady(info.agent);
     if (!info || info.exit_code !== undefined || !this.pty.isLive(id)) return SEND_NOT_LIVE;
-    // a driven agent asks nothing in a window of its terminal (no approvals): its questions wait in the chat
-    if (isDrivenAgent(info.agent)) return this.agents.of(info)?.ready(id) ? null : agentNotReady(info.agent);
+    if (isDrivenAgent(info.agent)) {
+      if (!this.agents.of(info)?.ready(id)) return agentNotReady(info.agent);
+      if (info.state === 'needs_input' && !allowWhenNeedsInput) return SEND_WINDOW_OPEN;
+      return null;
+    }
     if (info.state === 'needs_input') return SEND_WINDOW_OPEN;
     return null;
+  }
+
+  /** Immediately enforces live owner tightening of `agent_permissions` (e.g. `full` → `safe`) across active driven sessions (T-348). */
+  onPermissionsTightened(): void {
+    for (const d of this.agents.all()) d.tightenPolicies?.();
   }
 
   /** `POST /hook`: a session seen for the first time is filed under the repo its cwd belongs to; another repo's → ignored. */
@@ -6166,6 +6213,8 @@ export interface PtyMeta {
   agent_port?: number;
   /** a session on Codex (T-229): the same, as a server before T-249 reads it */
   codex_port?: number;
+  /** trusted sandbox policy of a live Codex session kept in ptyhost RAM across server restarts (T-348) */
+  agent_sandbox?: CodexSandbox;
   /** ms timestamp of the last real activity on this session, preserved across restarts for idle sleep (T-312) */
   last_active?: number;
   /** true when Claude Code reported active `session_crons` at the last Stop (T-312) */
@@ -6187,6 +6236,7 @@ export function parsePtyMeta(v: unknown): Omit<PtyMeta, 'v' | 'info'> & { info: 
   const port = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v > 0 && v < 65536;
   if (port(m.agent_port)) out.agent_port = m.agent_port;
   if (port(m.codex_port)) out.codex_port = m.codex_port;
+  if (isCodexSandbox(m.agent_sandbox)) out.agent_sandbox = m.agent_sandbox;
   if (typeof m.last_active === 'number' && Number.isFinite(m.last_active) && m.last_active > 0) out.last_active = m.last_active;
   if (m.has_crons === true) out.has_crons = true;
   return out;

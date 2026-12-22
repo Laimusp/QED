@@ -23,8 +23,8 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ChatQuestion, ChatQuestionItem, ChatUserItem, CodexEffort, HookEvent, SessionInfo } from '../../shared/api.js';
-import { isCodexEffort } from '../../shared/api.js';
+import type { ChatQuestion, ChatQuestionItem, ChatUserItem, CodexEffort, HookEvent, SessionInfo, SessionPermission } from '../../shared/api.js';
+import { PERMISSION_HOOK_TIMEOUT_S, isCodexEffort } from '../../shared/api.js';
 import { codexHome } from '../../shared/journal.js';
 import { shorten } from '../../shared/labels.js';
 import { LIMITS, nowIso } from '../../shared/schema.js';
@@ -36,10 +36,37 @@ import { SEND_NOT_LIVE } from '../chat/input.js';
 import { relPath } from '../chat/parse.js';
 import { REWIND_GONE } from '../chat/rewind.js';
 import { CODEX_CHAT_UNNAMED, codexThreadName, shownCodexTitle } from '../chats.js';
-import { isReadOnlyCodexCommand } from '../readonly-policy.js';
+import { isLiveState } from '../graph.js';
+import {
+  approvalClosedMessage,
+  approvalDedupeKey,
+  approvalItemId,
+  approvalOutcomeLog,
+  approvalThreadId,
+  approvalTurnId,
+  approvalWireResponse,
+  buildApprovalView,
+  canAutoApproveInReadOnly,
+  extractFileChangesFromItem,
+  hasAcceptDecision,
+  isCodexApprovalMethod,
+  sanitizeGrantedPermissions,
+  type CachedFileChange,
+  type CodexApprovalMethod,
+  type CodexApprovalOutcome,
+} from './approvals.js';
 import { sortTurnsChronologically, type CodexChat, type CodexHistory, type CodexRewindPlan, type CodexThreadSource, type ReloadExpectation } from './chat.js';
 import { hookPayload, type HookOutput, type HookRun } from './hooks.js';
 import { readHostAck } from './host.js';
+import {
+  approvalPolicyOf,
+  liveThreadExceedsSandbox,
+  narrowSandbox,
+  parseSessionFlagsPolicy,
+  reconcileLiveServerSandbox,
+  sandboxPolicyOf,
+  type CodexSandbox,
+} from './policy.js';
 import {
   RolloutCutStateError,
   applyRolloutCut,
@@ -81,6 +108,12 @@ const WAIT_ROW_PREFIX = 'codex-wait:';
 const SEEN_MAX = 5_000;
 /** The files a note of a rewind names; more — «и ещё N». */
 const KEPT_NAMED = 5;
+/** Settled approval records kept for redelivery dedupe and accurate HTTP 409 reasons (T-348). */
+const SETTLED_APPROVALS_MAX = 500;
+/** Pending file-change items cached for `item/fileChange/requestApproval` display (T-348). */
+const FILE_CHANGES_CACHE_MAX = 200;
+/** Default wait limit for an interactive Codex approval request on the board. */
+const DEFAULT_APPROVAL_TIMEOUT_MS = PERMISSION_HOOK_TIMEOUT_S * 1_000;
 
 /** QED's skills in the package the server runs (`skills/<name>/SKILL.md`): Codex reads the same files Claude Code gets installed. */
 export function qedSkillsDir(): string {
@@ -302,6 +335,19 @@ export interface CodexApp {
   limitsUpdated?(params: unknown): void;
   /** main turn finished (T-274): lets live subagent waiters collect the final answer or interruption */
   onTurnEnded?(id: string, outcome: CodexTurnOutcome): void;
+  /** current maximum sandbox allowed for this session by owner settings & read-only status (T-348) */
+  policyCeiling?(info: SessionInfo): CodexSandbox;
+  /** notified whenever the session's trusted sandbox changes or tightens so PtyMeta stays in sync (T-348) */
+  onPolicyChanged?(id: string, sandbox: CodexSandbox): void;
+  /** override interactive approval wait limit, ms (tests) */
+  approvalTimeoutMs?: number;
+}
+
+export interface CodexSessionOptions {
+  /** trusted initial sandbox mode (from spawn or verified PtyMeta on adopt; never from untrusted disk files) */
+  sandbox?: CodexSandbox;
+  /** override interactive approval wait limit, ms (tests) */
+  approvalTimeoutMs?: number;
 }
 
 interface HeldQuestion {
@@ -310,6 +356,25 @@ interface HeldQuestion {
   item: ChatQuestionItem;
   /** Codex's ids of the questions, by the question's text */
   ids: Map<string, string>;
+}
+
+interface HeldPermission {
+  ask: string;
+  key: string;
+  method: CodexApprovalMethod;
+  req: ServerRequest;
+  reqIds: Set<number | string>;
+  threadId: string | null;
+  turnId: string | null;
+  itemId: string | null;
+  view: SessionPermission;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface SettledApproval {
+  outcome: CodexApprovalOutcome;
+  reqIds: Set<number | string>;
+  confirmed: boolean;
 }
 
 /** A turn's end as `qed hook stop` gets it. */
@@ -355,10 +420,11 @@ function isCatalogError(e: unknown): boolean {
 
 /** `thread/start` / `thread/resume` params of a session: full sessions run without approvals; read-only asks QED to filter commands (T-306). */
 export function threadStartParams(params: ThreadParams): Record<string, unknown> {
+  const sandbox: CodexSandbox = params.sandbox ?? 'workspace-write';
   return {
     cwd: params.cwd,
-    approvalPolicy: params.sandbox === 'danger-full-access' ? 'never' : 'on-request',
-    sandbox: params.sandbox ?? 'workspace-write',
+    approvalPolicy: approvalPolicyOf(sandbox),
+    sandbox,
     ...(params.model ? { model: params.model } : {}),
     // Codex keeps a thread on its provider: a resume names the same one (another is refused, 0.170)
     ...(params.modelProvider ? { modelProvider: params.modelProvider } : {}),
@@ -507,14 +573,20 @@ export class CodexSession {
   /** our messages' ids (`clientUserMessageId`): a message with another id was typed in Codex's terminal */
   private readonly sent = new Set<string>();
   private readonly held = new Map<string, HeldQuestion>();
+  private readonly heldPerms = new Map<string, HeldPermission>();
+  private readonly heldPermByKey = new Map<string, HeldPermission>();
+  private readonly settledApprovals = new Map<string, SettledApproval>();
+  private readonly closedAsks = new Map<string, CodexApprovalOutcome>();
+  private readonly fileChanges = new Map<string, CachedFileChange[]>();
+  private readonly approvalTimeoutMs: number;
   private queue: Promise<unknown> = Promise.resolve();
   private skillsCache: { at: number; map: Map<string, string> } | null = null;
   private agentTimer: NodeJS.Timeout | null = null;
   private closed = false;
   /** the model of the thread as Codex named it (`thread/start` / `thread/resume`): the chat counts tokens by it */
   model: string | null = null;
-  /** sandbox mode of this session's turns (`read-only` for `--mode plan` subagents) */
-  private sandbox: NonNullable<ThreadParams['sandbox']> = 'workspace-write';
+  /** sandbox mode of this session's turns (`read-only` / `workspace-write` / `danger-full-access`, strictly monotonic) */
+  private sandbox: CodexSandbox = 'workspace-write';
   /** last final answer text when waiting for nested Codex subagents to settle */
   private pendingAnswer = '';
   /** the connection broke while the pty lives: one reconnection at a time */
@@ -555,14 +627,87 @@ export class CodexSession {
     private readonly app: CodexApp,
     id: string,
     port: number,
+    opts: CodexSessionOptions = {},
   ) {
     this.id = id;
     this.port = port;
+    if (opts.sandbox) this.sandbox = opts.sandbox;
+    const timeoutMs = opts.approvalTimeoutMs ?? app.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
+    this.approvalTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_APPROVAL_TIMEOUT_MS;
     this.startedPromise = new Promise<void>((resolve, reject) => {
       this.resolveStarted = resolve;
       this.rejectStarted = reject;
     });
     this.startedPromise.catch(() => undefined);
+  }
+
+  /** Current effective trusted sandbox mode of this session (for `PtyMeta` persistence and diagnostics). */
+  currentSandbox(): CodexSandbox {
+    return this.sandbox;
+  }
+
+  /** Most recent settled outcome recorded for a logical approval key (diagnostics and tests). */
+  approvalOutcome(key: string): CodexApprovalOutcome | undefined {
+    return this.settledApprovals.get(key)?.outcome;
+  }
+
+  private policyCeiling(): CodexSandbox {
+    const info = this.app.info(this.id);
+    if (!info) return this.sandbox;
+    if (this.app.policyCeiling) return this.app.policyCeiling(info);
+    const tp = this.app.threadParams(info);
+    if (tp.sandbox === 'read-only') return 'read-only';
+    return this.sandbox;
+  }
+
+  /** Strictly monotonic tightening: never widens `this.sandbox`. */
+  private applySandbox(next: CodexSandbox): boolean {
+    const narrowed = narrowSandbox(this.sandbox, next);
+    if (narrowed === this.sandbox) return false;
+    this.sandbox = narrowed;
+    this.app.onPolicyChanged?.(this.id, this.sandbox);
+    return true;
+  }
+
+  /** Computes the effective sandbox intersected with current owner/subagent restrictions, pushing tightening live if needed. */
+  private effectiveSandbox(): CodexSandbox {
+    if (this.applySandbox(this.policyCeiling())) {
+      void this.pushThreadSettings();
+    }
+    return this.sandbox;
+  }
+
+  /** Enforces live owner tightening (e.g. `agent_permissions: 'full' -> 'safe'`) on an already-connected session. */
+  tightenPolicy(): void {
+    const prev = this.sandbox;
+    const next = this.effectiveSandbox();
+    if (next !== prev && next === 'read-only') {
+      const rpc = this.rpc;
+      for (const p of [...this.heldPerms.values()]) {
+        if (canAutoApproveInReadOnly(p.method, p.req.params)) continue;
+        this.heldPerms.delete(p.ask);
+        this.heldPermByKey.delete(p.key);
+        if (p.timer) clearTimeout(p.timer);
+        if (rpc) this.sendApprovalWire(rpc, p.req.id, p.method, p.req.params, 'policy_denied', next);
+        this.rememberSettled(p.key, 'policy_denied', p.reqIds, false);
+        this.rememberClosedAsk(p.ask, 'policy_denied');
+      }
+      this.syncAskState();
+    }
+  }
+
+  private async pushThreadSettings(): Promise<void> {
+    const rpc = this.rpc;
+    const thread = this.thread;
+    if (!rpc || !thread || !this.threadLoaded) return;
+    const target = this.sandbox;
+    await rpc
+      .request('thread/settings/update', {
+        threadId: thread,
+        approvalPolicy: approvalPolicyOf(target),
+        sandboxPolicy: sandboxPolicyOf(target),
+      })
+      .catch(() => undefined);
   }
 
   private markStarted(): void {
@@ -672,6 +817,7 @@ export class CodexSession {
       this.rpc = null;
       this.threadLoaded = false;
       for (const q of this.held.values()) this.dropQuestion(q, true);
+      this.failPendingApprovalsOnDisconnect();
       if (this.closed || this.reloading) return;
       this.app.log(`сессия ${this.id}: связь с Codex прервалась (${why}) — подключаюсь снова`);
       this.reconnect();
@@ -729,10 +875,17 @@ export class CodexSession {
   async begin(params: ThreadParams, opts: { thread?: string; prompt?: string }): Promise<void> {
     const rpc = this.rpc;
     if (!rpc) throw new Error('Codex не подключён');
-    this.sandbox = params.sandbox ?? 'workspace-write';
     const info = this.app.info(this.id);
-    const catalog = info?.codex_provider && !params.config?.model_catalog_json ? this.app.providerCatalog?.(info) : undefined;
-    const common = threadStartParams(withCatalog(params, catalog));
+    const requested: CodexSandbox = params.sandbox ?? this.sandbox;
+    const ceiling: CodexSandbox = this.app.policyCeiling && info ? this.app.policyCeiling(info) : requested;
+    const initial = narrowSandbox(requested, ceiling);
+    if (initial !== this.sandbox) {
+      this.sandbox = initial;
+      this.app.onPolicyChanged?.(this.id, this.sandbox);
+    }
+    const effectiveParams: ThreadParams = { ...params, sandbox: this.sandbox };
+    const catalog = info?.codex_provider && !effectiveParams.config?.model_catalog_json ? this.app.providerCatalog?.(info) : undefined;
+    const common = threadStartParams(withCatalog(effectiveParams, catalog));
     this.creating++;
     let r: { thread?: { id?: unknown }; model?: unknown; modelProvider?: unknown };
     let resumed = !!opts.thread;
@@ -773,11 +926,33 @@ export class CodexSession {
     const rpc = this.rpc;
     if (!rpc) throw new Error('Codex не подключён');
     const current = this.app.info(this.id);
-    // A reconnect is not a new launch. A newly adopted session may only tighten its safe fallback.
-    if (!this.thread && current && this.app.threadParams(current).sandbox === 'read-only') this.sandbox = 'read-only';
-    const r: { model?: unknown } = await rpc.request('thread/resume', this.resumePayload(thread));
+    // Reconcile policy against owner ceiling and the live app-server's immutable CLI `sessionFlags` BEFORE `thread/resume`
+    // so any redelivered approval request during resume already sees the tightened policy (T-348).
+    const cfgRaw = await rpc.request('config/read', { includeLayers: true, ...(current?.cwd ? { cwd: current.cwd } : {}) }).catch(() => null);
+    const sessionFlags = parseSessionFlagsPolicy(cfgRaw);
+    this.applySandbox(
+      reconcileLiveServerSandbox({
+        current: this.sandbox,
+        ownerCap: this.policyCeiling(),
+        sessionFlags,
+      }),
+    );
+    const r: { model?: unknown; sandbox?: unknown; approvalPolicy?: unknown } = await rpc.request('thread/resume', this.resumePayload(thread));
+    this.applySandbox(
+      reconcileLiveServerSandbox({
+        current: this.sandbox,
+        ownerCap: this.policyCeiling(),
+        sessionFlags,
+        threadSandbox: r.sandbox,
+        threadApprovalPolicy: r.approvalPolicy,
+      }),
+    );
     this.threadLoaded = true;
     this.setThread(thread, typeof r.model === 'string' ? r.model : undefined);
+    // An already-loaded live thread ignores looser/tighter overrides in `thread/resume`: actively push tightening (T-348).
+    if (liveThreadExceedsSandbox(this.sandbox, r.sandbox, r.approvalPolicy)) {
+      await this.pushThreadSettings();
+    }
     this.markStarted();
     // a turn under way: the newest one in progress; one that ended while nobody listened (the server restarted, the
     // connection broke) — its Stop is run now, once: else the session stays «working» (review T-229)
@@ -801,7 +976,7 @@ export class CodexSession {
       this.sleepBegan();
       return;
     }
-    if (!info || (info.state !== 'running' && info.state !== 'starting')) return;
+    if (!info || (info.state !== 'running' && info.state !== 'starting' && !(info.state === 'needs_input' && this.heldPerms.size === 0))) return;
     let text = '';
     try {
       const items: { data?: unknown[] } = await rpc.request('thread/items/list', { threadId: thread, turnId: id, limit: 200 });
@@ -870,6 +1045,9 @@ export class CodexSession {
     this.sleepWait?.drop();
     this.sleepWait = null;
     for (const q of this.held.values()) this.dropQuestion(q, true);
+    // Never send wire cancel/decline on close(): during a QED server restart `codex app-server` keeps pending approvals
+    // alive and automatically redelivers them when the new server calls `thread/resume` (T-348).
+    this.clearPendingApprovalsLocally('failed');
     this.rpc?.close();
     this.rpc = null;
     this.threadLoaded = false;
@@ -887,7 +1065,7 @@ export class CodexSession {
     return this.parked.length > 0 || this.deliveringParked > 0;
   }
 
-  /** True while Codex is starting, working, rewinding, waiting at limit sleep, holding a question or running subagents (T-312). */
+  /** True while Codex is starting, working, rewinding, waiting at limit sleep, holding a question/permission or running subagents (T-312). */
   holdsIdle(): boolean {
     return (
       !this.readySettled ||
@@ -898,6 +1076,7 @@ export class CodexSession {
       this.sleepWait !== null ||
       this.parkedGoOn ||
       this.held.size > 0 ||
+      this.heldPerms.size > 0 ||
       this.runningAgentCount() > 0 ||
       this.reconnecting !== null
     );
@@ -972,16 +1151,14 @@ export class CodexSession {
     const thread = this.thread;
     if (!rpc || !thread) return;
     const info = this.app.info(this.id);
-    if (this.sandbox === 'read-only') await this.requireNoMcp(rpc);
+    const sandbox = this.effectiveSandbox();
+    if (sandbox === 'read-only') await this.requireNoMcp(rpc);
     const r: { turn?: { id?: unknown } } = await rpc.request('turn/start', {
       threadId: thread,
       input,
       ...(clientUserMessageId ? { clientUserMessageId } : {}),
-      approvalPolicy: this.sandbox === 'danger-full-access' ? 'never' : 'on-request',
-      sandboxPolicy: this.sandbox === 'danger-full-access'
-        ? { type: 'dangerFullAccess' }
-        : this.sandbox === 'read-only' ? { type: 'readOnly' }
-          : { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true },
+      approvalPolicy: approvalPolicyOf(sandbox),
+      sandboxPolicy: sandboxPolicyOf(sandbox),
       ...(info?.codex_model ? { model: info.codex_model } : {}),
       ...(info?.codex_effort ? { effort: info.codex_effort } : {}),
     });
@@ -994,15 +1171,24 @@ export class CodexSession {
     this.limitStop = false;
   }
 
-  /** Esc of the chat: the turn under way stops; none — what waits for Codex's limit is called off (T-232). */
+  /** Esc of the chat: cancels held approvals and stops the turn under way; none — what waits for Codex's limit is called off (T-232, T-348). */
   async interrupt(): Promise<void> {
     const rpc = this.rpc;
     if (!this.active && this.sleepWait) {
       this.callOff(true);
       return;
     }
+    const hadPerms = this.heldPerms.size > 0;
+    if (hadPerms) {
+      this.cancelHeldApprovals(null, true);
+    }
     if (!rpc || !this.thread || !this.active) return;
-    await rpc.request('turn/interrupt', { threadId: this.thread, turnId: this.active });
+    try {
+      await rpc.request('turn/interrupt', { threadId: this.thread, turnId: this.active });
+    } catch (e) {
+      // If cancelling the pending approval already interrupted the turn, do not surface a redundant error.
+      if (!hadPerms) throw e;
+    }
   }
 
   /**
@@ -1091,7 +1277,8 @@ export class CodexSession {
     const rpc = this.rpc;
     const info = this.app.info(this.id);
     if (!rpc || !info) return;
-    const base = { ...this.app.threadParams(info), sandbox: this.sandbox };
+    const sandbox = this.effectiveSandbox();
+    const base = { ...this.app.threadParams(info), sandbox };
     const catalog = info.codex_provider && !base.config?.model_catalog_json ? this.app.providerCatalog?.(info) : undefined;
     const params = withCatalog(base, catalog);
     this.creating++;
@@ -1105,6 +1292,8 @@ export class CodexSession {
     if (!thread) return;
     this.threadLoaded = true;
     this.rewindGen++;
+    this.cancelHeldApprovals(null, false);
+    this.fileChanges.clear();
     this.callOff(false);
     this.pendingRestyles.splice(0);
     this.setThread(thread, typeof r.model === 'string' ? r.model : undefined);
@@ -1173,10 +1362,11 @@ export class CodexSession {
     }
   }
 
-  /** Pre-flight & pre-cut guard (V2, V3, K6, КР1): refuses rewind while working, holding a question, queueing a message, or switching thread. */
+  /** Pre-flight & pre-cut guard (V2, V3, K6, КР1): refuses rewind while working, holding a question/permission, queueing a message, or switching thread. */
   private checkCanRewind(expectedThread?: string): void {
     if (this.active) throw new ChatRefusal(409, 'Codex работает → останови его или дождись конца, потом откатывай');
     if (this.hasPendingInput()) throw new ChatRefusal(409, 'в очереди есть отложенное сообщение → дождись отправки или останови ожидание, потом откатывай');
+    if (this.heldPerms.size > 0) throw new ChatRefusal(409, 'Codex ждёт разрешения → ответь или отмени запрос, потом откатывай');
     if (this.held.size > 0) throw new ChatRefusal(409, 'Codex ждёт ответ на вопрос → ответь или отмени вопрос, потом откатывай');
     if (!this.rpc || !this.thread || !this.threadLoaded || !this.chatRef) throw new ChatRefusal(409, 'Codex ещё не готов');
     if (expectedThread && this.thread !== expectedThread) throw new ChatRefusal(409, 'разговор Codex сменился во время отката → повтори откат');
@@ -1320,12 +1510,13 @@ export class CodexSession {
     opts: { model?: string; restarted: boolean; legacyRolloutFile?: string | null; expect?: ReloadExpectation },
   ): Promise<string | undefined> {
     this.rewindGen++;
-    // V3: remove any stale held questions cleanly from both `held` and `chat`'s foreign maps.
+    // V3: remove any stale held questions and approvals cleanly from both `held` and `chat`'s foreign maps.
     for (const q of [...this.held.values()]) {
       this.held.delete(q.item.ask ?? '');
       chat.dropItem(q.item.id, false);
     }
-    if (this.held.size === 0) this.askChanged();
+    this.cancelHeldApprovals(null, false);
+    this.syncAskState();
     this.limitStop = false;
     this.parkedGoOn = false;
     this.pendingAnswer = '';
@@ -1371,7 +1562,7 @@ export class CodexSession {
   private resumePayload(thread: string): Record<string, unknown> {
     const info = this.app.info(this.id);
     const params = info ? this.app.threadParams(info) : { cwd: process.cwd() };
-    const effective = { ...params, sandbox: this.sandbox };
+    const effective = { ...params, sandbox: this.effectiveSandbox() };
     const catalog = info?.codex_provider && !effective.config?.model_catalog_json ? this.app.providerCatalog?.(info) : undefined;
     return { threadId: thread, excludeTurns: true, ...threadStartParams(withCatalog(effective, catalog)) };
   }
@@ -1923,7 +2114,7 @@ export class CodexSession {
     }
   }
 
-  // ---------- the model's questions ------------------------------------------------------------------------
+  // ---------- the model's questions and approval requests (T-229, T-348) -----------------------------------
 
   /** The board answered a question held (`ChatAnswerRequest`): true — it was this session's. */
   answer(ask: string, answers: Record<string, unknown> | undefined): boolean {
@@ -1944,28 +2135,99 @@ export class CodexSession {
     const item: ChatQuestionItem = { ...q.item, answers: (answers ?? {}) as Record<string, string> };
     delete item.ask;
     this.chatRef?.putItem(item);
-    this.askChanged();
+    this.syncAskState();
     return true;
   }
 
   /**
-   * «Ответить в терминале»: Codex's terminal got the same question (every client of the thread does) — the first answer
-   * counts; the chat's card lets it go and waits there no more, the request stays open for the terminal (review T-229).
+   * The board approved or denied a held Codex permission request (`ChatAnswerRequest.approve`, T-348).
+   * Enforces exactly-once delivery, re-checks policy tightening, and distinguishes prior outcomes with 409.
+   */
+  permit(ask: string, approve: boolean, _feedback?: string): boolean {
+    const p = this.heldPerms.get(ask);
+    if (!p) {
+      const closed = this.closedAsks.get(ask);
+      if (closed !== undefined) throw new ChatRefusal(409, approvalClosedMessage(closed));
+      return false;
+    }
+    const sandbox = this.effectiveSandbox();
+    if (approve && sandbox === 'read-only' && !canAutoApproveInReadOnly(p.method, p.req.params)) {
+      this.heldPerms.delete(ask);
+      this.heldPermByKey.delete(p.key);
+      if (p.timer) clearTimeout(p.timer);
+      if (this.rpc) this.sendApprovalWire(this.rpc, p.req.id, p.method, p.req.params, 'policy_denied', sandbox);
+      this.rememberSettled(p.key, 'policy_denied', p.reqIds, false);
+      this.rememberClosedAsk(ask, 'policy_denied');
+      this.syncAskState();
+      throw new ChatRefusal(409, approvalClosedMessage('policy_denied'));
+    }
+    if (approve && (p.method === 'item/commandExecution/requestApproval' || p.method === 'item/fileChange/requestApproval') && !hasAcceptDecision(p.req.params)) {
+      this.heldPerms.delete(ask);
+      this.heldPermByKey.delete(p.key);
+      if (p.timer) clearTimeout(p.timer);
+      if (this.rpc) this.sendApprovalWire(this.rpc, p.req.id, p.method, p.req.params, 'unavailable', sandbox);
+      this.rememberSettled(p.key, 'unavailable', p.reqIds, false);
+      this.rememberClosedAsk(ask, 'unavailable');
+      this.syncAskState();
+      throw new ChatRefusal(409, approvalClosedMessage('unavailable'));
+    }
+    // Exactly-once atomic removal BEFORE wire send so concurrent board clicks get 409.
+    this.heldPerms.delete(ask);
+    this.heldPermByKey.delete(p.key);
+    if (p.timer) clearTimeout(p.timer);
+    const outcome: CodexApprovalOutcome = approve ? 'approved' : 'user_denied';
+    const sent = this.rpc ? this.sendApprovalWire(this.rpc, p.req.id, p.method, p.req.params, outcome, sandbox) : false;
+    if (!sent) {
+      this.rememberSettled(p.key, 'failed', p.reqIds, false);
+      this.rememberClosedAsk(ask, 'failed');
+      this.app.log(`сессия ${this.id}: ответ на запрос разрешения Codex (${p.method}) не доставлен — сбой связи`);
+      this.syncAskState();
+      throw new ChatRefusal(409, approvalClosedMessage('failed'));
+    }
+    this.rememberSettled(p.key, outcome, p.reqIds, false);
+    this.rememberClosedAsk(ask, outcome);
+    this.syncAskState();
+    return true;
+  }
+
+  /**
+   * «Ответить в терминале»: Codex's terminal got the same question/approval (every client of the thread does) — the
+   * first answer counts. For a question, the chat card lets it go; for a permission, the prompt stays open on both
+   * until either client resolves it (headless child subagents have no terminal).
    */
   toTerminal(ask: string): boolean {
     const q = this.held.get(ask);
-    if (!q) return false;
-    const item: ChatQuestionItem = { ...q.item };
-    delete item.ask;
-    q.item = item;
-    this.chatRef?.putItem(item);
-    return true;
+    if (q) {
+      const item: ChatQuestionItem = { ...q.item };
+      delete item.ask;
+      q.item = item;
+      this.chatRef?.putItem(item);
+      return true;
+    }
+    if (this.heldPerms.has(ask)) {
+      if (this.isSubagent()) throw new ChatRefusal(409, 'у субагента Codex нет окна терминала — ответь кнопками в чате');
+      return true;
+    }
+    const closed = this.closedAsks.get(ask);
+    if (closed !== undefined) throw new ChatRefusal(409, approvalClosedMessage(closed));
+    return false;
   }
 
   /** The first question held, for the session's `last_ask`; null — none. */
   heldQuestion(): string | null {
     const first = [...this.held.values()].find((q) => !!q.item.ask);
     return first ? (first.item.questions[0]?.question ?? 'Codex спрашивает') : null;
+  }
+
+  /** The oldest interactive permission held for this session (`SessionInfo.permission`); null — none. */
+  heldPermission(): SessionPermission | null {
+    const first = this.heldPerms.values().next().value;
+    return first ? { ...first.view } : null;
+  }
+
+  /** True while this session holds an open question or approval request waiting for the owner. */
+  hasOpenAsk(): boolean {
+    return this.heldPerms.size > 0 || !!this.heldQuestion();
   }
 
   private dropQuestion(q: HeldQuestion, gone: boolean): void {
@@ -1976,74 +2238,352 @@ export class CodexSession {
     this.chatRef?.putItem(item);
   }
 
-  private askChanged(): void {
+  private syncAskState(): void {
     const info = this.app.info(this.id);
     if (!info) return;
+    if (!isLiveState(info.state)) {
+      if (info.permission !== undefined) {
+        delete info.permission;
+        this.app.changed(info);
+      }
+      return;
+    }
+    const perm = this.heldPermission();
+    if (perm) {
+      info.state = 'needs_input';
+      info.permission = perm;
+      delete info.background_kinds;
+      delete info.last_ask;
+      this.app.changed(info);
+      return;
+    }
+    const hadPerm = info.permission !== undefined;
+    delete info.permission;
     const ask = this.heldQuestion();
     if (ask) {
       info.state = 'waiting';
       delete info.background_kinds;
       info.last_ask = shorten(ask, 200);
-    } else if (info.state === 'waiting') {
+      this.app.changed(info);
+    } else if (info.state === 'needs_input' || info.state === 'waiting') {
       info.state = this.active ? 'running' : 'waiting';
       delete info.last_ask;
+      this.app.changed(info);
+    } else if (hadPerm) {
+      this.app.changed(info);
     }
-    this.app.changed(info);
+  }
+
+  private rememberSettled(key: string, outcome: CodexApprovalOutcome, reqIds: Iterable<number | string>, confirmed: boolean): void {
+    this.settledApprovals.delete(key);
+    this.settledApprovals.set(key, { outcome, reqIds: new Set(reqIds), confirmed });
+    while (this.settledApprovals.size > SETTLED_APPROVALS_MAX) {
+      const oldest = this.settledApprovals.keys().next().value;
+      if (oldest === undefined) break;
+      this.settledApprovals.delete(oldest);
+    }
+  }
+
+  private rememberClosedAsk(ask: string, outcome: CodexApprovalOutcome): void {
+    this.closedAsks.delete(ask);
+    this.closedAsks.set(ask, outcome);
+    while (this.closedAsks.size > SETTLED_APPROVALS_MAX) {
+      const oldest = this.closedAsks.keys().next().value;
+      if (oldest === undefined) break;
+      this.closedAsks.delete(oldest);
+    }
+  }
+
+  private sendApprovalWire(
+    rpc: CodexRpc,
+    reqId: number | string,
+    method: CodexApprovalMethod,
+    params: unknown,
+    outcome: CodexApprovalOutcome,
+    sandbox: CodexSandbox,
+  ): boolean {
+    const wire = approvalWireResponse(method, params, outcome, sandbox);
+    if (wire.kind === 'respond') return rpc.respond(reqId, wire.result);
+    if (wire.kind === 'fail') return rpc.fail(reqId, wire.message, wire.code);
+    return true;
+  }
+
+  private settleImmediate(
+    rpc: CodexRpc,
+    req: ServerRequest,
+    method: CodexApprovalMethod,
+    key: string,
+    outcome: CodexApprovalOutcome,
+    sandbox: CodexSandbox,
+  ): void {
+    const sent = this.sendApprovalWire(rpc, req.id, method, req.params, outcome, sandbox);
+    const finalOutcome: CodexApprovalOutcome = sent ? outcome : 'failed';
+    this.rememberSettled(key, finalOutcome, [req.id], false);
+    if (finalOutcome !== 'approved') {
+      this.app.log(`сессия ${this.id}: запрос Codex (${method}) — ${approvalOutcomeLog(finalOutcome)}`);
+    }
+  }
+
+  private expirePermission(ask: string): void {
+    const p = this.heldPerms.get(ask);
+    if (!p) return;
+    this.heldPerms.delete(ask);
+    this.heldPermByKey.delete(p.key);
+    if (p.timer) clearTimeout(p.timer);
+    const rpc = this.rpc;
+    const sent = rpc ? this.sendApprovalWire(rpc, p.req.id, p.method, p.req.params, 'timed_out', this.sandbox) : false;
+    const outcome: CodexApprovalOutcome = sent ? 'timed_out' : 'failed';
+    this.rememberSettled(p.key, outcome, p.reqIds, false);
+    this.rememberClosedAsk(ask, outcome);
+    this.app.log(`сессия ${this.id}: запрос Codex (${p.method}) — ${approvalOutcomeLog(outcome)}`);
+    this.syncAskState();
+  }
+
+  private cancelHeldApprovals(turnId: string | null, sendWire: boolean): void {
+    const rpc = sendWire ? this.rpc : null;
+    let changed = false;
+    for (const p of [...this.heldPerms.values()]) {
+      if (turnId !== null && p.turnId !== turnId && !(p.turnId === null && p.threadId === this.thread)) continue;
+      this.heldPerms.delete(p.ask);
+      this.heldPermByKey.delete(p.key);
+      if (p.timer) clearTimeout(p.timer);
+      const sent = rpc ? this.sendApprovalWire(rpc, p.req.id, p.method, p.req.params, 'cancelled', this.sandbox) : true;
+      const outcome: CodexApprovalOutcome = sent ? 'cancelled' : 'failed';
+      this.rememberSettled(p.key, outcome, p.reqIds, !sendWire);
+      this.rememberClosedAsk(p.ask, outcome);
+      this.app.log(`сессия ${this.id}: запрос Codex (${p.method}) — ${approvalOutcomeLog(outcome)}`);
+      changed = true;
+    }
+    if (changed) this.syncAskState();
+  }
+
+  private clearPendingApprovalsLocally(outcome: CodexApprovalOutcome): void {
+    for (const p of this.heldPerms.values()) {
+      if (p.timer) clearTimeout(p.timer);
+      this.rememberSettled(p.key, outcome, p.reqIds, false);
+      this.rememberClosedAsk(p.ask, outcome);
+    }
+    this.heldPerms.clear();
+    this.heldPermByKey.clear();
+    const info = this.app.info(this.id);
+    if (info && info.permission !== undefined) {
+      delete info.permission;
+      this.app.changed(info);
+    }
+  }
+
+  private failPendingApprovalsOnDisconnect(): void {
+    const hadPending = this.heldPerms.size > 0;
+    for (const p of this.heldPerms.values()) {
+      if (p.timer) clearTimeout(p.timer);
+      this.rememberSettled(p.key, 'failed', p.reqIds, false);
+      this.rememberClosedAsk(p.ask, 'failed');
+      this.app.log(`сессия ${this.id}: запрос Codex (${p.method}) — ${approvalOutcomeLog('failed')}`);
+    }
+    this.heldPerms.clear();
+    this.heldPermByKey.clear();
+    // Unconfirmed user decisions sent right before socket drop become `failed` so reconnect redelivery prompts safely.
+    for (const entry of this.settledApprovals.values()) {
+      if (!entry.confirmed && (entry.outcome === 'approved' || entry.outcome === 'user_denied')) {
+        entry.outcome = 'failed';
+      }
+    }
+    if (hadPending) this.syncAskState();
+  }
+
+  private cacheFileChange(itemId: string, changes: CachedFileChange[]): void {
+    if (!itemId || !changes.length) return;
+    this.fileChanges.delete(itemId);
+    this.fileChanges.set(itemId, changes);
+    while (this.fileChanges.size > FILE_CHANGES_CACHE_MAX) {
+      const oldest = this.fileChanges.keys().next().value;
+      if (oldest === undefined) break;
+      this.fileChanges.delete(oldest);
+    }
+    const cwd = this.app.info(this.id)?.cwd ?? process.cwd();
+    let updated = false;
+    for (const p of this.heldPerms.values()) {
+      if (p.method !== 'item/fileChange/requestApproval' || p.itemId !== itemId) continue;
+      p.view = buildApprovalView({
+        ask: p.ask,
+        method: p.method,
+        params: p.req.params,
+        cwd,
+        cachedFiles: changes,
+        ...(p.view.agent !== undefined ? { agent: p.view.agent } : {}),
+      });
+      updated = true;
+    }
+    if (updated) this.syncAskState();
+  }
+
+  private async hydrateFileChangeView(perm: HeldPermission): Promise<void> {
+    const rpc = this.rpc;
+    if (!rpc || !perm.threadId || !perm.turnId || !perm.itemId) return;
+    try {
+      const res: { data?: unknown[] } = await rpc.request('thread/items/list', {
+        threadId: perm.threadId,
+        turnId: perm.turnId,
+        limit: HISTORY_PAGE,
+      });
+      if (!this.heldPerms.has(perm.ask)) return;
+      for (const entry of Array.isArray(res.data) ? res.data : []) {
+        const it = obj(obj(entry).item);
+        if (it.type === 'fileChange' && it.id === perm.itemId) {
+          const changes = extractFileChangesFromItem(it.changes);
+          if (changes.length) this.cacheFileChange(perm.itemId, changes);
+          return;
+        }
+      }
+    } catch {
+      /* best-effort enrichment */
+    }
+  }
+
+  private handleApprovalRequest(method: CodexApprovalMethod, req: ServerRequest): void {
+    const rpc = this.rpc;
+    if (!rpc) return;
+    const key = approvalDedupeKey(req);
+
+    // 1. Redelivery while already pending on the board: update active wire id, never double-prompt.
+    const existing = this.heldPermByKey.get(key);
+    if (existing) {
+      if (!existing.reqIds.has(req.id)) {
+        existing.req = req;
+        existing.reqIds.add(req.id);
+      }
+      return;
+    }
+
+    const sandbox = this.effectiveSandbox();
+
+    // 2. Redelivery of a previously settled logical request: preserve exact distinct disposition without double-applying.
+    const prior = this.settledApprovals.get(key);
+    if (prior) {
+      if (prior.outcome === 'failed') {
+        this.settledApprovals.delete(key);
+        this.app.log(`сессия ${this.id}: повторная доставка запроса Codex (${method}) после сбоя связи — проверяю снова`);
+      } else {
+        prior.reqIds.add(req.id);
+        if (prior.outcome === 'approved' || prior.outcome === 'resolved_elsewhere') {
+          // Never auto-re-approve an already applied/externally-resolved request on redelivery.
+          rpc.fail(
+            req.id,
+            prior.outcome === 'approved' ? 'QED: approval already applied' : 'QED: approval already resolved elsewhere',
+            -32000,
+          );
+          this.app.log(`сессия ${this.id}: повторный запрос Codex (${method}) отклонён — ${approvalOutcomeLog(prior.outcome)}`);
+        } else {
+          this.sendApprovalWire(rpc, req.id, method, req.params, prior.outcome, sandbox);
+          this.app.log(`сессия ${this.id}: повторный запрос Codex (${method}) — ${approvalOutcomeLog(prior.outcome)}`);
+        }
+        return;
+      }
+    }
+
+    // 3. Enforce strict read-only policy: only allowlisted read commands pass; everything else is policy_denied.
+    if (sandbox === 'read-only') {
+      if (canAutoApproveInReadOnly(method, req.params)) {
+        this.settleImmediate(rpc, req, method, key, 'approved', sandbox);
+      } else {
+        this.settleImmediate(rpc, req, method, key, 'policy_denied', sandbox);
+      }
+      return;
+    }
+
+    // 4. Reject non-approvable / empty permission requests as `unavailable` (distinct from user/policy denial).
+    if ((method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') && !hasAcceptDecision(req.params)) {
+      this.settleImmediate(rpc, req, method, key, 'unavailable', sandbox);
+      return;
+    }
+    if (method === 'item/permissions/requestApproval' && sanitizeGrantedPermissions(obj(req.params).permissions).empty) {
+      this.settleImmediate(rpc, req, method, key, 'unavailable', sandbox);
+      return;
+    }
+
+    // 5. Verified full-access sessions run without interactive prompts.
+    if (sandbox === 'danger-full-access') {
+      this.settleImmediate(rpc, req, method, key, 'approved', sandbox);
+      return;
+    }
+
+    // 6. Workspace-write mode: never auto-approve commands/files/permissions — show on board and wait for owner decision.
+    const ask = `codex-perm:${randomUUID()}`;
+    const threadId = approvalThreadId(req.params);
+    const turnId = approvalTurnId(req.params);
+    const itemId = approvalItemId(req.params);
+    const cachedFiles = itemId ? this.fileChanges.get(itemId) : undefined;
+    const agent =
+      threadId && this.thread && threadId !== this.thread
+        ? (this.chatRef?.agents().find((a) => a.id === threadId)?.description ?? '')
+        : undefined;
+    const cwd = this.app.info(this.id)?.cwd ?? process.cwd();
+    const view = buildApprovalView({
+      ask,
+      method,
+      params: req.params,
+      cwd,
+      cachedFiles,
+      ...(agent !== undefined ? { agent } : {}),
+    });
+    const timer = setTimeout(() => this.expirePermission(ask), this.approvalTimeoutMs);
+    timer.unref?.();
+    const perm: HeldPermission = {
+      ask,
+      key,
+      method,
+      req,
+      reqIds: new Set([req.id]),
+      threadId,
+      turnId,
+      itemId,
+      view,
+      timer,
+    };
+    this.heldPerms.set(ask, perm);
+    this.heldPermByKey.set(key, perm);
+    this.syncAskState();
+    if (method === 'item/fileChange/requestApproval' && !cachedFiles?.length && threadId && turnId && itemId) {
+      void this.hydrateFileChangeView(perm);
+    }
   }
 
   private onRequest(req: ServerRequest): void {
     const rpc = this.rpc;
     if (!rpc) return;
     const p = obj(req.params);
-    const full = this.sandbox === 'danger-full-access';
-    const allowCommand = () => full || (this.sandbox === 'read-only' && isReadOnlyCodexCommand(p));
-    switch (req.method) {
-      case 'item/tool/requestUserInput': {
-        const questions: ChatQuestion[] = [];
-        const ids = new Map<string, string>();
-        for (const raw of Array.isArray(p.questions) ? p.questions : []) {
-          const q = obj(raw);
-          const question = typeof q.question === 'string' ? q.question : '';
-          if (!question) continue;
-          ids.set(question, typeof q.id === 'string' ? q.id : question);
-          const options = Array.isArray(q.options) ? q.options.map((o) => ({ label: String(obj(o).label ?? ''), description: String(obj(o).description ?? '') })).filter((o) => o.label) : [];
-          questions.push({ question, header: typeof q.header === 'string' ? q.header.slice(0, 12) : '', options, multiSelect: false });
-        }
-        if (!questions.length) {
-          rpc.respond(req.id, { answers: {} });
-          return;
-        }
-        const ask = `codex-ask:${randomUUID()}`;
-        const item: ChatQuestionItem = { id: typeof p.itemId === 'string' ? p.itemId : ask, at: new Date().toISOString(), kind: 'question', questions, ask };
-        this.held.set(ask, { req, item, ids });
-        this.chatRef?.putItem(item, typeof p.turnId === 'string' ? p.turnId : undefined);
-        this.askChanged();
+    if (req.method === 'item/tool/requestUserInput') {
+      const questions: ChatQuestion[] = [];
+      const ids = new Map<string, string>();
+      for (const raw of Array.isArray(p.questions) ? p.questions : []) {
+        const q = obj(raw);
+        const question = typeof q.question === 'string' ? q.question : '';
+        if (!question) continue;
+        ids.set(question, typeof q.id === 'string' ? q.id : question);
+        const options = Array.isArray(q.options) ? q.options.map((o) => ({ label: String(obj(o).label ?? ''), description: String(obj(o).description ?? '') })).filter((o) => o.label) : [];
+        questions.push({ question, header: typeof q.header === 'string' ? q.header.slice(0, 12) : '', options, multiSelect: false });
+      }
+      if (!questions.length) {
+        rpc.respond(req.id, { answers: {} });
         return;
       }
-      case 'item/commandExecution/requestApproval':
-        // read-only subagent (`--mode plan`, T-306): approve only allowlisted read-only commands (lets Windows PowerShell git/Get-Content work)
-        rpc.respond(req.id, { decision: allowCommand() ? 'accept' : 'decline' });
-        return;
-      case 'item/fileChange/requestApproval':
-        // read-only subagent (`--mode plan`): never approve file edits (T-279 H1); full session runs without approvals
-        rpc.respond(req.id, { decision: full ? 'accept' : 'decline' });
-        return;
-      case 'execCommandApproval':
-        rpc.respond(req.id, { decision: allowCommand() ? 'approved' : 'denied' });
-        return;
-      case 'applyPatchApproval':
-        rpc.respond(req.id, { decision: full ? 'approved' : 'denied' });
-        return;
-      case 'item/permissions/requestApproval':
-        rpc.respond(req.id, !full ? { permissions: {}, scope: 'turn' } : { permissions: p.permissions ?? {}, scope: 'session' });
-        return;
-      case 'mcpServer/elicitation/request':
-        this.app.log(`сессия ${this.id}: сервер MCP просит ввод — в чате доски его не ответить, отклонено`);
-        rpc.respond(req.id, { action: 'decline', content: null, _meta: null });
-        return;
-      default:
-        rpc.fail(req.id, 'QED не выполняет этот запрос Codex', -32601);
+      const ask = `codex-ask:${randomUUID()}`;
+      const item: ChatQuestionItem = { id: typeof p.itemId === 'string' ? p.itemId : ask, at: new Date().toISOString(), kind: 'question', questions, ask };
+      this.held.set(ask, { req, item, ids });
+      this.chatRef?.putItem(item, typeof p.turnId === 'string' ? p.turnId : undefined);
+      this.syncAskState();
+      return;
     }
+    if (isCodexApprovalMethod(req.method)) {
+      this.handleApprovalRequest(req.method, req);
+      return;
+    }
+    if (req.method === 'mcpServer/elicitation/request') {
+      this.app.log(`сессия ${this.id}: сервер MCP просит ввод — в чате доски его не ответить, отклонено`);
+      rpc.respond(req.id, { action: 'decline', content: null, _meta: null });
+      return;
+    }
+    rpc.fail(req.id, 'QED не выполняет этот запрос Codex', -32601);
   }
 
   // ---------- the app-server's notifications ---------------------------------------------------------------
@@ -2055,15 +2595,30 @@ export class CodexSession {
     const thread = typeof p.threadId === 'string' ? p.threadId : typeof obj(p.thread).id === 'string' ? (obj(p.thread).id as string) : null;
     const main = thread !== null && thread === this.thread;
     if (method === 'serverRequest/resolved') {
+      const reqId = p.requestId as number | string;
       // answered in Codex's terminal (every client of the thread gets the request; the first answer counts)
+      let askDirty = false;
       for (const [ask, q] of this.held) {
-        if (q.req.id !== p.requestId) continue;
+        if (q.req.id !== reqId) continue;
         this.held.delete(ask);
         const item: ChatQuestionItem = { ...q.item, answers: q.item.answers ?? {} };
         delete item.ask;
         this.chatRef?.putItem(item);
-        this.askChanged();
+        askDirty = true;
       }
+      for (const [ask, perm] of this.heldPerms) {
+        if (!perm.reqIds.has(reqId)) continue;
+        this.heldPerms.delete(ask);
+        this.heldPermByKey.delete(perm.key);
+        if (perm.timer) clearTimeout(perm.timer);
+        this.rememberSettled(perm.key, 'resolved_elsewhere', perm.reqIds, true);
+        this.rememberClosedAsk(ask, 'resolved_elsewhere');
+        askDirty = true;
+      }
+      for (const settled of this.settledApprovals.values()) {
+        if (settled.reqIds.has(reqId)) settled.confirmed = true;
+      }
+      if (askDirty) this.syncAskState();
       return;
     }
     if (method === 'account/rateLimits/updated') {
@@ -2078,16 +2633,29 @@ export class CodexSession {
       this.leaveIfIdle();
       return;
     }
-    if (method === 'item/started' && main) {
+    if (method === 'item/started') {
       const item = obj(p.item);
-      // a message typed in Codex's terminal: its prompt hook after the fact, its context in the next step of the turn
-      if (item.type === 'userMessage' && !(typeof item.clientId === 'string' && this.sent.has(item.clientId)) && !this.ours.has(String(p.turnId ?? ''))) {
-        const text = (Array.isArray(item.content) ? item.content : [])
-          .map((c) => obj(c))
-          .filter((c) => c.type === 'text' && typeof c.text === 'string')
-          .map((c) => c.text as string)
-          .join('\n');
-        this.lifecycle(() => this.hook('user-prompt-submit', { prompt: text }).then((h) => this.inject(h.context)));
+      if (item.type === 'fileChange' && typeof item.id === 'string') {
+        const changes = extractFileChangesFromItem(item.changes);
+        if (changes.length) this.cacheFileChange(item.id, changes);
+      }
+      if (main) {
+        // a message typed in Codex's terminal: its prompt hook after the fact, its context in the next step of the turn
+        if (item.type === 'userMessage' && !(typeof item.clientId === 'string' && this.sent.has(item.clientId)) && !this.ours.has(String(p.turnId ?? ''))) {
+          const text = (Array.isArray(item.content) ? item.content : [])
+            .map((c) => obj(c))
+            .filter((c) => c.type === 'text' && typeof c.text === 'string')
+            .map((c) => c.text as string)
+            .join('\n');
+          this.lifecycle(() => this.hook('user-prompt-submit', { prompt: text }).then((h) => this.inject(h.context)));
+        }
+      }
+      return;
+    }
+    if (method === 'item/fileChange/patchUpdated') {
+      if (typeof p.itemId === 'string' && Array.isArray(p.changes)) {
+        const changes = extractFileChangesFromItem(p.changes);
+        if (changes.length) this.cacheFileChange(p.itemId, changes);
       }
       return;
     }
@@ -2099,12 +2667,15 @@ export class CodexSession {
       const t = obj(p.turn);
       const end: TurnEnd = { id: String(t.id ?? ''), status: String(t.status ?? ''), error: (t.error as TurnEnd['error']) ?? null };
       if (this.active === end.id) this.active = null;
+      if (end.id) this.cancelHeldApprovals(end.id, false);
       // the answer of the turn is read now, before later notifications change the chat
       const text = end.status === 'completed' ? (this.chatRef?.finalText(end.id) ?? '') : '';
       this.lifecycle(() => this.turnEnded(end, text));
       return;
     }
     if (method === 'turn/completed' && thread && !main) {
+      const endId = typeof obj(p.turn).id === 'string' ? (obj(p.turn).id as string) : '';
+      if (endId) this.cancelHeldApprovals(endId, false);
       // a subagent ended: the main thread waiting with nothing under way — its state is told anew
       this.agentEnded();
       return;
@@ -2119,6 +2690,8 @@ export class CodexSession {
       if (id && !own) {
         this.threadLoaded = true;
         this.rewindGen++;
+        this.cancelHeldApprovals(null, false);
+        this.fileChanges.clear();
         this.callOff(false);
         this.setThread(id);
         this.syncProvider(t.modelProvider, t.model);
@@ -2139,6 +2712,15 @@ export class CodexSession {
       // `effort` in Codex 0.170's ThreadSettings (its schema); `reasoningEffort` — as T-229 read it
       const effort = isCodexEffort(st.effort) ? st.effort : isCodexEffort(st.reasoningEffort) ? st.reasoningEffort : undefined;
       this.syncProvider(st.modelProvider, model);
+      // Respect live tightening made from Codex TUI (monotonic: never widens).
+      this.applySandbox(
+        reconcileLiveServerSandbox({
+          current: this.sandbox,
+          ownerCap: this.policyCeiling(),
+          threadSandbox: st.sandboxPolicy,
+          threadApprovalPolicy: st.approvalPolicy,
+        }),
+      );
       if (info && ((model && info.codex_model !== model) || (effort && info.codex_effort !== effort))) {
         if (model) info.codex_model = model;
         if (effort) info.codex_effort = effort;
@@ -2387,6 +2969,7 @@ export class CodexSession {
           info.ended = now;
           if (typeof extra.reason === 'string' && extra.reason) info.end_reason = extra.reason;
           delete info.background_kinds;
+          delete info.permission;
           break;
         default:
           break;

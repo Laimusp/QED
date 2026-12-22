@@ -515,8 +515,9 @@ export const CHAT_TOOL_LABEL: Record<string, string> = {
   EnterWorktree: 'Рабочая копия',
   ExitWorktree: 'Рабочая копия',
   SendUserFile: 'Файлы',
-  // Codex (T-229): a picture it made
+  // Codex (T-229, T-348): a picture it made and extra permission requests
   ImageGeneration: 'Картинка',
+  Permissions: 'Права доступа',
   // Antigravity (T-250): the model's thought, folded into a row
   Thinking: 'Размышление',
 };

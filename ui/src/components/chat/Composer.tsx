@@ -286,7 +286,7 @@ function CommandMenu({ model, onClose, onRewind }: { model: ChatModel; onClose: 
  * The same question stands in Claude Code's window in the terminal — the first answer counts, from either; one given
  * there takes this block away too (the server sees it in the journal).
  */
-function PermissionAsk({ p }: { p: SessionPermission }) {
+function PermissionAsk({ p, canTerminal = true }: { p: SessionPermission; canTerminal?: boolean }) {
   const { actions } = useChatEnv();
   const who = useAgentWho();
   const [busy, setBusy] = useState(false);
@@ -319,9 +319,11 @@ function PermissionAsk({ p }: { p: SessionPermission }) {
           <IcClose size={16} />
           Запретить
         </button>
-        <button type="button" className="linklike dim cmp-perm-term" onClick={() => actions.openTerminal()}>
-          ответить в терминале
-        </button>
+        {canTerminal && (
+          <button type="button" className="linklike dim cmp-perm-term" onClick={() => actions.openTerminal()}>
+            ответить в терминале
+          </button>
+        )}
       </div>
     </div>
   );
@@ -1020,7 +1022,7 @@ ${text}` : back);
     };
   });
   if (over) return <Ended model={model} inLayer={inLayer} onLayerBack={onLayerBack} />;
-  if (state === 'needs_input') return model.session.permission ? <PermissionAsk key={model.session.permission.ask} p={model.session.permission} /> : <NeedsInput />;
+  if (state === 'needs_input') return model.session.permission ? <PermissionAsk key={model.session.permission.ask} p={model.session.permission} canTerminal={!inLayer || (!codex && !agy)} /> : <NeedsInput />;
   const picked = chip.profile === model.session.profile ? profile : sessionProfile(chip.profile, profiles, providers);
   const name = codex ? codexChipName(model, codexModels?.models ?? [], profiles) : agy ? agyChipName(model, agyModels?.models ?? [], profiles) : chipName(chip.profile, picked ? [picked] : profiles, chip.model, models);
   const mode = model.mode ? PERMISSION_MODE_LABEL[model.mode] ?? model.mode : '';

@@ -22,6 +22,7 @@ import { PtySpawnError } from '../pty.js';
 import { readSettings } from '../settings.js';
 import { codexCommands } from './commands.js';
 import { disabledMcpArgs, readOnlyMcpArgs, freePort, hostEnv, hostLaunch, qedCodexMcpArgs, styleInstructions, threadParams, writeHostSpec } from './launch.js';
+import { allowedCodexSandbox, type CodexSandbox } from './policy.js';
 import { CodexSessions, codexChatFile } from './registry.js';
 
 /**
@@ -74,7 +75,7 @@ export class CodexDriver implements AgentDriver {
   async spawn(app: App, root: string, info: SessionInfo, opts: DrivenLaunch, who: string): Promise<boolean> {
     const id = info.session_id;
     const chosen = readSettings(app.settingsFile);
-    const sandbox = opts.sandbox === 'read-only' ? 'read-only' : chosen.agent_permissions === 'full' ? 'danger-full-access' : 'workspace-write';
+    const sandbox = allowedCodexSandbox(chosen, opts.sandbox === 'read-only');
     const full = sandbox === 'danger-full-access';
     info.agent = 'codex';
     const was = opts.was ?? null;
@@ -139,7 +140,7 @@ export class CodexDriver implements AgentDriver {
     }
     if (opts.gone?.()) return false;
     app.sessions.register(info, root);
-    this.sessions.create(id, port);
+    this.sessions.create(id, port, { sandbox });
     try {
       const launch = hostLaunch(spec);
       const { pid } = app.pty.spawn({ id, file: launch.file, args: launch.args, cwd: info.cwd, env, cols: info.cols, rows: info.rows, meta: app.ptyMeta(id) });
@@ -189,6 +190,10 @@ export class CodexDriver implements AgentDriver {
     return this.sessions.get(id)?.port ?? null;
   }
 
+  sandbox(id: string): CodexSandbox | null {
+    return this.sessions.get(id)?.currentSandbox() ?? null;
+  }
+
   busy(id: string): boolean {
     const s = this.sessions.get(id);
     return !!s && (s.isWorking() || s.hasPendingInput() || s.isRewinding());
@@ -200,7 +205,7 @@ export class CodexDriver implements AgentDriver {
   }
 
   hasOpenAsk(id: string): boolean {
-    return !!this.sessions.get(id)?.heldQuestion();
+    return !!this.sessions.get(id)?.hasOpenAsk();
   }
 
   waitReady(id: string, timeoutMs?: number): Promise<void> {
@@ -225,8 +230,16 @@ export class CodexDriver implements AgentDriver {
     return !!this.sessions.get(id)?.answer(ask, answers);
   }
 
+  permit(id: string, ask: string, approve: boolean, feedback?: string): boolean {
+    return !!this.sessions.get(id)?.permit(ask, approve, feedback);
+  }
+
   toTerminal(id: string, ask: string): boolean {
     return !!this.sessions.get(id)?.toTerminal(ask);
+  }
+
+  tightenPolicies(): void {
+    this.sessions.tightenAll();
   }
 
   turnOf(id: string, itemId: string): string | null {
@@ -254,11 +267,12 @@ export class CodexDriver implements AgentDriver {
     await this.sessions.get(id)?.hook(event, extra);
   }
 
-  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void }): void {
+  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void; sandbox?: CodexSandbox }): void {
+    const opts = o.sandbox ? { sandbox: o.sandbox } : undefined;
     // the session first: the chat opened next binds to it, and the rejoin carries the chat over to its connection
-    this.sessions.create(id, port);
+    this.sessions.create(id, port, opts);
     o.openChat();
-    void this.sessions.rejoin(id, port, info.codex_thread).catch((e: unknown) => o.log(`Codex не подхвачен — ${(e as Error).message}`));
+    void this.sessions.rejoin(id, port, info.codex_thread, opts).catch((e: unknown) => o.log(`Codex не подхвачен — ${(e as Error).message}`));
   }
 
   prepareClose(id: string): void {

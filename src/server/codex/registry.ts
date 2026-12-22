@@ -9,7 +9,7 @@ import { CodexServer } from '../helpers/codex.js';
 import type { JournalChat, JournalChatOptions } from '../chat/types.js';
 import { CodexChat } from './chat.js';
 import { clearStaleReload } from './host.js';
-import { CodexSession, dropHostFiles, hostFiles, readHistoryWithLegacyFallback, recoverInterruptedRewind, type CodexApp, type ThreadParams } from './session.js';
+import { CodexSession, dropHostFiles, hostFiles, readHistoryWithLegacyFallback, recoverInterruptedRewind, type CodexApp, type CodexSessionOptions, type ThreadParams } from './session.js';
 
 /** The chat channel of a session on Codex is opened with this «file»: no journal, the app-server tells the conversation. */
 export const CODEX_CHAT_PREFIX = 'codex:';
@@ -37,12 +37,12 @@ export class CodexSessions {
   }
 
   /** The pty of `id` is spawned with the host listening on `port`: its session, not connected yet. */
-  create(id: string, port: number): CodexSession {
+  create(id: string, port: number, opts?: CodexSessionOptions): CodexSession {
     const prev = this.map.get(id);
     // a pty started anew for the same session (a chat moved, a restart): the chat goes on with the new connection
     const chat = prev?.chat() ?? null;
     prev?.close();
-    const s = new CodexSession(this.app, id, port);
+    const s = new CodexSession(this.app, id, port, opts);
     this.map.set(id, s);
     if (chat) s.bindChat(chat);
     return s;
@@ -68,15 +68,20 @@ export class CodexSessions {
   }
 
   /** A pty the holder kept over a restart of the server: connect to its app-server again and follow its thread. */
-  async rejoin(id: string, port: number, thread: string | undefined): Promise<void> {
+  async rejoin(id: string, port: number, thread: string | undefined, opts?: CodexSessionOptions): Promise<void> {
     // КР3: recover any interrupted file-rewind journal BEFORE clearing `reload` so files and rollout stay consistent.
     await recoverInterruptedRewind(id, (line) => this.app.log(line));
     // K5: clear any stale reload command left in threadFile if QED restarted mid-rewind so the host resumes cleanly.
     clearStaleReload(hostFiles(id).thread);
-    const s = this.create(id, port);
+    const s = this.create(id, port, opts);
     if (!(await s.waitReady(10_000))) throw new Error('сервер Codex сессии не отвечает');
     await s.connect();
     if (thread) await s.rejoin(thread);
+  }
+
+  /** Applies live owner permission tightening to every live Codex session (T-348). */
+  tightenAll(): void {
+    for (const s of this.map.values()) s.tightenPolicy();
   }
 
   /**

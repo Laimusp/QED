@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -18,7 +19,10 @@ import { disabledMcpArgs, readOnlyMcpArgs, hostEnv, qedCodexMcpArgs, threadParam
 import { CodexSessions } from './registry.js';
 import { CODEX_REWOUND_DIR, readThreadRolloutPath } from './rolloutcut.js';
 import { CodexSession, LIMIT_BACK_NOTE, READY_WAIT_MS, developerItem, failureKind, hostFiles, keptNote, OPENED_NOTE, qedSkillsDir, readHistory, recoverInterruptedRewind, turnInput, type CodexApp, type CodexHostReloadOps, type CodexTurnOutcome } from './session.js';
-import { App } from '../app.js';
+import { approvalDedupeKey } from './approvals.js';
+import type { CodexSandbox } from './policy.js';
+import { App, parsePtyMeta } from '../app.js';
+import type { AdoptedPty, PtyBackend } from '../pty.js';
 import { killChild } from '../proc.js';
 
 /** A fake app-server on a WebSocket: answers what the session asks, lets the test push notifications and requests. */
@@ -26,7 +30,14 @@ class FakeAppServer {
   readonly wss: WebSocketServer;
   readonly http: http.Server;
   readonly calls: Array<{ method: string; params: Record<string, unknown> }> = [];
-  readonly answers: Array<{ id: number | string; result?: unknown }> = [];
+  readonly answers: Array<{ id: number | string; result?: unknown; error?: { code?: number; message?: string } }> = [];
+  /** optional `layers` returned by `config/read` (T-348) */
+  configLayers: unknown[] | null = null;
+  /** optional live thread sandbox & approvalPolicy returned by `thread/resume` (T-348) */
+  resumeSandbox: Record<string, unknown> | null = null;
+  resumeApprovalPolicy: unknown = undefined;
+  /** when true, automatically emits `serverRequest/resolved` after receiving client answers (like real codex app-server) */
+  autoResolveRequests = false;
   private sock: WebSocket | null = null;
   private turnN = 0;
   port = 0;
@@ -65,7 +76,7 @@ class FakeAppServer {
       this.sock = ws;
       this.loadedOnSocket = false;
       ws.on('message', (d) => {
-        const m = JSON.parse(String(d)) as { id?: number; method?: string; params?: Record<string, unknown>; result?: unknown };
+        const m = JSON.parse(String(d)) as { id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { code?: number; message?: string } };
         if (m.method) {
           this.calls.push({ method: m.method, params: m.params ?? {} });
           if (m.id !== undefined) {
@@ -75,7 +86,12 @@ class FakeAppServer {
               ws.send(JSON.stringify({ id: m.id, error: { code: -32600, message: (e as Error).message } }));
             }
           }
-        } else if (m.id !== undefined) this.answers.push({ id: m.id, result: m.result });
+        } else if (m.id !== undefined) {
+          this.answers.push(m.error ? { id: m.id, error: m.error } : { id: m.id, result: m.result });
+          if (this.autoResolveRequests) {
+            ws.send(JSON.stringify({ method: 'serverRequest/resolved', params: { threadId: 'thr-1', requestId: m.id } }));
+          }
+        }
       });
     });
   }
@@ -94,7 +110,13 @@ class FakeAppServer {
       case 'thread/resume':
         if (this.resumeFails) throw new Error('no rollout found');
         this.loadedOnSocket = true;
-        return { thread: { id: String(params.threadId) } };
+        return {
+          thread: { id: String(params.threadId) },
+          ...(this.resumeSandbox ? { sandbox: this.resumeSandbox } : {}),
+          ...(this.resumeApprovalPolicy !== undefined ? { approvalPolicy: this.resumeApprovalPolicy } : {}),
+        };
+      case 'config/read':
+        return this.configLayers !== null ? { config: {}, origins: {}, layers: this.configLayers } : {};
       case 'turn/start':
         if (this.requireLoadedThread && !this.loadedOnSocket) throw new Error('thread not loaded');
         return { turn: { id: `turn-${++this.turnN}`, status: 'inProgress' } };
@@ -554,24 +576,28 @@ describe('a session on Codex over a fake app-server', () => {
     });
   });
 
-  it.each(['workspace-write', 'read-only'] as const)('%s session declines elevated permissions', async (sandbox) => {
+  it('read-only session immediately policy-denies non-allowlisted commands, files and permissions while allowing read-only commands', async () => {
     const s = new CodexSession(app(), id, srv.port);
     s.bindChat(fakeChat({ items: [], notes: [], final: '', thread: null }) as never);
     await s.connect();
-    await s.begin({ cwd: 'C:/repo', sandbox }, {});
-    srv.request(11, 'item/commandExecution/requestApproval', { threadId: 'thr-1' });
-    srv.request(12, 'item/fileChange/requestApproval', { threadId: 'thr-1' });
-    srv.request(13, 'execCommandApproval', { threadId: 'thr-1' });
-    srv.request(14, 'applyPatchApproval', { threadId: 'thr-1' });
-    srv.request(15, 'item/permissions/requestApproval', { threadId: 'thr-1', permissions: { network: true } });
-    await waitFor(() => srv.answers.length === 5);
+    await s.begin({ cwd: 'C:/repo', sandbox: 'read-only' }, {});
+    srv.request(10, 'item/commandExecution/requestApproval', { threadId: 'thr-1', itemId: 'c-ro', command: 'git status -s' });
+    srv.request(11, 'item/commandExecution/requestApproval', { threadId: 'thr-1', itemId: 'c-mut', command: 'npm run build' });
+    srv.request(12, 'item/fileChange/requestApproval', { threadId: 'thr-1', itemId: 'f-1' });
+    srv.request(13, 'execCommandApproval', { conversationId: 'thr-1', callId: 'e-1', command: ['npm', 'test'] });
+    srv.request(14, 'applyPatchApproval', { conversationId: 'thr-1', callId: 'p-1', fileChanges: {} });
+    srv.request(15, 'item/permissions/requestApproval', { threadId: 'thr-1', itemId: 'perm-1', permissions: { network: true } });
+    await waitFor(() => srv.answers.length === 6);
     expect(srv.answers).toEqual([
+      { id: 10, result: { decision: 'accept' } },
       { id: 11, result: { decision: 'decline' } },
       { id: 12, result: { decision: 'decline' } },
       { id: 13, result: { decision: 'denied' } },
       { id: 14, result: { decision: 'denied' } },
       { id: 15, result: { permissions: {}, scope: 'turn' } },
     ]);
+    expect(info.permission).toBeUndefined();
+    expect(s.approvalOutcome(approvalDedupeKey({ id: 11, method: 'item/commandExecution/requestApproval', params: { threadId: 'thr-1', itemId: 'c-mut' } }))).toBe('policy_denied');
     s.close();
   });
 
@@ -2781,6 +2807,516 @@ describe('CodexDriver.spawn serverArgs vs tuiArgs separation (T-339)', () => {
       for (const e of readEvents()) {
         try { process.kill(e.pid); } catch { /* exited */ }
       }
+    }
+  });
+});
+
+describe('T-348: Codex permission restoration, tightening, and interactive approvals', () => {
+  let srv: FakeAppServer;
+  let info: SessionInfo;
+  let policyCeiling: CodexSandbox;
+  let policyChanges: CodexSandbox[];
+  let logs: string[];
+  const id = 't348-sess-1';
+
+  const makeApp = (overrides: Partial<CodexApp> = {}): CodexApp => ({
+    log: (line) => logs.push(line),
+    version: '0.1.0',
+    info: (sid) => (sid === id ? info : undefined),
+    changed: () => undefined,
+    hookEnv: () => ({}),
+    live: () => true,
+    markIdle: () => undefined,
+    runHook: async () => ({ context: '', block: null }),
+    threadParams: (s) => ({ cwd: s.cwd, sandbox: policyCeiling }),
+    policyCeiling: () => policyCeiling,
+    onPolicyChanged: (_sid, sb) => policyChanges.push(sb),
+    ...overrides,
+  });
+
+  beforeEach(async () => {
+    srv = new FakeAppServer();
+    srv.autoResolveRequests = true;
+    await srv.ready();
+    policyCeiling = 'workspace-write';
+    policyChanges = [];
+    logs = [];
+    info = {
+      session_id: id,
+      task: null,
+      chat: true,
+      state: 'running',
+      started: '2026-12-22T10:00:00Z',
+      updated: '2026-12-22T10:00:00Z',
+      cwd: 'C:/repo',
+      cols: 120,
+      rows: 30,
+      worktree: false,
+      agent: 'codex',
+      codex_thread: 'thr-1',
+    };
+  });
+
+  afterEach(async () => {
+    await srv.close();
+  });
+
+  it('shows commands, v2 file changes (with item/started & patchUpdated diffs), legacy v1 approvals, and permissions on the board; applies decision exactly once', async () => {
+    const s = new CodexSession(makeApp(), id, srv.port);
+    try {
+      await s.connect();
+      await s.begin({ cwd: info.cwd, sandbox: 'workspace-write' }, {});
+
+      // 1) Command approval
+      srv.note('turn/started', { threadId: 'thr-1', turn: { id: 'turn-1' } });
+      srv.request(101, 'item/commandExecution/requestApproval', {
+        kind: 'command',
+        threadId: 'thr-1',
+        turnId: 'turn-1',
+        itemId: 'cmd-1',
+        command: 'qed device put report.txt --to here',
+        cwd: 'C:/repo',
+        reason: 'Отправить файл',
+        availableDecisions: ['accept', 'acceptForSession', 'decline', 'cancel'],
+      });
+      expect(await waitFor(() => !!info.permission)).toBe(true);
+      expect(info.state).toBe('needs_input');
+      expect(info.permission?.tool).toBe('Bash');
+      expect(info.permission?.detail).toContain('qed device put report.txt --to here');
+      expect(s.holdsIdle()).toBe(true);
+      expect(s.hasOpenAsk()).toBe(true);
+      expect(srv.answers).toHaveLength(0);
+
+      const cmdAsk = info.permission!.ask;
+      expect(s.permit(cmdAsk, true)).toBe(true);
+      // Second click / concurrent click MUST fail 409 and never send twice!
+      expect(() => s.permit(cmdAsk, true)).toThrow(/уже разрешили/);
+      await waitFor(() => srv.answers.length === 1);
+      expect(srv.answers[0]).toEqual({ id: 101, result: { decision: 'accept' } });
+      expect(info.permission).toBeUndefined();
+      expect(info.state).toBe('running');
+
+      // 2) File change approval enriched from item/started + item/fileChange/patchUpdated
+      srv.note('item/started', {
+        threadId: 'thr-1',
+        turnId: 'turn-1',
+        item: {
+          id: 'fc-1',
+          type: 'fileChange',
+          status: 'inProgress',
+          changes: [{ path: 'C:/repo/demo.txt', kind: { type: 'add' }, diff: '+hello\n' }],
+        },
+      });
+      srv.request(102, 'item/fileChange/requestApproval', {
+        threadId: 'thr-1',
+        turnId: 'turn-1',
+        itemId: 'fc-1',
+        startedAtMs: Date.now(),
+      });
+      expect(await waitFor(() => info.permission?.tool === 'Write')).toBe(true);
+      expect(info.permission?.title).toBe('demo.txt');
+      expect(info.permission?.detail).toContain('новый файл: demo.txt');
+
+      // Patch update refreshes displayed view while held
+      srv.note('item/fileChange/patchUpdated', {
+        threadId: 'thr-1',
+        turnId: 'turn-1',
+        itemId: 'fc-1',
+        changes: [{ path: 'C:/repo/demo.txt', kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-a\n+b' }],
+      });
+      expect(await waitFor(() => info.permission?.tool === 'Edit')).toBe(true);
+      expect(info.permission?.detail).toContain('+b');
+
+      const fcAsk = info.permission!.ask;
+      expect(s.permit(fcAsk, false)).toBe(true);
+      expect(() => s.permit(fcAsk, false)).toThrow(/уже запретили/);
+      await waitFor(() => srv.answers.length === 2);
+      expect(srv.answers[1]).toEqual({ id: 102, result: { decision: 'decline' } });
+
+      // 3) Legacy execCommandApproval + applyPatchApproval + item/permissions/requestApproval
+      srv.request(103, 'execCommandApproval', { conversationId: 'thr-1', callId: 'leg-1', approvalId: null, command: ['npm', 'run', 'build'], cwd: 'C:/repo', reason: null, parsedCmd: [] });
+      expect(await waitFor(() => info.permission?.tool === 'Bash')).toBe(true);
+      expect(s.permit(info.permission!.ask, true)).toBe(true);
+      await waitFor(() => srv.answers.length === 3);
+      expect(srv.answers[2]).toEqual({ id: 103, result: { decision: 'approved' } });
+
+      srv.request(104, 'applyPatchApproval', {
+        conversationId: 'thr-1',
+        callId: 'leg-2',
+        fileChanges: { 'C:/repo/x.ts': { type: 'add', content: 'export const x = 1;\n' } },
+        reason: null,
+        grantRoot: null,
+      });
+      expect(await waitFor(() => info.permission?.tool === 'Write')).toBe(true);
+      expect(s.permit(info.permission!.ask, false)).toBe(true);
+      await waitFor(() => srv.answers.length === 4);
+      expect(srv.answers[3]).toEqual({ id: 104, result: { decision: 'denied' } });
+
+      srv.request(105, 'item/permissions/requestApproval', {
+        threadId: 'thr-1',
+        turnId: 'turn-1',
+        itemId: 'perm-1',
+        environmentId: null,
+        startedAtMs: Date.now(),
+        cwd: 'C:/repo',
+        reason: 'Доступ к сети',
+        permissions: { network: { enabled: true }, fileSystem: null },
+      });
+      expect(await waitFor(() => info.permission?.tool === 'Permissions')).toBe(true);
+      expect(s.permit(info.permission!.ask, true)).toBe(true);
+      await waitFor(() => srv.answers.length === 5);
+      // In workspace-write mode, permission grants MUST use single-turn scope (never 'session')!
+      expect(srv.answers[4]).toEqual({ id: 105, result: { permissions: { network: { enabled: true } }, scope: 'turn' } });
+    } finally {
+      s.close();
+    }
+  });
+
+  it('hydrates fileChange approval details via thread/items/list when item/started happened before server restart', async () => {
+    srv.turnItems = [
+      {
+        turnId: 'turn-7',
+        item: {
+          id: 'fc-rejoin',
+          type: 'fileChange',
+          status: 'inProgress',
+          changes: [{ path: 'C:/repo/notes.md', kind: { type: 'add' }, diff: '+draft' }],
+        },
+      },
+    ];
+    const s = new CodexSession(makeApp(), id, srv.port, { sandbox: 'workspace-write' });
+    try {
+      await s.connect();
+      await s.rejoin('thr-1');
+      srv.request(201, 'item/fileChange/requestApproval', { threadId: 'thr-1', turnId: 'turn-7', itemId: 'fc-rejoin', startedAtMs: Date.now() });
+      expect(await waitFor(() => info.permission?.title === 'notes.md')).toBe(true);
+      expect(info.permission?.tool).toBe('Write');
+      expect(info.permission?.detail).toContain('+draft');
+    } finally {
+      s.close();
+    }
+  });
+
+  it('distinguishes policy_denied, cancelled (Esc), timed_out, unavailable, resolved_elsewhere (TUI race), and failed (disconnect) on redelivery', async () => {
+    srv.autoResolveRequests = false;
+    const s = new CodexSession(makeApp({ approvalTimeoutMs: 60 }), id, srv.port, { sandbox: 'workspace-write' });
+    try {
+      await s.connect();
+      await s.begin({ cwd: info.cwd, sandbox: 'workspace-write' }, {});
+      srv.note('turn/started', { threadId: 'thr-1', turn: { id: 'turn-1' } });
+
+      // A) Unavailable (availableDecisions excludes 'accept')
+      const unavailParams = { threadId: 'thr-1', turnId: 'turn-1', itemId: 'u-1', command: 'echo hi', availableDecisions: ['decline', 'cancel'] };
+      srv.request(301, 'item/commandExecution/requestApproval', unavailParams);
+      expect(await waitFor(() => srv.answers.length === 1)).toBe(true);
+      expect(srv.answers[0]).toMatchObject({ id: 301, error: { message: expect.stringContaining('unavailable') } });
+      expect(s.approvalOutcome(approvalDedupeKey({ id: 301, method: 'item/commandExecution/requestApproval', params: unavailParams }))).toBe('unavailable');
+      // Redelivery stays unavailable
+      srv.request(302, 'item/commandExecution/requestApproval', unavailParams);
+      expect(await waitFor(() => srv.answers.length === 2)).toBe(true);
+      expect(srv.answers[1]).toMatchObject({ id: 302, error: { message: expect.stringContaining('unavailable') } });
+
+      // B) Timeout (distinct from user denial and cancel)
+      const timeoutParams = { threadId: 'thr-1', turnId: 'turn-1', itemId: 'to-1', command: 'echo wait' };
+      srv.request(303, 'item/commandExecution/requestApproval', timeoutParams);
+      expect(await waitFor(() => !!info.permission)).toBe(true);
+      const expiredAsk = info.permission!.ask;
+      expect(await waitFor(() => srv.answers.length === 3)).toBe(true);
+      expect(srv.answers[2]).toMatchObject({ id: 303, error: { message: expect.stringContaining('timed out') } });
+      expect(s.approvalOutcome(approvalDedupeKey({ id: 303, method: 'item/commandExecution/requestApproval', params: timeoutParams }))).toBe('timed_out');
+      expect(() => s.permit(expiredAsk, true)).toThrow(/время ожидания/);
+      // Redelivery replays timeout error without prompting
+      srv.request(304, 'item/commandExecution/requestApproval', timeoutParams);
+      expect(await waitFor(() => srv.answers.length === 4)).toBe(true);
+      expect(srv.answers[3]).toMatchObject({ id: 304, error: { message: expect.stringContaining('timed out') } });
+      expect(info.permission).toBeUndefined();
+
+      // C) Cancellation via Esc (`interrupt()`)
+      const s2 = new CodexSession(makeApp({ approvalTimeoutMs: 10_000 }), id, srv.port, { sandbox: 'workspace-write' });
+      s.close();
+      await s2.connect();
+      await s2.begin({ cwd: info.cwd, sandbox: 'workspace-write' }, {});
+      srv.note('turn/started', { threadId: 'thr-1', turn: { id: 'turn-2' } });
+
+      const cancelParams = { threadId: 'thr-1', turnId: 'turn-2', itemId: 'can-1', command: 'rm -rf tmp' };
+      srv.request(305, 'item/commandExecution/requestApproval', cancelParams);
+      expect(await waitFor(() => !!info.permission)).toBe(true);
+      const cancelAsk = info.permission!.ask;
+      await s2.interrupt();
+      expect(await waitFor(() => srv.answers.some((a) => a.id === 305))).toBe(true);
+      expect(srv.answers.find((a) => a.id === 305)).toEqual({ id: 305, result: { decision: 'cancel' } });
+      expect(s2.approvalOutcome(approvalDedupeKey({ id: 305, method: 'item/commandExecution/requestApproval', params: cancelParams }))).toBe('cancelled');
+      expect(() => s2.permit(cancelAsk, true)).toThrow(/отменён/);
+      // Redelivery replays cancel (not decline!)
+      srv.request(306, 'item/commandExecution/requestApproval', cancelParams);
+      expect(await waitFor(() => srv.answers.some((a) => a.id === 306))).toBe(true);
+      expect(srv.answers.find((a) => a.id === 306)).toEqual({ id: 306, result: { decision: 'cancel' } });
+
+      // D) TUI race (`serverRequest/resolved`)
+      const tuiParams = { threadId: 'thr-1', turnId: 'turn-2', itemId: 'tui-1', command: 'echo tui' };
+      srv.request(307, 'item/commandExecution/requestApproval', tuiParams);
+      expect(await waitFor(() => !!info.permission)).toBe(true);
+      const tuiAsk = info.permission!.ask;
+      srv.note('serverRequest/resolved', { threadId: 'thr-1', requestId: 307 });
+      expect(await waitFor(() => info.permission === undefined)).toBe(true);
+      expect(() => s2.permit(tuiAsk, true)).toThrow(/терминале/);
+      expect(s2.approvalOutcome(approvalDedupeKey({ id: 307, method: 'item/commandExecution/requestApproval', params: tuiParams }))).toBe('resolved_elsewhere');
+      // Redelivery of TUI-resolved request refuses without re-approving
+      srv.request(308, 'item/commandExecution/requestApproval', tuiParams);
+      expect(await waitFor(() => srv.answers.some((a) => a.id === 308))).toBe(true);
+      expect(srv.answers.find((a) => a.id === 308)).toMatchObject({ error: { message: expect.stringContaining('resolved elsewhere') } });
+
+      // E) Disconnect while pending -> outcome `failed` (zero wire decline/cancel!), redelivery after reconnect re-opens prompt!
+      const dropParams = { threadId: 'thr-1', turnId: 'turn-2', itemId: 'drop-1', command: 'echo after-drop' };
+      srv.request(309, 'item/commandExecution/requestApproval', dropParams);
+      expect(await waitFor(() => !!info.permission)).toBe(true);
+      const beforeDropAnswers = srv.answers.length;
+      srv.drop();
+      expect(await waitFor(() => info.permission === undefined)).toBe(true);
+      expect(srv.answers.length).toBe(beforeDropAnswers); // NEVER sent decline/cancel on socket drop!
+      expect(s2.approvalOutcome(approvalDedupeKey({ id: 309, method: 'item/commandExecution/requestApproval', params: dropParams }))).toBe('failed');
+      // Wait for automatic reconnect + rejoin
+      expect(await waitFor(() => s2.isReady(), 5000)).toBe(true);
+      // Redelivery after reconnect re-prompts safely
+      srv.request(309, 'item/commandExecution/requestApproval', dropParams);
+      expect(await waitFor(() => !!info.permission)).toBe(true);
+      expect(s2.permit(info.permission!.ask, true)).toBe(true);
+      expect(await waitFor(() => srv.answers.some((a) => a.id === 309))).toBe(true);
+      expect(srv.answers.find((a) => a.id === 309)).toEqual({ id: 309, result: { decision: 'accept' } });
+
+      // F) Server restart (`close()`) while pending sends ZERO wire decline/cancel so codex app-server keeps it alive
+      srv.request(310, 'item/commandExecution/requestApproval', { threadId: 'thr-1', turnId: 'turn-2', itemId: 'restart-1', command: 'echo keep' });
+      expect(await waitFor(() => !!info.permission)).toBe(true);
+      const beforeCloseAnswers = srv.answers.length;
+      s2.close();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(srv.answers.length).toBe(beforeCloseAnswers);
+    } finally {
+      s.close();
+    }
+  });
+
+  it('rejoin preserves full access ONLY when trusted + owner full + confirmed by sessionFlags; tightens via thread/settings/update when owner switched to safe', async () => {
+    // 1) Confirmed full session stays full across rejoin
+    policyCeiling = 'danger-full-access';
+    srv.configLayers = [
+      { name: { type: 'sessionFlags' }, config: { sandbox_mode: 'danger-full-access', approval_policy: 'never' } },
+    ];
+    srv.resumeSandbox = { type: 'dangerFullAccess' };
+    srv.resumeApprovalPolicy = 'never';
+
+    const sFull = new CodexSession(makeApp(), id, srv.port, { sandbox: 'danger-full-access' });
+    try {
+      await sFull.connect();
+      await sFull.rejoin('thr-1');
+      expect(sFull.currentSandbox()).toBe('danger-full-access');
+      expect(srv.of('thread/resume').at(-1)?.params).toMatchObject({ approvalPolicy: 'never', sandbox: 'danger-full-access' });
+      await sFull.send('apply patch', []);
+      expect(srv.of('turn/start').at(-1)?.params).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } });
+    } finally {
+      sFull.close();
+    }
+
+    // 2) Owner tightened to `safe`: live full thread gets tightened via `thread/settings/update` and prompts on board!
+    policyCeiling = 'workspace-write';
+    const sTight = new CodexSession(makeApp(), id, srv.port, { sandbox: 'danger-full-access' });
+    try {
+      await sTight.connect();
+      await sTight.rejoin('thr-1');
+      expect(sTight.currentSandbox()).toBe('workspace-write');
+      expect(srv.of('thread/settings/update').at(-1)?.params).toMatchObject({
+        threadId: 'thr-1',
+        approvalPolicy: 'on-request',
+        sandboxPolicy: { type: 'workspaceWrite' },
+      });
+      await sTight.send('edit file', []);
+      expect(srv.of('turn/start').at(-1)?.params).toMatchObject({ approvalPolicy: 'on-request', sandboxPolicy: { type: 'workspaceWrite' } });
+    } finally {
+      sTight.close();
+    }
+
+    // 3) Mutable config.toml claims full, but sessionFlags is absent -> tightens to workspace-write!
+    policyCeiling = 'danger-full-access';
+    srv.configLayers = [
+      { name: { type: 'user', file: 'C:/cfg/.codex/config.toml' }, config: { sandbox_mode: 'danger-full-access', approval_policy: 'never' } },
+    ];
+    const sUntrusted = new CodexSession(makeApp(), id, srv.port, { sandbox: 'danger-full-access' });
+    try {
+      await sUntrusted.connect();
+      await sUntrusted.rejoin('thr-1');
+      expect(sUntrusted.currentSandbox()).toBe('workspace-write');
+    } finally {
+      sUntrusted.close();
+    }
+
+    // 4) Windows workspace-write thread reports sandbox.type === 'readOnly' before first turn -> MUST stay workspace-write!
+    policyCeiling = 'workspace-write';
+    srv.configLayers = [
+      { name: { type: 'sessionFlags' }, config: { sandbox_mode: 'workspace-write', approval_policy: 'on-request' } },
+    ];
+    srv.resumeSandbox = { type: 'readOnly', networkAccess: false };
+    srv.resumeApprovalPolicy = 'on-request';
+    const sWin = new CodexSession(makeApp(), id, srv.port, { sandbox: 'workspace-write' });
+    try {
+      await sWin.connect();
+      await sWin.rejoin('thr-1');
+      expect(sWin.currentSandbox()).toBe('workspace-write');
+    } finally {
+      sWin.close();
+    }
+  });
+
+  it('App.adoptPtys, PtyMeta, answerChat, chatInputBlock, and onChatProgress integrate Codex permissions end-to-end without trusting mutable session files', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-t348-app-'));
+    const settingsFile = path.join(dir, 'settings.json');
+    const writeSettingsFile = (perms: 'safe' | 'full') =>
+      fs.writeFileSync(settingsFile, JSON.stringify({ agent_permissions: perms, chat_agent: 'codex' }), 'utf8');
+
+    const makeFakePty = (adoptedList: AdoptedPty[]): { pty: PtyBackend; metas: Map<string, unknown> } => {
+      const metas = new Map<string, unknown>();
+      const liveIds = new Set(adoptedList.filter((a) => a.live).map((a) => a.id));
+      const pty = Object.assign(new EventEmitter(), {
+        keepsSessions: true,
+        spawn: () => ({ pid: 1000 }),
+        write: () => undefined,
+        resize: () => undefined,
+        kill: (sid: string) => { liveIds.delete(sid); },
+        release: (sid: string) => { liveIds.delete(sid); },
+        isLive: (sid: string) => liveIds.has(sid),
+        liveIds: () => [...liveIds],
+        subscribe: () => () => undefined,
+        adopted: () => adoptedList,
+        setMeta: (sid: string, meta: unknown) => { metas.set(sid, meta); },
+        detach: async () => undefined,
+        close: async () => undefined,
+      }) as unknown as PtyBackend;
+      return { pty, metas };
+    };
+
+    try {
+      // Scenario A: Adopted full session with trusted PtyMeta.agent_sandbox + owner full -> stays full!
+      writeSettingsFile('full');
+      srv.configLayers = [
+        { name: { type: 'sessionFlags' }, config: { sandbox_mode: 'danger-full-access', approval_policy: 'never' } },
+      ];
+      srv.resumeSandbox = { type: 'dangerFullAccess' };
+      srv.resumeApprovalPolicy = 'never';
+
+      const sidFull = '11111111-1111-4111-8111-111111111111';
+      const sidMissing = '22222222-2222-4222-8222-222222222222';
+      const sidSafe = '33333333-3333-4333-8333-333333333333';
+      const makeInfo = (sid: string, thread: string): SessionInfo => ({
+        session_id: sid,
+        task: null,
+        chat: true,
+        state: 'waiting',
+        started: '2026-12-22T10:00:00Z',
+        updated: '2026-12-22T10:00:00Z',
+        cwd: dir,
+        cols: 120,
+        rows: 30,
+        worktree: false,
+        agent: 'codex',
+        codex_thread: thread,
+      });
+
+      // Confirm parsePtyMeta accepts valid agent_sandbox and strips invalid values
+      expect(parsePtyMeta({ v: 1, root: '', info: makeInfo(sidFull, 'thr-full'), agent_port: srv.port, agent_sandbox: 'danger-full-access' })?.agent_sandbox).toBe('danger-full-access');
+      expect(parsePtyMeta({ v: 1, root: '', info: makeInfo(sidFull, 'thr-full'), agent_port: srv.port, agent_sandbox: 'evil' })?.agent_sandbox).toBeUndefined();
+
+      const { pty, metas } = makeFakePty([
+        {
+          id: sidFull,
+          live: true,
+          pid: 101,
+          cols: 120,
+          rows: 30,
+          meta: { v: 1, root: '', info: makeInfo(sidFull, 'thr-full'), agent_port: srv.port, agent_sandbox: 'danger-full-access' },
+        },
+        {
+          // Missing agent_sandbox MUST fail closed to workspace-write even while owner settings are 'full'!
+          id: sidMissing,
+          live: true,
+          pid: 102,
+          cols: 120,
+          rows: 30,
+          meta: { v: 1, root: '', info: makeInfo(sidMissing, 'thr-miss'), agent_port: srv.port },
+        },
+        {
+          // Explicitly safe session MUST stay workspace-write even though owner switched to 'full'!
+          id: sidSafe,
+          live: true,
+          pid: 103,
+          cols: 120,
+          rows: 30,
+          meta: { v: 1, root: '', info: makeInfo(sidSafe, 'thr-safe'), agent_port: srv.port, agent_sandbox: 'workspace-write' },
+        },
+      ]);
+
+      const appInstance = new App({ pty, settingsFile, log: () => undefined });
+      try {
+        expect(appInstance.adoptPtys()).toBe(3);
+        const codexDriver = appInstance.agents.get('codex') as CodexDriver;
+        expect(await waitFor(() => codexDriver.ready(sidFull) && codexDriver.ready(sidMissing) && codexDriver.ready(sidSafe), 5000)).toBe(true);
+
+        expect(codexDriver.sandbox(sidFull)).toBe('danger-full-access');
+        expect(codexDriver.sandbox(sidMissing)).toBe('workspace-write');
+        expect(codexDriver.sandbox(sidSafe)).toBe('workspace-write');
+        // ptyMeta carries agent_sandbox on top level, NOT inside info (never persisted to workspace .qed/sessions/*.json)
+        const savedMeta = appInstance.ptyMeta(sidFull);
+        expect(savedMeta.agent_sandbox).toBe('danger-full-access');
+        expect('agent_sandbox' in (savedMeta.info ?? {})).toBe(false);
+        expect(metas.has(sidMissing)).toBe(true);
+
+        // Live tightening (`full -> safe`): immediately tightens `sidFull` and persists tightened meta!
+        writeSettingsFile('safe');
+        appInstance.onPermissionsTightened();
+        expect(codexDriver.sandbox(sidFull)).toBe('workspace-write');
+        expect((metas.get(sidFull) as { agent_sandbox?: string })?.agent_sandbox).toBe('workspace-write');
+
+        // Interactive approval through App.answerChat + chatInputBlock + Esc
+        const sessSafe = codexDriver.sessions.get(sidSafe)!;
+        // Inject an approval request directly on the safe session's live RPC
+        sessSafe.rpc!.emit('request', {
+          id: 9001,
+          method: 'item/commandExecution/requestApproval',
+          params: { threadId: 'thr-safe', turnId: 'turn-s1', itemId: 'cmd-s1', command: 'echo ok' },
+        });
+        const safeInfo = appInstance.sessions.get(sidSafe)!;
+        expect(safeInfo.state).toBe('needs_input');
+        expect(safeInfo.permission?.tool).toBe('Bash');
+
+        // Regular chat send is blocked while waiting for approval (`SEND_WINDOW_OPEN`), while Esc still cancels!
+        await expect(appInstance.sendChat(sidSafe, { text: 'hello' })).rejects.toMatchObject({ status: 409 });
+
+        // Chat progress event MUST NOT wipe Codex's permission!
+        appInstance.chat.emit('progress', sidSafe, new Date(Date.now() + 60_000).toISOString());
+        expect(safeInfo.state).toBe('needs_input');
+        expect(safeInfo.permission?.ask).toBeTruthy();
+
+        // Approve via App.answerChat
+        const askId = safeInfo.permission!.ask;
+        await appInstance.answerChat(sidSafe, { ask: askId, approve: true });
+        expect(safeInfo.permission).toBeUndefined();
+        // Second click via App.answerChat -> 409
+        await expect(appInstance.answerChat(sidSafe, { ask: askId, approve: true })).rejects.toMatchObject({ status: 409 });
+        // Malformed approve -> 400
+        await expect(appInstance.answerChat(sidSafe, { ask: askId, approve: 'yes' })).rejects.toMatchObject({ status: 400 });
+
+        // Esc via sendChat cancels a pending approval even when state === 'needs_input'!
+        sessSafe.rpc!.emit('request', {
+          id: 9002,
+          method: 'item/fileChange/requestApproval',
+          params: { threadId: 'thr-safe', turnId: 'turn-s2', itemId: 'fc-s2' },
+        });
+        expect(safeInfo.state).toBe('needs_input');
+        await appInstance.sendChat(sidSafe, { key: 'esc' });
+        expect(safeInfo.permission).toBeUndefined();
+      } finally {
+        await appInstance.shutdown({ keep: true });
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

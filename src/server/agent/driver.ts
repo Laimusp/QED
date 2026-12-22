@@ -13,6 +13,7 @@ import { sessionProgramInstalled } from './programs.js';
 import type { SessionFile } from '../../shared/schema.js';
 import type { App } from '../app.js';
 import type { JournalChat, JournalChatOptions } from '../chat/types.js';
+import type { CodexSandbox } from '../codex/policy.js';
 import type { HookRun } from './hooks.js';
 
 /**
@@ -108,6 +109,8 @@ export interface AgentDriver {
   terminalDetached?(id: string): void;
   /** The port of its host (the next server connects there after a restart: `PtyMeta.agent_port`); null — none. */
   port(id: string): number | null;
+  /** The trusted sandbox policy of a live Codex session (kept in `PtyMeta.agent_sandbox` across restarts, T-348). */
+  sandbox?(id: string): CodexSandbox | null;
   /** A turn runs, or a message waits to go (the restart of the server waits for it: `restartBusy`). */
   busy(id: string): boolean;
   /** True while the session holds active work, subagents, schedules/crons or open TUI and must not idle-sleep (T-312). */
@@ -122,8 +125,12 @@ export interface AgentDriver {
   interrupt(id: string): Promise<void>;
   /** The answer to its question `ask` from the chat; false — it waits for it no more. */
   answer(id: string, ask: string, answers: Record<string, unknown> | undefined): boolean | Promise<boolean>;
-  /** The chat lets question `ask` go to the terminal; false — it waits for it no more. */
+  /** The board's decision on a held permission request `ask` (`approve: true | false`, T-348); false — not held. */
+  permit?(id: string, ask: string, approve: boolean, feedback?: string): boolean | Promise<boolean>;
+  /** The chat lets question or permission `ask` go to the terminal; false — it waits for it no more. */
   toTerminal(id: string, ask: string): boolean;
+  /** Immediately enforces live owner permission tightening across active sessions of this driver (T-348). */
+  tightenPolicies?(): void;
   /** The rewind group of chat item `itemId` (for user messages merged when whole turns go together); null — not known. */
   turnOf(id: string, itemId: string): string | null;
   /** Rewinds the conversation to `itemId` (before a person's message, or keeping an agent item and dropping all after it, T-326); `files` — reverts agent edits strictly after `itemId`. */
@@ -141,7 +148,7 @@ export interface AgentDriver {
    * its chat, which binds to it), then connect to its host on `port` and follow its conversation; a failure — a line of
    * `log` (the App puts who in front).
    */
-  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void }): void;
+  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void; sandbox?: CodexSandbox }): void;
   /** Its pty exited: SessionEnd (the server's to run), the connection closes. */
   ended(id: string): void;
   /** Disconnect intentionally before stopping the host; the exit still runs the normal SessionEnd. */

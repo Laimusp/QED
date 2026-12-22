@@ -970,6 +970,8 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     for (const line of settingsLog(update, settings, (id) => app.providers.findProfile(id)?.name ?? id)) app.log(line);
     // the sleep at the limit applies at once: on — the limits are read now; off — the agents wake
     if ('limit_sleep' in update) for (const gate of app.sleepGates()) gate.poke();
+    // owner tightening of agent permissions applies immediately to live driven sessions without waiting for restart (T-348)
+    if (update.agent_permissions === 'safe') app.onPermissionsTightened();
     // idle sleep applies at once: lowering the timeout or enabling it re-checks live sessions (T-312)
     if ('idle_sleep' in update || 'idle_sleep_minutes' in update) app.idleSleep.poke();
     // the drafts too (T-148): every board learns it at once; off — the server forgets the drafts it holds

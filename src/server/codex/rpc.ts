@@ -127,13 +127,13 @@ export class CodexRpc extends EventEmitter {
     this.send(params === undefined ? { method } : { method, params });
   }
 
-  /** The answer to a request of the app-server. */
-  respond(id: number | string, result: unknown): void {
-    this.send({ id, result });
+  /** The answer to a request of the app-server; false — the socket is closed or failed to send. */
+  respond(id: number | string, result: unknown): boolean {
+    return this.send({ id, result });
   }
 
-  fail(id: number | string, message: string, code = -32000): void {
-    this.send({ id, error: { code, message } });
+  fail(id: number | string, message: string, code = -32000): boolean {
+    return this.send({ id, error: { code, message } });
   }
 
   close(): void {
@@ -154,12 +154,14 @@ export class CodexRpc extends EventEmitter {
     }, 2_000).unref?.();
   }
 
-  private send(msg: unknown): void {
-    if (!this.isOpen()) return;
+  private send(msg: unknown): boolean {
+    if (!this.isOpen()) return false;
     try {
       this.ws.send(JSON.stringify(msg));
+      return true;
     } catch {
       /* the close event rejects what waits */
+      return false;
     }
   }
 
