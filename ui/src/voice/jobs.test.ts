@@ -39,8 +39,8 @@ function bench() {
   });
   const got: Array<[string, VoiceThen]> = [];
   const field = (w: string, then: VoiceThen) => void got.push([w, then]);
-  const kept: string[] = [];
-  const keep = (w: string) => void kept.push(w);
+  const kept: Array<[string, VoiceThen]> = [];
+  const keep = (w: string, then: VoiceThen) => void kept.push([w, then]);
   const setHidden = (hidden: boolean) => {
     page.hidden = hidden;
     page.onVisibility?.();
@@ -68,7 +68,7 @@ describe('the recognitions of the voice input by field (T-166)', () => {
     expect(b.jobs.slot('chat:s1')).toEqual({ busy: null, problem: null });
   });
 
-  it('the field went away (another session’s tab): the recognition goes on, its words go to the draft, unsent', async () => {
+  it('the field went away (another session’s tab): the recognition goes on and passes `then` to keep (T-343)', async () => {
     const b = bench();
     const off = b.jobs.attach('chat:s1', b.field);
     b.jobs.begin('chat:s1', Promise.resolve(wav()), 'send', b.keep);
@@ -77,7 +77,26 @@ describe('the recognitions of the voice input by field (T-166)', () => {
     expect(b.calls[0].signal.aborted).toBe(false);
     b.calls[0].answer('слова');
     await tick();
-    expect(b.kept).toEqual(['слова']);
+    expect(b.kept).toEqual([['слова', 'send']]);
+    expect(b.got).toEqual([]);
+  });
+
+  it('retry after a failed ↑ recognition preserves then="send" for keep when the field goes away (T-343)', async () => {
+    const b = bench();
+    const off = b.jobs.attach('chat:s1', b.field);
+    b.jobs.begin('chat:s1', Promise.resolve(wav()), 'send', b.keep);
+    await tick();
+    broken(b.calls[0]);
+    await tick();
+    expect(b.jobs.slot('chat:s1').problem?.retry).toBe(true);
+    b.jobs.retry('chat:s1', b.keep);
+    expect(b.jobs.slot('chat:s1')).toEqual({ busy: 'send', problem: null });
+    off();
+    await tick();
+    expect(b.calls[1].id).toBe('rec-00000001');
+    b.calls[1].answer('после повтора');
+    await tick();
+    expect(b.kept).toEqual([['после повтора', 'send']]);
     expect(b.got).toEqual([]);
   });
 
@@ -115,7 +134,7 @@ describe('the recognitions of the voice input by field (T-166)', () => {
     expect(b.calls[0].audio.type).toBe('audio/wav');
     b.calls[0].answer('конец');
     await tick();
-    expect(b.kept).toEqual(['конец']);
+    expect(b.kept).toEqual([['конец', 'field']]);
   });
 
   it('the page back in sight while the request went: asked anew with the same id, the words come once', async () => {

@@ -255,6 +255,9 @@ describe('the model for the view', () => {
     expect(pendingAsk(loaded([q, text('t', 'x')]))).toEqual({ ask: 'ask-1', kind: 'question', item: 'q1' });
     expect(pendingAsk(loaded([q, p]))).toEqual({ ask: 'ask-2', kind: 'plan', item: 'p1' });
     expect(pendingAsk(loaded([{ ...q, ask: undefined, answers: { a: 'b' } }]))).toBeNull();
+    expect(pendingAsk(loaded([{ ...q, answers: { a: 'b' } }]))).toBeNull();
+    expect(pendingAsk(loaded([{ ...p, outcome: 'approved' }]))).toBeNull();
+    expect(pendingAsk(loaded([p, { id: 'c1', at: iso(T0), kind: 'note', note: 'clear', text: 'Новый разговор' }]))).toBeNull();
     expect(normalizeText('  a \n\t b ')).toBe('a b');
   });
 });
@@ -667,6 +670,7 @@ describe('ChatHub.watchLive: live child subagent subscription without dock tabs 
     unsub2();
     expect(sent).toEqual([{ type: 'chat-close', session: 'child-1' }]);
     expect(hub.get('child-1')).toBeUndefined();
+    expect(hub.peek('child-1')?.items).toHaveLength(1);
   });
 });
 

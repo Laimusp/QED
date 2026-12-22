@@ -15,12 +15,25 @@ import { CHAT_IMAGES_MAX, isIdleAsleep, profileAgent, providerModelProfiles, typ
 import { PERMISSION_MODE_LABEL, SESSION_STATE_LABEL, endReasonLabel, modelLabel, toolLabel } from '@shared/labels';
 import type { ReviewRun } from '@shared/api';
 import { stopReview } from '../../actions';
-import { blockBoardReload } from '../../boardreload';
+import { sessionLabelFromState } from '../../chat/actions';
 import { modelPicks, usePickShown } from '../../chat/picks';
 import { chatPromptOf, isEmptyChatForProfileDraft, isStartedChatForProfileDraft, profileDrafts } from '../../chat/profileDraft';
 import { isStashKey, stashPreview, stashes, type StashedCaret } from '../../chat/stash';
 import { drafts } from '../../chat/store';
 import type { ChatModel } from '../../chat/types';
+import {
+  clearComposerSession,
+  deleteLastSent,
+  getLastSent,
+  getShotDrafts,
+  handleChatVoiceKeep,
+  mergePutBackText,
+  notifyComposerDraft,
+  setLastSent,
+  setShotDrafts,
+  subscribeComposerDraft,
+  type VoiceAskContext,
+} from '../../chat/voiceSend';
 import { IcArrowLeft, IcArrowUp, IcCheck, IcChevronDown, IcChevronRight, IcClose, IcEdit, IcRetry, IcReview, IcSpinner, IcStateNeedsInput, IcStop, IcTerminal } from '../../icons2';
 import { MAC, macEscape } from '../../lib/appwindow';
 import type { ChatDropTarget } from '../../lib/chatdrop';
@@ -29,7 +42,7 @@ import { catalogFacts, isProviderModelId, moneyHint, sessionMoney, sessionProfil
 import { loadProfiles } from '../../profiles';
 import { loadProviders } from '../../providers';
 import { loadAgyModels, loadCodexModels, loadModels, noAnswerStyle } from '../../settings';
-import { getState, isLive, subscribe, useStore } from '../../store';
+import { useStore } from '../../store';
 import { ReviewMenu } from '../Review';
 import { PhotoButton, PhotoInput, PhotoMenuItems, Shots, newShot, pastedPictures, toBase64, usePhotoAttach, usePhotoMenuMode, type Shot } from '../Shots';
 import { AgentsMenu, agentsWords } from './Agents';
@@ -53,49 +66,11 @@ const cap = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 
 /**
  * What was typed and not sent lives in `drafts` (chat/drafts.ts) by session: switching tabs or views does not lose it,
- * and with «Черновик на всех устройствах» on (T-148) the other boards show the same text.
+ * and with «Черновик на всех устройствах» on (T-148) the other boards show the same text. Picture drafts and last-sent
+ * file references live in `chat/voiceSend.ts` so background ↑ delivery shares them outside React (T-343).
  */
-
-/** Pictures pasted and not sent (T-064), by session, until the session is closed or removed. */
-const shotDrafts = new Map<string, Shot[]>();
-blockBoardReload(() => {
-  const live = new Set(getState().sessions.map((s) => s.session_id));
-  return [...shotDrafts.keys()].some((id) => live.has(id)) || stashes.hasShots(live);
-});
-/**
- * The last message the field sent, by session: the text as typed and its pictures' files — a message Claude Code puts
- * back (T-079) comes into the field whole, pictures too (the journal knows only their number).
- */
-const lastSent = new Map<string, { text: string; files: File[] }>();
+export { clearComposerSession };
 const sameWords = (a: string, b: string) => a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
-
-/** Releases unsent screenshot object URLs, stashed drafts and last-sent file references for a closed/removed session. */
-export function clearComposerSession(sessionId: string): void {
-  const shots = shotDrafts.get(sessionId);
-  if (shots) {
-    for (const s of shots) URL.revokeObjectURL(s.url);
-    shotDrafts.delete(sessionId);
-  }
-  lastSent.delete(sessionId);
-  stashes.forget(sessionId);
-  profileDrafts.forget(sessionId);
-}
-
-drafts.onForget(clearComposerSession);
-subscribe(() => {
-  const stashIds = stashes.sessions();
-  if (!shotDrafts.size && !lastSent.size && !stashIds.length) return;
-  const s = getState();
-  if (!s.loaded) return;
-  const keep = new Set<string>();
-  const tabs = new Set(s.dock.tabs);
-  for (const sess of s.sessions) if (isLive(sess) || tabs.has(sess.session_id)) keep.add(sess.session_id);
-  for (const sess of s.away) keep.add(sess.session_id);
-  for (const id of s.childSessions.keys()) keep.add(id);
-  for (const id of new Set([...shotDrafts.keys(), ...lastSent.keys(), ...stashIds])) {
-    if (!keep.has(id)) clearComposerSession(id);
-  }
-});
 
 /** The field's lines: 24 px each, up to eight, then it scrolls inside (+ 12 above and 4 under the text). */
 const LINE = 24;
@@ -515,23 +490,42 @@ export function Composer({
       mounted.current = false;
     };
   }, []);
-  // the text of another board (T-148): comes only while nothing typed here is on its way
+  // the text of another board (T-148) and background voice updates (T-343): sync on mount, `<Activity>` re-show and live mutations
   const expectedPromptNow = useRef<string | null>(null);
-  useEffect(
-    () =>
-      drafts.listen(sid, (v) => {
-        profileDrafts.remoteDraft(sid, v, expectedPromptNow.current);
+  const [shots, setShots] = useState<Shot[]>(() => getShotDrafts(sid));
+  /** the pictures as of the last change: two pastes before a render see each other */
+  const shotsNow = useRef(shots);
+  useEffect(() => {
+    const syncText = (v: string) => {
+      if (textNow.current !== v) {
         textNow.current = v;
         setText(v);
-      }),
-    [sid],
-  );
+      }
+    };
+    const syncShots = (next: Shot[]) => {
+      if (shotsNow.current !== next && !(shotsNow.current.length === 0 && next.length === 0)) {
+        shotsNow.current = next;
+        setShots(next);
+      }
+    };
+    syncText(drafts.text(sid));
+    syncShots(getShotDrafts(sid));
+    const offRemote = drafts.listen(sid, (v) => {
+      profileDrafts.remoteDraft(sid, v, expectedPromptNow.current);
+      syncText(v);
+    });
+    const offLocal = subscribeComposerDraft(sid, () => {
+      syncText(drafts.text(sid));
+      syncShots(getShotDrafts(sid));
+    });
+    return () => {
+      offRemote();
+      offLocal();
+    };
+  }, [sid]);
   /** draft parked by Ctrl+S (T-285, ui/design/chat-stash.md): returns automatically after the next message is sent */
   const subscribeStash = useCallback((fn: () => void) => stashes.subscribe(sid, fn), [sid]);
   const stashed = useSyncExternalStore(subscribeStash, () => stashes.peek(sid), () => stashes.peek(sid));
-  const [shots, setShots] = useState<Shot[]>(() => shotDrafts.get(sid) ?? []);
-  /** the pictures as of the last change: two pastes before a render see each other */
-  const shotsNow = useRef(shots);
   /** why a pasted picture did not go in ('' — nothing to say) */
   const [shotWhy, setShotWhy] = useState('');
   const [menu, setMenu] = useState<'none' | 'photo' | 'commands' | 'agents' | 'review'>('none');
@@ -578,7 +572,7 @@ export function Composer({
   const idleAsleep = !inLayer && isIdleAsleep(model.session);
   const over = (state === 'ended' || state === 'crashed') && !idleAsleep;
   useEffect(() => {
-    if (over) lastSent.delete(sid);
+    if (over) deleteLastSent(sid);
   }, [over, sid]);
   const running = state === 'running';
   /** messages waiting in startup / handoff queue of Antigravity can also be cancelled with Esc / Stop */
@@ -632,8 +626,7 @@ export function Composer({
   const editShots = (next: Shot[]) => {
     shotsNow.current = next;
     setShots(next);
-    if (next.length) shotDrafts.set(sid, next);
-    else shotDrafts.delete(sid);
+    setShotDrafts(sid, next);
   };
   const photo = usePhotoAttach({
     shotsNow,
@@ -687,14 +680,15 @@ export function Composer({
   /** Pops the stashed draft back into an empty field (after a send, or on Ctrl+S in an empty field). */
   const restoreStash = (focus = true) => {
     if (!mounted.current) {
-      if (drafts.text(sid).trim() !== '' || (shotDrafts.get(sid)?.length ?? 0) > 0) return;
+      if (drafts.text(sid).trim() !== '' || (!pending && getShotDrafts(sid).length > 0)) return;
       const back = stashes.pop(sid);
       if (!back) return;
       if (back.text) {
         profileDrafts.userEdited(sid);
         drafts.edit(sid, back.text);
       }
-      if (back.shots.length) shotDrafts.set(sid, [...back.shots]);
+      if (back.shots.length) setShotDrafts(sid, [...back.shots, ...getShotDrafts(sid)]);
+      notifyComposerDraft(sid);
       return;
     }
     if (textNow.current.trim() !== '' || (!pending && shotsNow.current.length > 0)) return;
@@ -726,14 +720,19 @@ export function Composer({
     stashes.drop(sid);
     if (!touch) field.current?.focus();
   };
+  const startLabel = useStore((s) => sessionLabelFromState(s, sid));
+  const startAsk: VoiceAskContext | null = pending
+    ? pending.kind === 'plan'
+      ? { kind: 'plan', ask: pending.ask }
+      : { kind: 'question', ask: pending.ask, questions: pending.item.questions.map((q) => q.question) }
+    : null;
   // the words of a recording: after what the field holds; ↑ sends them at once, ■ leaves them to be read over. The field
-  // away (another session's tab, the other view) — the words wait after the session's draft, unsent (T-166)
+  // away (another session's tab, the other view, another project) — ■ waits in the draft, ↑ sends in the background (T-343)
   const voice = useVoice(
     {
       key: `chat:${sid}`,
-      keep: (words) => {
-        profileDrafts.userEdited(sid);
-        drafts.edit(sid, joinWords(drafts.text(sid), words));
+      keep: (words, then) => {
+        void handleChatVoiceKeep(sid, words, then, { startAsk, startLabel, toBase64 });
       },
     },
     (words, then) => {
@@ -793,17 +792,19 @@ export function Composer({
 ${draft}` : back);
     if (!touch) field.current?.focus();
   };
-  /** not taken: the words come back, unless the person has typed something new meanwhile; the pictures — before new ones */
+  /** not taken: the words come back, without losing edits made meanwhile; the pictures — before new ones */
   const putBack = (t: string, back: readonly Shot[] = []) => {
-    setText((cur) => {
-      const next = cur ? cur : t;
-      textNow.current = next;
-      return next;
-    });
-    if (!drafts.text(sid) && t) {
-      profileDrafts.userEdited(sid);
-      drafts.edit(sid, t);
+    if (!mounted.current) {
+      if (t) {
+        const next = mergePutBackText(t, drafts.text(sid));
+        profileDrafts.userEdited(sid);
+        drafts.edit(sid, next);
+      }
+      if (back.length) setShotDrafts(sid, [...back, ...getShotDrafts(sid)]);
+      notifyComposerDraft(sid);
+      return;
     }
+    if (t) edit(mergePutBackText(t, textNow.current));
     if (back.length) editShots([...back, ...shotsNow.current]);
   };
   /** `over` — the text to send instead of the field's state (the words of the voice input, set in the same moment) */
@@ -846,7 +847,7 @@ ${draft}` : back);
       return;
     }
     profileDrafts.markStarted(sid);
-    lastSent.set(sid, { text: t, files: sent.map((s) => s.file) });
+    setLastSent(sid, { text: t, files: sent.map((s) => s.file) });
     for (const s of sent) URL.revokeObjectURL(s.url);
     restoreStash(true);
   };
@@ -875,7 +876,7 @@ ${draft}` : back);
   useEffect(() => {
     if (!returned) return;
     actions.takeReturned(returned.id);
-    const mine = lastSent.get(sid);
+    const mine = getLastSent(sid);
     const own = mine && sameWords(mine.text, returned.text) ? mine : undefined;
     const back = own?.text ?? returned.text;
     if (back) edit(text.trim() ? `${back}
@@ -884,7 +885,7 @@ ${text}` : back);
     if (own && returned.images && own.files.length) {
       editShots([...own.files.map(newShot), ...shotsNow.current]);
     }
-    if (own) lastSent.delete(sid);
+    if (own) deleteLastSent(sid);
     if (!touch) field.current?.focus();
     // once per message put back: the text and the pictures of this render are the ones it goes before
   }, [returned?.id]);

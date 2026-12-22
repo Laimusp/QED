@@ -5,8 +5,9 @@
  * ChatGPT (T-169) and gives the words back; a recording that did not go (no network, the service down) is kept for
  * «Повторить» until the next one.
  * The field of a new task (T-120) takes the same microphone, bar and line: its words go into the title, no ↑.
- * The recognition lives outside the field (T-166, voice/jobs.ts): the chat's field going away (another session's tab,
- * the other view) leaves it going — its words wait in the session's draft; the bar is back with the field.
+ * The recognition lives outside the field (T-166, T-343, voice/jobs.ts): the chat's field going away (another session's
+ * tab, the other view, another project) leaves it going — `keep(words, then)` puts ■ words into the session's draft and
+ * sends ↑ words in the background; the bar is back with the field.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { VOICE_MAX_SECONDS } from '@shared/api';
@@ -56,10 +57,10 @@ export interface VoiceField {
   /** the same key after the field comes back (the chat of a session: `chat:<id>`) finds its recognition going */
   key: string;
   /**
-   * Where the words go when the field is away: the chat's draft of its session. None — the field going away drops its
-   * recording and its recognition (a new task's title, a form: their text goes with them).
+   * Where the words go when the field is away: for the chat — into its draft (■) or sent to its session (↑). None — the
+   * field going away drops its recording and its recognition (a new task's title, a form: their text goes with them).
    */
-  keep?: (words: string) => void;
+  keep?: OnWords;
 }
 
 export interface VoiceInput {
@@ -113,6 +114,8 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
         if (k) jobs.begin(key, p.rec.stop(), 'field', k);
         else p.rec.cancel();
       }
+      // Reset local phase so `<Activity mode="hidden">` → `'visible'` never resumes with a stopped recorder handle
+      if (p.kind !== 'idle') go({ kind: 'idle' });
       if (!k) jobs.forget(key);
     },
     [key],

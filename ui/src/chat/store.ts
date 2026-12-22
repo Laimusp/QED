@@ -316,7 +316,12 @@ export function pendingAsk(chat: SessionChat | undefined): PendingAsk | null {
   let found: PendingAsk | null = null;
   for (let i = chat.items.length - 1; i >= 0; i--) {
     const x = chat.items[i];
-    if ((x.kind === 'question' || x.kind === 'plan') && x.ask) {
+    if (x.kind === 'note' && x.note === 'clear') break;
+    if (x.kind === 'question' && x.ask && !x.answers && !x.declined) {
+      found = { ask: x.ask, kind: x.kind, item: x.id };
+      break;
+    }
+    if (x.kind === 'plan' && x.ask && !x.outcome) {
       found = { ask: x.ask, kind: x.kind, item: x.id };
       break;
     }
@@ -369,6 +374,11 @@ export class ChatHub {
 
   get(session: string): SessionChat | undefined {
     return this.chats.get(session);
+  }
+
+  /** Returns the chat whether actively open (`chats`) or cached after leaving a tab/project (`parked`). */
+  peek(session: string): SessionChat | undefined {
+    return this.chats.get(session) ?? this.parked.get(session);
   }
 
   /** For the stall journal (T-208): chats open and kept for the way back, items they hold. */

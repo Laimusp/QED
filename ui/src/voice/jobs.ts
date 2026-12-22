@@ -1,9 +1,10 @@
 /**
- * The recognitions of the voice input by field (T-166, ui/design/voice.md §«Распознавание в фоне»): a recording stopped
- * by ■ or ↑ — or by its field going away — is a job here, outside the field's component. Switching the session's tab or
- * the chat's view no longer drops it: the words go to the field on screen with the same key (`attach`), or, with none,
- * to where that field keeps its text (`keep`: the chat's draft). A field without `keep` (a new task, the provider's
- * form) takes its recognition with it (`forget`): its text goes with it anyway.
+ * The recognitions of the voice input by field (T-166, T-343, ui/design/voice.md §«Распознавание в фоне»): a recording
+ * stopped by ■ or ↑ — or by its field going away — is a job here, outside the field's component. Switching the session's
+ * tab, the chat's view or the project no longer drops it: the words go to the field on screen with the same key
+ * (`attach`), or, with none, to `keep(words, then)` (into the chat's draft for ■, or sent in the background for ↑). A
+ * field without `keep` (a new task, the provider's form) takes its recognition with it (`forget`): its text goes with it
+ * anyway.
  *
  * A hidden page (another browser tab, another app on a phone) does not stop the request — but a phone freezes the page
  * and drops its connections. So once the page is in sight again, a request that went while it was hidden is asked anew
@@ -57,7 +58,7 @@ interface Job {
   /** the recording's name for the server: asked again with it, the server does not recognize it twice */
   id: string;
   then: VoiceThen;
-  keep: ((words: string) => void) | undefined;
+  keep: OnWords | undefined;
   /** the request going: aborted by «отмена», or to ask anew once the page is back */
   attempt: AbortController | null;
   /** the page was hidden while this request went: asked anew once it is back */
@@ -140,7 +141,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     show(key, s, null);
     const field = s.fields[s.fields.length - 1];
     if (field) field(text, j.then);
-    else j.keep?.(text);
+    else j.keep?.(text, j.then);
   };
 
   const run = async (key: string, s: Slot, j: Job, audio: Promise<Blob> | Blob) => {
@@ -191,7 +192,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     }
   };
 
-  const go = (key: string, s: Slot, audio: Promise<Blob> | Blob, then: VoiceThen, id: string, keep: ((words: string) => void) | undefined) => {
+  const go = (key: string, s: Slot, audio: Promise<Blob> | Blob, then: VoiceThen, id: string, keep: OnWords | undefined) => {
     if (s.job) halt(s.job);
     const j: Job = { id, then, keep, attempt: null, hidden: d.hidden(), away: d.hidden(), shown: null };
     s.job = j;
@@ -230,13 +231,13 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       };
     },
     /** A recording ended (■, ↑, or its field went away): recognize it; `keep` — where its words go with no field. */
-    begin(key: string, audio: Promise<Blob> | Blob, then: VoiceThen, keep?: (words: string) => void): void {
+    begin(key: string, audio: Promise<Blob> | Blob, then: VoiceThen, keep?: OnWords): void {
       const s = slotOf(key);
       s.kept = null;
       go(key, s, audio, then, d.newId(), keep);
     },
     /** «Повторить»: the kept recording again, under its id (the server may have its words already). */
-    retry(key: string, keep?: (words: string) => void): void {
+    retry(key: string, keep?: OnWords): void {
       const s = slots.get(key);
       const k = s?.kept;
       if (!s || !k || s.job) return;

@@ -9,17 +9,32 @@ import { CHAT_REF, taskRef } from '@shared/labels';
 import { closeTabAsking, exclusive, openSession, resumeBusy, resumeChat, wakeSession } from '../actions';
 import { agentProgram, agentWho } from '../lib/agent';
 import { ApiError, rest } from '../api';
-import { addToast, clearAttention, getState, isLive, sessionById, setTabView, tasksById, upsertSession } from '../store';
+import { addToast, clearAttention, getState, isLive, sessionById, setTabView, tasksById, upsertSession, type UiState } from '../store';
 import { LOCAL_ECHO_MS, chatHub, type PendingMessage } from './store';
 import type { ChatActions, ChatDbAsk, ChatSaveOutcome } from './types';
 
-/** «T-053 «Показывать сессию…»» / «субагент «…»» / «чат без задачи»: whose chat a notice is about. */
-function who(sessionId: string): string {
-  const s = getState();
+/** «T-053 «Показывать сессию…»» / «проект · T-004 «…»» / «субагент «…»» / «чат без задачи»: whose chat a notice is about. */
+export function sessionLabelFromState(s: Pick<UiState, 'sessions' | 'childSessions' | 'away' | 'tasks'>, sessionId: string, fallback?: string): string {
   const info = sessionById(s, sessionId);
-  if (info?.parent_session) return info.subagent_desc ? `субагент «${info.subagent_desc}»` : 'субагент';
-  const task = info?.task;
-  return task ? taskRef(task, tasksById(s.tasks).get(task)?.title, 30) : CHAT_REF;
+  if (info) {
+    if (info.parent_session) return info.subagent_desc ? `субагент «${info.subagent_desc}»` : 'субагент';
+    const task = info.task;
+    return task ? taskRef(task, tasksById(s.tasks).get(task)?.title, 30) : CHAT_REF;
+  }
+  const away = s.away.find((a) => a.session_id === sessionId);
+  if (away) {
+    const base = away.task ? taskRef(away.task, away.title || undefined, 30) : CHAT_REF;
+    return away.repo_name ? `${away.repo_name} · ${base}` : base;
+  }
+  return fallback ?? CHAT_REF;
+}
+
+export function sessionLabel(sessionId: string, fallback?: string): string {
+  return sessionLabelFromState(getState(), sessionId, fallback);
+}
+
+function who(sessionId: string, fallback?: string): string {
+  return sessionLabel(sessionId, fallback);
 }
 
 /** The server's words (its lines one per line); no answer at all — no connection. */
@@ -32,14 +47,26 @@ function reason(e: unknown): string {
 }
 
 /** Why the session takes no message now (the server's words for the same refusal, src/server/chat/input.ts); null — it takes one. */
-function refusal(session: SessionInfo | undefined): string | null {
+export function sendRefusal(session: SessionInfo | undefined): string | null {
   if (!session) return 'сессии больше нет';
   if (!isLive(session) && !(isIdleAsleep(session) && !session.parent_session)) return 'сессия закончилась — сообщения она не принимает';
-  if (session.state === 'needs_input') return `${agentProgram(agentOf(session))} показывает окно в терминале — ответь там (кнопка «Терминал»)`;
+  if (session.state === 'needs_input') {
+    return session.permission
+      ? `${agentWho(agentOf(session))} просит разрешения — сначала ответь на запрос`
+      : `${agentProgram(agentOf(session))} показывает окно в терминале — ответь там (кнопка «Терминал»)`;
+  }
   return null;
 }
 
-const sessionOf = (id: string): SessionInfo | undefined => sessionById(getState(), id);
+/** Looks up a session across the open project, live child subagents and live sessions of other projects (`away`, T-343). */
+const sessionOf = (id: string): SessionInfo | undefined => {
+  const s = getState();
+  return sessionById(s, id) ?? s.away.find((a) => a.session_id === id);
+};
+
+export function sessionSendRefusal(sessionId: string): string | null {
+  return sendRefusal(sessionOf(sessionId));
+}
 
 /** The server took the message: its echo replaces it; none within LOCAL_ECHO_MS — it goes (`expireLocal`). */
 function awaitEcho(sessionId: string, localId: string): void {
@@ -75,48 +102,63 @@ async function post(sessionId: string, local: PendingMessage): Promise<void> {
   }
 }
 
+export interface SendMessageOptions {
+  /** Wait for server acceptance; on failure remove the optimistic bubble, show a toast and return false (T-343). */
+  awaitDelivery?: boolean;
+  /** Fallback session name for toasts if the session already left the store. */
+  fallbackLabel?: string;
+}
+
 /**
  * A message or a slash command, as typed (spaces at the ends dropped), with its pictures (base64). true — taken: it
  * shows at once as the board's own message, and whether it went shows on it; false — not taken (empty, too long, the
  * session takes no input), a notice says why and the text and the pictures stay where they were.
  */
-export async function sendMessage(sessionId: string, typed: string, pictures: readonly string[] = []): Promise<boolean> {
+export async function sendMessage(
+  sessionId: string,
+  typed: string,
+  pictures: readonly string[] = [],
+  opts: SendMessageOptions = {},
+): Promise<boolean> {
+  const label = () => who(sessionId, opts.fallbackLabel);
   const text = typed.trim();
   if (!text && !pictures.length) return false;
   if (text.length > CHAT_SEND_MAX) {
-    addToast('error', `${who(sessionId)}: сообщение длиннее ${CHAT_SEND_MAX.toLocaleString('ru-RU')} знаков — сократи его`);
+    addToast('error', `${label()}: сообщение длиннее ${CHAT_SEND_MAX.toLocaleString('ru-RU')} знаков — сократи его`);
     return false;
   }
   const tooMany = picturesRefusal(pictures.length, pictures.reduce((n, p) => n + base64Bytes(p), 0));
   if (tooMany) {
-    addToast('error', `${who(sessionId)}: ${tooMany}`);
+    addToast('error', `${label()}: ${tooMany}`);
     return false;
   }
-  const no = refusal(sessionOf(sessionId));
+  const no = sendRefusal(sessionOf(sessionId));
   if (no) {
-    addToast('info', `${who(sessionId)}: ${no}`);
+    addToast('info', `${label()}: ${no}`);
     return false;
   }
   clearAttention(sessionId);
   // Enter and a press of «send» together: one message
   if (chatHub.justSent(sessionId, text, pictures.length)) return true;
   const local = chatHub.addLocal(sessionId, text, pictures);
-  if (local) {
+  if (local && !opts.awaitDelivery) {
     void post(sessionId, local);
     return true;
   }
   try {
     await rest.chat(sessionId, sendBody(text, pictures));
+    if (local) awaitEcho(sessionId, local.id);
     return true;
   } catch (e) {
-    addToast('error', `${who(sessionId)}: сообщение не отправлено: ${reason(e)}`);
+    if (local) chatHub.dropLocal(sessionId, local.id);
+    addToast('error', `${label()}: сообщение не отправлено: ${reason(e)}`);
     return false;
   }
 }
 
 /** A message that did not go, again: at the end of the chat, as just sent. */
 export function retryMessage(sessionId: string, localId: string): void {
-  const no = refusal(sessionOf(sessionId));
+  const no = sendRefusal(sessionOf(sessionId));
   if (no) {
     chatHub.failLocal(sessionId, localId, no);
     return;
@@ -154,7 +196,7 @@ const ANSWERED_KEEP = 200;
  * Answers what the hook holds — the first answer counts, from any board (409 — answered already or gone, a notice with
  * the server's words). A press while the answer is on its way waits for it; an ask this board answered stays answered.
  */
-export function answerAsk(sessionId: string, body: ChatAnswerRequest, failed: string): Promise<boolean> {
+export function answerAsk(sessionId: string, body: ChatAnswerRequest, failed: string, fallbackLabel?: string): Promise<boolean> {
   const nativeForm = body.terminal && body.ask.startsWith('agy-ask:');
   const key = `${sessionId}\u0000${body.ask}${nativeForm ? '\u0000terminal' : ''}`;
   if (answered.has(key)) return Promise.resolve(true);
@@ -169,7 +211,7 @@ export function answerAsk(sessionId: string, body: ChatAnswerRequest, failed: st
       clearAttention(sessionId);
       return true;
     } catch (e) {
-      addToast('error', `${who(sessionId)}: ${failed}: ${reason(e)}`);
+      addToast('error', `${who(sessionId, fallbackLabel)}: ${failed}: ${reason(e)}`);
       return false;
     } finally {
       inFlight.delete(key);
