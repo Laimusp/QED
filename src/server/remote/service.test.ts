@@ -271,11 +271,14 @@ describe('connections through a separate proxy or TLS listener', () => {
     const cookie = s.remote.devices.pairStatus(claim.request).setCookie!.split(';')[0];
     const headers = { host, cookie, origin: public_url };
     expect(await request(port, headers)).toBe(200);
-    expect(device.permissions).toEqual({ board: true, files: false, commands: false });
+    expect(device.permissions).toEqual({ board: true, files: false, commands: false, settings: false });
     const route = '/api/remote/devices/' + device.id;
     for (const p of ['/api/settings', route]) expect(await request(port, headers, p, 'PATCH')).toBe(403);
-    for (const patch of [{}, { board: 1 }, { commands: 'yes' }, { files: true, admin: true }])
+    for (const patch of [{}, { board: 1 }, { commands: 'yes' }, { settings: 'yes' }, { files: true, admin: true }])
       expect((await pc(s.srv.url, 'PATCH', route, patch)).status).toBe(400);
+    expect((await pc(s.srv.url, 'PATCH', route, { settings: true })).status).toBe(200);
+    expect(s.remote.devices.get(device.id)?.permissions).toEqual({ board: true, files: false, commands: false, settings: true });
+    expect((await pc(s.srv.url, 'PATCH', route, { settings: false })).status).toBe(200);
     expect(() => s.remote.devices.issueAgentInstall(device.id, 'windows')).toThrow();
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers });
     await new Promise<void>((resolve, reject) => ws.once('open', resolve).once('error', reject));
@@ -286,7 +289,7 @@ describe('connections through a separate proxy or TLS listener', () => {
     expect(await closed).toBe(WS_CLOSE_UNPAIRED);
     expect(s.remote.devices.takeAgentInstall(token)).toBeNull();
     expect(await request(port, headers)).toBe(401);
-    expect(s.remote.devices.get(device.id)?.permissions).toEqual({ board: false, files: true, commands: false });
+    expect(s.remote.devices.get(device.id)?.permissions).toEqual({ board: false, files: true, commands: false, settings: false });
     await configure(s, { ...proxy, public_url: 'http://invalid.test' });
     expect(s.remote.listenerPort()).toBeNull();
   });

@@ -12,6 +12,7 @@ import { ReattachGate } from './lib/reattach';
 import { loadHelpers, startHelperLimits } from './helpers';
 import { startLimits } from './limits';
 import { startNotifications } from './notify';
+import { updateMeDevice } from './remote/access';
 import { loadCodexModels, loadModels, loadSettings } from './settings';
 import { acceptsInput, applyServer, clearAttention, closeCardMenu, closeTab, getState, isLive, openRecord, revived, selectTask, sessionById, sessionsById, setConn, setDockOpen, setPickerOpen, setSettingsTheme, subscribe, tabDropped } from './store';
 import mobileCss from './styles/mobile.css?inline';
@@ -55,6 +56,11 @@ export function boot(opts: BootOptions = {}): void {
       // the drafts of the chat field (T-148): the store keeps none of them
       if (isDraftMessage(msg)) {
         drafts.receive(msg);
+        return;
+      }
+      // live update of this device's own permissions/info (T-341)
+      if (msg.type === 'me') {
+        updateMeDevice(msg.device);
         return;
       }
       // read before the store takes the message: the session ended until now

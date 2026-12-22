@@ -27,7 +27,7 @@
 import type http from 'node:http';
 import type https from 'node:https';
 import { WebSocketServer, type WebSocket, type RawData } from 'ws';
-import { CHAT_DEVICE_PAGE, CHAT_PAGE, DRAFT_TEXT_MAX, ROUTES, WS_CLOSE_UNPAIRED, isPresenceClientKind, type ClientMessage, type PresenceClientKind, type ServerMessage } from '../shared/api.js';
+import { CHAT_DEVICE_PAGE, CHAT_PAGE, DRAFT_TEXT_MAX, ROUTES, WS_CLOSE_UNPAIRED, isPresenceClientKind, type ClientMessage, type DeviceInfo, type PresenceClientKind, type ServerMessage } from '../shared/api.js';
 import { shorten } from '../shared/labels.js';
 import { slimState, type App } from './app.js';
 import { isLiveState } from './graph.js';
@@ -128,6 +128,8 @@ interface Client {
   stateDue: boolean;
   /** drafts changed while hidden: send snapshot on `presence` visible */
   draftsDue: boolean;
+  /** this device's own info/permissions changed while hidden: send `me` on `presence` visible (T-341) */
+  deviceDue: boolean;
   /** the project of the last state synced to this client */
   root: string | null;
 }
@@ -147,11 +149,15 @@ export interface WsDeviceGate {
   authenticate(cookieHeader: string | string[] | undefined): { id: string } | null;
   /** the device is still paired */
   paired(id: string): boolean;
+  /** current info of a paired device, pushed to its own sockets as `{type:'me', device}` (T-341) */
+  deviceInfo?(id: string): DeviceInfo | null;
   connected(id: string, conn: object): void;
   disconnected(id: string, conn: object): void;
   presence(id: string, conn: object, visible: boolean): void;
   /** calls `listener` with the id of every device that loses access; returns the unsubscribe */
   onRevoked(listener: (id: string) => void): () => void;
+  /** calls `listener` with the id of a device whose permissions changed while it still has board access; returns the unsubscribe */
+  onUpdated?(listener: (id: string) => void): () => void;
 }
 
 export interface WsOptions {
@@ -255,6 +261,18 @@ export function attachWs(server: http.Server | https.Server, app: App, log: (lin
   };
   const offRevoked = dev?.onRevoked((id) => {
     for (const c of clients) if (c.device === id) closeUnpaired(c);
+  });
+  const offUpdated = dev?.onUpdated?.((id) => {
+    const info = dev.deviceInfo?.(id) ?? null;
+    if (!info) return;
+    for (const c of clients) {
+      if (c.device !== id) continue;
+      if (c.hidden) {
+        c.deviceDue = true;
+        continue;
+      }
+      send(c, { type: 'me', device: info });
+    }
   });
 
   const sendRaw = (c: Client, text: string): void => {
@@ -676,6 +694,7 @@ export function attachWs(server: http.Server | https.Server, app: App, log: (lin
       stateSeq,
       stateDue: false,
       draftsDue: false,
+      deviceDue: false,
       root: null,
     };
     clients.add(c);
@@ -725,6 +744,11 @@ export function attachWs(server: http.Server | https.Server, app: App, log: (lin
     if (!(since !== null && sinceRepo !== undefined && replayDeltas(c, since, sinceRepo))) sendState(c);
     // the drafts of the chat field (T-148): off too — the board then knows the server has them and sends none
     send(c, { type: 'drafts', ...app.drafts.snapshot() });
+    // current permissions/info of this device on (re)connect (T-341)
+    if (dev && device) {
+      const info = dev.deviceInfo?.(device) ?? null;
+      if (info) send(c, { type: 'me', device: info });
+    }
   });
 
   // `error` frames become notifications in the UI: no session ids (a UUID tells a person nothing)
@@ -796,6 +820,11 @@ export function attachWs(server: http.Server | https.Server, app: App, log: (lin
         if (c.draftsDue) {
           c.draftsDue = false;
           send(c, { type: 'drafts', ...app.drafts.snapshot() });
+        }
+        if (c.deviceDue) {
+          c.deviceDue = false;
+          const info = dev.deviceInfo?.(c.device) ?? null;
+          if (info) send(c, { type: 'me', device: info });
         }
         for (const [session, sub] of c.chats) {
           if (!sub.paused) continue;
@@ -980,6 +1009,7 @@ export function attachWs(server: http.Server | https.Server, app: App, log: (lin
       for (const t of detachTimers.values()) clearTimeout(t);
       detachTimers.clear();
       offRevoked?.();
+      offUpdated?.();
       app.off('message', onBroadcast);
       app.pty.off('data', onPtyData);
       app.off('pty-restart', onPtyRestart);

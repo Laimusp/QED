@@ -65,7 +65,7 @@ describe('REST of the access from other devices', () => {
     await remoteRest.cancelPairing();
     await remoteRest.decide('req-1', true);
     await remoteRest.revoke('dev/1');
-    await remoteRest.permissions('dev/1', { files: true });
+    await remoteRest.permissions('dev/1', { files: true, settings: true });
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       'GET /api/remote',
       'PUT /api/remote/dns-key',
@@ -80,7 +80,7 @@ describe('REST of the access from other devices', () => {
     ]);
     expect(calls[1].body).toEqual({ key: 'k3y', provider: 'cloudflare' });
     expect(calls[1].headers['content-type']).toBe('application/json');
-    expect(calls[9].body).toEqual({ files: true });
+    expect(calls[9].body).toEqual({ files: true, settings: true });
     expect(calls[7].body).toEqual({ request: 'req-1', approve: true });
     expect(calls[0].headers['content-type']).toBeUndefined();
   });
@@ -155,6 +155,52 @@ describe('answers read defensively', () => {
       where: 'device',
       remote_url: 'https://qed.example.com',
       device: { id: 'd1', name: 'iPhone · Safari', added: '2026-10-23T10:00:00Z', last_seen: null, online: true, push: true, agent: null },
+    });
+    expect(
+      asMe({
+        where: 'device',
+        remote_url: 'https://qed.example.com',
+        device: {
+          id: 'd2',
+          name: 'Mac · Safari',
+          added: '2026-12-22T10:00:00Z',
+          last_seen: null,
+          online: true,
+          push: false,
+          permissions: { board: true, files: false, commands: false, settings: true },
+        },
+      }),
+    ).toEqual({
+      where: 'device',
+      remote_url: 'https://qed.example.com',
+      device: {
+        id: 'd2',
+        name: 'Mac · Safari',
+        added: '2026-12-22T10:00:00Z',
+        last_seen: null,
+        online: true,
+        push: false,
+        permissions: { board: true, files: false, commands: false, settings: true },
+        agent: null,
+      },
+    });
+    expect(
+      asMe({
+        where: 'device',
+        remote_url: 'https://qed.example.com',
+        device: {
+          id: 'd3',
+          name: 'Old',
+          added: '2026-12-22T10:00:00Z',
+          last_seen: null,
+          online: true,
+          push: false,
+          permissions: { board: true, files: true, commands: false, settings: 'yes' },
+        },
+      }),
+    ).toMatchObject({
+      where: 'device',
+      device: { permissions: { board: true, files: true, commands: false, settings: false } },
     });
     expect(asMe({ where: 'device', device: { id: 1 } })).toBe(null);
     expect(asMe(null)).toBe(null);

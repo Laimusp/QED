@@ -1,6 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import type { UpdateRun, UpdateState } from '@shared/api';
+import { UpdateButton } from './components/UpdateButton';
 import { going, releaseDate, updateOutcome, updateView } from './lib/update';
+import { resetAccess } from './remote/access';
+import { resetStore, setState } from './store';
 
 const now = Date.parse('2026-11-04T15:00:00Z');
 const offer: UpdateState = {
@@ -61,5 +66,44 @@ describe('T-184: the end of an update on a board', () => {
 
   it('an update going says nothing yet', () => {
     expect(updateOutcome({ ...offer, run: run({ step: 3 }) }, '0.1.0', null, null)).toBeNull();
+  });
+});
+
+describe('T-341: UpdateButton visibility by device settings permission', () => {
+  afterEach(() => {
+    resetAccess();
+    resetStore();
+  });
+
+  it('shows the offer on PC and devices with settings permission, hides offer (but keeps progress) without it', () => {
+    setState({ update: offer });
+    resetAccess({ phase: 'board', me: { where: 'pc', remote_url: null } });
+    expect(renderToStaticMarkup(createElement(UpdateButton))).toContain('Обновить до 0.2.0');
+
+    resetAccess({
+      phase: 'board',
+      me: {
+        where: 'device',
+        remote_url: 'https://board.example.org',
+        device: { id: 'd1', name: 'MacBook', added: '', last_seen: null, online: true, push: false, permissions: { board: true, files: false, commands: false, settings: false } },
+      },
+    });
+    expect(renderToStaticMarkup(createElement(UpdateButton))).toBe('');
+
+    // Running update progress remains visible even without settings permission
+    setState({ update: { ...offer, run: run({ step: 2 }) } });
+    expect(renderToStaticMarkup(createElement(UpdateButton))).toContain('Собираю · 2 из 3');
+
+    // Granting settings permission shows the update button on the device
+    setState({ update: offer });
+    resetAccess({
+      phase: 'board',
+      me: {
+        where: 'device',
+        remote_url: 'https://board.example.org',
+        device: { id: 'd1', name: 'MacBook', added: '', last_seen: null, online: true, push: false, permissions: { board: true, files: false, commands: false, settings: true } },
+      },
+    });
+    expect(renderToStaticMarkup(createElement(UpdateButton))).toContain('Обновить до 0.2.0');
   });
 });

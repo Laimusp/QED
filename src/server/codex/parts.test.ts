@@ -118,15 +118,30 @@ describe('the host of a session in its pty', () => {
     expect(hostEnv({ task: null, session_id: 'sid', cwd: 'C:/r' }, 4242, { no_proxy: 'corp.lan' }).NO_PROXY).toBe('corp.lan,127.0.0.1,localhost');
   });
 
-  it('T-231: the spec gives the providers to the app-server and to the terminal, after the terminal own flags', () => {
-    const args = ['-c', 'model_providers.qed-a.name="A"'];
-    const file = writeHostSpec(`t231-${process.pid}`, 4321, args);
+  it('T-231, T-339: writeHostSpec separates serverArgs from tuiArgs and passes only TUI_ARGS + provider overrides to the terminal', () => {
+    const providerArgs = ['-c', 'model_providers.qed-a.name="A"'];
+    const serverArgs = [
+      ...providerArgs,
+      '-c', 'sandbox_mode="workspace-write"',
+      '-c', 'approval_policy="on-request"',
+      '-c', 'mcp_servers.legacy.enabled=false',
+      '-c', 'mcp_servers.qed.url="http://127.0.0.1:4242/mcp?session=s1"',
+    ];
+    const file = writeHostSpec(`t231-${process.pid}`, 4321, serverArgs, { tuiArgs: providerArgs });
+    const defaultFile = writeHostSpec(`t339-default-${process.pid}`, 4322, serverArgs);
     try {
       const spec = readSpec(file);
-      expect(spec.serverArgs).toEqual(args);
-      expect(spec.tuiArgs).toEqual([...TUI_ARGS, ...args]);
+      expect(spec.serverArgs).toEqual(serverArgs);
+      expect(spec.tuiArgs).toEqual([...TUI_ARGS, ...providerArgs]);
+      expect(spec.tuiArgs.join(' ')).not.toMatch(/sandbox_mode|approval_policy|mcp_servers/);
+
+      // Without explicit tuiArgs, serverArgs must never leak into the terminal's arguments
+      const def = readSpec(defaultFile);
+      expect(def.serverArgs).toEqual(serverArgs);
+      expect(def.tuiArgs).toEqual(TUI_ARGS);
     } finally {
       fs.rmSync(file, { force: true });
+      fs.rmSync(defaultFile, { force: true });
     }
   });
 

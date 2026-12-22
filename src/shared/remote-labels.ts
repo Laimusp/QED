@@ -11,6 +11,7 @@ export const DEVICE_PERMISSION_LABEL: Record<keyof DevicePermissions, string> = 
   board: 'Доска',
   files: 'Приём файлов',
   commands: 'Выполнение команд',
+  settings: 'Настройки',
 };
 
-export const BOARD_ONLY: Readonly<DevicePermissions> = Object.freeze({ board: true, files: false, commands: false });
+export const BOARD_ONLY: Readonly<DevicePermissions> = Object.freeze({ board: true, files: false, commands: false, settings: false });

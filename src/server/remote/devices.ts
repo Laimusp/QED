@@ -188,15 +188,15 @@ export interface DeviceRegistry {
   /** the device's mini-agent lost its key (removed on the PC or on the device), the device stays paired (T-314) */
   on(event: 'agent-removed', listener: (id: string) => void): this;
   /** a new install line was taken: the agent of the older install has a key no more (T-314) */
-  on(event: 'agent-replaced' | 'permissions' | 'board-closed', listener: (id: string) => void): this;
+  on(event: 'agent-replaced' | 'permissions' | 'board-closed' | 'device-updated', listener: (id: string) => void): this;
   off(event: 'change', listener: () => void): this;
   off(event: 'revoked', listener: (id: string) => void): this;
   off(event: 'agent-removed', listener: (id: string) => void): this;
-  off(event: 'agent-replaced' | 'permissions' | 'board-closed', listener: (id: string) => void): this;
+  off(event: 'agent-replaced' | 'permissions' | 'board-closed' | 'device-updated', listener: (id: string) => void): this;
   emit(event: 'change'): boolean;
   emit(event: 'revoked', id: string): boolean;
   emit(event: 'agent-removed', id: string): boolean;
-  emit(event: 'agent-replaced' | 'permissions' | 'board-closed', id: string): boolean;
+  emit(event: 'agent-replaced' | 'permissions' | 'board-closed' | 'device-updated', id: string): boolean;
 }
 
 export class DeviceRegistry extends EventEmitter {
@@ -446,6 +446,14 @@ export class DeviceRegistry extends EventEmitter {
     return !!d && (d.permissions ?? BOARD_ONLY).board;
   }
 
+  /** The device is paired with board access and has the «Настройки» right (T-341). */
+  canSettings(id: string): boolean {
+    this.sync();
+    const d = this.byId(id);
+    const p = d?.permissions ?? BOARD_ONLY;
+    return !!d && p.board && p.settings;
+  }
+
   /**
    * The device of a request by its Cookie header; null — no cookie, a forged or stale one, a revoked device. A found
    * device's `last_seen` moves (memory now, the file within a minute).
@@ -518,6 +526,12 @@ export class DeviceRegistry extends EventEmitter {
     }
     if ((before.files && !next.files) || (before.commands && !next.commands)) {
       this.emit('permissions', id);
+    }
+    if (
+      next.board &&
+      (before.board !== next.board || before.files !== next.files || before.commands !== next.commands || before.settings !== next.settings)
+    ) {
+      this.emit('device-updated', id);
     }
   }
 
@@ -1124,7 +1138,10 @@ export function parseDevicesFile(raw: unknown): { devices: StoredDevice[]; skipp
     const agent = parseAgent(d.agent);
     const p = d.permissions as Partial<DevicePermissions> | undefined;
     // Older pairings keep board access only. Malformed explicit values never grant a permission.
-    const permissions = p === undefined ? undefined : { board: p?.board === true, files: p?.files === true, commands: p?.commands === true };
+    const permissions =
+      p === undefined
+        ? undefined
+        : { board: p?.board === true, files: p?.files === true, commands: p?.commands === true, settings: p?.settings === true };
     devices.push({
       id: d.id,
       name: deviceName(d.name),

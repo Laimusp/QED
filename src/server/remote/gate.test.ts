@@ -615,9 +615,10 @@ describe('the device listener', () => {
 
   it('the PC’s own routes from a device → 403 pc-only, with its cookie or without; tricks with the path change nothing', async () => {
     const { cookie } = await pairDevice(r, 'Планшет');
-    const routes: Array<[string, string]> = [
+    const pcOnlyRoutes: Array<[string, string]> = [
       ['POST', '/api/shutdown'],
       ['POST', '/api/repos/pick'],
+      ['POST', '/api/notify'],
       ['POST', '/hook'],
       ['POST', '/hook/agents'],
       // the chat's http hooks of Claude Code (T-053): the PC's own, a device neither prints into nor answers for Claude Code
@@ -631,21 +632,36 @@ describe('the device listener', () => {
       ['POST', '/api/remote/cert'],
       ['POST', '/api/remote/check'],
       ['DELETE', '/api/remote/devices/AAAAAAAAAAAA'],
-      ['PATCH', '/api/settings'],
-      ['PATCH', '/api/helpers/codex'],
-      ['PATCH', '/api/voice'],
-      ['POST', '/api/update'],
-      ['POST', '/api/providers'],
       ['PATCH', '/api/remote/devices/abc'],
       ['POST', '/api/x/../shutdown'],
       ['POST', '/api/remote/../remote/pairing'],
     ];
-    for (const [method, p] of routes) {
+    for (const [method, p] of pcOnlyRoutes) {
       for (const c of [cookie, undefined]) {
         const res = await dreq<ErrorResponse>(r.port, method, p, { cookie: c, body: {} });
         expect(res.status, `${method} ${p}`).toBe(403);
         expect(res.body.code).toBe('pc-only');
       }
+    }
+    // Settings and update routes require auth first (401 without cookie) and the settings right (403 pc-only by default).
+    const settingsRoutes: Array<[string, string]> = [
+      ['PATCH', '/api/settings'],
+      ['PATCH', '/api/helpers/codex'],
+      ['PATCH', '/api/voice'],
+      ['POST', '/api/voice/check'],
+      ['POST', '/api/update'],
+      ['POST', '/api/providers'],
+      ['POST', '/api/roles'],
+      ['POST', '/api/roles/rules'],
+      ['POST', '/api/profiles'],
+    ];
+    for (const [method, p] of settingsRoutes) {
+      const authed = await dreq<ErrorResponse>(r.port, method, p, { cookie, body: {} });
+      expect(authed.status, `${method} ${p} (paired default)`).toBe(403);
+      expect(authed.body.code, `${method} ${p} (paired default)`).toBe('pc-only');
+      const unauthed = await dreq<ErrorResponse>(r.port, method, p, { body: {} });
+      expect(unauthed.status, `${method} ${p} (unpaired)`).toBe(401);
+      expect(unauthed.body.code, `${method} ${p} (unpaired)`).toBe('unpaired');
     }
     expect((await dreq(r.port, 'POST', '/api/remote%2Fpairing', { cookie })).status).toBe(404);
     expect((await dreq(r.port, 'POST', '/API/SHUTDOWN', { cookie })).status).toBe(405);
@@ -660,6 +676,109 @@ describe('the device listener', () => {
     expect(after.status).toBe(200);
     expect(after.body.pairing).toBeNull();
     expect(r.srv.app.onShutdownRequest).not.toBeNull();
+  });
+
+  it('T-341: settings permission unlocks all program settings and update routes with live WS push while PC-only routes stay locked', async () => {
+    const mac = await pairDevice(r, 'MacBook');
+    const phone = await pairDevice(r, 'Телефон');
+    const macWs = await dws(r.port, { cookie: mac.cookie });
+    const phoneWs = await dws(r.port, { cookie: phone.cookie });
+    try {
+      // Initial WS connect carries current DeviceInfo with settings: false
+      const initMe = (await macWs.wait((m) => m.type === 'me')) as Extract<ServerMessage, { type: 'me' }>;
+      expect(initMe.device.id).toBe(mac.id);
+      expect(initMe.device.permissions).toEqual({ board: true, files: false, commands: false, settings: false });
+
+      // Enable settings for MacBook on PC → live WS push only to MacBook, not Phone
+      const markPhone = phoneWs.all.length;
+      const grant = await pc<RemoteStatus>(r.srv.url, 'PATCH', `/api/remote/devices/${mac.id}`, { settings: true });
+      expect(grant.status).toBe(200);
+      const grantedMe = (await macWs.wait((m) => m.type === 'me' && m.device.permissions?.settings === true)) as Extract<ServerMessage, { type: 'me' }>;
+      expect(grantedMe.device.id).toBe(mac.id);
+
+      // /api/me reflects settings: true for MacBook and false for Phone
+      const meMac = await dreq<MeResponse>(r.port, 'GET', '/api/me', { cookie: mac.cookie });
+      expect(meMac.body).toMatchObject({ where: 'device', device: { id: mac.id, permissions: { settings: true } } });
+      const mePhone = await dreq<MeResponse>(r.port, 'GET', '/api/me', { cookie: phone.cookie });
+      expect(mePhone.body).toMatchObject({ where: 'device', device: { id: phone.id, permissions: { settings: false } } });
+
+      // MacBook can now change settings and reach helpers, providers, voice, roles, profiles and update routes
+      const patched = await dreq<{ settings: { draft_sync: boolean; agent_permissions: string } }>(r.port, 'PATCH', '/api/settings', {
+        cookie: mac.cookie,
+        origin: ORIGIN,
+        body: { draft_sync: true, agent_permissions: 'full' },
+      });
+      expect(patched.status).toBe(200);
+      expect(patched.body.settings).toMatchObject({ draft_sync: true, agent_permissions: 'full' });
+
+      for (const [method, p, body] of [
+        ['PATCH', '/api/helpers/codex', {}],
+        ['POST', '/api/providers', {}],
+        ['PATCH', '/api/voice', {}],
+        ['POST', '/api/roles', {}],
+        ['POST', '/api/roles/rules', {}],
+        ['POST', '/api/profiles', {}],
+        ['POST', '/api/update', { version: '99.0.0' }],
+      ] as const) {
+        const res = await dreq<ErrorResponse>(r.port, method, p, { cookie: mac.cookie, origin: ORIGIN, body });
+        expect(res.status, `${method} ${p} allowed for mac`).not.toBe(403);
+        expect(res.body?.code, `${method} ${p} not pc-only`).not.toBe('pc-only');
+      }
+
+      // Phone without settings right is still blocked on settings and update
+      for (const [method, p] of [
+        ['PATCH', '/api/settings'],
+        ['POST', '/api/update'],
+        ['POST', '/api/roles/rules'],
+      ] as const) {
+        const res = await dreq<ErrorResponse>(r.port, method, p, { cookie: phone.cookie, origin: ORIGIN, body: {} });
+        expect(res.status, `${method} ${p} blocked for phone`).toBe(403);
+        expect(res.body.code).toBe('pc-only');
+      }
+      expect(phoneWs.all.slice(markPhone).some((m) => m.type === 'me')).toBe(false);
+
+      // Strictly PC-only routes stay 403 pc-only even for MacBook with settings: true
+      for (const [method, p] of [
+        ['GET', '/api/remote'],
+        ['POST', '/api/remote/pairing'],
+        ['PATCH', `/api/remote/devices/${mac.id}`],
+        ['DELETE', `/api/remote/devices/${phone.id}`],
+        ['POST', '/api/shutdown'],
+        ['POST', '/api/repos/pick'],
+        ['POST', '/hook'],
+        ['POST', '/hook/ask'],
+        ['POST', '/api/notify'],
+        ['GET', '/api/device-agents'],
+        ['POST', '/api/device-jobs'],
+        ['POST', '/api/sessions/subagent'],
+      ] as const) {
+        const res = await dreq<ErrorResponse>(r.port, method, p, { cookie: mac.cookie, origin: ORIGIN, body: {} });
+        expect(res.status, `${method} ${p} stays pc-only`).toBe(403);
+        expect(res.body.code, `${method} ${p} code pc-only`).toBe('pc-only');
+      }
+
+      // Revoking settings right on PC pushes live WS update and blocks writes immediately
+      const revokeSettings = await pc<RemoteStatus>(r.srv.url, 'PATCH', `/api/remote/devices/${mac.id}`, { settings: false });
+      expect(revokeSettings.status).toBe(200);
+      await macWs.wait((m) => m.type === 'me' && m.device.permissions?.settings === false);
+      const afterRevoke = await dreq<ErrorResponse>(r.port, 'PATCH', '/api/settings', {
+        cookie: mac.cookie,
+        origin: ORIGIN,
+        body: { draft_sync: false },
+      });
+      expect(afterRevoke.status).toBe(403);
+      expect(afterRevoke.body.code).toBe('pc-only');
+      const updAfterRevoke = await dreq<ErrorResponse>(r.port, 'POST', '/api/update', {
+        cookie: mac.cookie,
+        origin: ORIGIN,
+        body: { version: '99.0.0' },
+      });
+      expect(updAfterRevoke.status).toBe(403);
+      expect(updAfterRevoke.body.code).toBe('pc-only');
+    } finally {
+      macWs.ws.close();
+      phoneWs.ws.close();
+    }
   });
 
   it('a forged or stale cookie → 401 on REST and WebSocket; a revoke closes both tabs of the device with 4401 at once', async () => {

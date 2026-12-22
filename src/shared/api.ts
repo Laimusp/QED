@@ -63,7 +63,7 @@ export const ROUTES = {
   profiles: '/api/profiles', // GET → ProfilesResponse; POST ProfileSave → ProfilesResponse; /api/profiles/:id PUT ProfileSave, DELETE → ProfilesResponse
   // ---- agent roles: a subagent on its own model for its own part of the work (T-293, SPEC §«HTTP/WS API» «Роли агентов») ----
   roles: '/api/roles', // GET → RolesResponse; POST RoleSave → RolesResponse (a role of the person's own); /api/roles/:id PUT RoleSave → RolesResponse, DELETE → RolesResponse (own — gone, ready-made — back as it came)
-  roleRules: '/api/roles/rules', // POST RoleRulesRequest → RoleRulesResponse: the board's background model writes «Когда звать», «Когда НЕ звать», «Что передать роли» (PC only)
+  roleRules: '/api/roles/rules', // POST RoleRulesRequest → RoleRulesResponse: the board's background model writes «Когда звать», «Когда НЕ звать», «Что передать роли» (PC or device with settings permission)
   roleLog: '/api/roles/log', // GET → RoleLogResponse: the latest calls of the roles, newest first
   // ---- model providers: other services' models in the sessions (T-134, SPEC §«HTTP/WS API» «Провайдеры моделей») ----
   providers: '/api/providers', // GET → ProvidersResponse; POST ProviderConnect → ProviderReport («Подключить»)
@@ -2784,6 +2784,7 @@ export interface DevicePermissions {
   board: boolean;
   files: boolean;
   commands: boolean;
+  settings: boolean;
 }
 
 export interface DeviceInfo {
@@ -3836,6 +3837,8 @@ export type ServerMessage =
   | { type: 'pong'; seq?: number }
   /** to the PC board only: the access from other devices changed (a pairing request, a device online, the certificate) */
   | { type: 'remote'; remote: RemoteStatus }
+  /** to this device's own sockets only (T-341): its DeviceInfo changed (permissions, mini-agent, push) */
+  | { type: 'me'; device: DeviceInfo }
   /** the chat of a session as it is now: the answer to `chat-open` (and after a gap the board cannot fill) */
   | { type: 'chat'; snapshot: ChatSnapshot }
   /**

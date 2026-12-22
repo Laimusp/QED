@@ -14,7 +14,7 @@ import { CODEX_CHAT_UNNAMED } from '../chats.js';
 import { CodexChat } from './chat.js';
 import { CodexDriver } from './driver.js';
 import { RELOAD_SERVER_HOLD_MS, ackFileOf, clearStaleReload, codexSpawnSpec, readHostAck, readSpec, readThreadFile, runCodexHost, waitChildExit } from './host.js';
-import { disabledMcpArgs, readOnlyMcpArgs, hostEnv, qedCodexMcpArgs, threadParams, writeHostSpec } from './launch.js';
+import { disabledMcpArgs, readOnlyMcpArgs, hostEnv, qedCodexMcpArgs, threadParams, TUI_ARGS, writeHostSpec } from './launch.js';
 import { CodexSessions } from './registry.js';
 import { CODEX_REWOUND_DIR, readThreadRolloutPath } from './rolloutcut.js';
 import { CodexSession, LIMIT_BACK_NOTE, READY_WAIT_MS, developerItem, failureKind, hostFiles, keptNote, OPENED_NOTE, qedSkillsDir, readHistory, recoverInterruptedRewind, turnInput, type CodexApp, type CodexHostReloadOps, type CodexTurnOutcome } from './session.js';
@@ -2382,34 +2382,38 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
       const prevBin = process.env.QED_CODEX_BIN;
       process.env.QED_CODEX_BIN = fakeBin;
       const readTrace = () => (fs.existsSync(traceFile) ? fs.readFileSync(traceFile, 'utf8').trim().split('\n').filter(Boolean) : []);
-      const hostDone = runCodexHost(specPath, { stopHoldMs: 250, serverHoldMs: 250 });
+      const hostDone = runCodexHost(specPath, { stopHoldMs: 600, serverHoldMs: 600 });
+      let hbStop: ReturnType<typeof setInterval> | null = null;
+      let hbSrv: ReturnType<typeof setInterval> | null = null;
       try {
         expect(await waitFor(() => readTrace().filter((l) => l.startsWith('tui:start:')).length >= 1, 5_000)).toBe(true);
         const nonce = 'hb-nonce-1';
         fs.writeFileSync(tf, JSON.stringify({ thread: TID, reload: { id: nonce, phase: 'stop', ts: Date.now() } }), 'utf8');
+        hbStop = setInterval(() => {
+          fs.writeFileSync(tf, JSON.stringify({ thread: TID, reload: { id: nonce, phase: 'stop', ts: Date.now() } }), 'utf8');
+        }, 100);
         expect(await waitFor(() => readHostAck(af)?.stopped === nonce, 5_000)).toBe(true);
 
-        // Long cut (550ms > 250ms stopHoldMs) with 60ms heartbeats: server #2 MUST NOT start until cut finishes!
-        const hbStop = setInterval(() => {
-          fs.writeFileSync(tf, JSON.stringify({ thread: TID, reload: { id: nonce, phase: 'stop', ts: Date.now() } }), 'utf8');
-        }, 60);
-        await new Promise((r) => setTimeout(r, 550));
+        // Long cut (950ms > 600ms stopHoldMs) with 100ms heartbeats: server #2 MUST NOT start until cut finishes!
+        await new Promise((r) => setTimeout(r, 950));
         clearInterval(hbStop);
+        hbStop = null;
         fs.appendFileSync(traceFile, 'cutRename\n');
         expect(readTrace().filter((l) => l.startsWith('server:start:'))).toHaveLength(1);
         expect(readHostAck(af)?.errorId).toBeUndefined();
 
-        // Transition to `server` phase and run a long resume (550ms > 250ms serverHoldMs) with 60ms heartbeats!
+        // Transition to `server` phase and start heartbeats BEFORE waiting on child node boot under full-suite load!
         fs.writeFileSync(tf, JSON.stringify({ thread: TID, reload: { id: nonce, phase: 'server', ts: Date.now() } }), 'utf8');
+        hbSrv = setInterval(() => {
+          fs.writeFileSync(tf, JSON.stringify({ thread: TID, reload: { id: nonce, phase: 'server', ts: Date.now() } }), 'utf8');
+        }, 100);
         expect(await waitFor(() => readHostAck(af)?.server === nonce, 5_000)).toBe(true);
         expect(await waitFor(() => readTrace().filter((l) => l.startsWith('server:start:')).length >= 2, 5_000)).toBe(true);
 
-        const hbSrv = setInterval(() => {
-          fs.writeFileSync(tf, JSON.stringify({ thread: TID, reload: { id: nonce, phase: 'server', ts: Date.now() } }), 'utf8');
-        }, 60);
-        await new Promise((r) => setTimeout(r, 550));
+        // Long resume (950ms > 600ms serverHoldMs) with 100ms heartbeats: TUI #2 MUST NOT spawn early!
+        await new Promise((r) => setTimeout(r, 950));
         clearInterval(hbSrv);
-        // TUI #2 MUST NOT have spawned during the 550ms resume!
+        hbSrv = null;
         expect(readTrace().filter((l) => l.startsWith('tui:start:'))).toHaveLength(1);
         fs.appendFileSync(traceFile, 'resumeDone\n');
         fs.writeFileSync(tf, JSON.stringify({ thread: TID, reloadDone: nonce }), 'utf8');
@@ -2430,6 +2434,8 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
         await hostDone;
         process.exitCode = undefined;
       } finally {
+        if (hbStop) clearInterval(hbStop);
+        if (hbSrv) clearInterval(hbSrv);
         if (prevBin === undefined) delete process.env.QED_CODEX_BIN;
         else process.env.QED_CODEX_BIN = prevBin;
       }
@@ -2509,6 +2515,256 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
       } finally {
         releaseGate();
         s.close();
+      }
+    }
+  });
+});
+
+describe('CodexDriver.spawn serverArgs vs tuiArgs separation (T-339)', () => {
+  let dir: string;
+  let codexHomeDir: string;
+  let prevCodexHome: string | undefined;
+  let prevCodexBin: string | undefined;
+  const createdIds: string[] = [];
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-codex-t339-'));
+    codexHomeDir = path.join(dir, 'codex-home');
+    fs.mkdirSync(codexHomeDir, { recursive: true });
+    fs.writeFileSync(path.join(codexHomeDir, 'config.toml'), '[mcp_servers.legacy_tool]\ncommand = "node"\n', 'utf8');
+    prevCodexHome = process.env.CODEX_HOME;
+    prevCodexBin = process.env.QED_CODEX_BIN;
+    process.env.CODEX_HOME = codexHomeDir;
+    createdIds.length = 0;
+  });
+
+  afterEach(() => {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (prevCodexBin === undefined) delete process.env.QED_CODEX_BIN;
+    else process.env.QED_CODEX_BIN = prevCodexBin;
+    for (const sid of createdIds) {
+      for (const f of Object.values(hostFiles(sid))) fs.rmSync(f, { force: true });
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function writeTestSettings(perms: 'safe' | 'full'): string {
+    const file = path.join(dir, `settings-${perms}.json`);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        agent_permissions: perms,
+        blocked_mcps: ['legacy_tool'],
+        providers: [
+          {
+            id: 'demo1',
+            name: 'Demo',
+            base_url: 'https://api.example.test/v1',
+            format: 'openai-responses',
+            key_hint: '****',
+            models: [{ id: 'demo-model', name: 'Demo Model', levels: [] }],
+          },
+        ],
+      }),
+      'utf8',
+    );
+    return file;
+  }
+
+  function makeFakeDriverEnv(settingsFile: string) {
+    let spawnedSpec = '';
+    const startedParams: Array<{ id: string; params: Record<string, unknown> }> = [];
+    const sessions = {
+      create: () => undefined,
+      start: async (id: string, params: Record<string, unknown>) => {
+        startedParams.push({ id, params });
+      },
+      close: () => undefined,
+    } as unknown as CodexSessions;
+    const fakeApp = {
+      settingsFile,
+      port: 4242,
+      log: () => undefined,
+      toast: () => undefined,
+      sessions: { register: () => undefined, markSpawnError: () => undefined },
+      pty: {
+        spawn: (o: { args: string[] }) => {
+          const i = o.args.indexOf('--spec');
+          if (i >= 0) spawnedSpec = o.args[i + 1] ?? '';
+          return { pid: 12345 };
+        },
+        isLive: () => true,
+      },
+      ptyMeta: () => ({}),
+      persistSession: () => undefined,
+      publish: () => undefined,
+      startChat: () => undefined,
+      rolesPromptOf: () => undefined,
+    } as unknown as App;
+    return { driver: new CodexDriver(sessions), fakeApp, specPath: () => spawnedSpec, startedParams };
+  }
+
+  it.each([
+    { perms: 'safe' as const, sandbox: 'workspace-write', approval: 'on-request', preapproveMcp: false },
+    { perms: 'full' as const, sandbox: 'danger-full-access', approval: 'never', preapproveMcp: true },
+  ])('interactive $perms session keeps permission & MCP flags in serverArgs and only TUI_ARGS + providers in tuiArgs', async ({ perms, sandbox, approval, preapproveMcp }) => {
+    const sid = `t339-${perms}-${process.pid}`;
+    createdIds.push(sid);
+    const { driver, fakeApp, specPath, startedParams } = makeFakeDriverEnv(writeTestSettings(perms));
+    const info: SessionInfo = {
+      session_id: sid,
+      task: 'T-339',
+      state: 'starting',
+      started: '',
+      updated: '',
+      cwd: dir,
+      cols: 80,
+      rows: 24,
+      worktree: false,
+      agent: 'codex',
+    };
+    const ok = await driver.spawn(fakeApp, dir, info, {}, 'тест');
+    expect(ok).toBe(true);
+    const spec = readSpec(specPath());
+    expect(spec.headless).toBeUndefined();
+
+    // serverArgs: providers + sandbox_mode + approval_policy + blocked MCP + QED MCP
+    expect(spec.serverArgs).toContain('model_providers.qed-demo1.name="Demo"');
+    expect(spec.serverArgs).toContain(`sandbox_mode="${sandbox}"`);
+    expect(spec.serverArgs).toContain(`approval_policy="${approval}"`);
+    expect(spec.serverArgs).toContain('mcp_servers.legacy_tool.enabled=false');
+    expect(spec.serverArgs).toContain(`mcp_servers.qed.url="http://127.0.0.1:4242/mcp?session=${sid}"`);
+    expect(spec.serverArgs).toContain('mcp_servers.qed.enabled=true');
+    if (preapproveMcp) expect(spec.serverArgs).toContain('mcp_servers.qed.tools.call_agent.approval_mode="approve"');
+    else expect(spec.serverArgs.join(' ')).not.toContain('approval_mode');
+
+    // tuiArgs: ONLY TUI_ARGS + provider overrides — never permission overrides or server MCP flags
+    expect(spec.tuiArgs.slice(0, TUI_ARGS.length)).toEqual(TUI_ARGS);
+    expect(spec.tuiArgs).toContain('model_providers.qed-demo1.name="Demo"');
+    expect(spec.tuiArgs.join(' ')).not.toMatch(/sandbox_mode|approval_policy|mcp_servers/);
+
+    // RPC thread params retain exact sandbox mode
+    expect(startedParams).toHaveLength(1);
+    expect(startedParams[0].params.sandbox).toBe(sandbox);
+  });
+
+  it('headless read-only subagent enforces read-only permissions and disabled MCPs in serverArgs even when settings are full', async () => {
+    const fakeBin = path.join(dir, 'fake-mcp-list.mjs');
+    fs.writeFileSync(fakeBin, 'console.log(JSON.stringify([{ name: "demo_mcp" }]));\n', 'utf8');
+    process.env.QED_CODEX_BIN = fakeBin;
+    const sid = `t339-ro-${process.pid}`;
+    createdIds.push(sid);
+    const { driver, fakeApp, specPath, startedParams } = makeFakeDriverEnv(writeTestSettings('full'));
+    const info: SessionInfo = {
+      session_id: sid,
+      task: null,
+      state: 'starting',
+      started: '',
+      updated: '',
+      cwd: dir,
+      cols: 80,
+      rows: 24,
+      worktree: false,
+      agent: 'codex',
+      parent_session: 'aaaaaaaa-0000-4000-8000-000000000001',
+      subagent_depth: 1,
+    };
+    const ok = await driver.spawn(fakeApp, dir, info, { sandbox: 'read-only', headless: true }, 'субагент');
+    expect(ok).toBe(true);
+    const spec = readSpec(specPath());
+    expect(spec.headless).toBe(true);
+    expect(spec.serverArgs).toContain('sandbox_mode="read-only"');
+    expect(spec.serverArgs).toContain('approval_policy="on-request"');
+    expect(spec.serverArgs).toContain('mcp_servers.demo_mcp.enabled=false');
+    expect(spec.serverArgs.join(' ')).not.toContain('mcp_servers.qed.url');
+    expect(spec.tuiArgs.slice(0, TUI_ARGS.length)).toEqual(TUI_ARGS);
+    expect(spec.tuiArgs).toContain('model_providers.qed-demo1.name="Demo"');
+    expect(spec.tuiArgs.join(' ')).not.toMatch(/sandbox_mode|approval_policy|mcp_servers/);
+    expect(startedParams[0].params.sandbox).toBe('read-only');
+  });
+
+  it('runCodexHost passes serverArgs only to app-server and tuiArgs only to resume --remote across start, thread switch and reload', async () => {
+    const logFile = path.join(dir, 'argv.jsonl');
+    const fakeBin = path.join(dir, 'fake-codex-argv.mjs');
+    fs.writeFileSync(
+      fakeBin,
+      [
+        `import fs from 'node:fs';`,
+        `const args = process.argv.slice(2);`,
+        `const kind = args[0] === 'app-server' ? 'server' : 'tui';`,
+        `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ kind, pid: process.pid, args }) + '\\n');`,
+        `setInterval(() => {}, 1000);`,
+      ].join('\n'),
+      'utf8',
+    );
+    process.env.QED_CODEX_BIN = fakeBin;
+
+    const sid = `t339-host-${process.pid}`;
+    createdIds.push(sid);
+    const providerArgs = ['-c', 'model_providers.qed-demo1.name="Demo"'];
+    const serverArgs = [
+      ...providerArgs,
+      '-c', 'sandbox_mode="workspace-write"',
+      '-c', 'approval_policy="on-request"',
+      '-c', 'mcp_servers.qed.enabled=true',
+    ];
+    const specPath = writeHostSpec(sid, 45133, serverArgs, { tuiArgs: providerArgs });
+    const tf = hostFiles(sid).thread;
+    const af = ackFileOf(tf);
+    fs.writeFileSync(tf, JSON.stringify({ thread: 'thr-1' }), 'utf8');
+
+    const readEvents = () => {
+      if (!fs.existsSync(logFile)) return [];
+      const out: Array<{ kind: string; pid: number; args: string[] }> = [];
+      for (const l of fs.readFileSync(logFile, 'utf8').split('\n')) {
+        if (!l.trim()) continue;
+        try {
+          out.push(JSON.parse(l) as { kind: string; pid: number; args: string[] });
+        } catch {
+          /* partial write */
+        }
+      }
+      return out;
+    };
+
+    const hostDone = runCodexHost(specPath);
+    try {
+      // 1) Initial attach
+      expect(await waitFor(() => readEvents().filter((e) => e.kind === 'server').length >= 1 && readEvents().filter((e) => e.kind === 'tui').length >= 1, 10_000)).toBe(true);
+      // 2) Thread switch (/new)
+      fs.writeFileSync(tf, JSON.stringify({ thread: 'thr-2' }), 'utf8');
+      expect(await waitFor(() => readEvents().filter((e) => e.kind === 'tui').length >= 2, 10_000)).toBe(true);
+      // 3) Two-phase reload
+      fs.writeFileSync(tf, JSON.stringify({ thread: 'thr-2', reload: { id: 'r1', phase: 'stop', ts: Date.now() } }), 'utf8');
+      expect(await waitFor(() => readHostAck(af)?.stopped === 'r1', 10_000)).toBe(true);
+      fs.writeFileSync(tf, JSON.stringify({ thread: 'thr-2', reload: { id: 'r1', phase: 'server', ts: Date.now() } }), 'utf8');
+      expect(await waitFor(() => readHostAck(af)?.server === 'r1', 10_000)).toBe(true);
+      expect(await waitFor(() => readEvents().filter((e) => e.kind === 'server').length >= 2, 10_000)).toBe(true);
+      fs.writeFileSync(tf, JSON.stringify({ thread: 'thr-2', reloadDone: 'r1' }), 'utf8');
+      expect(await waitFor(() => readEvents().filter((e) => e.kind === 'tui').length >= 3, 10_000)).toBe(true);
+
+      const events = readEvents();
+      const servers = events.filter((e) => e.kind === 'server');
+      const tuis = events.filter((e) => e.kind === 'tui');
+      expect(servers).toHaveLength(2);
+      expect(tuis).toHaveLength(3);
+      for (const s of servers) {
+        expect(s.args).toEqual(['app-server', '--listen', 'ws://127.0.0.1:45133', ...serverArgs]);
+      }
+      expect(tuis[0].args).toEqual([...TUI_ARGS, ...providerArgs, 'resume', 'thr-1', '--remote', 'ws://127.0.0.1:45133']);
+      expect(tuis[1].args).toEqual([...TUI_ARGS, ...providerArgs, 'resume', 'thr-2', '--remote', 'ws://127.0.0.1:45133']);
+      expect(tuis[2].args).toEqual([...TUI_ARGS, ...providerArgs, 'resume', 'thr-2', '--remote', 'ws://127.0.0.1:45133']);
+      for (const t of tuis) {
+        expect(t.args.join(' ')).not.toMatch(/sandbox_mode|approval_policy|mcp_servers/);
+      }
+
+      process.kill(tuis[2].pid);
+      await hostDone;
+      process.exitCode = undefined;
+    } finally {
+      for (const e of readEvents()) {
+        try { process.kill(e.pid); } catch { /* exited */ }
       }
     }
   });

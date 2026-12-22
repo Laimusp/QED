@@ -520,3 +520,56 @@ describe('names and cookies', () => {
     expect(cookieValues(undefined, DEVICE_COOKIE)).toEqual([]);
   });
 });
+
+describe('device permissions (T-341 settings)', () => {
+  it('defaults settings to false for newly paired, legacy, partial and malformed devices', () => {
+    const { id } = pair('Mac · Safari');
+    expect(reg.get(id)?.permissions).toEqual({ board: true, files: false, commands: false, settings: false });
+    expect(reg.canSettings(id)).toBe(false);
+
+    // legacy record without permissions, pre-T-341 permissions without settings, and malformed settings value
+    const legacy = { id: 'LEGACY000001', name: 'Old', secret_sha256: 'a'.repeat(64), added: '2026-10-01T00:00:00.000Z', last_seen: null, cookie_set: '2026-10-01T00:00:00.000Z', push: null };
+    const partial = { ...legacy, id: 'PARTIAL00002', name: 'Partial', permissions: { board: true, files: true, commands: false } };
+    const malformed = { ...legacy, id: 'MALFORM00003', name: 'Bad', permissions: { board: true, files: false, commands: false, settings: 'yes' } };
+    fs.writeFileSync(file, JSON.stringify({ version: 1, devices: [legacy, partial, malformed] }));
+    reg.stop();
+    reg = make();
+    expect(reg.get('LEGACY000001')?.permissions).toEqual({ board: true, files: false, commands: false, settings: false });
+    expect(reg.get('PARTIAL00002')?.permissions).toEqual({ board: true, files: true, commands: false, settings: false });
+    expect(reg.get('MALFORM00003')?.permissions).toEqual({ board: true, files: false, commands: false, settings: false });
+    expect(reg.canSettings('LEGACY000001')).toBe(false);
+    expect(reg.canSettings('PARTIAL00002')).toBe(false);
+    expect(reg.canSettings('MALFORM00003')).toBe(false);
+  });
+
+  it('toggles settings, notifies device-updated live (and on external file edit), and requires board access', () => {
+    const { id } = pair('MacBook');
+    const updated: string[] = [];
+    const closed: string[] = [];
+    reg.on('device-updated', (x) => updated.push(x));
+    reg.on('board-closed', (x) => closed.push(x));
+
+    reg.setPermissions(id, { settings: true });
+    expect(reg.canSettings(id)).toBe(true);
+    expect(reg.get(id)?.permissions).toEqual({ board: true, files: false, commands: false, settings: true });
+    expect(updated).toEqual([id]);
+
+    reg.setPermissions(id, { settings: false });
+    expect(reg.canSettings(id)).toBe(false);
+    expect(updated).toEqual([id, id]);
+
+    // External hand edit granting settings is picked up on sync
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { version: 1; devices: Array<{ id: string; permissions?: Record<string, boolean> }> };
+    raw.devices[0].permissions = { board: true, files: false, commands: false, settings: true };
+    fs.writeFileSync(file, JSON.stringify(raw));
+    t += 2_000;
+    expect(reg.canSettings(id)).toBe(true);
+    expect(updated).toEqual([id, id, id]);
+
+    // Turning off board revokes canSettings and emits board-closed instead of device-updated
+    reg.setPermissions(id, { board: false });
+    expect(reg.canSettings(id)).toBe(false);
+    expect(closed).toEqual([id]);
+    expect(updated).toEqual([id, id, id]);
+  });
+});

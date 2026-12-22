@@ -96,12 +96,24 @@ export function qedCodexMcpArgs(port: number, sessionId: string, full = false): 
   return args;
 }
 
+export interface CodexHostSpecOptions {
+  headless?: boolean;
+  /** extra `-c` overrides for `codex resume --remote` (QED providers, T-231; never permission overrides or server MCPs) */
+  tuiArgs?: readonly string[];
+}
+
 /**
- * Writes the host's spec (and clears a thread file left from before): its path. `providerArgs` — the `-c` overrides
- * of QED's providers (T-231, `codexProviderArgs`): the app-server reaches them; its terminal gets them too, so that it
- * knows the provider a thread runs on (they hold no key — only the command that prints it).
+ * Writes the host's spec (and clears a thread file left from before): its path. `serverArgs` go only to
+ * `codex app-server` (providers, `sandbox_mode`, `approval_policy`, MCP flags); `opts.tuiArgs` go after `TUI_ARGS`
+ * to `codex resume --remote` (only QED provider overrides, T-231 — codex-cli 0.177+ rejects permission overrides on
+ * remote resume).
  */
-export function writeHostSpec(id: string, port: number, providerArgs: readonly string[] = [], opts: { headless?: boolean } = {}): string {
+export function writeHostSpec(
+  id: string,
+  port: number,
+  serverArgs: readonly string[] = [],
+  opts: CodexHostSpecOptions = {},
+): string {
   const files = hostFiles(id);
   fs.mkdirSync(codexHostDir(), { recursive: true });
   try {
@@ -113,8 +125,8 @@ export function writeHostSpec(id: string, port: number, providerArgs: readonly s
   const spec: CodexHostSpec = {
     port,
     threadFile: files.thread,
-    serverArgs: [...providerArgs],
-    tuiArgs: [...TUI_ARGS, ...providerArgs],
+    serverArgs: [...serverArgs],
+    tuiArgs: [...TUI_ARGS, ...(opts.tuiArgs ?? [])],
     log: files.log,
     ...(opts.headless ? { headless: true } : {}),
   };

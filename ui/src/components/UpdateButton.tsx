@@ -3,6 +3,7 @@ import { ApiError, rest } from '../api';
 import { requestBoardReload } from '../boardreload';
 import { IcSpinner, IcUpdate } from '../icons2';
 import { going, updateOutcome, updateView } from '../lib/update';
+import { useCanSettings } from '../remote/RemoteSection';
 import { addToast, setUpdate, useStore } from '../store';
 
 /** The person has this long to say «yes» to closing the sessions: then the button is «Обновить до X» again. */
@@ -35,6 +36,7 @@ function write(store: () => Storage, key: string, value: string): void {
  */
 export function UpdateButton() {
   const update = useStore((s) => s.update);
+  const canSettings = useCanSettings();
   const [sending, setSending] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [tip, setTip] = useState(false);
@@ -46,6 +48,7 @@ export function UpdateButton() {
   useEffect(() => setConfirm(false), [update?.available?.version, update?.run?.id]);
 
   if (view.kind === 'none') return null;
+  if (view.kind === 'offer' && !canSettings) return null;
 
   if (view.kind === 'going') {
     return (

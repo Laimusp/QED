@@ -808,8 +808,8 @@ export class RemoteService extends EventEmitter {
 
   permissions(id: string, body: unknown): RemoteStatus {
     if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.keys(body).length ||
-      Object.entries(body).some(([k, v]) => !['board', 'files', 'commands'].includes(k) || typeof v !== 'boolean'))
-      throw new HttpError(400, { error: 'права устройства задаются полями board, files и commands со значением true или false' });
+      Object.entries(body).some(([k, v]) => !['board', 'files', 'commands', 'settings'].includes(k) || typeof v !== 'boolean'))
+      throw new HttpError(400, { error: 'права устройства задаются полями board, files, commands и settings со значением true или false' });
     refusal(() => this.devices.setPermissions(id, body as Partial<DevicePermissions>));
     return this.status();
   }
@@ -958,6 +958,7 @@ export class RemoteService extends EventEmitter {
       origin,
       hostAllowed: (host) => hostIs(host, new URL(remoteOrigin(cfg)).host),
       authenticate: (cookie) => this.devices.authenticate(cookie),
+      canSettings: (auth: DeviceAuth) => this.devices.canSettings(auth.id),
       issueFileTicket: (auth: DeviceAuth, session: string, filePath: string) => refusal(() => this.devices.issueFileTicket(auth.id, session, filePath)),
       authenticateFileTicket: (ticket: string | null, session: string, filePath: string) => this.devices.authenticateFileTicket(ticket, session, filePath),
       me: (auth: DeviceAuth) => {
@@ -1044,9 +1045,16 @@ export class RemoteService extends EventEmitter {
       hostAllowed: (host) => hostIs(host, new URL(remoteOrigin(cfg)).host),
       authenticate: (cookie) => this.devices.authenticate(cookie),
       paired: (id) => this.devices.has(id),
+      deviceInfo: (id) => this.devices.get(id),
       connected: (id, conn) => this.devices.connected(id, conn),
       disconnected: (id, conn) => this.devices.disconnected(id, conn),
       presence: (id, conn, visible) => this.devices.presence(id, conn, visible),
+      onUpdated: (listener) => {
+        this.devices.on('device-updated', listener);
+        return () => {
+          this.devices.off('device-updated', listener);
+        };
+      },
       onRevoked: (listener) => {
         this.devices.on('revoked', listener);
         this.devices.on('board-closed', listener);

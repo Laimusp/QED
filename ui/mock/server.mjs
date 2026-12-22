@@ -4267,9 +4267,9 @@ async function remoteRoute(req, res, url) {
     const device = remote.devices.find((d) => d.id === decodeURIComponent(dm[1]));
     if (!device) return json(res, 404, { error: 'нет такого устройства' }), true;
     const patch = await readBody(req);
-    if (!patch || !Object.keys(patch).length || Object.entries(patch).some(([k, v]) => !['board', 'files', 'commands'].includes(k) || typeof v !== 'boolean'))
+    if (!patch || !Object.keys(patch).length || Object.entries(patch).some(([k, v]) => !['board', 'files', 'commands', 'settings'].includes(k) || typeof v !== 'boolean'))
       return json(res, 400, { error: 'проверь права устройства' }), true;
-    device.permissions = { board: true, files: false, commands: false, ...device.permissions, ...patch };
+    device.permissions = { board: true, files: false, commands: false, settings: false, ...device.permissions, ...patch };
     if (!device.permissions.board) device.push = false;
     sendRemote();
     return json(res, 200, remote), true;
@@ -4370,6 +4370,23 @@ async function deviceRoute(req, res, url) {
     return true;
   }
   if (p === '/api/shutdown' || p === '/api/repos/pick' || p.startsWith('/api/remote')) return json(res, 403, { error: 'это можно только на ПК', code: 'pc-only' }), true;
+  if (
+    m !== 'GET' &&
+    m !== 'HEAD' &&
+    (p === '/api/settings' ||
+      p === '/api/update' ||
+      p === '/api/helpers' ||
+      p.startsWith('/api/helpers/') ||
+      p === '/api/providers' ||
+      p.startsWith('/api/providers/') ||
+      ((p === '/api/voice' || p.startsWith('/api/voice/')) && p !== '/api/voice/transcribe') ||
+      p === '/api/roles' ||
+      p.startsWith('/api/roles/') ||
+      p === '/api/profiles' ||
+      p.startsWith('/api/profiles/')) &&
+    dev.permissions?.settings !== true
+  )
+    return json(res, 403, { error: 'это можно только на ПК', code: 'pc-only' }), true;
   return false;
 }
 

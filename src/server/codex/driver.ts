@@ -126,13 +126,14 @@ export class CodexDriver implements AgentDriver {
       env = hostEnv(info, app.port, process.env, network);
       port = await freePort();
       const attachMcp = app.port > 0 && sandbox !== 'read-only' && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
-      const extraArgs = [
-        ...codexProviderArgs(providers, serviceOf, bridgeBase(app.port), selfCommand()),
+      const providerArgs = codexProviderArgs(providers, serviceOf, bridgeBase(app.port), selfCommand());
+      const serverArgs = [
+        ...providerArgs,
         '-c', `sandbox_mode="${sandbox}"`, '-c', `approval_policy="${full ? 'never' : 'on-request'}"`,
         ...(sandbox === 'read-only' ? await readOnlyMcpArgs(info.cwd, env) : disabledMcpArgs(chosen.blocked_mcps)),
         ...(attachMcp ? qedCodexMcpArgs(app.port, id, full) : []),
       ];
-      spec = writeHostSpec(id, port, extraArgs, { headless: opts.headless });
+      spec = writeHostSpec(id, port, serverArgs, { tuiArgs: providerArgs, headless: opts.headless });
     } catch (e) {
       throw new HttpError(500, { error: `${who}: Codex не запустился — ${(e as Error).message}` });
     }

@@ -231,18 +231,33 @@ describe('the chat of a session over HTTP and WebSocket: lifecycle and profiles'
     // the journal shows the turn from the queue at once: no «waits» at all
     await sleep(ESC_DOUBLE_MS);
     m = states().length;
-    const once = esc();
-    journal.turn = Date.now() + 50;
-    expect((await once).status).toBe(204);
+    journal.turn = Date.now() + 60_000;
+    expect((await esc()).status).toBe(204);
     await sleep(ESC_SETTLE_MS);
+    journal.turn = 0;
     expect(states().slice(m)).toEqual([]);
     // shown late (still within ESC_SETTLE_MS): stopped, then working again
     await sleep(ESC_DOUBLE_MS);
     m = states().length;
-    expect((await esc()).status).toBe(204);
-    await c.wait(stateIs('waiting'));
-    journal.turn = Date.now();
-    await c.wait(stateIs('running'), ESC_SETTLE_MS);
+    const lateTurn = Promise.withResolvers<void>();
+    const lateReads = vi
+      .spyOn(srv.app.chat, 'turnSince')
+      .mockImplementationOnce(look)
+      .mockImplementationOnce(async (session, since, _until, also) => {
+        await lateTurn.promise;
+        return look(session, since, Date.now() + 2_000, also);
+      });
+    try {
+      expect((await esc()).status).toBe(204);
+      expect(lateReads.mock.calls.map(([, , until]) => until - journal.escapes.at(-1)!)).toEqual([ESC_TURN_LOOK_MS, ESC_SETTLE_MS]);
+      await c.wait(stateIs('waiting'));
+      journal.turn = Math.max(Date.now(), journal.escapes.at(-1)! + 1);
+      lateTurn.resolve();
+      await c.wait(stateIs('running'));
+    } finally {
+      lateTurn.resolve();
+      lateReads.mockRestore();
+    }
     expect(states().slice(m)).toEqual(['waiting', 'running']);
     expect(readSession(root, id)?.state).toBe('running');
     await api(base, 'DELETE', `/api/sessions/${id}`);

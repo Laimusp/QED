@@ -13,7 +13,7 @@
  * asks again by itself.
  */
 import { useSyncExternalStore } from 'react';
-import type { MeResponse } from '@shared/api';
+import type { DeviceInfo, MeResponse } from '@shared/api';
 import { ws } from '../api';
 import { errorText, isUnpaired, remoteRest } from './api';
 import { isDevicePage } from './device';
@@ -84,6 +84,9 @@ export function useAccess<T>(selector: (a: AccessState) => T): T {
 }
 /** This page is a paired device (its settings show «Это устройство», not the PC's section). */
 export const isDevice = (a: AccessState = state): boolean => a.me?.where === 'device';
+/** This page may change program settings («Вся программа») and start updates: the PC board, or a paired device with the «Настройки» right (T-341). */
+export const canChangeSettings = (a: AccessState = state): boolean =>
+  a.me ? a.me.where !== 'device' || a.me.device.permissions?.settings === true : !devicePage;
 
 /** GET /api/me reduced to what the page does next. */
 export type MeResult = { kind: 'me'; me: MeResponse } | { kind: 'unpaired' } | { kind: 'failed'; problem: string };
@@ -187,6 +190,28 @@ export async function retryAccess(): Promise<void> {
 /** A fresher copy of who this device is (its settings ask again: the push subscription the server keeps). */
 export function setMe(me: MeResponse): void {
   set({ me });
+}
+
+/** Live update of this device's info (permissions, mini-agent, push) pushed over WS (`{type:'me', device}`, T-341). */
+export function updateMeDevice(device: DeviceInfo): void {
+  if (state.me?.where !== 'device') return;
+  const p = device.permissions;
+  set({
+    me: {
+      ...state.me,
+      device: {
+        ...device,
+        ...(p && {
+          permissions: {
+            board: p.board === true,
+            files: p.files === true,
+            commands: p.commands === true,
+            settings: p.settings === true,
+          },
+        }),
+      },
+    },
+  });
 }
 
 const JUST_PAIRED = 'qed.justPaired';

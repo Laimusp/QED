@@ -106,7 +106,7 @@ export function asMe(x: unknown): MeResponse | null {
         last_seen: typeof d.last_seen === 'string' ? d.last_seen : null,
         online: d.online === true,
         push: d.push === true,
-        ...(p && { permissions: { board: p.board === true, files: p.files === true, commands: p.commands === true } }),
+        ...(p && { permissions: { board: p.board === true, files: p.files === true, commands: p.commands === true, settings: p.settings === true } }),
         agent: asAgent(d.agent),
       },
     };

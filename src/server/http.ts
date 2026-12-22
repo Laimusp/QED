@@ -141,6 +141,8 @@ export interface DeviceHttp {
   hostAllowed(host: string | undefined): boolean;
   /** the device of a request by its Cookie header; null — not paired (never, unpaired, revoked, a forged cookie) */
   authenticate(cookieHeader: string | string[] | undefined): DeviceAuth | null;
+  /** the device has the «Настройки» right (board && settings; T-341) */
+  canSettings?(auth: DeviceAuth): boolean;
   /** POST /api/sessions/:id/file/ticket (T-299): short-lived single-file ticket for this device, session and file path */
   issueFileTicket?(auth: DeviceAuth, session: string, filePath: string): ChatFileTicketResponse;
   /** GET /api/sessions/:id/file?path=&ticket= (T-299): authenticate a single file fetch when an external browser lacks the PWA cookie */
@@ -1036,7 +1038,6 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
   // the agent roles (T-293): the person's, one set for every project (~/.qed/settings.json `roles`); the rules and the
   // journal are matched before `/api/roles/:id`
   if (p === ROUTES.roleRules && method === 'POST') {
-    if (device) throw pcOnly();
     const body = parseRoleRulesRequest(JSON.stringify(await readJson(req)));
     if (typeof body === 'string') throw new HttpError(400, { error: `условия роли: ${body}` });
     sendJson(res, 200, (await app.roleRules(body)) satisfies RoleRulesResponse);
@@ -1226,7 +1227,6 @@ function pcOnly(): HttpError {
 function pcOnlyRoute(p: string): boolean {
   return (
     p === ROUTES.shutdown ||
-    p === ROUTES.update ||
     p === ROUTES.repoPick ||
     p === ROUTES.notify ||
     p === ROUTES.subagents ||
@@ -1238,6 +1238,22 @@ function pcOnlyRoute(p: string): boolean {
     p.startsWith(`${ROUTES.deviceJobs}/`) ||
     p === ROUTES.deviceAgents ||
     /^\/api\/sessions\/[^/]+\/origin$/.test(p)
+  );
+}
+
+/** Routes that change program settings or start an update: allowed on a device only with the «Настройки» right (T-341). */
+function settingsRoute(p: string, method: string): boolean {
+  if (method === 'GET' || method === 'HEAD') return false;
+  return (
+    p === ROUTES.settings ||
+    p === ROUTES.update ||
+    isHelpersPath(p) ||
+    isProvidersPath(p) ||
+    (isVoicePath(p) && p !== ROUTES.voiceTranscribe) ||
+    p === ROUTES.roles ||
+    p.startsWith(`${ROUTES.roles}/`) ||
+    p === ROUTES.profiles ||
+    p.startsWith(`${ROUTES.profiles}/`)
   );
 }
 
@@ -1364,12 +1380,6 @@ async function deviceRoutes(dev: DeviceHttp, req: http.IncomingMessage, res: htt
   // the static UI opens without login: it shows the pairing screen itself
   if (!isApi) return false;
   if (pcOnlyRoute(p)) throw pcOnly();
-  // Device cookies grant board access. Persistent settings, credentials, update and permission policy stay on the PC.
-  if (method !== 'GET' && method !== 'HEAD' && (
-    p === ROUTES.settings || isHelpersPath(p) || isProvidersPath(p) || (isVoicePath(p) && p !== ROUTES.voiceTranscribe) ||
-    p === ROUTES.roles || p.startsWith(`${ROUTES.roles}/`) ||
-    p === ROUTES.profiles || p.startsWith(`${ROUTES.profiles}/`)
-  )) throw pcOnly();
 
   if (p === ROUTES.ping) {
     if (method !== 'GET') throw new HttpError(405, { error: 'только GET' });
@@ -1407,6 +1417,8 @@ async function deviceRoutes(dev: DeviceHttp, req: http.IncomingMessage, res: htt
   }
   if (!auth) throw new HttpError(401, { error: UNPAIRED_ERROR, code: 'unpaired' } satisfies ErrorResponse);
   deviceAuthed.set(res, auth);
+  // Device cookies grant board access; changing program settings and starting updates require the «Настройки» right (T-341).
+  if (settingsRoute(p, method) && dev.canSettings?.(auth) !== true) throw pcOnly();
 
   if (p === ROUTES.me) {
     if (method === 'GET') {

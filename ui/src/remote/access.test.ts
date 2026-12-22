@@ -22,6 +22,7 @@ import {
   RECHECK_MS,
   SOCKET_RECHECK_DELAY_MS,
   apiPath,
+  canChangeSettings,
   decide,
   getAccess,
   guardFetch,
@@ -33,7 +34,9 @@ import {
   recheckAccess,
   resetAccess,
   startAccess,
+  subscribeAccess,
   unpairSelf,
+  updateMeDevice,
 } from './access';
 
 const PC = { protocol: 'http:', hostname: '127.0.0.1' };
@@ -315,5 +318,25 @@ describe('a device losing its access while its board is open', () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'диск занят' }), { status: 500 })));
     expect(await unpairSelf()).toBe('диск занят');
     expect(getAccess().phase).toBe('board');
+  });
+
+  it('T-341: canChangeSettings follows permissions.settings and updateMeDevice applies live WS updates', async () => {
+    expect(canChangeSettings()).toBe(false);
+    const changes = vi.fn();
+    const off = subscribeAccess(changes);
+    updateMeDevice({ ...device, permissions: { board: true, files: false, commands: false, settings: true } });
+    expect(canChangeSettings()).toBe(true);
+    expect(changes).toHaveBeenCalledTimes(1);
+    updateMeDevice({ ...device, permissions: { board: true, files: false, commands: false, settings: false } });
+    expect(canChangeSettings()).toBe(false);
+    expect(changes).toHaveBeenCalledTimes(2);
+    off();
+
+    // On the PC board, canChangeSettings is always true and updateMeDevice is ignored
+    resetAccess({ phase: 'board', me: { where: 'pc', remote_url: 'https://qed.example.com' } });
+    expect(canChangeSettings()).toBe(true);
+    updateMeDevice({ ...device, permissions: { board: true, files: false, commands: false, settings: false } });
+    expect(getAccess().me?.where).toBe('pc');
+    expect(canChangeSettings()).toBe(true);
   });
 });

@@ -22,8 +22,9 @@ import { loadProfiles } from '../profiles';
 import { loadProviders } from '../providers';
 import { IcArrowLeft, IcChevronRight, IcClose } from '../icons2';
 import { projectName } from '../lib/projects';
-import { isDevice, useAccess } from '../remote/access';
-import { DeviceAccess, PcAccess, usePcBoard } from '../remote/RemoteSection';
+import { getAccess, isDevice, setMe, useAccess } from '../remote/access';
+import { remoteRest } from '../remote/api';
+import { DeviceAccess, PcAccess, useCanSettings, usePcBoard } from '../remote/RemoteSection';
 import { pickEffort, pickGroups, pickKey, pickLevels, pickName, type ModelPick, type PickGroup } from '../lib/modelchoice';
 import { CODEX_MODEL_UNSET_LABEL, codexEffortLacking, codexEffortShown, codexEffortSteps, codexLevels, codexModelGone, codexModelGroups, codexModelLabel, codexModelOf, codexModelsProblem, codexPickKey, codexProfileKey } from '../lib/codex';
 import {
@@ -1203,8 +1204,8 @@ function PreferenceSwitch({ field, label, hint }: { field: SwitchPreference; lab
 }
 
 function SessionPolicy() {
-  const pc = usePcBoard();
-  if (!pc) return null;
+  const canSettings = useCanSettings();
+  if (!canSettings) return null;
   return (
     <>
       <PreferenceSwitch field="agent_permissions" label="Полный доступ агентов" hint="Позволяет менять файлы и выполнять команды без подтверждения в новых сессиях" />
@@ -1215,14 +1216,15 @@ function SessionPolicy() {
   );
 }
 
-/** PC-only policies for this installation, shared across projects. */
+/** Program-wide network, update and git policies; stopping the server stays PC-only. */
 function NetworkRows() {
   const proxy = useVoiceShown();
   const pc = usePcBoard();
+  const canSettings = useCanSettings();
   return (
     <>
       {proxy && <ProxyRow />}
-      {pc && (
+      {canSettings && (
         <>
           <PreferenceSwitch field="updates_enabled" label="Проверять обновления" hint="Искать новые выпуски QED на GitHub" />
           <PreferenceText field="update_source" label="Источник обновлений" hint="Укажи доверенный проект GitHub. По умолчанию используется источник установленной копии" placeholder="владелец/проект" />
@@ -1235,11 +1237,11 @@ function NetworkRows() {
   );
 }
 
-/** A paired device can see where network preferences are managed. */
+/** A paired device without the «Настройки» right sees where network preferences are managed. */
 function useDeviceNetworkShown(): boolean {
-  const pc = usePcBoard();
+  const canSettings = useCanSettings();
   const proxy = useVoiceShown();
-  return !pc && proxy;
+  return !canSettings && proxy;
 }
 const useDeviceShown = () => !usePcBoard();
 
@@ -1294,7 +1296,7 @@ export const SETTINGS_THEMES: SettingsTheme[] = [
   // optional work activity tracker & local Discord Rich Presence (T-316, off by default)
   { id: 'discord', title: 'Статус в Discord', scope: 'app', sections: [{ id: 'discord', Body: DiscordSettings }] },
   { id: 'devices', title: 'Устройства', scope: 'app', sections: [{ id: 'devices', Body: PcAccess }], useShown: usePcBoard },
-  { id: 'network', title: 'Сервер и сеть', scope: 'app', sections: [{ id: 'network', Body: NetworkRows }], useShown: usePcBoard },
+  { id: 'network', title: 'Сервер и сеть', scope: 'app', sections: [{ id: 'network', Body: NetworkRows }], useShown: useCanSettings },
   { id: 'net', title: 'Сеть', scope: 'app', sections: [{ id: 'network', Body: NetworkRows }], useShown: useDeviceNetworkShown },
   { id: 'view', title: 'Вид и звук', scope: 'local', sections: [{ id: 'view', Body: ViewSettings }] },
   { id: 'device', title: 'Устройства', scope: 'local', sections: [{ id: 'device', Body: DeviceAccess }], useShown: useDeviceShown },
@@ -1423,8 +1425,10 @@ export function ThemesView({ themes, scopeTitles, current, narrow, onSelect, onC
 function ThemeBody({ theme }: { theme: SettingsTheme }) {
   const main = useMainAgent();
   const pc = usePcBoard();
-  // Match deviceRoutes: an authenticated device may use the board but cannot rewrite host settings.
-  if (!pc && theme.scope === 'app') {
+  const canSettings = useCanSettings();
+  // Match deviceRoutes: an authenticated device needs the «Настройки» right to edit host settings,
+  // while PC device management stays strictly on the PC.
+  if ((!canSettings && theme.scope === 'app') || (!pc && theme.id === 'devices')) {
     const name = theme.id === 'net' ? 'Сервер и сеть' : theme.title;
     return <div className="empty-line">Открой на компьютере «Настройки» → «{name}»</div>;
   }
@@ -1597,6 +1601,14 @@ export function Settings() {
     void loadHelpers();
     void loadVoice();
     void loadVoiceModels();
+    if (isDevice(getAccess())) {
+      void remoteRest
+        .me()
+        .then((m) => {
+          if (m.where === 'device') setMe(m);
+        })
+        .catch(() => undefined);
+    }
   }, []);
   // every way out closes the <dialog> itself: the browser returns the focus to the gear, then `close` updates the store
   const close = () => ref.current?.close();

@@ -453,4 +453,60 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
     await expect.poll(() => inbox.some((m) => m.type === 'chat')).toBe(true);
     expect(snapshotLimits).toEqual([CHAT_PAGE]);
   });
+
+  it('T-341: defers device permission updates while hidden and pushes `{type:"me"}` on wake', async () => {
+    let settingsAllowed = false;
+    const listeners = new Set<(id: string) => void>();
+    const remote: WsDeviceGate = {
+      origin: 'https://board.example',
+      hostAllowed: () => true,
+      authenticate: () => ({ id: 'phone-1' }),
+      paired: () => true,
+      deviceInfo: (id) => ({
+        id,
+        name: 'Телефон',
+        added: '2026-12-22T10:00:00Z',
+        last_seen: null,
+        online: true,
+        push: false,
+        permissions: { board: true, files: false, commands: false, settings: settingsAllowed },
+      }),
+      connected: () => undefined,
+      disconnected: () => undefined,
+      presence: () => undefined,
+      onRevoked: () => () => undefined,
+      onUpdated: (fn) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    };
+    const { app } = makeRichApp();
+    const { port } = await listen(app, { remote, pingIntervalMs: 40, hiddenIdleMaxMs: 500 });
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?slim=1`, {
+      headers: { Origin: 'https://board.example', Host: 'board.example', Cookie: '__Host-qed=ok' },
+    });
+    cleanups.push(async () => ws.close());
+    const inbox: ServerMessage[] = [];
+    ws.on('message', (raw) => inbox.push(JSON.parse(String(raw)) as ServerMessage));
+    await new Promise<void>((r) => ws.once('open', () => r()));
+    await expect.poll(() => inbox.some((m) => m.type === 'me')).toBe(true);
+
+    // Park hidden, then change permissions on PC → stays silent while hidden
+    ws.send(JSON.stringify({ type: 'presence', visible: false }));
+    ws.send(JSON.stringify({ type: 'ping' }));
+    await expect.poll(() => inbox.some((m) => m.type === 'pong')).toBe(true);
+    const mark = inbox.length;
+
+    settingsAllowed = true;
+    for (const fn of listeners) fn('phone-1');
+    await new Promise((r) => setTimeout(r, 80));
+    expect(inbox.slice(mark)).toEqual([]);
+
+    // Wake up → fresh `{type:'me'}` with settings: true arrives before pong
+    ws.send(JSON.stringify({ type: 'presence', visible: true }));
+    ws.send(JSON.stringify({ type: 'ping' }));
+    await expect.poll(() => inbox.slice(mark).some((m) => m.type === 'pong')).toBe(true);
+    const me = inbox.slice(mark).find((m): m is Extract<ServerMessage, { type: 'me' }> => m.type === 'me');
+    expect(me?.device.permissions?.settings).toBe(true);
+  });
 });

@@ -57,7 +57,7 @@ export function deviceLine(d: DeviceInfo, here: string | null): string {
   const state = !a ? 'мини-агента нет' : a.online ? 'мини-агент на связи' : 'мини-агент не в сети';
   const what = [a?.os ? agentOsLabel(a.os) : '', state].filter(Boolean).join(', ');
   const permissions = d.permissions ?? BOARD_ONLY;
-  const rights = (['board', 'files', 'commands'] as const).filter((k) => permissions[k]).map((k) => DEVICE_PERMISSION_LABEL[k].toLowerCase());
+  const rights = (['board', 'files', 'commands', 'settings'] as const).filter((k) => permissions[k]).map((k) => DEVICE_PERMISSION_LABEL[k].toLowerCase());
   return `«${d.name}» — ${what}${d.id === here ? ' (сообщение пришло отсюда)' : ''} · ${rights.join(', ') || 'нет разрешений'}`;
 }
 

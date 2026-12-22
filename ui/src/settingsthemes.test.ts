@@ -6,8 +6,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createElement, type ComponentType } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { SettingsResponse, VoiceStatus } from '@shared/api';
+import type { RemoteStatus, SettingsResponse, VoiceStatus } from '@shared/api';
 import { resetAccess } from './remote/access';
+import { PcAccess } from './remote/RemoteSection';
 import { SETTINGS_THEMES, SettingRow, ThemesView, type SettingsScope, type SettingsTheme, type ThemesViewProps } from './components/Settings';
 import { getState, resetStore, setSettingsOpen, setSettingsTheme, setState } from './store';
 
@@ -45,20 +46,130 @@ beforeEach(() => {
   resetStore();
 });
 
-it('shows host policies on the PC and points paired devices to their location', () => {
-  const settings = { settings: { updates_enabled: true, update_source: 'sample/board', git_skip_hooks: false, git_trust_directories: false } } as SettingsResponse;
-  setState({ settings });
-  const themes = SETTINGS_THEMES.filter((theme) => theme.id === 'network');
-  const pc = html({ themes, current: 'network' });
+it('shows host policies on the PC and points paired devices to their location unless settings permission is granted', () => {
+  const settings = {
+    settings: {
+      agent_permissions: 'safe',
+      blocked_mcps: [],
+      time_zone: null,
+      agy_bridge_family: null,
+      updates_enabled: true,
+      update_source: 'sample/board',
+      git_skip_hooks: false,
+      git_trust_directories: false,
+    },
+  } as unknown as SettingsResponse;
+  const voice: VoiceStatus = { key: 'sk-or-…7f3a', model: null, default_model: 'google/gemini-2.5-flash', proxy: null, engine: 'openrouter', codex: { login: 'none' } as VoiceStatus['codex'] };
+  setState({ settings, voice });
+  const networkOnly = SETTINGS_THEMES.filter((theme) => theme.id === 'network');
+  const pc = html({ themes: networkOnly, current: 'network' });
   expect(pc).toContain('Проверять обновления');
   expect(pc).toContain('sample/board');
   expect(pc).toContain('Пропускать проверки git');
-  resetAccess({ phase: 'board', me: { where: 'device', remote_url: 'https://board.example.org', device: {
-    id: 'phone', name: 'Телефон', added: '', last_seen: null, online: true, push: false,
-  } } });
-  const device = html({ themes, current: 'network' });
-  expect(device).toContain('Открой на компьютере');
-  expect(device).not.toContain('sample/board');
+  expect(pc).toContain('Выключить сервер');
+
+  // Paired device without settings permission: app themes point to PC
+  resetAccess({
+    phase: 'board',
+    me: {
+      where: 'device',
+      remote_url: 'https://board.example.org',
+      device: {
+        id: 'phone',
+        name: 'Телефон',
+        added: '',
+        last_seen: null,
+        online: true,
+        push: false,
+        permissions: { board: true, files: false, commands: false, settings: false },
+      },
+    },
+  });
+  const blockedNetwork = html({ themes: networkOnly, current: 'network' });
+  expect(blockedNetwork).toContain('Открой на компьютере');
+  expect(blockedNetwork).not.toContain('sample/board');
+  const blockedSessions = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'claude'), current: 'claude' });
+  expect(blockedSessions).toContain('Открой на компьютере');
+  expect(blockedSessions).not.toContain('Полный доступ агентов');
+
+  // Check visible theme list via a wrapper component calling each theme's useShown hook
+  const ShownIds = () => createElement('div', null, SETTINGS_THEMES.filter((t) => (t.useShown ?? (() => true))()).map((t) => t.id).join(','));
+  expect(renderToStaticMarkup(createElement(ShownIds))).toContain(',net,view,device');
+  expect(renderToStaticMarkup(createElement(ShownIds))).not.toContain(',network,');
+  expect(renderToStaticMarkup(createElement(ShownIds))).not.toContain(',devices,');
+
+  // Paired device WITH settings permission: sees all app themes (sessions policy, network, models, roles, discord…) except PC «Устройства» and «Выключить сервер»
+  resetAccess({
+    phase: 'board',
+    me: {
+      where: 'device',
+      remote_url: 'https://board.example.org',
+      device: {
+        id: 'mac',
+        name: 'MacBook',
+        added: '',
+        last_seen: null,
+        online: true,
+        push: false,
+        permissions: { board: true, files: false, commands: false, settings: true },
+      },
+    },
+  });
+  const allowedIds = renderToStaticMarkup(createElement(ShownIds));
+  expect(allowedIds).toContain(',network,view,device');
+  expect(allowedIds).not.toContain(',net,');
+  expect(allowedIds).not.toContain(',devices,');
+
+  const allowedSessions = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'claude'), current: 'claude' });
+  expect(allowedSessions).toContain('Полный доступ агентов');
+  expect(allowedSessions).toContain('Отключённые серверы MCP');
+  expect(allowedSessions).toContain('Часовой пояс задач');
+  expect(allowedSessions).toContain('Семейство моделей Antigravity');
+
+  const allowedNetwork = html({ themes: networkOnly, current: 'network' });
+  expect(allowedNetwork).toContain('Проверять обновления');
+  expect(allowedNetwork).toContain('sample/board');
+  expect(allowedNetwork).toContain('Пропускать проверки git');
+  expect(allowedNetwork).toContain('Прокси');
+  expect(allowedNetwork).not.toContain('Выключить сервер');
+
+  // Even if PC «Устройства» theme were rendered directly on a device with settings, ThemeBody refuses it
+  const blockedDevices = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'devices'), current: 'devices' });
+  expect(blockedDevices).toContain('Открой на компьютере');
+
+  // On PC, DeviceRights renders the «Настройки» toggle alongside Доска, Приём файлов, Выполнение команд
+  resetAccess({ phase: 'board', me: { where: 'pc', remote_url: 'https://board.example.org' } });
+  const remote: RemoteStatus = {
+    configured: true,
+    mode: 'vps-ssh',
+    url: 'https://board.example.org',
+    domain: 'board.example.org',
+    zone: 'example.org',
+    checks: [{ kind: 'path', state: 'ok', text: 'OK', hint: '' }],
+    dns_key: true,
+    dns_provider: 'cloudflare',
+    cert: { state: 'valid', not_after: '2027-01-01T00:00:00Z', renew_at: null, step: null, problem: null },
+    caa: [],
+    pairing: null,
+    devices: [
+      {
+        id: 'mac',
+        name: 'MacBook',
+        added: '2026-12-22T10:00:00Z',
+        last_seen: null,
+        online: true,
+        push: false,
+        permissions: { board: true, files: false, commands: false, settings: true },
+      },
+    ],
+  };
+  setState({ remote });
+  const pcAccess = renderToStaticMarkup(createElement(PcAccess));
+  expect(pcAccess).toContain('Доска');
+  expect(pcAccess).toContain('Приём файлов');
+  expect(pcAccess).toContain('Выполнение команд');
+  expect(pcAccess).toContain('Настройки');
+  expect(pcAccess).toMatch(/aria-pressed="true"[^>]*>.*Настройки/);
   resetAccess();
 });
 

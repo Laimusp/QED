@@ -9,7 +9,7 @@ import { addToast, useStore } from '../store';
 import { agentFits, agentLine, detectOs } from './agent';
 import { AgentDialog, checkNote, useNote, type AgentActions } from './AgentDialog';
 import { errorText, remoteRest } from './api';
-import { isDevice, setMe, unpairSelf, useAccess } from './access';
+import { canChangeSettings, isDevice, setMe, unpairSelf, useAccess } from './access';
 import { copyText } from './browser';
 import { pushSupport, type PushSupport } from './device';
 import { countdown, formatCode, sentence } from './pairing';
@@ -36,6 +36,11 @@ const Err = ({ text }: { text: string }) => <span className="set-err">{sentence(
  */
 export function usePcBoard(): boolean {
   return !useAccess(isDevice);
+}
+
+/** The board may change program settings («Вся программа») and start updates: the PC board, or a paired device with the «Настройки» right (T-341). */
+export function useCanSettings(): boolean {
+  return useAccess(canChangeSettings);
 }
 
 /** Ticks every `ms` while `on`: the countdown of a pairing window, «было на связи N мин назад». */
@@ -207,14 +212,20 @@ function DeviceRights({ device }: { device: DeviceInfo }) {
   const toggle = async (field: keyof DevicePermissions) => {
     if (busy) return;
     if (field === 'commands' && !permissions.commands && !window.confirm(`Разрешить доске выполнять команды на «${device.name}»? Для обычных команд отдельного подтверждения не будет.`)) return;
+    if (
+      field === 'settings' &&
+      !permissions.settings &&
+      !window.confirm(`Разрешить «${device.name}» менять настройки программы и запускать обновления QED? Привязка устройств и выключение сервера останутся только на этом ПК.`)
+    )
+      return;
     setBusy(true);
     setError(await remoteAction(() => remoteRest.permissions(device.id, { [field]: !permissions[field] })));
     setBusy(false);
   };
   return (
-    <SettingRow label="Права устройства" hint={error ? <Err text={error} /> : 'Файлы и команды доступны через мини-агента.'} wide>
+    <SettingRow label="Права устройства" hint={error ? <Err text={error} /> : 'Файлы и команды — через мини-агента; настройки — разделы «Вся программа» и обновления'} wide>
       <div className="remote-key" role="group" aria-label={`Права устройства «${device.name}»`}>
-        {(['board', 'files', 'commands'] as const).map((field) => (
+        {(['board', 'files', 'commands', 'settings'] as const).map((field) => (
           <button key={field} className="btn sm" aria-pressed={permissions[field]} disabled={busy} onClick={() => void toggle(field)}>
             {permissions[field] && <IcCheck size={16} className="st-ok" />}
             {DEVICE_PERMISSION_LABEL[field]}
