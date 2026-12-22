@@ -1729,4 +1729,144 @@ describe('AgySession over the host and a fake agy acp', () => {
       await ls.close();
     }
   });
+
+  it('T-344: new tool_call or thought arriving while self-turn Stop is queued or in-flight never sticks status in waiting', async () => {
+    const t = await setup({}, { selfTurnSettleMs: 60, selfTurnIdleMs: 5_000 });
+    await t.s.begin({ cwd: t.dir }, {});
+    await t.s.send('bgstay: python build.py', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
+    expect(t.info.state).toBe('background');
+
+    const sid = t.s.sessionId!;
+    const journal = parseEntries(fs.readFileSync(t.spec.journal, 'utf8')).entries;
+    const bgCallId = journal
+      .map((e) => (e.m.params as { update?: { toolCallId?: string; name?: string } } | undefined)?.update)
+      .find((u) => u?.name === 'run_command')?.toolCallId!;
+    expect(bgCallId).toBeTruthy();
+
+    // Gate the first self-turn Stop hook so it simulates a slow `qed hook stop` subprocess (1-3 s on Windows)
+    const origRunHook = t.app.runHook;
+    let gateStop = true;
+    let enteredStop!: () => void;
+    const stopInFlight = new Promise<void>((r) => { enteredStop = r; });
+    let releaseStop!: () => void;
+    const allowStop = new Promise<void>((r) => { releaseStop = r; });
+    t.app.runHook = async (event, payload, env, cwd) => {
+      if (event === 'stop' && gateStop) {
+        gateStop = false;
+        enteredStop();
+        await allowStop;
+      }
+      return origRunHook(event, payload, env, cwd);
+    };
+
+    const emit = (update: Record<string, unknown>) =>
+      t.host.write('a', { jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update } });
+
+    // Background command completes → self-turn emits intermediate text → selfTimer fires and enters runHook('stop')
+    emit({ sessionUpdate: 'tool_call_update', toolCallId: bgCallId, name: 'run_command', status: 'completed' });
+    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Проверяю результат сборки...' } });
+    await stopInFlight;
+    expect(t.info.state).toBe('running');
+
+    // 1) While Stop #2 is in-flight, another text fires selfTimer AGAIN → queues a second finishSelfTurn in lifecycle queue!
+    //    Then BEFORE Stop #2 finishes, a new tool_call + thought arrive, invalidating the queued Stop and keeping self-turn active.
+    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Ещё промежуточный текст.' } });
+    // Wait past selfTurnSettleMs (60 ms) so the second finishSelfTurn is queued behind the in-flight Stop
+    await new Promise((r) => setTimeout(r, 110));
+    expect(t.s.isWorking()).toBe(false);
+
+    // New tool_call + thought arrive while Stop #2 is STILL in-flight AND Stop #3 is queued behind it
+    emit({ sessionUpdate: 'tool_call', toolCallId: 'call_active_1', name: 'read_file', kind: 'read', status: 'in_progress' });
+    emit({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Анализирую файл...' } });
+    await until(() => t.s.isWorking());
+
+    // Now release the in-flight Stop #2 (origRunHook will temporarily set info.state = 'waiting')
+    releaseStop();
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
+
+    // Give lifecycle queue time to drain the queued (now stale) Stop #3
+    await new Promise((r) => setTimeout(r, 120));
+    // Stale queued Stop #3 MUST have been skipped, and status MUST be restored to `running` (NOT stuck in `waiting`)!
+    expect(t.hooks.filter((h) => h.event === 'stop')).toHaveLength(2);
+    expect(t.s.isWorking()).toBe(true);
+    expect(t.info.state).toBe('running');
+
+    // Subsequent tool updates keep status in `running`
+    emit({ sessionUpdate: 'tool_call_update', toolCallId: 'call_active_1', name: 'read_file', kind: 'read', status: 'completed' });
+    emit({ sessionUpdate: 'tool_call', toolCallId: 'call_active_2', name: 'edit_file', kind: 'edit', status: 'in_progress' });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(t.info.state).toBe('running');
+    expect(t.hooks.filter((h) => h.event === 'stop')).toHaveLength(2);
+
+    // Real final answer settles cleanly into `waiting`
+    emit({ sessionUpdate: 'tool_call_update', toolCallId: 'call_active_2', name: 'edit_file', kind: 'edit', status: 'completed' });
+    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Сборка и правки завершены.' } });
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 3);
+    expect(t.hooks.filter((h) => h.event === 'stop')[2].payload).toMatchObject({
+      last_assistant_message: 'Сборка и правки завершены.',
+      stop_hook_active: true,
+      background_tasks: [],
+    });
+    expect(t.info.state).toBe('waiting');
+    expect(t.s.isWorking()).toBe(false);
+  });
+
+  it('T-344: child subagent does not resolve onTurnEnded prematurely when self-turn activity resumes mid-Stop', async () => {
+    const t = await setup({}, { selfTurnSettleMs: 60, selfTurnIdleMs: 5_000 });
+    t.info.task = null;
+    t.info.parent_session = 'parent-1';
+    t.info.subagent_depth = 1;
+    const outcomes: AgyTurnOutcome[] = [];
+    t.app.onTurnEnded = (_id, outcome) => outcomes.push(outcome);
+
+    await t.s.begin({ cwd: t.dir }, { prompt: 'bgstay: python analyze.py' });
+    await until(() => t.info.state === 'background');
+    expect(outcomes).toHaveLength(0);
+
+    const sid = t.s.sessionId!;
+    const journal = parseEntries(fs.readFileSync(t.spec.journal, 'utf8')).entries;
+    const bgCallId = journal
+      .map((e) => (e.m.params as { update?: { toolCallId?: string; name?: string } } | undefined)?.update)
+      .find((u) => u?.name === 'run_command')?.toolCallId!;
+    const emit = (update: Record<string, unknown>) =>
+      t.host.write('a', { jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update } });
+
+    // Hold the child's first self-turn hook call
+    const origHook = t.s.hook.bind(t.s);
+    let gate = true;
+    let entered!: () => void;
+    const inHook = new Promise<void>((r) => { entered = r; });
+    let release!: () => void;
+    const allow = new Promise<void>((r) => { release = r; });
+    t.s.hook = async (event, extra) => {
+      if (event === 'stop' && gate) {
+        gate = false;
+        entered();
+        await allow;
+      }
+      return origHook(event, extra);
+    };
+
+    emit({ sessionUpdate: 'tool_call_update', toolCallId: bgCallId, name: 'run_command', status: 'completed' });
+    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Промежуточная реплика.' } });
+    await inHook;
+
+    // Activity resumes while hook('stop') is in-flight
+    emit({ sessionUpdate: 'tool_call', toolCallId: 'child_read', name: 'read_file', kind: 'read', status: 'in_progress' });
+    await until(() => t.s.isWorking());
+    release();
+    await new Promise((r) => setTimeout(r, 100));
+
+    // Must NOT resolve onTurnEnded prematurely and must stay `running`
+    expect(outcomes).toHaveLength(0);
+    expect(t.info.state).toBe('running');
+
+    // Final answer resolves onTurnEnded once with the real answer
+    emit({ sessionUpdate: 'tool_call_update', toolCallId: 'child_read', name: 'read_file', kind: 'read', status: 'completed' });
+    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Финальный вывод субагента.' } });
+    await until(() => outcomes.length === 1);
+    expect(outcomes[0]).toEqual({ status: 'completed', answer: 'Финальный вывод субагента.' });
+    expect(t.info.state).toBe('waiting');
+  });
 });

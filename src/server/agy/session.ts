@@ -178,8 +178,10 @@ export class AgySession {
   private lastHistoryLoadUpdates = 0;
   private tui = false;
   private serverPort?: number;
+  /** True when the current host process runs `agy server run` (`CascadeEngine`), known during replay too via `{ ev: 'start', shared: true }`. */
+  private sharedHost = false;
   private readonly pendingStops = new Map<number, {
-    end: TurnEnd; answer: string; goesOn: boolean; handled: boolean;
+    end: TurnEnd; answer: string; goesOn: boolean; handled: boolean; selfTurn?: boolean;
   }>();
   private flushingStops = false;
   private lastPrompt = 0;
@@ -218,8 +220,12 @@ export class AgySession {
   private readonly subs: AgySubagentReader | null;
   private agentTimer: NodeJS.Timeout | null = null;
   private readonly agentPollMs: number;
-  /** a turn agy began itself is under way (its Stop waits for a pause of the updates) */
+  /** a turn agy began itself is under way (legacy ACP settles on a pause; shared server follows `CascadeEngine`) */
   private selfTurnOn = false;
+  /** True once `CascadeEngine` explicitly confirmed a shared-server self-turn is running (no silence timer runs). */
+  private sharedSelfRunning = false;
+  /** Generation counter incremented whenever a self-turn starts, ends, or is superseded so stale queued Stops skip. */
+  private selfTurnGen = 0;
   private selfTimer: NodeJS.Timeout | null = null;
   private readonly selfTurnSettleMs: number;
   private readonly selfTurnIdleMs: number;
@@ -326,6 +332,10 @@ export class AgySession {
     return this.pending.size > 0 || this.selfTurnOn;
   }
 
+  private isShared(): boolean {
+    return Boolean(this.serverPort || this.sharedHost);
+  }
+
   /** Something waits to go: startup/handoff sends, queued question answers, or an active sleep hold at Antigravity's limit (T-252, T-259, T-326). */
   hasPendingInput(): boolean {
     return this.pendingSends.length > 0 || this.pendingAnswers > 0 || this.wait.held;
@@ -421,9 +431,21 @@ export class AgySession {
     const a = await client.attach(this.seq);
     this.serverPort = a.serverPort;
     if (this.serverPort) {
+      this.sharedHost = true;
       this.authState = a.provider ? 'provider' : 'oauth';
       if (this.replayedTerminalModel) this.terminalModel(!!a.provider);
       this.replayedTerminalModel = false;
+      if (a.busy && this.pending.size === 0) {
+        if (!this.selfTurnOn) this.selfTurnGen++;
+        this.selfTurnOn = true;
+        this.sharedSelfRunning = true;
+        if (this.selfTimer) {
+          clearTimeout(this.selfTimer);
+          this.selfTimer = null;
+        }
+      } else if (!a.busy && this.sharedSelfRunning) {
+        this.stopSelfTurn();
+      }
     }
     if (!this.serverPort && this.pendingSends.length) this.terminalDetached();
     this.tui = a.tui;
@@ -591,8 +613,13 @@ export class AgySession {
     const info = this.app.info(this.id);
     if (this.sessionId && info && this.turnSeen) {
       if (!this.serverPort && (info.state === 'running' || info.state === 'starting')) this.scheduleTurnEnd(this.endOfTurn());
-      else if (info.state === 'background' && !this.bg.hasAwaited() && !this.app.hasRunningSubagents?.(this.id)) this.reconcileBackground();
-      else if (info.state === 'waiting' && this.bg.hasAwaited()) this.lifecycle(() => this.finishSelfTurn());
+      else if (
+        (info.state === 'background' || (this.serverPort && info.state === 'running' && this.replaySelf)) &&
+        !this.bg.hasAwaited() &&
+        !this.app.hasRunningSubagents?.(this.id)
+      ) {
+        this.reconcileBackground();
+      } else if (info.state === 'waiting' && this.bg.hasAwaited()) this.lifecycle(() => this.finishSelfTurn());
     }
     this.maybeOpenTerminal();
   }
@@ -750,14 +777,26 @@ export class AgySession {
     if (this.wait.interrupt()) return;
     if (!this.isWorking() || !this.sessionId) return;
     const selfOnly = this.pending.size === 0 && this.selfTurnOn;
+    const sharedSelf = selfOnly && this.sharedSelfRunning;
     this.client?.notify('session/cancel', { sessionId: this.sessionId });
-    if (selfOnly) {
+    if (selfOnly && !sharedSelf) {
       this.stopSelfTurn();
       this.bg.clear();
+      const gen = this.selfTurnGen;
       this.lifecycle(async () => {
+        if (this.closed) return;
+        if (this.selfTurnGen !== gen || this.isWorking()) {
+          if (this.isWorking() && !this.ask) this.markRunning();
+          return;
+        }
         await this.hook('stop', { last_assistant_message: '', stop_hook_active: true, background_tasks: [] });
-        this.pendingAnswer = '';
-        this.app.onTurnEnded?.(this.id, { status: 'interrupted', answer: '' });
+        if (this.closed) return;
+        if (this.ask) this.askChanged();
+        else if (this.isWorking()) this.markRunning();
+        if (!this.isWorking()) {
+          this.pendingAnswer = '';
+          this.app.onTurnEnded?.(this.id, { status: 'interrupted', answer: '' });
+        }
       });
     }
   }
@@ -1372,6 +1411,7 @@ export class AgySession {
     this.replayedTerminalModel = false;
     this.historyLoad = null;
     this.historyLoadUpdates = this.lastHistoryLoadUpdates = 0;
+    this.sharedHost = false;
     this.sharedTurn = false;
     this.turnSeen = false;
     this.lastPrompt = 0;
@@ -1409,6 +1449,7 @@ export class AgySession {
       }
       if (m.ev === 'start' || m.ev === 'exit') {
         this.resetProcess();
+        this.sharedHost = m.ev === 'start' && m.shared === true;
         this.pid = m.ev === 'start' && typeof m.pid === 'number' ? m.pid : null;
         this.tui = false;
         // Only a terminal handoff (including a retry) starts ACP on a live socket. Wait for tui-ready.
@@ -1482,7 +1523,7 @@ export class AgySession {
     }
     if (method === 'session/update' && e.d === 'a') {
       if (this.historyLoad) this.historyLoadUpdates++;
-      this.update(isObj(m.params) ? m.params : {}, live, e.t);
+      this.update(isObj(m.params) ? m.params : {}, live, e.t, e.s);
       return;
     }
     if (!method && id && (m.result !== undefined || m.error !== undefined)) {
@@ -1549,19 +1590,40 @@ export class AgySession {
     return { status: 'completed', stopReason: this.turnStop };
   }
 
-  private update(p: Obj, live: boolean, atMs: number): void {
+  private update(p: Obj, live: boolean, atMs: number, seq: number): void {
     const u = isObj(p.update) ? p.update : {};
     const kind = str(u.sessionUpdate);
     const sid = str(p.sessionId);
     const active = this.historyLoad ? this.requests.get(this.historyLoad)?.sessionId : this.sessionId;
     if (sid && active && sid !== active) return;
+    const shared = this.isShared();
+    const outsidePrompt = this.pending.size === 0;
+    if (kind === 'self_turn_start') {
+      if (this.historyLoad || !outsidePrompt) return;
+      this.lastBgUpdateMs = atMs;
+      this.sharedSelfRunning = true;
+      if (this.selfTimer) {
+        clearTimeout(this.selfTimer);
+        this.selfTimer = null;
+      }
+      if (live) {
+        if (!this.selfTurnOn) this.startSelfTurn();
+        else if (!this.ask) this.markRunning();
+      } else if (!this.replaySelf) {
+        this.replaySelf = true;
+        this.answerStep = undefined;
+        this.answerText = '';
+        this.lastAnswer = '';
+        this.cancelSent = false;
+      }
+      return;
+    }
     const tool = kind === 'tool_call' || kind === 'tool_call_update';
     const childTool = tool && !!this.app.info(this.id)?.parent_session;
     const cancelled = childTool && (u.status === 'cancelled' || u.status === 'canceled');
     const bgChange = tool ? this.bg.onUpdate(u, atMs) : null;
     if (bgChange?.tracked) this.followAgents();
     if (u.late && !(bgChange?.wasAwaited && !this.bg.hasAwaited())) return;
-    const outsidePrompt = this.pending.size === 0;
     const wakesTurn =
       !this.historyLoad && outsidePrompt &&
       (kind === 'agent_message_chunk' ||
@@ -1570,12 +1632,21 @@ export class AgySession {
         (kind === 'tool_call_update' && (this.selfTurnOn || (bgChange?.wasAwaited === true && !this.bg.hasAwaited()))));
     if (wakesTurn) {
       this.lastBgUpdateMs = atMs;
+      if (shared && !u.late) {
+        this.sharedSelfRunning = true;
+        if (this.selfTimer) {
+          clearTimeout(this.selfTimer);
+          this.selfTimer = null;
+        }
+      }
       if (live && !this.selfTurnOn) this.startSelfTurn();
       else if (!live && !this.replaySelf) {
         // replay: a self-turn began after the previous prompt ended — discard that turn's old text once
         this.replaySelf = true;
+        this.answerStep = undefined;
         this.answerText = '';
         this.lastAnswer = '';
+        this.cancelSent = false;
       }
     }
     switch (kind) {
@@ -1649,8 +1720,45 @@ export class AgySession {
       default:
         break;
     }
-    // agy's own turn (a background task or subagent reported back: agy goes on without a prompt): its end gets a Stop
-    if (live && outsidePrompt && this.selfTurnOn && (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk' || kind === 'tool_call' || kind === 'tool_call_update' || kind === 'usage_update')) {
+    // Keep status in `running` if an active self-turn receives updates after a racing Stop flipped it to `waiting`.
+    if (live && wakesTurn && this.selfTurnOn && !this.ask) this.markRunning();
+    // Shared-server mode: CascadeEngine emits `usage_update` once at real CASCADE_RUN_STATUS_IDLE when `!ids.length`.
+    if (kind === 'usage_update' && !this.historyLoad && outsidePrompt && (shared || u.shared === true)) {
+      const stopReason = str(u.stopReason);
+      const error = str(u.error);
+      const end: TurnEnd =
+        stopReason === 'cancelled'
+          ? { status: 'interrupted' }
+          : error
+            ? { status: 'failed', error: { message: error } }
+            : { status: 'completed', stopReason: stopReason || 'end_turn' };
+      const hadCancel = this.cancelSent;
+      this.cancelSent = false;
+      if (end.status === 'interrupted' && hadCancel) this.bg.clear();
+      const own = this.answerText.trim() ? this.answerText : this.lastAnswer;
+      const answer = end.status === 'interrupted' ? '' : (own || this.pendingAnswer);
+      this.stopSelfTurn();
+      this.replaySelf = false;
+      this.lastBgUpdateMs = 0;
+      this.answerStep = undefined;
+      this.answerText = '';
+      this.lastAnswer = '';
+      this.pendingStops.set(seq, { end, answer, goesOn: true, handled: false, selfTurn: true });
+      if (live) this.flushStops();
+      return;
+    }
+    // agy's own turn (legacy ACP, or pre-RUNNING shared-server safety wait after a late background completion): its end gets a Stop
+    if (
+      live &&
+      outsidePrompt &&
+      this.selfTurnOn &&
+      (!shared || !this.sharedSelfRunning) &&
+      (kind === 'agent_message_chunk' ||
+        kind === 'agent_thought_chunk' ||
+        kind === 'tool_call' ||
+        kind === 'tool_call_update' ||
+        kind === 'usage_update')
+    ) {
       this.scheduleSelfTurnEnd();
     }
   }
@@ -1678,7 +1786,9 @@ export class AgySession {
         for (const [seq, turn] of this.pendingStops) {
           if (this.closed || !this.client?.isOpen()) return;
           if (!turn.handled) {
-            if (this.lastPrompt > seq) {
+            if (turn.selfTurn && turn.end.status !== 'failed' && this.isWorking()) {
+              // A newer turn is already running while this self-turn's Stop waited in the queue: skip the stale Stop.
+            } else if (this.lastPrompt > seq) {
               if (turn.end.status === 'failed') await this.hook('stop-failure', { error: 'unknown', error_details: agyFailure(turn.end.error).text });
               else await this.hook('stop', {
                 last_assistant_message: turn.end.status === 'completed' ? turn.answer : '', stop_hook_active: true, background_tasks: [],
@@ -1711,8 +1821,13 @@ export class AgySession {
   private async turnEnded(end: TurnEnd, answer: string, goesOn: boolean): Promise<void> {
     if (end.status === 'failed') {
       const f = await this.turnFailed(end.error);
-      this.pendingAnswer = '';
-      this.app.onTurnEnded?.(this.id, { status: 'failed', answer: '', error: f.text });
+      if (this.closed) return;
+      if (this.ask) this.askChanged();
+      else if (this.isWorking()) this.markRunning();
+      if (!this.isWorking()) {
+        this.pendingAnswer = '';
+        this.app.onTurnEnded?.(this.id, { status: 'failed', answer: '', error: f.text });
+      }
       this.maybeOpenTerminal();
       return;
     }
@@ -1721,11 +1836,17 @@ export class AgySession {
     const entries = this.bg.entries();
     const awaited = this.bg.hasAwaited();
     const h = await this.hook('stop', { last_assistant_message: last, stop_hook_active: goesOn || end.status === 'interrupted', background_tasks: entries });
+    if (this.closed) return;
     if (this.ask) this.askChanged();
+    else if (this.isWorking()) this.markRunning();
     if (h.block && end.status === 'completed' && !goesOn && !this.isWorking()) {
       // asleep at Antigravity's limit (T-252): the going on waits for the reset, with the block's words
       if (this.wait.parkGoOn(h.block)) return;
       await this.goOn(h.block).catch((e: unknown) => this.app.log(`сессия ${this.id}: ход после блока не начат: ${(e as Error).message}`));
+      return;
+    }
+    if (this.isWorking()) {
+      this.maybeOpenTerminal();
       return;
     }
     if (end.status === 'interrupted') {
@@ -1797,10 +1918,12 @@ export class AgySession {
 
   private startSelfTurn(): void {
     this.selfTurnOn = true;
+    this.selfTurnGen++;
     this.answerStep = undefined;
     // a turn of its own: its words, not the ones of the turn before
     this.answerText = '';
     this.lastAnswer = '';
+    this.cancelSent = false;
     this.markRunning();
   }
 
@@ -1808,28 +1931,38 @@ export class AgySession {
     if (this.selfTimer) clearTimeout(this.selfTimer);
     this.selfTimer = null;
     this.selfTurnOn = false;
+    this.sharedSelfRunning = false;
+    this.selfTurnGen++;
   }
 
-  /** Schedules the end of a turn agy began itself: short pause once answer text arrived, longer while thinking/running tools. */
+  /** Schedules the end of a turn agy began itself: short pause once answer text arrived (legacy ACP), longer while thinking/running tools. */
   private scheduleSelfTurnEnd(): void {
     if (this.selfTimer) clearTimeout(this.selfTimer);
-    const delay = this.answerText.trim() ? this.selfTurnSettleMs : this.selfTurnIdleMs;
+    const delay = !this.isShared() && this.answerText.trim() ? this.selfTurnSettleMs : this.selfTurnIdleMs;
+    const gen = this.selfTurnGen;
     this.selfTimer = setTimeout(() => {
       this.selfTimer = null;
-      if (this.pending.size > 0 || !this.selfTurnOn) return;
+      if (this.pending.size > 0 || !this.selfTurnOn || this.sharedSelfRunning || this.selfTurnGen !== gen) return;
       this.selfTurnOn = false;
-      this.lifecycle(() => this.finishSelfTurn());
+      this.lifecycle(() => this.finishSelfTurn(gen));
     }, delay);
     this.selfTimer.unref?.();
   }
 
-  private async finishSelfTurn(): Promise<void> {
+  private async finishSelfTurn(expectedGen?: number): Promise<void> {
+    if (this.closed) return;
+    if ((expectedGen !== undefined && expectedGen !== this.selfTurnGen) || this.isWorking()) {
+      if (this.isWorking() && !this.ask) this.markRunning();
+      return;
+    }
     this.settleAgents(false);
     const own = this.answerText.trim() ? this.answerText : this.lastAnswer;
     const answer = own || this.pendingAnswer;
     const awaited = this.bg.hasAwaited();
     await this.hook('stop', { last_assistant_message: answer, stop_hook_active: true, background_tasks: this.bg.entries() });
+    if (this.closed) return;
     if (this.ask) this.askChanged();
+    else if (this.isWorking()) this.markRunning();
     if (!awaited && !this.isWorking()) {
       this.pendingAnswer = '';
       this.reportAnswer(answer);
@@ -1889,7 +2022,7 @@ export class AgySession {
     if (info?.state !== 'background') return;
     this.lastBgUpdateMs = now;
     if (!this.selfTurnOn) this.startSelfTurn();
-    this.scheduleSelfTurnEnd();
+    if (!this.sharedSelfRunning) this.scheduleSelfTurnEnd();
   }
 
   /** After a restart or reconnect while in `background`, no awaited task remains: settle now or wait for a fresh wake-up. */
@@ -1897,6 +2030,7 @@ export class AgySession {
     const fresh = !this.answerText.trim() && this.lastBgUpdateMs > 0 && Date.now() - this.lastBgUpdateMs < this.selfTurnIdleMs;
     if (fresh) {
       this.selfTurnOn = true;
+      this.selfTurnGen++;
       this.markRunning();
       this.scheduleSelfTurnEnd();
       return;

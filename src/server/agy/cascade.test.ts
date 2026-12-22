@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionInfo } from '../../shared/api.js';
 import { AGY_APP_DATA_DIR, agyMainData } from '../../shared/agypaths.js';
+import { awaitedWork, stopAsk, stopState } from '../../shared/schema.js';
 import { freePort } from '../agent/launch.js';
 import { AgyChat, AgyConversation } from './chat.js';
 import { AgyHost, type AgyHostSpec } from './host.js';
@@ -286,7 +287,15 @@ describe('agy server run', () => {
     }
   });
 
-  async function openHost(root: string) {
+  async function openHost(
+    root: string,
+    opts: {
+      selfTurnSettleMs?: number;
+      selfTurnIdleMs?: number;
+      trackState?: boolean;
+      onHook?: (event: string, payload: Record<string, unknown>) => Promise<void> | void;
+    } = {},
+  ) {
     const dir = tmp();
     const id = randomUUID();
     vi.stubEnv('QED_HOME', root);
@@ -382,6 +391,21 @@ describe('agy server run', () => {
       markIdle: vi.fn(), port: () => 0, sleepHold: () => null, limitHit: async () => undefined,
       hookEnv: () => ({}), sessionParams: () => ({ cwd: dir, systemPrompt: 'system rules' }),
       runHook: async (event, p) => {
+        if (opts.onHook) await opts.onHook(event, p);
+        if (opts.trackState) {
+          if (event === 'user-prompt-submit') {
+            info.state = 'running';
+            delete info.background_kinds;
+          } else if (event === 'stop') {
+            info.state = stopState(p);
+            const kinds = awaitedWork(p);
+            if (info.state === 'background' && kinds.length) info.background_kinds = kinds;
+            else delete info.background_kinds;
+            const ask = stopAsk(p);
+            if (ask) info.last_ask = ask;
+            else delete info.last_ask;
+          }
+        }
         if (event === 'stop') {
           stops.push(p.last_assistant_message);
           stopPayloads.push(p);
@@ -391,7 +415,12 @@ describe('agy server run', () => {
     };
     const chat = new AgyChat({ file: 'agy:' + id, cwd: dir, journal: spec.journal, pollMs: 30, onOps: vi.fn(), files: () => [] });
     const connect = () => {
-      const session = new AgySession(app, id, spec.port, { token: spec.token, bridgeToken: 'bridge' });
+      const session = new AgySession(app, id, spec.port, {
+        token: spec.token,
+        bridgeToken: 'bridge',
+        ...(opts.selfTurnSettleMs !== undefined ? { selfTurnSettleMs: opts.selfTurnSettleMs } : {}),
+        ...(opts.selfTurnIdleMs !== undefined ? { selfTurnIdleMs: opts.selfTurnIdleMs } : {}),
+      });
       session.bindChat(chat);
       return session;
     };
@@ -798,6 +827,193 @@ describe('agy server run', () => {
       expect((promptReplies3.at(-1)?.m.result as { stopReason: string }).stopReason).toBe('cancelled');
       expect(t.stopPayloads[2].background_tasks).toEqual([]);
     } finally {
+      await t.close();
+    }
+  }, 30_000);
+
+  it('T-344: shared-server self-turn ignores 3s text silence, closes only on CascadeEngine IDLE, survives rejoin/reconnect and Esc cancel', async () => {
+    let holdStop: Promise<void> | null = null;
+    let enteredHeldStop!: () => void;
+    let releaseHeldStop!: () => void;
+    const t = await openHost(tmp(), {
+      selfTurnSettleMs: 60,
+      selfTurnIdleMs: 180,
+      trackState: true,
+      onHook: async (event) => {
+        if (event === 'stop' && holdStop) {
+          const wait = holdStop;
+          holdStop = null;
+          enteredHeldStop();
+          await wait;
+        }
+      },
+    });
+    let s = t.s;
+    try {
+      // 1) Initial prompt launches a background command and finishes into `background`
+      await s.send('run bg job', []);
+      await check(() => expect(t.steps).toHaveLength(2));
+      const bg1 = { toolCall: { id: 'cmd_bg_1', name: 'run_command', argumentsJson: '{"CommandLine":"node job1.js"}' } };
+      t.update(2, { metadata: bg1, status: 'CORTEX_STEP_STATUS_RUNNING' });
+      t.running = false;
+      t.update(1, { plannerResponse: { response: 'Запустил первую задачу в фоне.' }, status: 'CORTEX_STEP_STATUS_DONE' });
+      await check(() => expect(t.stopPayloads).toHaveLength(1));
+      expect(t.info.state).toBe('background');
+      expect(t.info.background_kinds).toEqual(['shell']);
+
+      // 2) Background command finishes → self-turn starts and emits intermediate text, then pauses well past selfTurnSettleMs AND selfTurnIdleMs
+      t.running = true;
+      t.update(2, { metadata: bg1, status: 'CORTEX_STEP_STATUS_DONE', runCommand: { output: 'ok', exitCode: 0 } });
+      t.update(3, { plannerResponse: { response: 'Команда завершилась, проверяю детали...' } });
+      await check(() => expect(s.isWorking()).toBe(true));
+      expect(t.info.state).toBe('running');
+
+      await new Promise((r) => setTimeout(r, 350));
+      // Must NOT falsely stop or transition to waiting while CascadeEngine is still RUNNING
+      expect(t.stopPayloads).toHaveLength(1);
+      expect(s.isWorking()).toBe(true);
+      expect(t.info.state).toBe('running');
+
+      // Subsequent tool call + final text, still RUNNING
+      const read1 = { toolCall: { id: 'read_1', name: 'read_file', argumentsJson: '{"Path":"report.txt"}' } };
+      t.update(4, { metadata: read1, status: 'CORTEX_STEP_STATUS_RUNNING' });
+      t.update(4, { metadata: read1, status: 'CORTEX_STEP_STATUS_DONE' });
+      t.update(5, { plannerResponse: { response: 'Всё проверил.\nТебе: посмотри итог.' }, status: 'CORTEX_STEP_STATUS_DONE', metadata: { modelUsage: { inputTokens: 42 } } });
+      await new Promise((r) => setTimeout(r, 140));
+      expect(t.stopPayloads).toHaveLength(1);
+      expect(t.info.state).toBe('running');
+
+      // Real CascadeEngine IDLE ends the self-turn once and writes handledStop
+      t.running = false;
+      t.stream!.write(frame({ update: t.select() }));
+      await check(() => expect(t.stopPayloads).toHaveLength(2));
+      expect(t.stopPayloads[1]).toMatchObject({
+        last_assistant_message: 'Всё проверил.\nТебе: посмотри итог.',
+        stop_hook_active: true,
+        background_tasks: [],
+      });
+      expect(t.info.state).toBe('waiting');
+      expect(s.isWorking()).toBe(false);
+      await check(() => expect(fs.readFileSync(t.spec.journal, 'utf8').match(/"handledStop"/g)).toHaveLength(2));
+
+      // 3) Rejoin mid-self-turn preserves running without firing Stop; rejoin after offline IDLE claims Stop once (and never twice)
+      await s.send('run bg job 2', []);
+      await check(() => expect(t.steps).toHaveLength(8));
+      const bg2 = { toolCall: { id: 'cmd_bg_2', name: 'run_command', argumentsJson: '{"CommandLine":"node job2.js"}' } };
+      t.update(8, { metadata: bg2, status: 'CORTEX_STEP_STATUS_RUNNING' });
+      t.running = false;
+      t.update(7, { plannerResponse: { response: 'Запустил вторую задачу.' }, status: 'CORTEX_STEP_STATUS_DONE' });
+      await check(() => expect(t.stopPayloads).toHaveLength(3));
+      expect(t.info.state).toBe('background');
+
+      t.running = true;
+      t.update(8, { metadata: bg2, status: 'CORTEX_STEP_STATUS_DONE', runCommand: { output: 'ok2', exitCode: 0 } });
+      t.update(9, { plannerResponse: { response: 'Обрабатываю второй результат...' } });
+      await check(() => expect(s.isWorking()).toBe(true));
+
+      // Server restarts mid-self-turn
+      s.close();
+      t.info.state = 'background';
+      s = t.connect();
+      await s.attach();
+      expect(s.isWorking()).toBe(true);
+      expect(t.info.state).toBe('running');
+      await new Promise((r) => setTimeout(r, 220));
+      expect(t.stopPayloads).toHaveLength(3);
+      expect(t.info.state).toBe('running');
+
+      // Server goes down, self-turn finishes offline, server rejoins → Stop fires once
+      s.close();
+      t.update(9, { plannerResponse: { response: 'Второй итог готов.' }, status: 'CORTEX_STEP_STATUS_DONE' });
+      t.running = false;
+      t.stream!.write(frame({ update: t.select() }));
+      await check(() => expect(fs.readFileSync(t.spec.journal, 'utf8')).toContain('Второй итог готов.'));
+      await check(() => expect(t.host.busy()).toBe(false));
+      s = t.connect();
+      await s.attach();
+      await check(() => expect(t.stopPayloads).toHaveLength(4));
+      expect(t.stopPayloads[3]).toMatchObject({ last_assistant_message: 'Второй итог готов.', stop_hook_active: true, background_tasks: [] });
+      expect(t.info.state).toBe('waiting');
+      await check(() => expect(fs.readFileSync(t.spec.journal, 'utf8').match(/"handledStop"/g)).toHaveLength(4));
+
+      // Another rejoin must NOT re-fire Stop for the already handled self-turn
+      s.close();
+      s = t.connect();
+      await s.attach();
+      await new Promise((r) => setTimeout(r, 120));
+      expect(t.stopPayloads).toHaveLength(4);
+
+      // 4) In-flight Stop race in shared-server mode: a new self-turn wakes up while the previous Stop is still running
+      const entered = new Promise<void>((r) => { enteredHeldStop = r; });
+      holdStop = new Promise<void>((r) => { releaseHeldStop = r; });
+      t.running = true;
+      t.update(10, { plannerResponse: { response: 'Короткий self-turn.' }, status: 'CORTEX_STEP_STATUS_DONE' });
+      await check(() => expect(s.isWorking()).toBe(true));
+      t.running = false;
+      t.stream!.write(frame({ update: t.select() }));
+      await entered;
+
+      // While Stop hook #5 is in-flight, a new self-turn starts with a tool call
+      t.running = true;
+      const raceTool = { toolCall: { id: 'race_cmd', name: 'read_file', argumentsJson: '{"Path":"a.ts"}' } };
+      t.update(11, { metadata: raceTool, status: 'CORTEX_STEP_STATUS_RUNNING' });
+      await check(() => expect(s.isWorking()).toBe(true));
+      releaseHeldStop();
+      await check(() => expect(t.stopPayloads).toHaveLength(5));
+      // Status MUST recover to running, NOT stick in waiting!
+      await check(() => expect(t.info.state).toBe('running'));
+
+      // 5) Esc during an active shared-server self-turn cancels via CascadeEngine and fires Stop once with interrupted
+      await s.interrupt();
+      await check(() => expect(t.stopPayloads).toHaveLength(6));
+      expect(t.stopPayloads[5]).toMatchObject({ last_assistant_message: '', stop_hook_active: true, background_tasks: [] });
+      expect(s.isWorking()).toBe(false);
+      expect(t.info.state).toBe('waiting');
+      await new Promise((r) => setTimeout(r, 120));
+      expect(t.stopPayloads).toHaveLength(6);
+
+      // 6) Two background commands: first completes and wakes a self-turn → goes back to `background` for the second,
+      //    then automatic WS reconnect mid-self-turn / after self-turn finish preserves exact single Stop
+      await s.send('run two bg jobs', []);
+      await check(() => expect(t.steps.length).toBeGreaterThanOrEqual(14));
+      const base = t.steps.length;
+      const jobA = { toolCall: { id: 'cmd_two_a', name: 'run_command', argumentsJson: '{"CommandLine":"node a.js"}' } };
+      const jobB = { toolCall: { id: 'cmd_two_b', name: 'run_command', argumentsJson: '{"CommandLine":"node b.js"}' } };
+      t.update(base, { metadata: jobA, status: 'CORTEX_STEP_STATUS_RUNNING' });
+      t.update(base + 1, { metadata: jobB, status: 'CORTEX_STEP_STATUS_RUNNING' });
+      t.running = false;
+      t.update(base - 1, { plannerResponse: { response: 'Запустил две фоновые задачи.' }, status: 'CORTEX_STEP_STATUS_DONE' });
+      await check(() => expect(t.stopPayloads).toHaveLength(7));
+      expect(t.info.state).toBe('background');
+
+      // First job completes while second is still running → self-turn starts, stays running past settle, then returns to background
+      t.running = true;
+      t.update(base, { metadata: jobA, status: 'CORTEX_STEP_STATUS_DONE', runCommand: { output: 'done a', exitCode: 0 } });
+      t.update(base + 2, { plannerResponse: { response: 'Первая задача завершилась, жду вторую.' }, status: 'CORTEX_STEP_STATUS_DONE' });
+      await check(() => expect(s.isWorking()).toBe(true));
+      expect(t.info.state).toBe('running');
+      await new Promise((r) => setTimeout(r, 150));
+      expect(t.stopPayloads).toHaveLength(7);
+      t.running = false;
+      t.stream!.write(frame({ update: t.select() }));
+      await check(() => expect(t.stopPayloads).toHaveLength(8));
+      expect(t.info.state).toBe('background');
+      expect((t.stopPayloads[7].background_tasks as Array<{ id: string }>).map((x) => x.id)).toEqual(['cmd_two_b']);
+
+      // Second job completes → drop live WS to force AgySession.reconnect() while self-turn finishes during the disconnect
+      t.running = true;
+      t.update(base + 1, { metadata: jobB, status: 'CORTEX_STEP_STATUS_DONE', runCommand: { output: 'done b', exitCode: 0 } });
+      t.update(base + 3, { plannerResponse: { response: 'Обе задачи готовы.' }, status: 'CORTEX_STEP_STATUS_DONE' });
+      await check(() => expect(s.isWorking()).toBe(true));
+      s.client!.close();
+      t.running = false;
+      t.stream!.write(frame({ update: t.select() }));
+      await check(() => expect(t.stopPayloads).toHaveLength(9));
+      expect(t.stopPayloads[8]).toMatchObject({ last_assistant_message: 'Обе задачи готовы.', stop_hook_active: true, background_tasks: [] });
+      expect(t.info.state).toBe('waiting');
+      expect(s.isWorking()).toBe(false);
+    } finally {
+      s.close();
       await t.close();
     }
   }, 30_000);

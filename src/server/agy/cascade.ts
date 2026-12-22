@@ -86,6 +86,7 @@ export class CascadeEngine {
   private readonly questions = new Map<string, Interaction>();
   private readonly permissions = new Set<number>();
   private running = false;
+  private selfTurn = false;
   private cancelRequested = false;
   private readonly cancelledSteps = new Set<number>();
   private plannerDoneStep = -1;
@@ -204,8 +205,15 @@ export class CascadeEngine {
         case 'session/prompt':
           await this.send(id, Array.isArray(p.prompt) ? p.prompt.filter(isObj) : []);
           break;
-        case 'session/cancel':
-          await this.ls.call('CancelCascadeInvocation', { cascadeId: this.conversation, killBackgroundTasks: true });
+        case 'session/cancel': {
+          const cancelling = this.busy;
+          if (cancelling) this.cancelRequested = true;
+          try {
+            await this.ls.call('CancelCascadeInvocation', { cascadeId: this.conversation, killBackgroundTasks: true });
+          } catch (e) {
+            if (cancelling) this.cancelRequested = false;
+            throw e;
+          }
           if (this.busy) {
             this.cancelRequested = true;
             this.awaitingEcho.clear();
@@ -213,6 +221,7 @@ export class CascadeEngine {
           }
           this.respond(id);
           break;
+        }
         case 'qed/answer': {
           const question = this.questions.get(str(p.ask));
           if (!question) throw new Error('Вопрос Antigravity уже закрыт');
@@ -302,6 +311,7 @@ export class CascadeEngine {
     this.keys.length = 0;
     this.idleFrame = undefined;
     this.running = false;
+    this.selfTurn = false;
     this.questions.clear();
     this.permissions.clear();
     this.steps = new StepJournal(u => this.update(u));
@@ -343,6 +353,7 @@ export class CascadeEngine {
     }
     const items = (visible.length || media.length ? visible : texts).map(text => ({ text }));
     this.prompts.add(id);
+    this.selfTurn = false;
     this.terminalContext = null;
     this.sent.add(message);
     if (this.sent.size > 4096) this.sent.delete(this.sent.values().next().value!);
@@ -392,6 +403,7 @@ export class CascadeEngine {
     this.cancelledSteps.clear();
     this.plannerDoneStep = -1;
     this.running = true;
+    this.selfTurn = false;
     this.terminalContext = null;
     const prompt = userParts(input);
     if (!message) {
@@ -523,6 +535,10 @@ export class CascadeEngine {
       this.apply(index, steps[i], u.trajectoryId ?? '');
       this.length = Math.max(this.length, index + 1);
     }
+    if (this.running && !this.prompts.size && !this.selfTurn && u.status !== IDLE) {
+      this.selfTurn = true;
+      this.update({ sessionUpdate: 'self_turn_start' });
+    }
     if (u.status === IDLE) {
       // Only a fresh IDLE snapshot *after* acceptance can settle a slash command with no USER_INPUT.
       if (snapshot) for (const [k, v] of this.awaitingEcho) if (v.accepted) this.awaitingEcho.delete(k);
@@ -536,6 +552,7 @@ export class CascadeEngine {
     this.idleFrame = undefined;
     if (!this.running && !this.prompts.size && this.length <= this.completed) return;
     this.running = false;
+    this.selfTurn = false;
     this.completed = this.length;
     this.terminalContext = null;
     const error = this.failure || u.executorMetadata?.executionError;
@@ -553,7 +570,15 @@ export class CascadeEngine {
       sessionUpdate: 'tool_call_update', toolCallId: ask.slice('agy-ask:'.length), name: 'ask_question', status: 'failed',
     });
     this.questions.clear();
-    if (!ids.length) this.update({ sessionUpdate: 'usage_update', usage });
+    if (!ids.length) {
+      this.update({
+        sessionUpdate: 'usage_update',
+        usage,
+        shared: true,
+        stopReason: cancelled ? 'cancelled' : 'end_turn',
+        ...(!cancelled && error ? { error } : {}),
+      });
+    }
     for (const [i, id] of ids.entries()) {
       if (i < ids.length - 1) this.respond(id, { stopReason: 'end_turn' });
       else this.respond(id, { stopReason: cancelled ? 'cancelled' : 'end_turn', usage }, cancelled ? undefined : error);

@@ -116,6 +116,8 @@ function acp() {
       send({ id: m.id, result });
     };
     await sleep(5);
+    if (turns.get(sid) !== turn) return;
+    if (turn.cancelled) return end({ stopReason: 'cancelled', usage });
     if (own.startsWith('fail:')) {
       turns.delete(sid);
       return send({ id: m.id, error: { code: -32603, message: 'You have exhausted your quota on this model.', data: { status: 'RESOURCE_EXHAUSTED' } } });
@@ -432,7 +434,10 @@ function acp() {
         return;
       case 'session/cancel': {
         const t = turns.get(p.sessionId);
-        t?.wake?.('cancel');
+        if (t) {
+          t.cancelled = true;
+          t.wake?.('cancel');
+        }
         return;
       }
       default:
