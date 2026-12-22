@@ -11,7 +11,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Refusal, checkRevision, git, neutralIdentity, publicOrigin, readMarkers, requireSafeText } from './publish.mjs';
+import { Refusal, checkRevision, git, publicIdentity, publicOrigin, readMarkers, requireSafeIdentity, requireSafeText } from './publish.mjs';
 
 export { Refusal };
 
@@ -91,8 +91,8 @@ function json(text, name) {
   }
 }
 
-function createTag(root, version, head) {
-  git(root, ['tag', '-a', '--no-sign', `v${version}`, '-m', `QED ${version}`, head], { env: neutralIdentity() });
+function createTag(root, version, head, identity = publicIdentity(root)) {
+  git(root, ['tag', '-a', '--no-sign', `v${version}`, '-m', `QED ${version}`, head], { env: identity });
 }
 
 export function bump(root, version) {
@@ -100,6 +100,8 @@ export function bump(root, version) {
   const tag = `v${version}`;
   if (localTags(root).includes(tag)) throw new Refusal('Такая метка уже есть → выбери следующую версию');
   const markers = readMarkers(root);
+  const identity = publicIdentity(root);
+  requireSafeIdentity(identity, markers);
   const seen = new Set();
   const files = checkRevision(root, head, markers, seen);
   if (!files.some((f) => f.p === 'package.json')) throw new Refusal('В коммите нет package.json');
@@ -119,23 +121,22 @@ export function bump(root, version) {
     changes.push({ name, file, next });
   }
   for (const { file, next } of changes) fs.writeFileSync(file, next);
-  git(root, ['commit', '--quiet', '--no-gpg-sign', '-m', message, '--', ...changes.map((c) => c.name)], { env: neutralIdentity() });
+  git(root, ['commit', '--quiet', '--no-gpg-sign', '-m', message, '--', ...changes.map((c) => c.name)], { env: identity });
   const commit = cleanHead(root, version);
   checkRevision(root, commit, markers, seen);
-  createTag(root, version, commit);
+  createTag(root, version, commit, identity);
   console.log(`Версия ${version} и метка ${tag} созданы локально`);
 }
 
 // Only reuse our own exact annotated tag on a retry. A lightweight tag, another tagger,
 // signature, different message, or different target could disclose private data.
-function existingTag(root, version, head) {
+function existingTag(root, version, head, identity = publicIdentity(root)) {
   const tag = `v${version}`;
   const ref = `refs/tags/${tag}`;
   const id = git(root, ['rev-parse', '--verify', '--quiet', ref], { allowFail: true }).trim();
   if (!id) return '';
-  const env = neutralIdentity();
   const raw = git(root, ['cat-file', '-p', id]);
-  const expected = `object ${head}\ntype commit\ntag ${tag}\ntagger ${env.GIT_COMMITTER_NAME} <${env.GIT_COMMITTER_EMAIL}> @date\n\nQED ${version}\n`;
+  const expected = `object ${head}\ntype commit\ntag ${tag}\ntagger ${identity.GIT_COMMITTER_NAME} <${identity.GIT_COMMITTER_EMAIL}> @date\n\nQED ${version}\n`;
   if (raw.replace(/ \d+ \+0000\n/, ' @date\n') !== expected) throw new Refusal('Существующая метка отличается от ожидаемой → проверь её автора, сообщение и коммит');
   return id;
 }
@@ -175,6 +176,8 @@ export function publish(root, version, notesFile, dryRun = false, remoteGit = gi
   const body = readText(notesFile);
   if (!body.trim()) throw new Refusal('В файле нет заметок → опиши изменения выпуска');
   const markers = readMarkers(root);
+  const identity = publicIdentity(root);
+  requireSafeIdentity(identity, markers);
   requireSafeText(body, markers, 'Заметки выпуска');
   requireSafeText(`QED ${version}`, markers, 'Заголовок выпуска');
   const slug = publicOrigin(root);
@@ -189,7 +192,7 @@ export function publish(root, version, notesFile, dryRun = false, remoteGit = gi
     if (data.version !== version || (data.packages?.[''] && data.packages[''].version !== version)) throw new Refusal('Проверь версию в package-lock.json');
   }
 
-  let id = existingTag(root, version, head);
+  let id = existingTag(root, version, head, identity);
   const refs = dryRun ? null : remoteRefs(root, remoteGit);
   if (refs?.has(tagRef) && refs.get(tagRef) !== id) throw new Refusal('На origin уже есть другая метка этой версии → проверь метки git');
   const tags = localTags(root);
@@ -218,8 +221,8 @@ export function publish(root, version, notesFile, dryRun = false, remoteGit = gi
     return;
   }
   if (!id) {
-    createTag(root, version, head);
-    id = existingTag(root, version, head);
+    createTag(root, version, head, identity);
+    id = existingTag(root, version, head, identity);
     if (!id) throw new Refusal('Метка не найдена после создания');
   }
   // Pin both exact objects. Neither a concurrent commit nor push.followTags can add unchecked data.

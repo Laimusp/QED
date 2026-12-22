@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { githubSlug, main, scanText } from '../scripts/publish.mjs';
+import { githubSlug, main, readMarkers, scanText } from '../scripts/publish.mjs';
 import { publicType } from '../scripts/public-files.mjs';
 import { initCachedTestRepo } from './helpers/repo.js';
 
@@ -92,7 +92,7 @@ describe('checking text without disclosing matches', () => {
       expect(hits, sample).toMatchObject([{ line: 3 }]);
       expect(JSON.stringify(hits).toLowerCase()).not.toContain(sample.toLowerCase());
     }
-    expect(what('me@example.com 1+bot@users.noreply.github.com git@github.com')).toEqual([]);
+    expect(what('me@example.com 1+bot@users.noreply.github.com noreply@qed.invalid git@github.com')).toEqual([]);
     expect(what('203.0.113.10 192.0.2.17 10.0.0.1 127.0.0.1 8.8.8.8 Chrome/130.0.0.0 999.1.1.1 1.2.3.4.5')).toEqual([]);
     expect(what('2001:db8::1 2001:0db8:85a3::8a2e:370:7334 ::1 fe80::1 fd00::1 20:26:11 sk-test-key-1234567890')).toEqual([]);
   });
@@ -158,7 +158,7 @@ describe('one-time first export', () => {
     const before = git(s.work, 'rev-parse', 'HEAD');
     const first = s.exportTo();
     expect(git(s.target, 'rev-list', '--parents', 'HEAD')).toBe(first.commit);
-    expect(git(s.target, 'log', '-1', '--format=%an <%ae>|%cn <%ce>|%B')).toBe('QED <qed@users.noreply.github.com>|QED <qed@users.noreply.github.com>|QED 0.3.0');
+    expect(git(s.target, 'log', '-1', '--format=%an <%ae>|%cn <%ce>|%B')).toBe('QED <noreply@qed.invalid>|QED <noreply@qed.invalid>|QED 0.3.0');
     expect(git(s.target, 'log', '-1', '--format=%ai|%ci')).toMatch(/ \+0000\|.+ \+0000$/);
     expect(git(s.target, 'ls-files').split('\n')).toEqual(['.gitignore', 'fixtures/repo/.qed/tasks/T-001.md', 'package.json', 'scripts/public.gitignore', 'src/a.ts']);
     expect(git(s.target, 'status', '--porcelain')).toBe('');
@@ -272,5 +272,52 @@ describe('one-time first export', () => {
     git(s.target, 'remote', 'add', 'origin', 'git@github.com:demo/qed.git');
     git(s.target, 'remote', 'set-url', '--push', 'origin', 'git@github.com:demo/other.git');
     expect(() => s.exportTo()).toThrow('отправки');
+  });
+
+  it('uses local qed.public author and email when configured and blocks unsafe or malformed values', () => {
+    const s = setup();
+    const noreply = '12345+sample-owner@users.noreply.github.com';
+    git(s.work, 'config', '--local', 'qed.public.author', 'sample-owner');
+    git(s.work, 'config', '--local', 'qed.public.email', noreply);
+    expect(s.exportTo('--check').files).toBe(5);
+    s.exportTo();
+    expect(git(s.target, 'log', '-1', '--format=%an <%ae>|%cn <%ce>|%B')).toBe(`sample-owner <${noreply}>|sample-owner <${noreply}>|QED 0.3.0`);
+    expect(git(s.target, 'log', '-1', '--format=%ai|%ci')).toMatch(/ \+0000\|.+ \+0000$/);
+    expect(main(['--check', '--public-tree'], s.env, () => {}, s.target).files).toBe(5);
+
+    const s2 = setup();
+    git(s2.target, 'config', '--local', 'qed.public.author', 'target-owner');
+    git(s2.target, 'config', '--local', 'qed.public.email', '67890+target-owner@users.noreply.github.com');
+    s2.exportTo();
+    expect(git(s2.target, 'log', '-1', '--format=%an <%ae>')).toBe('target-owner <67890+target-owner@users.noreply.github.com>');
+
+    const s3 = setup();
+    git(s3.work, 'config', '--local', 'qed.public.author', 'only-author');
+    expect(() => s3.run('--check')).toThrow('обе локальные настройки');
+    git(s3.work, 'config', '--local', 'qed.public.email', 'not-an-email');
+    expect(() => s3.run('--check')).toThrow('qed.public.email');
+    git(s3.work, 'config', '--local', 'qed.public.email', 'owner@' + ['gmail', 'com'].join('.'));
+    expect(() => s3.exportTo()).toThrow('личная почта');
+    expect(fs.readdirSync(s3.target)).toEqual(['.git']);
+    git(s3.work, 'config', '--local', 'qed.public.email', noreply);
+    git(s3.work, 'config', '--local', 'qed.public.author', marker);
+    let err = '';
+    try { s3.exportTo(); } catch (e) { err = String(e); }
+    expect(err).toContain('Данные автора коммита');
+    expect(err.toLowerCase()).not.toContain(marker);
+    expect(fs.readdirSync(s3.target)).toEqual(['.git']);
+    git(s3.work, 'config', '--local', 'qed.public.author', 'sample-owner');
+    git(s3.work, 'config', '--local', '--add', 'qed.public.author', 'second-owner');
+    expect(() => s3.run('--check')).toThrow('несколько значений');
+
+    const s4 = setup();
+    git(s4.work, 'config', '--local', 'user.email', noreply);
+    expect(readMarkers(s4.work, s4.env)).toEqual([marker]);
+    const privateMail = 'owner@private.example';
+    git(s4.work, 'config', '--local', 'user.email', privateMail);
+    expect(readMarkers(s4.work, s4.env)).toContain(privateMail);
+    git(s4.work, 'config', '--local', 'qed.public.author', 'sample-owner');
+    git(s4.work, 'config', '--local', 'qed.public.email', privateMail);
+    expect(() => s4.run('--check')).toThrow('Данные автора коммита');
   });
 });

@@ -92,11 +92,33 @@ describe('bump', () => {
     const lock = JSON.parse(git(dir, 'show', 'HEAD:package-lock.json'));
     expect([lock.version, lock.packages[''].version]).toEqual([v2, v2]);
     expect(git(dir, 'log', '-1', '--format=%s')).toBe('Версия 0.2.0');
-    expect(git(dir, 'log', '-1', '--format=%an <%ae>|%cn <%ce>')).toBe('QED <qed@users.noreply.github.com>|QED <qed@users.noreply.github.com>');
+    expect(git(dir, 'log', '-1', '--format=%an <%ae>|%cn <%ce>')).toBe('QED <noreply@qed.invalid>|QED <noreply@qed.invalid>');
     expect(git(dir, 'log', '-1', '--format=%ai|%ci')).toMatch(/ \+0000\|.+ \+0000$/);
-    expect(git(dir, 'cat-file', '-p', 'v0.2.0')).toMatch(/tagger QED <qed@users.noreply.github.com> \d+ \+0000\n\nQED 0.2.0$/);
+    expect(git(dir, 'cat-file', '-p', 'v0.2.0')).toMatch(/tagger QED <noreply@qed.invalid> \d+ \+0000\n\nQED 0.2.0$/);
     expect(git(dir, 'rev-parse', 'v0.2.0^{commit}')).toBe(git(dir, 'rev-parse', 'HEAD'));
     expect(git(dir, 'status', '--porcelain')).toBe('');
+  });
+
+  it('uses local qed.public author and email on bump and rejects unsafe configured identity before writing', () => {
+    const dir = repo();
+    const noreply = '12345+sample-owner@users.noreply.github.com';
+    git(dir, 'config', '--local', 'qed.public.author', marker);
+    git(dir, 'config', '--local', 'qed.public.email', noreply);
+    expect(() => bump(dir, v2)).toThrow('Данные автора коммита');
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version).toBe(v1);
+    expect(git(dir, 'tag')).toBe('');
+
+    git(dir, 'config', '--local', 'qed.public.author', 'sample-owner');
+    git(dir, 'config', '--local', 'qed.public.email', 'owner@' + ['gmail', 'com'].join('.'));
+    expect(() => bump(dir, v2)).toThrow('личная почта');
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version).toBe(v1);
+
+    git(dir, 'config', '--local', 'qed.public.email', noreply);
+    vi.stubEnv('GIT_AUTHOR_NAME', 'Private Author');
+    vi.stubEnv('GIT_COMMITTER_NAME', 'Private Committer');
+    bump(dir, v2);
+    expect(git(dir, 'log', '-1', '--format=%an <%ae>|%cn <%ce>')).toBe(`sample-owner <${noreply}>|sample-owner <${noreply}>`);
+    expect(git(dir, 'cat-file', '-p', 'v0.2.0')).toMatch(new RegExp(`tagger sample-owner <12345\\+sample-owner@users\\.noreply\\.github\\.com> \\d+ \\+0000\\n\\nQED ${v2}$`));
   });
 
   it('refuses invalid versions, existing tags and local edits before writing', () => {
@@ -139,7 +161,7 @@ describe('release directly from main', () => {
     expect(git(s.dir, 'tag')).toBe('');
     expect(fs.existsSync(s.log)).toBe(false);
     s.run(v1);
-    expect(git(s.remote, 'cat-file', '-p', 'v0.1.0')).toContain('tagger QED <qed@users.noreply.github.com>');
+    expect(git(s.remote, 'cat-file', '-p', 'v0.1.0')).toContain('tagger QED <noreply@qed.invalid>');
     expect(s.transport.mock.calls[1][1].slice(0, 4)).toEqual(['push', '--atomic', '--no-follow-tags', 'origin']);
     expect(git(s.remote, 'rev-parse', 'main')).toBe(git(s.dir, 'rev-parse', 'HEAD'));
     const call = JSON.parse(fs.readFileSync(s.log, 'utf8'));
@@ -150,6 +172,27 @@ describe('release directly from main', () => {
     s.run(v2);
     expect(git(s.remote, 'rev-parse', 'v0.2.0')).toBe(tagId);
     expect(git(s.remote, 'rev-parse', 'main')).toBe(git(s.dir, 'rev-parse', 'HEAD'));
+  });
+
+  it('uses local qed.public identity for release tags and rejects unsafe configured identity in dry-run', () => {
+    const s = setup();
+    const noreply = '12345+sample-owner@users.noreply.github.com';
+    git(s.dir, 'config', '--local', 'qed.public.author', 'sample-owner');
+    git(s.dir, 'config', '--local', 'qed.public.email', 'owner@' + ['gmail', 'com'].join('.'));
+    expect(() => s.run(v1, true)).toThrow('личная почта');
+    expect(s.transport).not.toHaveBeenCalled();
+
+    git(s.dir, 'config', '--local', 'qed.public.email', noreply);
+    s.run(v1);
+    expect(git(s.remote, 'cat-file', '-p', 'v0.1.0')).toContain(`tagger sample-owner <${noreply}>`);
+
+    bump(s.dir, v2);
+    const tagId = git(s.dir, 'rev-parse', 'v0.2.0');
+    git(s.dir, 'config', '--local', 'qed.public.author', 'other-owner');
+    expect(() => s.run(v2, true)).toThrow('метка отличается');
+    git(s.dir, 'config', '--local', 'qed.public.author', 'sample-owner');
+    s.run(v2);
+    expect(git(s.remote, 'rev-parse', 'v0.2.0')).toBe(tagId);
   });
 
   it('rejects unsafe release notes before transport and hides matched values', () => {

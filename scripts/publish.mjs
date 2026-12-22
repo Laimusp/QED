@@ -50,12 +50,54 @@ export function git(cwd, args, { input, env, allowFail = false, binary = false }
   return r.stdout;
 }
 
-export function neutralIdentity() {
+export const DEFAULT_PUBLIC_AUTHOR = 'QED';
+export const DEFAULT_PUBLIC_EMAIL = 'noreply@qed.invalid';
+const PUBLIC_EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
+
+function localConfigValues(root, key) {
+  if (!root) return [];
+  const out = git(root, ['config', '--local', '--null', '--get-all', key], { allowFail: true });
+  if (!out) return [];
+  const list = out.split('\0');
+  if (list[list.length - 1] === '') list.pop();
+  return list;
+}
+
+function readPublicIdentityConfig(root) {
+  const authors = localConfigValues(root, 'qed.public.author');
+  const emails = localConfigValues(root, 'qed.public.email');
+  if (!authors.length && !emails.length) return null;
+  if (authors.length > 1 || emails.length > 1) {
+    throw new Refusal('В локальном .git/config задано несколько значений qed.public.author или qed.public.email → оставь по одному');
+  }
+  if (!authors.length || !emails.length) {
+    throw new Refusal('Задай обе локальные настройки: qed.public.author и qed.public.email');
+  }
+  if (/[\x00-\x1f\x7f<>]/.test(authors[0])) {
+    throw new Refusal('Проверь локальную настройку qed.public.author → укажи корректное имя без скобок и переносов');
+  }
+  const name = authors[0].trim();
+  if (!name || /^[.,:;"'\\]|[.,:;"'\\]$/.test(name)) {
+    throw new Refusal('Проверь локальную настройку qed.public.author → укажи корректное имя без скобок и переносов');
+  }
+  if (/[\x00-\x1f\x7f<>]/.test(emails[0]) || !PUBLIC_EMAIL_RE.test(emails[0].trim())) {
+    throw new Refusal('Проверь локальную настройку qed.public.email → укажи корректный публичный адрес почты');
+  }
+  return { name, email: emails[0].trim() };
+}
+
+export function publicIdentity(root = '', fallbackRoot = '') {
+  const configured = readPublicIdentityConfig(root) || (fallbackRoot ? readPublicIdentityConfig(fallbackRoot) : null);
   const date = `${Math.floor(Date.now() / 1000)} +0000`;
-  const name = 'QED';
-  const email = 'qed@users.noreply.github.com';
+  const name = configured ? configured.name : DEFAULT_PUBLIC_AUTHOR;
+  const email = configured ? configured.email : DEFAULT_PUBLIC_EMAIL;
   return { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: date,
     GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email, GIT_COMMITTER_DATE: date };
+}
+
+export function requireSafeIdentity(identity, markers) {
+  requireSafeText(`${identity.GIT_AUTHOR_NAME} <${identity.GIT_AUTHOR_EMAIL}>`, markers, 'Данные автора коммита');
+  requireSafeText(`${identity.GIT_COMMITTER_NAME} <${identity.GIT_COMMITTER_EMAIL}>`, markers, 'Данные записавшего коммит');
 }
 
 function within(root, file) {
@@ -267,7 +309,7 @@ function emptyRepo(root, target) {
   }
 }
 
-function writeRoot(target, files, message, markers) {
+function writeRoot(target, files, message, markers, identity) {
   for (const { p, bytes, mode } of files) {
     const file = path.join(target, ...p.split('/'));
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -287,7 +329,7 @@ function writeRoot(target, files, message, markers) {
   })) throw new Refusal('Индекс git отличается от проверенных файлов → проверь преобразования git');
   // No -p, and compare-and-swap on an unborn branch. Even a concurrent writer cannot
   // become our parent or have their commit replaced.
-  const commit = git(target, ['commit-tree', '--no-gpg-sign', tree], { input: message + '\n', env: neutralIdentity() }).trim();
+  const commit = git(target, ['commit-tree', '--no-gpg-sign', tree], { input: message + '\n', env: identity }).trim();
   git(target, ['update-ref', '--no-deref', 'refs/heads/main', commit, '0'.repeat(commit.length)]);
   return commit;
 }
@@ -336,11 +378,13 @@ export function main(argv = process.argv.slice(2), env = process.env, say = cons
   if (typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version)) throw new Refusal('Проверь версию в package.json');
   const message = o['--message']?.trim() || `QED ${version}`;
   requireSafeText(message, markers, 'Сообщение коммита');
-  say(`Проверены файлы (${files.length}) и сообщение первого коммита`);
+  const identity = publicIdentity(root, target);
+  requireSafeIdentity(identity, markers);
+  say(`Проверены файлы (${files.length}), авторство и сообщение первого коммита`);
   if (check) return { files: files.length };
   emptyRepo(root, target);
   if (publicOrigin(target, true) !== to) throw new Refusal('Адрес назначения изменился во время проверки → повтори выгрузку');
-  const commit = writeRoot(target, files, message, markers);
+  const commit = writeRoot(target, files, message, markers, identity);
   say('В целевой папке создан первый коммит без предков. Отправки не было.');
   return { files: files.length, commit };
 }

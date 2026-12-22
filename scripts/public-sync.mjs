@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { Refusal, checkRevision, git, main as exportRoot, neutralIdentity, publicOrigin, readMarkers } from './publish.mjs';
+import { Refusal, checkRevision, git, main as exportRoot, publicIdentity, publicOrigin, readMarkers, requireSafeIdentity } from './publish.mjs';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const branch = 'refs/heads/main';
@@ -68,7 +68,7 @@ function subject(files) {
 }
 
 /** The candidate's only possible parent is the last verified public commit. */
-export function candidate(dir, first, previous, markers, slug) {
+export function candidate(dir, first, previous, markers, slug, identity = publicIdentity(dir)) {
   const tree = revision(dir, first + '^{tree}');
   let next = first;
   if (previous) {
@@ -78,7 +78,7 @@ export function candidate(dir, first, previous, markers, slug) {
     } else {
       const names = git(dir, ['diff', '--name-only', '-z', previous, first]).split('\0');
       next = git(dir, ['commit-tree', '--no-gpg-sign', tree, '-p', previous], {
-        input: subject(names) + '\n', env: neutralIdentity(),
+        input: subject(names) + '\n', env: identity,
       }).trim();
     }
   }
@@ -104,15 +104,17 @@ export function sync(root, env, { check = false, first = false, head }, say = co
   if (!first && !check && git(root, ['symbolic-ref', '-q', 'HEAD']).trim() !== branch) {
     refuse('Обновление разрешено только из основной ветки после слияния');
   }
+  const identity = publicIdentity(root);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-public-'));
   try {
     git(temp, ['init', '-q', '-b', 'main']);
     git(temp, ['remote', 'add', 'origin', 'https://github.com/' + slug + '.git']);
     const markers = [...new Set([...readMarkers(root, env, true, temp),
       ...readMarkers(root, { ...env, QED_HOME: policy }, true, temp)])];
+    requireSafeIdentity(identity, markers);
     say('::step Проверка публичного снимка и личных данных');
     const exported = exportRoot(['--target', temp], env, () => {}, root, head);
-    const seed = candidate(temp, exported.commit, '', markers, slug);
+    const seed = candidate(temp, exported.commit, '', markers, slug, identity);
     if (check) {
       say('Локальная проверка пройдена. Файлов в снимке — ' + exported.files);
       return seed;
@@ -124,7 +126,7 @@ export function sync(root, env, { check = false, first = false, head }, say = co
       git(temp, ['fetch', '--no-tags', '--quiet', 'origin', branch]);
       if (revision(temp, 'FETCH_HEAD') !== previous) refuse('Публичная ветка изменилась во время проверки');
     }
-    const next = previous ? candidate(temp, seed, previous, markers, slug) : seed;
+    const next = previous ? candidate(temp, seed, previous, markers, slug, identity) : seed;
     if (next === previous) {
       say('Публичные файлы не изменились');
       return next;

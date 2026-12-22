@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { git, main as exportRoot, neutralIdentity } from '../scripts/publish.mjs';
+import { git, main as exportRoot, publicIdentity } from '../scripts/publish.mjs';
 import { candidate, sync } from '../scripts/public-sync.mjs';
 import { initCachedTestRepo } from './helpers/repo.js';
 
@@ -102,12 +102,42 @@ describe('local publication safeguards', { timeout: 120_000 }, () => {
     fs.writeFileSync(path.join(s.target, 'README.md'), 'Updated');
     git(s.target, ['add', '--', 'README.md']);
     const tree = git(s.target, ['write-tree']).trim();
-    const seed = git(s.target, ['commit-tree', tree, '-m', 'hidden-word'], { env: neutralIdentity() }).trim();
+    const seed = git(s.target, ['commit-tree', tree, '-m', 'hidden-word'], { env: publicIdentity() }).trim();
     const next = current(seed, first);
     expect(git(s.target, ['rev-list', '--parents', '-1', next]).trim()).toBe(next + ' ' + first);
-    expect(git(s.target, ['show', '-s', '--format=%an %cn %s', next]).trim()).toBe('QED QED QED — Справка');
+    expect(git(s.target, ['show', '-s', '--format=%an <%ae>|%cn <%ce>|%s', next]).trim()).toBe('QED <noreply@qed.invalid>|QED <noreply@qed.invalid>|QED — Справка');
     expect(current(seed, next)).toBe(next);
     expect(() => candidate(s.target, seed, next, ['updated'], slug)).toThrow('README.md:1');
     expect(() => current(next, '')).toThrow('История');
+  });
+
+  it('signs synced snapshots with local qed.public author and email while blocking personal mail and markers', () => {
+    const s = setup(true);
+    const noreply = '12345+sample-owner@users.noreply.github.com';
+    s.config('author', 'sample-owner');
+    s.config('email', noreply);
+    expect(s.check(s.head)).toMatch(/^[a-f0-9]{40}$/);
+
+    git(s.target, ['remote', 'add', 'origin', 'https://github.com/' + slug + '.git']);
+    const { commit: first } = exportRoot(['--target', s.target], s.env, quiet, s.work, s.head);
+    expect(git(s.target, ['show', '-s', '--format=%an <%ae>|%cn <%ce>', first]).trim()).toBe(`sample-owner <${noreply}>|sample-owner <${noreply}>`);
+
+    fs.writeFileSync(path.join(s.target, 'README.md'), 'Updated');
+    git(s.target, ['add', '--', 'README.md']);
+    const tree = git(s.target, ['write-tree']).trim();
+    const identity = publicIdentity(s.work);
+    const seed = git(s.target, ['commit-tree', tree, '-m', 'hidden-word'], { env: identity }).trim();
+    const next = candidate(s.target, seed, first, ['hidden-word', 'hidden-project'], slug, identity);
+    expect(git(s.target, ['show', '-s', '--format=%an <%ae>|%cn <%ce>|%s', next]).trim()).toBe(`sample-owner <${noreply}>|sample-owner <${noreply}>|QED — Справка`);
+
+    s.config('author', 'hidden-project');
+    let err = '';
+    try { s.check(s.head); } catch (e) { err = String(e); }
+    expect(err).toContain('Данные автора коммита');
+    expect(err).not.toContain('hidden-project');
+
+    s.config('author', 'sample-owner');
+    s.config('email', 'owner@' + ['gmail', 'com'].join('.'));
+    expect(() => s.check(s.head)).toThrow('личная почта');
   });
 });
