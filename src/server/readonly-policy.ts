@@ -1,9 +1,12 @@
 /**
- * Strict read-only policy for `--mode plan` live subagents (T-306, T-313):
+ * Strict read-only policy for `--mode plan` live subagents (T-306, T-313, T-349):
  * allows safe code-inspection tools and allowlisted read-only shell commands (git status/diff/log,
  * Get-Content, Select-String, rg, ls, cat, head, tail, etc.) while denying writes, edits, deletions,
- * file redirections, command substitutions, scriptblocks, and non-allowlisted executables.
+ * file redirections, command substitutions, scriptblocks, non-allowlisted executables,
+ * out-of-workspace paths, symlink escapes, and sensitive secret files.
  */
+import fs from 'node:fs';
+import path from 'node:path';
 
 /** Interactive plan-mode tools denied for every child Claude Code subagent (T-313): never hang waiting for plan approval. */
 export const CLAUDE_SUBAGENT_DENY_TOOLS = ['EnterPlanMode', 'ExitPlanMode'] as const;
@@ -345,13 +348,19 @@ function unwrapOuterShellTokens(tokens: readonly string[]): string | null {
  * constructs: command substitution (`$(`, backtick), parameter braces (`${`), subshells/scriptblocks (`(`, `)`, `{`, `}`),
  * background/call `&`, and any unquoted redirection other than benign stderr redirects (`2>&1`, `2>$null`, `2>/dev/null`, `2>nul`).
  */
-function splitSafeSegments(script: string): string[][] | null {
+interface ParsedSegment {
+  tokens: string[];
+  piped: boolean;
+}
+
+function splitSafeSegmentsDetailed(script: string): ParsedSegment[] | null {
   if (!script.trim() || script.includes('\0')) return null;
-  const segments: string[][] = [];
+  const segments: ParsedSegment[] = [];
   let seg: string[] = [];
   let cur = '';
   let has = false;
   let quote: "'" | '"' | null = null;
+  let pipedFromPrev = false;
 
   const pushTok = () => {
     if (has) {
@@ -360,12 +369,13 @@ function splitSafeSegments(script: string): string[][] | null {
       has = false;
     }
   };
-  const pushSeg = () => {
+  const pushSeg = (nextPiped: boolean) => {
     pushTok();
     if (seg.length) {
-      segments.push(seg);
+      segments.push({ tokens: seg, piped: pipedFromPrev || nextPiped });
       seg = [];
     }
+    pipedFromPrev = nextPiped;
   };
 
   for (let i = 0; i < script.length; i++) {
@@ -417,17 +427,21 @@ function splitSafeSegments(script: string): string[][] | null {
 
     // Segment separators: ;, &&, ||, |, newline
     if (ch === ';' || ch === '\n' || ch === '\r') {
-      pushSeg();
+      pushSeg(false);
       continue;
     }
     if (ch === '|') {
-      pushSeg();
-      if (next === '|') i++;
+      if (next === '|') {
+        pushSeg(false);
+        i++;
+      } else {
+        pushSeg(true);
+      }
       continue;
     }
     if (ch === '&') {
       if (next === '&') {
-        pushSeg();
+        pushSeg(false);
         i++;
         continue;
       }
@@ -444,8 +458,13 @@ function splitSafeSegments(script: string): string[][] | null {
   }
 
   if (quote) return null;
-  pushSeg();
+  pushSeg(false);
   return segments.length ? segments : null;
+}
+
+function splitSafeSegments(script: string): string[][] | null {
+  const detailed = splitSafeSegmentsDetailed(script);
+  return detailed ? detailed.map((s) => s.tokens) : null;
 }
 
 function isReadOnlyGit(args: readonly string[]): boolean {
@@ -701,59 +720,608 @@ export function isReadOnlyShellCommand(raw: string): boolean {
   return segments.every((seg) => isReadOnlySegment(seg));
 }
 
+// ---------- directory scope & secret-file protection (T-349) -----------------------------------------------
+
+const SENSITIVE_BASENAMES = new Set([
+  '.env',
+  '.npmrc',
+  '.yarnrc',
+  '.yarnrc.yml',
+  '.pypirc',
+  '.netrc',
+  '_netrc',
+  '.git-credentials',
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519',
+  'credentials',
+  'credentials.json',
+  'secrets.json',
+  'service-account.json',
+  'auth.json',
+  'token.json',
+  '.htpasswd',
+]);
+
+const SENSITIVE_DOTENV_SAFE_SUFFIXES = new Set(['example', 'sample', 'template', 'schema', 'dist']);
+
+const SENSITIVE_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.kdbx']);
+
+const SENSITIVE_DIR_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg', '.kube', '.docker']);
+
+const ENV_OR_VAR_RE = /\$[A-Za-z_?*@]|%[^%\s]+%/;
+const PS_PROVIDER_RE = /^[A-Za-z][A-Za-z0-9_+.-]+:/;
+const WIN_DRIVE_RELATIVE_RE = /^[A-Za-z]:(?![\\/])/;
+
+/** True iff `filePath` points at a known secret/credential file or directory that must never be auto-read without explicit consent. */
+export function isSensitiveReadPath(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, '/');
+  const parts = norm.split('/').filter(Boolean).map((p) => p.toLowerCase());
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (SENSITIVE_DIR_SEGMENTS.has(seg)) return true;
+    if (seg === '.git' && (parts[i + 1] === 'config' || parts[i + 1] === 'credentials')) return true;
+  }
+  const base = parts[parts.length - 1] ?? '';
+  if (!base) return false;
+  if (SENSITIVE_BASENAMES.has(base)) return true;
+  if (base.startsWith('.env.')) {
+    const suffix = base.slice('.env.'.length);
+    if (!SENSITIVE_DOTENV_SAFE_SUFFIXES.has(suffix)) return true;
+  }
+  const ext = path.extname(base);
+  if (ext && SENSITIVE_EXTENSIONS.has(ext)) return true;
+  return false;
+}
+
+function isWithinResolved(root: string, target: string): boolean {
+  const normRoot = process.platform === 'win32' ? path.resolve(root).toLowerCase() : path.resolve(root);
+  const normTarget = process.platform === 'win32' ? path.resolve(target).toLowerCase() : path.resolve(target);
+  const rel = path.relative(normRoot, normTarget);
+  if (rel === '') return true;
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  return true;
+}
+
+function realpathDeepest(target: string): string | null {
+  let cur = path.resolve(target);
+  const tail: string[] = [];
+  for (let depth = 0; depth < 64; depth++) {
+    try {
+      const real = fs.realpathSync(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
+      const parent = path.dirname(cur);
+      if (parent === cur) return null;
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+  return null;
+}
+
+/**
+ * True iff `rawPath` resolves strictly inside `cwd` (lexically and after symlink/junction resolution when `cwd` exists on disk),
+ * uses no shell/PowerShell variables, tilde, UNC/device/provider paths, and does not target a known sensitive secret file.
+ */
+export function isPathWithinScope(rawPath: string, cwd: string, opts: { allowGlob?: boolean } = {}): boolean {
+  const root = cwd.trim();
+  const raw = rawPath.trim();
+  if (!root || !raw) return false;
+  if (/[\0\r\n]/.test(raw) || /[\0\r\n]/.test(root)) return false;
+  if (raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\')) return false;
+  if (ENV_OR_VAR_RE.test(raw)) return false;
+  // Reject UNC paths (`\\server\share`, `//server/share`) and Windows device/extended paths (`\\?\`, `\\.\`)
+  if (raw.startsWith('\\\\') || raw.startsWith('//')) return false;
+  // Reject PowerShell provider paths (`env:`, `hklm:`, `filesystem::`, etc.) and drive-relative paths (`C:foo`)
+  if (PS_PROVIDER_RE.test(raw) || WIN_DRIVE_RELATIVE_RE.test(raw)) return false;
+
+  // Reject any glob wildcards unless explicitly allowed; when allowed, validate both full lexical path and pre-glob base
+  const globIdx = raw.search(/[*?[\]]/);
+  if (globIdx >= 0 && !opts.allowGlob) return false;
+  const checkPath = globIdx >= 0 ? (raw.slice(0, globIdx).replace(/[^/\\]+$/, '') || '.') : raw;
+
+  const resolvedRoot = path.resolve(root);
+  const resolvedRaw = path.resolve(resolvedRoot, raw);
+  const resolvedBase = path.resolve(resolvedRoot, checkPath);
+  if (!isWithinResolved(resolvedRoot, resolvedRaw) || !isWithinResolved(resolvedRoot, resolvedBase)) return false;
+  if (isSensitiveReadPath(raw) || isSensitiveReadPath(resolvedRaw)) return false;
+
+  // If `cwd` exists on disk, canonicalize both `cwd` and target (via deepest existing ancestor) to defeat symlink/junction escapes
+  let realRoot: string | null = null;
+  try {
+    realRoot = fs.realpathSync(resolvedRoot);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') return false;
+  }
+  if (realRoot !== null) {
+    const realTarget = realpathDeepest(resolvedBase);
+    if (!realTarget || !isWithinResolved(realRoot, realTarget)) return false;
+    if (isSensitiveReadPath(realTarget)) return false;
+  }
+  return true;
+}
+
+const CD_COMMANDS = new Set(['cd', 'set-location', 'sl', 'push-location', 'pushd']);
+const SCOPE_DISALLOWED_AUTO_COMMANDS = new Set(['get-itemproperty', 'gp', 'where-object']);
+const FILE_OPERAND_COMMANDS = new Set([
+  'cat',
+  'head',
+  'tail',
+  'wc',
+  'ls',
+  'dir',
+  'tree',
+  'stat',
+  'file',
+  'uniq',
+  'cut',
+  'diff',
+  'fc',
+  'comm',
+  'nl',
+  'od',
+  'xxd',
+  'hexdump',
+  'strings',
+  'realpath',
+  'readlink',
+  'sort',
+  'get-content',
+  'gc',
+  'type',
+  'get-childitem',
+  'gci',
+  'get-item',
+  'gi',
+  'test-path',
+  'resolve-path',
+  'split-path',
+  'get-filehash',
+  'compare-object',
+]);
+const SEARCH_COMMANDS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'findstr', 'select-string', 'sls']);
+const VALUE_FLAGS_BY_CMD: Record<string, ReadonlySet<string>> = {
+  head: new Set(['-n', '--lines', '-c', '--bytes']),
+  tail: new Set(['-n', '--lines', '-c', '--bytes']),
+  cut: new Set(['-d', '--delimiter', '-f', '--fields', '-b', '--bytes', '-c', '--characters']),
+  sort: new Set(['-t', '--field-separator', '-k', '--key', '-s', '--buffer-size']),
+  tree: new Set(['-l', '-p', '-i']),
+  rg: new Set(['-e', '--regexp', '-m', '--max-count', '-a', '-b', '-c', '--after-context', '--before-context', '--context', '-g', '--glob', '--iglob', '-t', '--type', '--type-not', '--max-depth', '--max-filesize', '--color', '--encoding', '--sort', '--sortr']),
+  grep: new Set(['-e', '--regexp', '-m', '--max-count', '-a', '-b', '-c', '--after-context', '--before-context', '--context', '--color', '--include', '--exclude', '--exclude-dir']),
+  egrep: new Set(['-e', '--regexp', '-m', '--max-count', '-a', '-b', '-c', '--after-context', '--before-context', '--context', '--color', '--include', '--exclude', '--exclude-dir']),
+  fgrep: new Set(['-e', '--regexp', '-m', '--max-count', '-a', '-b', '-c', '--after-context', '--before-context', '--context', '--color', '--include', '--exclude', '--exclude-dir']),
+  'select-string': new Set(['-pattern', '-context', '-encoding', '-include', '-exclude', '-culture']),
+  sls: new Set(['-pattern', '-context', '-encoding', '-include', '-exclude', '-culture']),
+  'get-content': new Set(['-totalcount', '-head', '-tail', '-first', '-last', '-encoding', '-delimiter', '-readcount', '-filter', '-include', '-exclude']),
+  gc: new Set(['-totalcount', '-head', '-tail', '-first', '-last', '-encoding', '-delimiter', '-readcount', '-filter', '-include', '-exclude']),
+  type: new Set(['-totalcount', '-head', '-tail', '-first', '-last', '-encoding', '-delimiter', '-readcount', '-filter', '-include', '-exclude']),
+  'get-childitem': new Set(['-depth', '-filter', '-include', '-exclude', '-attributes']),
+  gci: new Set(['-depth', '-filter', '-include', '-exclude', '-attributes']),
+  'get-item': new Set(['-filter', '-include', '-exclude']),
+  gi: new Set(['-filter', '-include', '-exclude']),
+  'test-path': new Set(['-pathtype', '-filter', '-include', '-exclude']),
+  'resolve-path': new Set([]),
+  'split-path': new Set([]),
+  'get-filehash': new Set(['-algorithm']),
+  'compare-object': new Set(['-property', '-syncwindow']),
+};
+const CASE_SENSITIVE_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
+  rg: new Set(['-A', '-B', '-C', '-T', '-m', '-g', '-t', '-e']),
+  grep: new Set(['-A', '-B', '-C', '-m', '-e']),
+  egrep: new Set(['-A', '-B', '-C', '-m', '-e']),
+  fgrep: new Set(['-A', '-B', '-C', '-m', '-e']),
+  tree: new Set(['-L', '-P', '-I']),
+  sort: new Set(['-t', '-k', '-S']),
+};
+const VALUE_FLAGS_PATH = new Set([
+  '-path',
+  '-literalpath',
+  '-file',
+  '-f',
+  '--file',
+  '--files-from',
+  '--ignore-file',
+  '-referenceobject',
+  '-differenceobject',
+]);
+
+function isNonPathValueFlag(cmd: string, flag: string): boolean {
+  const cs = CASE_SENSITIVE_VALUE_FLAGS[cmd];
+  if (cs) {
+    if (flag.length === 2 && flag.startsWith('-')) return cs.has(flag);
+    return VALUE_FLAGS_BY_CMD[cmd]?.has(flag.toLowerCase()) ?? false;
+  }
+  return VALUE_FLAGS_BY_CMD[cmd]?.has(flag.toLowerCase()) ?? false;
+}
+
+function looksLikeExplicitPath(tok: string): boolean {
+  return (
+    tok === '..' ||
+    tok.startsWith('..') ||
+    tok.includes('../') ||
+    tok.includes('..\\') ||
+    tok.startsWith('/') ||
+    tok.startsWith('\\') ||
+    tok.startsWith('~') ||
+    /^[A-Za-z]:/.test(tok) ||
+    PS_PROVIDER_RE.test(tok)
+  );
+}
+
+function isGitSegmentInScope(args: readonly string[], currentDir: string, rootCwd: string): boolean {
+  let gitDir = currentDir;
+  let i = 0;
+  while (i < args.length && args[i].startsWith('-')) {
+    const f = args[i];
+    if (f === '-C') {
+      const target = args[i + 1];
+      if (!target || !isPathWithinScope(target, gitDir) || !isPathWithinScope(path.resolve(gitDir, target), rootCwd)) return false;
+      gitDir = path.resolve(gitDir, target);
+      i += 2;
+      continue;
+    }
+    if (f.startsWith('-C') && f.length > 2) {
+      const target = f.slice(2);
+      if (!isPathWithinScope(target, gitDir) || !isPathWithinScope(path.resolve(gitDir, target), rootCwd)) return false;
+      gitDir = path.resolve(gitDir, target);
+      i++;
+      continue;
+    }
+    i++;
+  }
+  if (i >= args.length) return true;
+  const sub = args[i].toLowerCase();
+  // `git config` reads global ~/.gitconfig and `git remote` can expose embedded URL credentials: require explicit consent.
+  if (sub === 'config' || sub === 'remote') return false;
+  const rest = args.slice(i + 1);
+  let afterDash = false;
+  for (const a of rest) {
+    if (a === '--') {
+      afterDash = true;
+      continue;
+    }
+    const low = a.toLowerCase();
+    if (!afterDash && (low === '--no-index' || low.startsWith('--git-dir') || low.startsWith('--work-tree'))) return false;
+    if (afterDash || sub === 'blame' || sub === 'annotate' || sub === 'check-ignore' || sub === 'check-attr') {
+      if (!a.startsWith('-')) {
+        if (!isPathWithinScope(a, gitDir, { allowGlob: true }) || !isPathWithinScope(path.resolve(gitDir, a), rootCwd, { allowGlob: true })) {
+          return false;
+        }
+      }
+      continue;
+    }
+    if (sub === 'show' && a.includes(':') && !a.startsWith('-')) {
+      const filePart = a.slice(a.indexOf(':') + 1);
+      if (
+        filePart &&
+        (isSensitiveReadPath(filePart) ||
+          filePart.startsWith('/') ||
+          filePart.startsWith('\\') ||
+          filePart.startsWith('..') ||
+          filePart.includes('../') ||
+          filePart.includes('..\\'))
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (!a.startsWith('-') && (looksLikeExplicitPath(a) || isSensitiveReadPath(a))) {
+      if (!isPathWithinScope(a, gitDir, { allowGlob: true }) || !isPathWithinScope(path.resolve(gitDir, a), rootCwd, { allowGlob: true })) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * True iff `raw` is a safe read-only shell command AND every path/working-directory reference stays strictly inside `cwd`
+ * without variable expansion, symlink escapes, secret files, or external config inspection.
+ */
+export function isReadOnlyShellCommandInScope(raw: string, cwd: string): boolean {
+  const root = cwd.trim();
+  if (!root || !isReadOnlyShellCommand(raw)) return false;
+  let script = raw.trim();
+  const topTokens = tokenizeSimple(script);
+  if (topTokens?.length) {
+    const unwrapped = unwrapOuterShellTokens(topTokens);
+    if (unwrapped !== null) script = unwrapped;
+  }
+  const segments = splitSafeSegmentsDetailed(script);
+  if (!segments) return false;
+
+  let currentDir = path.resolve(root);
+  const checkPathInScope = (p: string, allowGlob = true): boolean => {
+    if (!isPathWithinScope(p, currentDir, { allowGlob })) return false;
+    const base = allowGlob && /[*?[\]]/.test(p) ? (p.slice(0, p.search(/[*?[\]]/)).replace(/[^/\\]+$/, '') || '.') : p;
+    return isPathWithinScope(path.resolve(currentDir, base), root, { allowGlob: false });
+  };
+
+  for (const seg of segments) {
+    const tokens = seg.tokens;
+    let i = 0;
+    while (i < tokens.length && /^[A-Za-z_]\w*=/.test(tokens[i])) i++;
+    if (i >= tokens.length) return false;
+    const cmd = baseCommandName(tokens[i]);
+    if (!cmd) return false;
+    if (SCOPE_DISALLOWED_AUTO_COMMANDS.has(cmd)) return false;
+    const args = tokens.slice(i + 1);
+
+    // Reject shell/PowerShell variable expansion in any argument token (`$HOME`, `$env:KEY`, `%USERPROFILE%`)
+    for (const a of args) {
+      if (ENV_OR_VAR_RE.test(a)) return false;
+      if (a === '~' || a.startsWith('~/') || a.startsWith('~\\')) return false;
+    }
+
+    if (CD_COMMANDS.has(cmd)) {
+      if (seg.piped) return false;
+      let target: string | null = null;
+      for (let j = 0; j < args.length; j++) {
+        const a = args[j];
+        const low = a.toLowerCase();
+        if (low === '-path' || low === '-literalpath') {
+          target = args[++j] ?? null;
+          continue;
+        }
+        if (a.startsWith('-')) return false;
+        if (target !== null) return false;
+        target = a;
+      }
+      if (!target || target === '-' || !checkPathInScope(target, false)) return false;
+      currentDir = path.resolve(currentDir, target);
+      continue;
+    }
+
+    if (cmd === 'git') {
+      if (!isGitSegmentInScope(args, currentDir, root)) return false;
+      continue;
+    }
+
+    if (cmd === 'find') {
+      const paths: string[] = [];
+      for (let j = 0; j < args.length; j++) {
+        const a = args[j];
+        if (a.startsWith('-') || a === '!' || a === '(') break;
+        paths.push(a);
+      }
+      for (const p of paths) {
+        if (!checkPathInScope(p, false)) return false;
+      }
+      continue;
+    }
+
+    if (cmd === 'sed') {
+      let sawScript = false;
+      const files: string[] = [];
+      for (let j = 0; j < args.length; j++) {
+        const a = args[j];
+        if (a === '-e' || a === '--expression') {
+          sawScript = true;
+          j++;
+          continue;
+        }
+        if (a.startsWith('--expression=')) {
+          sawScript = true;
+          continue;
+        }
+        if (a.startsWith('-')) continue;
+        if (!sawScript) {
+          sawScript = true;
+          continue;
+        }
+        files.push(a);
+      }
+      for (const f of files) {
+        if (!checkPathInScope(f, true)) return false;
+      }
+      continue;
+    }
+
+    if (SEARCH_COMMANDS.has(cmd)) {
+      let hasExplicitPattern = false;
+      const positionals: string[] = [];
+      for (let j = 0; j < args.length; j++) {
+        const a = args[j];
+        const low = a.toLowerCase();
+        if (low === '--hidden' || low === '-.' || low === '--no-ignore' || low === '--no-ignore-vcs' || low === '--unrestricted' || /^-u+$/.test(low)) {
+          return false;
+        }
+        if (low === '-e' || low === '--regexp' || low === '-pattern' || low.startsWith('--regexp=')) {
+          hasExplicitPattern = true;
+          if (!low.includes('=')) j++;
+          continue;
+        }
+        if (VALUE_FLAGS_PATH.has(low)) {
+          const val = args[++j];
+          if (!val || !checkPathInScope(val, true)) return false;
+          continue;
+        }
+        const eqPath = low.indexOf('=');
+        if (eqPath > 0 && VALUE_FLAGS_PATH.has(low.slice(0, eqPath))) {
+          const val = a.slice(eqPath + 1);
+          if (!val || !checkPathInScope(val, true)) return false;
+          continue;
+        }
+        if (cmd === 'findstr' && (/^\/[gf]:/i.test(a) || low === '/g' || low === '/f')) {
+          const val = a.includes(':') ? a.slice(3) : args[++j];
+          if (!val || !checkPathInScope(val, true)) return false;
+          continue;
+        }
+        if (isNonPathValueFlag(cmd, a)) {
+          const val = args[++j];
+          if (val !== undefined && (low === '-g' || low === '--glob' || low === '--iglob' || low === '--include')) {
+            if (val.includes('..') || looksLikeExplicitPath(val) || isSensitiveReadPath(val)) return false;
+          }
+          continue;
+        }
+        if (a === '--') {
+          for (let k = j + 1; k < args.length; k++) positionals.push(args[k]);
+          break;
+        }
+        if (a.startsWith('-') && a !== '-') continue;
+        positionals.push(a);
+      }
+      const pathArgs = hasExplicitPattern || cmd === 'select-string' || cmd === 'sls' ? positionals : positionals.slice(1);
+      for (const p of pathArgs) {
+        if (!checkPathInScope(p, true)) return false;
+      }
+      continue;
+    }
+
+    if (FILE_OPERAND_COMMANDS.has(cmd)) {
+      const files: string[] = [];
+      for (let j = 0; j < args.length; j++) {
+        const a = args[j];
+        const low = a.toLowerCase();
+        if (VALUE_FLAGS_PATH.has(low)) {
+          const val = args[++j];
+          if (!val || !checkPathInScope(val, true)) return false;
+          continue;
+        }
+        const eqIdx = low.indexOf('=');
+        if (eqIdx > 0 && VALUE_FLAGS_PATH.has(low.slice(0, eqIdx))) {
+          const val = a.slice(eqIdx + 1);
+          if (!val || !checkPathInScope(val, true)) return false;
+          continue;
+        }
+        if (isNonPathValueFlag(cmd, a)) {
+          j++;
+          continue;
+        }
+        if (a === '--') {
+          for (let k = j + 1; k < args.length; k++) files.push(args[k]);
+          break;
+        }
+        if (a.startsWith('-')) continue;
+        files.push(a);
+      }
+      for (const f of files) {
+        if (!checkPathInScope(f, true)) return false;
+      }
+      continue;
+    }
+
+    // Other allowlisted commands (echo, Select-Object, pwd, etc.): still reject any explicit out-of-scope or provider path token
+    for (const a of args) {
+      if (looksLikeExplicitPath(a) && !checkPathInScope(a, true)) return false;
+    }
+  }
+
+  return true;
+}
+
+const AGY_PATH_KEYS = ['AbsolutePath', 'SearchPath', 'DirectoryPath', 'TargetFile', 'path', 'file_path', 'Path', 'cwd'] as const;
+
+function agyToolPathsInScope(args: Record<string, unknown>, cwd: string | undefined): boolean {
+  if (!cwd) return true;
+  for (const key of AGY_PATH_KEYS) {
+    const v = args[key];
+    if (typeof v === 'string' && v.trim()) {
+      if (!isPathWithinScope(v, cwd, { allowGlob: key === 'SearchPath' || key === 'path' })) return false;
+    }
+  }
+  return true;
+}
+
 /** agy PreToolUse sends toolCall.{name,args}. Never infer permission from a generic ACP kind here. */
-export function isReadOnlyAgyTool(body: unknown): boolean {
+export function isReadOnlyAgyTool(body: unknown, cwd?: string, opts: { allowShell?: boolean } = {}): boolean {
   const event = asObj(body);
   if (event.hookEventName !== undefined && event.hookEventName !== 'PreToolUse') return false;
   const call = asObj(event.toolCall);
   if (typeof call.name !== 'string') return false;
-  if (AGY_READ_TOOLS.has(call.name)) return true;
-  if (call.name !== 'run_command') return false;
   const args = asObj(call.args);
-  return typeof args.CommandLine === 'string' && isReadOnlyShellCommand(args.CommandLine);
+  if (AGY_READ_TOOLS.has(call.name)) {
+    return agyToolPathsInScope(args, cwd);
+  }
+  if (call.name !== 'run_command') return false;
+  if (opts.allowShell === false) return false;
+  if (typeof args.CommandLine !== 'string') return false;
+  if (typeof args.Cwd === 'string' && args.Cwd.trim() && cwd && !isPathWithinScope(args.Cwd, cwd)) return false;
+  const effectiveCwd = typeof args.Cwd === 'string' && args.Cwd.trim() ? args.Cwd : cwd;
+  return effectiveCwd ? isReadOnlyShellCommandInScope(args.CommandLine, effectiveCwd) : isReadOnlyShellCommand(args.CommandLine);
 }
 
-/** True iff an Antigravity ACP `session/request_permission` payload is safe to allow in `--mode plan` (read-only). */
-export function isReadOnlyAgyPermission(params: unknown): boolean {
+export interface ReadOnlyAgyPermissionOptions {
+  /** Workspace root to confine read tools and shell commands to. */
+  cwd?: string;
+  /** Whether owner policy (`agent_permissions === 'full'`) permits auto-approving verified read-only shell commands. */
+  allowShell?: boolean;
+}
+
+/**
+ * True iff an Antigravity ACP `session/request_permission` payload is safe to allow in `--mode plan` (read-only).
+ * Never trusts a bare ACP `kind` without a verified read tool name, enforces directory scope when `cwd` is given,
+ * and requires explicit shell auto-approval policy (`allowShell: true`) for `run_command`.
+ */
+export function isReadOnlyAgyPermission(params: unknown, opts: ReadOnlyAgyPermissionOptions = {}): boolean {
   const p = asObj(params);
   const tc = asObj(p.toolCall);
   if (!Object.keys(tc).length) return false;
   const name = typeof tc.name === 'string' ? tc.name.trim().toLowerCase() : '';
   const kind = typeof tc.kind === 'string' ? tc.kind.trim().toLowerCase() : '';
 
-  if (name && AGY_DENIED_TOOLS.has(name)) return false;
+  if (!name || AGY_DENIED_TOOLS.has(name)) return false;
   if (kind === 'edit' || kind === 'write' || kind === 'delete') return false;
 
+  const args = asObj(tc.args);
+  const rawInput = asObj(tc.rawInput);
+  const mergedArgs = Object.keys(args).length ? args : rawInput;
+
   if (name === 'run_command' || kind === 'execute') {
-    const args = asObj(tc.args);
-    const rawInput = asObj(tc.rawInput);
+    if (name !== 'run_command') return false;
+    if (opts.allowShell !== true) return false;
     const cmd =
       (typeof args.CommandLine === 'string' && args.CommandLine) ||
       (typeof args.command === 'string' && args.command) ||
       (typeof rawInput.CommandLine === 'string' && rawInput.CommandLine) ||
       (typeof rawInput.command === 'string' && rawInput.command) ||
       '';
-    return cmd ? isReadOnlyShellCommand(cmd) : false;
+    if (!cmd) return false;
+    const reqCwd =
+      (typeof args.Cwd === 'string' && args.Cwd.trim()) ||
+      (typeof rawInput.Cwd === 'string' && rawInput.Cwd.trim()) ||
+      '';
+    if (reqCwd && opts.cwd && !isPathWithinScope(reqCwd, opts.cwd)) return false;
+    const effectiveCwd = reqCwd || opts.cwd;
+    return effectiveCwd ? isReadOnlyShellCommandInScope(cmd, effectiveCwd) : isReadOnlyShellCommand(cmd);
   }
 
-  if (name && AGY_READ_TOOLS.has(name)) return true;
-  if (kind === 'read' || kind === 'search') return true;
+  if (AGY_READ_TOOLS.has(name)) {
+    return agyToolPathsInScope(mergedArgs, opts.cwd);
+  }
   return false;
 }
 
 /** True iff a Codex `item/commandExecution/requestApproval` or `execCommandApproval` payload is safe in `--mode plan`. */
-export function isReadOnlyCodexCommand(params: unknown): boolean {
+export function isReadOnlyCodexCommand(params: unknown, cwd?: string): boolean {
   const p = asObj(params);
+  const reqCwd = typeof p.cwd === 'string' && p.cwd.trim() ? p.cwd.trim() : '';
+  if (reqCwd && cwd && !isPathWithinScope(reqCwd, cwd)) return false;
+  const effectiveCwd = reqCwd || cwd || '';
   const cmd = p.command;
-  if (typeof cmd === 'string') return isReadOnlyShellCommand(cmd);
+  if (typeof cmd === 'string') {
+    return effectiveCwd ? isReadOnlyShellCommandInScope(cmd, effectiveCwd) : isReadOnlyShellCommand(cmd);
+  }
   if (Array.isArray(cmd) && cmd.length > 0 && cmd.every((x) => typeof x === 'string')) {
     const list = cmd as string[];
     const unwrapped = unwrapOuterShellTokens(list);
-    if (unwrapped !== null) return isReadOnlyShellCommand(unwrapped);
+    if (unwrapped !== null) {
+      return effectiveCwd ? isReadOnlyShellCommandInScope(unwrapped, effectiveCwd) : isReadOnlyShellCommand(unwrapped);
+    }
     if (['powershell', 'pwsh', 'cmd', 'sh', 'bash', 'zsh', 'dash', 'ash'].includes(shellWrapperBase(list[0]))) {
       return false;
     }
-    return isReadOnlySegment(list);
+    if (!isReadOnlySegment(list)) return false;
+    if (effectiveCwd) {
+      const joined = list.map((t) => (/\s/.test(t) ? JSON.stringify(t) : t)).join(' ');
+      return isReadOnlyShellCommandInScope(joined, effectiveCwd);
+    }
+    return true;
   }
   return false;
 }
@@ -787,4 +1355,49 @@ export function isReadOnlyClaudeTool(body: unknown): { allow: true } | { allow: 
   }
   if (['read', 'grep', 'glob', 'askuserquestion', 'toolsearch'].includes(name)) return { allow: true };
   return { allow: false, reason: 'Этот инструмент не разрешён в режиме чтения. Используй Read, Grep или Glob.' };
+}
+
+/**
+ * True iff a read-only child Claude Code `PermissionRequest` has PROVEN read permission and may be auto-allowed
+ * without prompting the owner (T-349):
+ * - Real policy must allow automatic read execution (`allowFull === true`: owner's `agent_permissions === 'full'`
+ *   both at launch and now, and caller did not explicitly request `mode: 'default'`).
+ * - Tool must be a verified read-only tool (never AskUserQuestion, writes, MCP, or unknown tools).
+ * - File/directory/command scope must stay strictly inside `cwd` with no symlink escapes or sensitive secret files.
+ * Passing the shell command allowlist alone NEVER grants consent when `allowFull` is false.
+ */
+export function canAutoAllowReadOnlyClaudePermission(
+  body: unknown,
+  opts: { cwd: string; allowFull: boolean },
+): boolean {
+  if (!opts.allowFull || !opts.cwd.trim()) return false;
+  if (!isReadOnlyClaudeTool(body).allow) return false;
+  const b = asObj(body);
+  const name = typeof b.tool_name === 'string' ? b.tool_name.trim().toLowerCase() : '';
+  const input = asObj(b.tool_input);
+
+  if (name === 'read') {
+    const filePath = typeof input.file_path === 'string' ? input.file_path : '';
+    return !!filePath && isPathWithinScope(filePath, opts.cwd);
+  }
+  if (name === 'grep' || name === 'glob') {
+    const dir = typeof input.path === 'string' && input.path.trim() ? input.path.trim() : '';
+    if (dir && !isPathWithinScope(dir, opts.cwd)) return false;
+    const pat = typeof input.pattern === 'string' ? input.pattern : '';
+    const glob = typeof input.glob === 'string' ? input.glob : '';
+    for (const s of [pat, glob]) {
+      if (s && (s.includes('..') || s.startsWith('/') || s.startsWith('\\') || s.startsWith('~') || /^[A-Za-z]:/.test(s))) {
+        if (name === 'glob' || s === glob) return false;
+      }
+    }
+    if (glob && isSensitiveReadPath(glob)) return false;
+    if (name === 'glob' && pat && isSensitiveReadPath(pat)) return false;
+    return true;
+  }
+  if (name === 'toolsearch') return true;
+  if (CLAUDE_SHELL_TOOL_SET.has(name)) {
+    const cmd = typeof input.command === 'string' ? input.command : '';
+    return !!cmd && isReadOnlyShellCommandInScope(cmd, opts.cwd);
+  }
+  return false;
 }

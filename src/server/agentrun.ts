@@ -52,7 +52,7 @@ import {
   type ThinkLevel,
 } from '../shared/api.js';
 import { ownKey, withoutCallerProvider } from '../shared/callerenv.js';
-import { AGENT_LABEL, ROLE_ACCESS_LABEL, ROLE_CALL_LABEL, ROLE_TRIGGER_LABEL, modelLabel, moneyLabel, THINK_LEVEL_LABEL } from '../shared/labels.js';
+import { AGENT_LABEL, ROLE_ACCESS_LABEL, ROLE_CALL_LABEL, ROLE_TRIGGER_LABEL, modelLabel, moneyLabel, THINK_LEVEL_LABEL, toolLabel } from '../shared/labels.js';
 import { appendRoleCall, roleLogNextTo } from '../shared/rolelog.js';
 import { findRole, roleTarget, roleWhere } from '../shared/roles.js';
 import { profileFile, profilesDir, providerNameOf, readProfiles, readRoles, settingsPath } from '../shared/settings.js';
@@ -652,8 +652,9 @@ async function pollSubagent(
     }
     if (cancelled) {
       const kept = await cancelSubagentOnServer(port, sessionId);
-      if (kept === 'running') {
-        throw new Error(`ожидание субагента прервано, но он продолжает работу (разговор агента ${sessionId}; дождаться — qed agent wait ${sessionId})`);
+      if (kept === 'running' || kept === 'needs_input') {
+        const why = kept === 'needs_input' ? 'ждёт подтверждения пользователя' : 'продолжает работу';
+        throw new Error(`ожидание субагента прервано, но он ${why} (разговор агента ${sessionId}; дождаться — qed agent wait ${sessionId})`);
       }
       throw new Error(`вызов субагента отменён (разговор агента ${sessionId})`);
     }
@@ -664,6 +665,24 @@ async function pollSubagent(
   }
   if (!last) throw new Error(`субагент не дал ответа (разговор агента ${sessionId})`);
 
+  if (last.status === 'needs_input') {
+    if (o.json) {
+      out(JSON.stringify({ ...last, needs_input: true }) + '\n');
+      return;
+    }
+    const perm = last.permission;
+    const what = perm
+      ? `${toolLabel(perm.tool)}${perm.title ? `: ${perm.title}` : ''}`
+      : last.needs_input_reason || 'подтверждение действия';
+    const desc = last.description ? ` «${last.description}»` : '';
+    const where =
+      last.agent === 'claude'
+        ? 'открой плашку субагента в чате (кнопки «Разрешить» / «Запретить» или вкладка «Терминал»)'
+        : 'открой плашку субагента в чате и ответь на запрос';
+    out(`Субагент${desc} (${AGENT_LABEL[last.agent]}) ждёт подтверждения пользователя: ${what}.\nГде подтвердить: ${where}.\n`);
+    err(`разговор агента ${last.session_id} (после подтверждения продолжить ожидание — qed agent wait ${last.session_id})\n`);
+    return;
+  }
   if (last.status === 'interrupted') {
     if (o.json) {
       out(JSON.stringify({ ...last, interrupted: true }) + '\n');

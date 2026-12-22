@@ -3496,8 +3496,20 @@ export interface ChatNoteItem extends ChatItemBase {
 export type ChatItem = ChatUserItem | ChatTextItem | ChatToolItem | ChatAgentItem | ChatQuestionItem | ChatPlanItem | ChatNoteItem;
 export type ChatItemKind = ChatItem['kind'];
 
-/** `running` — works; `done` — gave its answer; `failed` — ended with an error; `stopped` — stopped (TaskStop, Esc). */
-export type ChatAgentState = 'running' | 'done' | 'failed' | 'stopped';
+/** `running` — works; `needs_input` — waits for owner's confirmation; `done` — gave its answer; `failed` — ended with an error; `stopped` — stopped (TaskStop, Esc). */
+export type ChatAgentState = 'running' | 'needs_input' | 'done' | 'failed' | 'stopped';
+
+/** Redacted permission wait summary surfaced from a live child subagent to its parent plaque and wait_agent (T-349). */
+export interface SubagentPermission {
+  /** held ask id on the child session, when backed by a chat permission ask */
+  ask?: string;
+  /** tool name (`Bash`, `Read`, `PowerShell`…) */
+  tool: string;
+  /** redacted single-line summary (no secrets, tokens, or raw file bodies) */
+  title: string;
+  /** optional nested subagent description inside the child */
+  agent?: string;
+}
 
 /** An agent of the session (a subagent Claude started), from its journal and `.meta.json`. */
 export interface ChatAgent {
@@ -3532,6 +3544,10 @@ export interface ChatAgent {
   model?: string;
   /** T-293: the role a live child subagent was called by (`qed agent --role`): a badge on its plaque */
   role?: string;
+  /** T-349: redacted pending permission while `state === 'needs_input'` on a live child subagent */
+  permission?: SubagentPermission;
+  /** T-349: short reason while `state === 'needs_input'` without a structured permission */
+  needs_input_reason?: string;
   /** T-350: confirmed files explicitly attached by this finished non-read-only live child subagent */
   files?: ChatFile[];
 }
@@ -3549,7 +3565,7 @@ export const SUBAGENT_DEPTH_MAX = 2;
 /** Maximum concurrent live child subagents per parent session. */
 export const SUBAGENT_PER_PARENT_MAX = 6;
 
-export type SubagentStatus = 'running' | 'done' | 'interrupted' | 'failed' | 'stopped';
+export type SubagentStatus = 'running' | 'needs_input' | 'done' | 'interrupted' | 'failed' | 'stopped';
 
 /** POST /api/sessions/subagent (PC only, `qed agent`): start or continue a live child subagent session. */
 export interface CreateSubagentRequest {
@@ -3603,6 +3619,16 @@ export interface SubagentWaitResponse {
   duration_ms?: number;
   usage?: ChatUsage;
   model?: string;
+  /** T-349: short description of the subagent */
+  description?: string;
+  /** T-349: observed steps so far */
+  steps?: number;
+  /** T-349: last step summary */
+  last?: string;
+  /** T-349: redacted pending permission while `status === 'needs_input'` */
+  permission?: SubagentPermission;
+  /** T-349: short reason while `status === 'needs_input'` without a structured permission */
+  needs_input_reason?: string;
   /** T-350: confirmed files explicitly attached by this finished non-read-only child subagent */
   files?: ChatFile[];
 }

@@ -537,6 +537,7 @@ export function toolLabel(name: string): string {
 /** Состояние агента в списке агентов чата. */
 export const CHAT_AGENT_STATE_LABEL: Record<ChatAgentState, string> = {
   running: 'работает',
+  needs_input: 'нужен твой ответ',
   done: 'закончил',
   failed: 'упал',
   stopped: 'остановлен',

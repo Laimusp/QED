@@ -20,10 +20,11 @@ import { useNow } from './useNow';
 
 function stateFromSession(state: string | undefined, fallback: ChatAgentState): ChatAgentState {
   if (!state) return fallback;
+  if (state === 'needs_input') return 'needs_input';
   if (state === 'starting' || state === 'running' || state === 'background') return 'running';
   if (state === 'crashed') return 'failed';
   if (state === 'ended') return fallback === 'failed' ? 'failed' : fallback === 'stopped' ? 'stopped' : 'done';
-  return fallback === 'running' ? 'done' : fallback;
+  return fallback === 'running' || fallback === 'needs_input' ? 'done' : fallback;
 }
 
 function LiveAgentTerminal({ sessionId }: { sessionId: string }) {
@@ -59,7 +60,7 @@ export function LiveAgentLayer({
 
   const sessionState = chat?.model.session.state;
   const state = stateFromSession(sessionState, agent?.state ?? 'running');
-  const running = state === 'running';
+  const running = state === 'running' || state === 'needs_input';
   const canStop = sessionState === 'running';
   const now = useNow(running);
   const ms = agent ? agentTime(agent, now) : 0;

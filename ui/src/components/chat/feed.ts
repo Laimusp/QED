@@ -194,11 +194,12 @@ const time = (iso: string | undefined) => {
  */
 export function agentRows(agents: readonly ChatAgent[]): AgentRow[] {
   const ids = new Set(agents.map((a) => a.id));
+  const rank = (s: ChatAgent['state']) => (s === 'needs_input' ? 0 : s === 'running' ? 1 : 2);
   const order = (a: ChatAgent, b: ChatAgent) => {
-    const ra = a.state === 'running' ? 0 : 1;
-    const rb = b.state === 'running' ? 0 : 1;
+    const ra = rank(a.state);
+    const rb = rank(b.state);
     if (ra !== rb) return ra - rb;
-    if (ra === 0) return time(a.started) - time(b.started);
+    if (ra < 2) return time(a.started) - time(b.started);
     return time(b.ended ?? b.started) - time(a.ended ?? a.started);
   };
   const children = new Map<string, ChatAgent[]>();
@@ -224,9 +225,10 @@ export function agentRows(agents: readonly ChatAgent[]): AgentRow[] {
   return out;
 }
 
-export function agentCounts(agents: readonly ChatAgent[]): { running: number; ended: number } {
+export function agentCounts(agents: readonly ChatAgent[]): { needsInput: number; running: number; ended: number } {
+  const needsInput = agents.filter((a) => a.state === 'needs_input').length;
   const running = agents.filter((a) => a.state === 'running').length;
-  return { running, ended: agents.length - running };
+  return { needsInput, running, ended: agents.length - running - needsInput };
 }
 
 // ---------- time --------------------------------------------------------------------------------------------------
@@ -251,7 +253,7 @@ export function since(iso: string | undefined, now: number): number {
 export function agentTime(a: ChatAgent, now: number): number {
   const start = time(a.started);
   if (!start) return 0;
-  const end = a.state === 'running' ? now : time(a.ended) || now;
+  const end = a.state === 'running' || a.state === 'needs_input' ? now : time(a.ended) || now;
   return Math.max(0, end - start);
 }
 

@@ -149,6 +149,7 @@ export class AgyDriver implements AgentDriver {
     }
     const readOnly = opts.sandbox === 'read-only';
     const fullAccess = !readOnly && chosen.agent_permissions === 'full';
+    const readAutoExec = readOnly && chosen.agent_permissions === 'full';
     const policy = { fullAccess, blockedMcps: chosen.blocked_mcps };
     let port: number;
     let spec: string;
@@ -162,6 +163,7 @@ export class AgyDriver implements AgentDriver {
         : await networkForLaunch(app.settingsFile, 'antigravity');
       if (opts.gone?.()) return false;
       env = hostEnv(info, app.port, process.env, network);
+      if (readOnly) env.QED_READ_AUTO_EXEC = readAutoExec ? '1' : '0';
       if (isSubagent) {
         const prof = await prepareSubagentProfile(id, { ...policy, cwd: info.cwd, readOnly, log: (l) => app.log(`${who}: ${l}`) });
         agyData = prof.dataDir;
@@ -172,6 +174,7 @@ export class AgyDriver implements AgentDriver {
           homeDir: prof.homeDir,
           headless: opts.headless ?? true,
           readOnly,
+          readAutoExec,
         });
       } else if (!opts.headless && !readOnly && await supportsSharedServer(agyCommand(), line => app.log(`${who}: ${line}`))) {
         serverHome = await prepareServerProfile(id, app.port, { ...policy, cwd: info.cwd, log: (l) => app.log(`${who}: ${l}`) });
@@ -180,7 +183,7 @@ export class AgyDriver implements AgentDriver {
       } else {
         await prepareMainProfileSerialized({ ...policy, cwd: info.cwd, log: (l) => app.log(`${who}: ${l}`) });
         port = await freePort('Antigravity');
-        spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, { fullAccess, headless: opts.headless, readOnly });
+        spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, { fullAccess, headless: opts.headless, readOnly, readAutoExec });
       }
       token = readSpec(spec).token;
     } catch (e) {

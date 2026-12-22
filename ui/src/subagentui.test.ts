@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ChatAgent, ChatAgentItem, SessionInfo } from '@shared/api';
 import type { ChatActions } from './chat/types';
-import { AgentCall, AgentMeta } from './components/chat/Agents';
+import { AgentCall, AgentMeta, agentStateCounts, agentsWords } from './components/chat/Agents';
 import { LiveAgentLayer } from './components/chat/LiveAgentLayer';
 import { listenAgentEscape } from './components/chat/useAgentEscape';
 import { ChatEnvContext, type ChatEnv } from './components/chat/env';
@@ -276,5 +276,45 @@ describe('live inter-environment subagent UI (T-274)', () => {
     const out = html(createElement(LiveAgentLayer, { sessionId: claudeId, agent: { ...liveAgent, id: claudeId, session_id: claudeId, program: 'claude', state: 'done', description: 'Исторический разбор' }, onBack: noop, phone: false, touch: false }));
     expect(out).not.toContain('Терминал');
     expect(out).toContain('Исторический разбор');
+  });
+
+  it('T-349: AgentCall, agentsWords, agentStateCounts, and LiveAgentLayer surface needs_input with redacted permission summary', () => {
+    const waitingAgent: ChatAgent = {
+      ...liveAgent,
+      id: 'sub-perm-1',
+      session_id: 'sub-perm-1',
+      program: 'claude',
+      model: 'Opus 5.5',
+      state: 'needs_input',
+      description: 'Проверка API',
+      permission: { ask: 'ask-1', tool: 'Bash', title: 'git status -s' },
+    };
+    const plaqueHtml = html(withEnv(createElement(AgentCall, { item: { ...agentItem, agent: 'sub-perm-1', status: 'running' }, agent: waitingAgent })));
+    expect(plaqueHtml).toContain('st-needs_input');
+    expect(plaqueHtml).toContain('нужен твой ответ');
+    expect(plaqueHtml).toContain('Команда: git status -s');
+    expect(plaqueHtml).toContain('открой для подтверждения');
+
+    expect(agentsWords([waitingAgent, liveAgent])).toEqual({
+      needsInput: 1,
+      running: 1,
+      text: 'Агенты · 1 ждёт ответа',
+      short: 'Агенты · 1',
+    });
+    expect(agentStateCounts([waitingAgent, liveAgent])).toContain('1 нужен твой ответ');
+
+    applyState({
+      repo: null,
+      tasks: [],
+      records: [],
+      sessions: [],
+      subagents: [{ ...childSession('needs_input'), session_id: 'sub-perm-1', agent: undefined, subagent_desc: 'Проверка API' }],
+      graph: { nodes: [], edges: [] },
+      recent: [],
+      linking: [],
+      away: [],
+    });
+    const layerHtml = html(createElement(LiveAgentLayer, { sessionId: 'sub-perm-1', agent: waitingAgent, onBack: noop, phone: false, touch: false }));
+    expect(layerHtml).toContain('нужен твой ответ');
   });
 });

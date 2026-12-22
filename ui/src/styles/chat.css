@@ -1133,6 +1133,17 @@ button.ct-row:hover .ct-title,
 .ag-type {
   color: var(--chat-mark);
 }
+.ca.st-needs_input {
+  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+  box-shadow: inset 3px 0 0 var(--warn), var(--raise);
+}
+.ca.flat.st-needs_input {
+  border: 0;
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+.ag-glyph.needs {
+  color: var(--warn);
+}
 .ag-glyph.stopped {
   color: var(--fg-2);
 }
@@ -1163,6 +1174,16 @@ button.ct-row:hover .ct-title,
 }
 .ca-last {
   color: var(--fg-1);
+}
+.ca-need {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--warn);
+  font-size: var(--fs-13);
+}
+.al-row.st-needs_input .al-sub {
+  color: var(--warn);
 }
 .ca-time {
   flex: none;
@@ -2037,6 +2058,9 @@ button.ct-row:hover .ct-title,
 .cmp-chip.agents.live {
   color: var(--fg-0);
 }
+.cmp-chip.agents.needs {
+  color: var(--warn);
+}
 .cmp-chip.agents .spin {
   color: var(--chat-mark);
 }
@@ -2719,6 +2743,7 @@ button.ct-row:hover .ct-title,
   }
   /* an agent's last step is the point of its row: two lines rather than «…» */
   .ca-meta,
+  .ca-need,
   .al-sub {
     display: -webkit-box;
     -webkit-box-orient: vertical;

@@ -5,6 +5,7 @@ import { diffStat, foldUnchanged, lineDiff } from './diff';
 import {
   FIRST_ENTRIES,
   MORE_ENTRIES,
+  agentCounts,
   agentOf,
   agentRows,
   buildFeed,
@@ -100,15 +101,21 @@ describe('agents', () => {
     expect(agentOf({ kind: 'agent', id: 'toolu_none', at, description: '', type: '', background: false, status: 'running' }, list)).toBeUndefined();
   });
 
-  it('working first (longest on top), then the latest to end; a nested agent under its parent', () => {
+  it('working first (longest on top), needs_input above running, then the latest to end; a nested agent under its parent', () => {
     const rows = agentRows([
       agent('old', { ended: '2026-10-24T20:01:00.000Z' }),
       agent('w2', { state: 'running', started: '2026-10-24T20:05:00.000Z' }),
       agent('new', { ended: '2026-10-24T20:09:00.000Z' }),
       agent('w1', { state: 'running', started: '2026-10-24T20:02:00.000Z' }),
+      agent('ask', { state: 'needs_input', started: '2026-10-24T20:08:00.000Z' }),
       agent('kid', { state: 'running', started: '2026-10-24T20:06:00.000Z', parent: 'w2' }),
     ]);
-    expect(rows.map((r) => `${r.agent.id}:${r.depth}`)).toEqual(['w1:0', 'w2:0', 'kid:1', 'new:0', 'old:0']);
+    expect(rows.map((r) => `${r.agent.id}:${r.depth}`)).toEqual(['ask:0', 'w1:0', 'w2:0', 'kid:1', 'new:0', 'old:0']);
+    expect(agentCounts([agent('ask', { state: 'needs_input' }), agent('w1', { state: 'running' }), agent('old')])).toEqual({
+      needsInput: 1,
+      running: 1,
+      ended: 1,
+    });
   });
 
   it('a loop of parents still lists everyone once', () => {

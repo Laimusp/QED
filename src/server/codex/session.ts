@@ -83,7 +83,7 @@ import {
   type RolloutCutPlan,
   type RolloutCutState,
 } from './rolloutcut.js';
-import { CodexRpc, type ServerRequest } from './rpc.js';
+import { CodexRpc, CodexRpcError, type ServerRequest } from './rpc.js';
 import { changesAfterCut, changesFrom, fileHash, itemChanges, planRestore, readFile, writeRestore, type FileChange, type Restored } from './undo.js';
 
 /** The app-server answers `readyz` within this after the pty started (a cold start reads plugins and MCP config). */
@@ -1138,11 +1138,148 @@ export class CodexSession {
     await this.startTurn(input, clientUserMessageId);
   }
 
-  /** Plugins or changes since launch can add servers outside Codex's filesystem sandbox. */
+  /**
+   * Plugins, built-in apps (`codex_apps`), or config changes since launch can add MCP servers outside Codex's
+   * filesystem sandbox (T-349). Cross-checks paginated `mcpServerStatus/list` (with `threadId`) against `config/read`:
+   * allows only when zero active/unconfirmed MCP servers exist and every listed entry is explicitly proven disabled
+   * (`runtimeStatus === 'disabled'`, empty tools/resources/templates, no `pluginId`/`toolsError`, AND `enabled === false`
+   * in `config/read`). Empty `tools: {}` alone is NEVER proof of disablement (e.g. `mcp_lazy_stdio_startup`).
+   */
   private async requireNoMcp(rpc: CodexRpc): Promise<void> {
-    const status = await rpc.request('mcpServerStatus/list', { limit: 1 }).catch(() => null) as { data?: unknown[]; nextCursor?: unknown } | null;
-    if (!status || !Array.isArray(status.data) || status.data.length || status.nextCursor) {
-      throw new ChatRefusal(409, 'Codex не подтвердил отключение всех MCP → отключи серверы MCP и запусти субагента снова');
+    const MAX_PAGES = 20;
+    const threadId = this.thread;
+    const cwd = this.app.info(this.id)?.cwd;
+
+    const classifyRpcError = (method: string, e: unknown): ChatRefusal => {
+      if (e instanceof CodexRpcError && e.code === -32601) {
+        return new ChatRefusal(409, `Codex не поддерживает проверку MCP (метод ${method} отсутствует) → обнови Codex CLI`);
+      }
+      const msg = String((e as Error)?.message ?? e ?? '').replace(/\s+/g, ' ').trim();
+      if (/не ответил на/i.test(msg)) {
+        return new ChatRefusal(409, `Codex не ответил на проверку MCP (таймаут ${method}) → проверь зависшие серверы MCP и запусти субагента снова`);
+      }
+      return new ChatRefusal(409, `Ошибка проверки MCP в Codex (${method}: ${msg || 'неизвестная ошибка'}) → проверь серверы MCP и запусти субагента снова`);
+    };
+
+    const isPlainObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+    // 1. Read effective Codex config to confirm `mcp_servers.*.enabled === false` and app/plugin features are not active.
+    let cfgRaw: unknown;
+    try {
+      cfgRaw = await rpc.request('config/read', { ...(cwd ? { cwd } : {}), includeLayers: false });
+    } catch (e) {
+      throw classifyRpcError('config/read', e);
+    }
+    if (!isPlainObj(cfgRaw) || !isPlainObj(cfgRaw.config)) {
+      throw new ChatRefusal(409, 'Codex вернул неполный ответ при проверке конфигурации MCP (config/read) → запуск для чтения заблокирован');
+    }
+    const cfg = cfgRaw.config;
+    if (cfg.features !== undefined && cfg.features !== null) {
+      if (!isPlainObj(cfg.features)) {
+        throw new ChatRefusal(409, 'Codex вернул некорректный раздел features при проверке MCP (config/read) → запуск для чтения заблокирован');
+      }
+      const activeFeatures = ['apps', 'plugins', 'remote_plugin'].filter((k) => cfg.features && (cfg.features as Record<string, unknown>)[k] === true);
+      if (activeFeatures.length) {
+        throw new ChatRefusal(
+          409,
+          `В Codex активны функции, подключающие MCP (${activeFeatures.join(', ')}) → отключи их и запусти субагента снова`,
+        );
+      }
+    }
+    const configDisabled = new Set<string>();
+    const configEnabled: string[] = [];
+    if (cfg.mcp_servers !== undefined && cfg.mcp_servers !== null) {
+      if (!isPlainObj(cfg.mcp_servers)) {
+        throw new ChatRefusal(409, 'Codex вернул некорректный раздел mcp_servers при проверке MCP (config/read) → запуск для чтения заблокирован');
+      }
+      for (const [name, entry] of Object.entries(cfg.mcp_servers)) {
+        if (isPlainObj(entry) && entry.enabled === false) configDisabled.add(name);
+        else configEnabled.push(name);
+      }
+    }
+    if (configEnabled.length) {
+      throw new ChatRefusal(
+        409,
+        `В конфигурации Codex остались включённые MCP-серверы (${configEnabled.join(', ')}) — расхождение со списком отключённых → отключи серверы MCP и запусти субагента снова`,
+      );
+    }
+
+    // 2. Paginate `mcpServerStatus/list` with `threadId` so Codex reports concrete per-server `runtimeStatus`.
+    const rows: unknown[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      let res: unknown;
+      try {
+        res = await rpc.request('mcpServerStatus/list', {
+          limit: 100,
+          detail: 'toolsAndAuthOnly',
+          ...(threadId ? { threadId } : {}),
+          ...(cursor ? { cursor } : {}),
+        });
+      } catch (e) {
+        throw classifyRpcError('mcpServerStatus/list', e);
+      }
+      if (!isPlainObj(res) || !Array.isArray(res.data)) {
+        throw new ChatRefusal(409, 'Codex вернул неполный ответ при проверке MCP (mcpServerStatus/list) → запуск для чтения заблокирован');
+      }
+      rows.push(...res.data);
+      const next = res.nextCursor;
+      if (next === undefined || next === null || next === '') {
+        cursor = undefined;
+        break;
+      }
+      if (typeof next !== 'string' || seenCursors.has(next)) {
+        throw new ChatRefusal(409, 'Codex вернул неполный список MCP (некорректный или повторяющийся курсор) → запуск для чтения заблокирован');
+      }
+      seenCursors.add(next);
+      cursor = next;
+    }
+    if (cursor !== undefined) {
+      throw new ChatRefusal(409, 'Codex вернул неполный список MCP (превышен лимит страниц mcpServerStatus/list) → запуск для чтения заблокирован');
+    }
+
+    // 3. Verify every reported server is strictly proven disabled (never trust empty `tools: {}` alone).
+    for (const raw of rows) {
+      if (!isPlainObj(raw) || typeof raw.name !== 'string' || !raw.name.trim()) {
+        throw new ChatRefusal(409, 'Codex вернул некорректную запись MCP-сервера (mcpServerStatus/list) → запуск для чтения заблокирован');
+      }
+      const name = raw.name.trim();
+      const hasTools = raw.tools !== undefined && raw.tools !== null && (!isPlainObj(raw.tools) || Object.keys(raw.tools).length > 0);
+      const hasResources = raw.resources !== undefined && raw.resources !== null && (!Array.isArray(raw.resources) || raw.resources.length > 0);
+      const hasTemplates =
+        raw.resourceTemplates !== undefined && raw.resourceTemplates !== null && (!Array.isArray(raw.resourceTemplates) || raw.resourceTemplates.length > 0);
+      const hasPlugin = raw.pluginId !== undefined && raw.pluginId !== null && raw.pluginId !== '';
+      const hasToolsError = raw.toolsError !== undefined && raw.toolsError !== null && raw.toolsError !== '';
+      const runtime = typeof raw.runtimeStatus === 'string' ? raw.runtimeStatus : null;
+
+      if (!configDisabled.has(name)) {
+        throw new ChatRefusal(
+          409,
+          `Codex вернул MCP-сервер «${name}», не подтверждённый как отключённый в конфигурации (расхождение списков MCP${hasTools ? ', есть активные инструменты' : ''}) → отключи серверы MCP и запусти субагента снова`,
+        );
+      }
+      if (hasTools || hasResources || hasTemplates || hasPlugin || hasToolsError || (runtime !== null && runtime !== 'disabled')) {
+        const why = hasTools
+          ? 'активные инструменты'
+          : hasPlugin
+            ? 'плагин MCP'
+            : hasToolsError
+              ? 'попытка запуска MCP'
+              : runtime
+                ? `состояние ${runtime}`
+                : 'активные ресурсы MCP';
+        throw new ChatRefusal(
+          409,
+          `В Codex активен или не отключён MCP-сервер «${name}» (${why}) → отключи серверы MCP и запусти субагента снова`,
+        );
+      }
+      if (runtime !== 'disabled') {
+        throw new ChatRefusal(
+          409,
+          `Codex не подтвердил отключение MCP-сервера «${name}» (нет runtimeStatus="disabled"; пустой список tools не доказывает отключение) → отключи серверы MCP и запусти субагента снова`,
+        );
+      }
     }
   }
 

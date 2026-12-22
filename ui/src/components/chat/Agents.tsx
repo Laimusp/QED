@@ -5,20 +5,22 @@
  */
 import { memo, useState } from 'react';
 import type { AgentKind, ChatAgent, ChatAgentItem, ChatAgentState } from '@shared/api';
-import { AGENT_LABEL, CHAT_AGENT_STATE_LABEL, plural } from '@shared/labels';
-import { IcCheck, IcChevronRight, IcSpinner, IcStop } from '../../icons2';
+import { AGENT_LABEL, CHAT_AGENT_STATE_LABEL, plural, toolLabel } from '@shared/labels';
+import { IcCheck, IcChevronRight, IcSpinner, IcStateNeedsInput, IcStop } from '../../icons2';
 import { ChatMarkdown } from './ChatMarkdown';
 import { ChatFiles } from './Files';
 import { useChatEnv } from './env';
 import { agentCounts, agentRows, agentTime, duration } from './feed';
 import { useNow } from './useNow';
 
-/** The state of an agent as a small glyph: a turning ring, a check, a red dot, a square. */
+/** The state of an agent as a small glyph: a turning ring, an attention mark, a check, a red dot, a square. */
 export function AgentGlyph({ state }: { state: ChatAgentState }) {
   const title = CHAT_AGENT_STATE_LABEL[state];
   switch (state) {
     case 'running':
       return <IcSpinner size={14} className="spin ag-glyph" title={title} />;
+    case 'needs_input':
+      return <IcStateNeedsInput size={16} className="ag-glyph needs" title={title} />;
     case 'done':
       return <IcCheck size={16} className="ag-glyph done" title={title} />;
     case 'failed':
@@ -30,6 +32,16 @@ export function AgentGlyph({ state }: { state: ChatAgentState }) {
     case 'stopped':
       return <IcStop size={16} className="ag-glyph stopped" title={title} />;
   }
+}
+
+/** Short redacted permission/wait summary shown on the parent plaque when a live child waits for confirmation (T-349). */
+export function agentPermissionSummary(agent: ChatAgent | undefined): string {
+  if (!agent || agent.state !== 'needs_input') return '';
+  if (agent.permission) {
+    const label = toolLabel(agent.permission.tool);
+    return agent.permission.title ? `${label}: ${agent.permission.title}` : label;
+  }
+  return agent.needs_input_reason || 'подтверди действие';
 }
 
 /** Claude Code's ordinary agent: its type says nothing to the person — only a special one (Explore, Plan…) is named. */
@@ -98,12 +110,14 @@ export const AgentCall = memo(function AgentCall({ item, agent, defaultOpen = fa
   const [open, setOpen] = useState(defaultOpen);
   const state = stateOf(item, agent);
   const running = state === 'running';
-  const now = useNow(running);
+  const needsInput = state === 'needs_input';
+  const now = useNow(running || needsInput);
   const ms = agent ? agentTime(agent, now) : 0;
   const desc = agent?.description || item.description;
   const isLiveChild = !!agent?.session_id;
   const expandable = !isLiveChild && (!running || !!agent);
   const expanded = expandable && open;
+  const permLine = needsInput ? agentPermissionSummary(agent) : '';
   const files = state === 'done' ? (item.files?.length ? item.files : agent?.files) : undefined;
   return (
     <div className={`ca${expanded ? ' open' : ''}${flat ? ' flat' : ''}${isLiveChild ? ' live-child' : ''} st-${state}`} data-rw={item.id}>
@@ -131,6 +145,12 @@ export const AgentCall = memo(function AgentCall({ item, agent, defaultOpen = fa
               </>
             )}
           </span>
+          {needsInput && (
+            <span className="ca-need">
+              {permLine}
+              {isLiveChild ? ' · открой для подтверждения' : ''}
+            </span>
+          )}
         </span>
         <span className="ca-time">{ms ? duration(ms) : ''}</span>
         {isLiveChild && (
@@ -175,19 +195,29 @@ export const AgentGroup = memo(
   (a, b) => a.items.length === b.items.length && a.items.every((x, i) => x === b.items[i] && a.agents[i] === b.agents[i]),
 );
 
-/** «Агенты · 2 работают» / «Агенты · 5» — the words of the button over the field; `short` — a narrow field. */
-export function agentsWords(agents: readonly ChatAgent[]): { running: number; text: string; short: string } {
+/** «Агенты · 1 ждёт ответа» / «Агенты · 2 работают» / «Агенты · 5» — the words of the button over the field; `short` — a narrow field. */
+export function agentsWords(agents: readonly ChatAgent[]): { needsInput: number; running: number; text: string; short: string } {
   const c = agentCounts(agents);
-  if (c.running) return { running: c.running, text: `Агенты · ${c.running} ${plural(c.running, ['работает', 'работают', 'работают'])}`, short: `Агенты · ${c.running}` };
-  return { running: 0, text: `Агенты · ${agents.length}`, short: `Агенты · ${agents.length}` };
+  if (c.needsInput) {
+    return {
+      needsInput: c.needsInput,
+      running: c.running,
+      text: `Агенты · ${c.needsInput} ${plural(c.needsInput, ['ждёт ответа', 'ждут ответа', 'ждут ответа'])}`,
+      short: `Агенты · ${c.needsInput}`,
+    };
+  }
+  if (c.running) return { needsInput: 0, running: c.running, text: `Агенты · ${c.running} ${plural(c.running, ['работает', 'работают', 'работают'])}`, short: `Агенты · ${c.running}` };
+  return { needsInput: 0, running: 0, text: `Агенты · ${agents.length}`, short: `Агенты · ${agents.length}` };
 }
 
 export function AgentListRow({ agent, depth, onOpen }: { agent: ChatAgent; depth: number; onOpen: (id: string) => void }) {
   const running = agent.state === 'running';
-  const now = useNow(running);
+  const needsInput = agent.state === 'needs_input';
+  const now = useNow(running || needsInput);
   const ms = agentTime(agent, now);
+  const permLine = needsInput ? agentPermissionSummary(agent) : '';
   return (
-    <button type="button" className="item al-row" style={depth ? { paddingLeft: 10 + depth * 20 } : undefined} onClick={() => onOpen(agent.id)}>
+    <button type="button" className={`item al-row st-${agent.state}`} style={depth ? { paddingLeft: 10 + depth * 20 } : undefined} onClick={() => onOpen(agent.id)}>
       <span className="ca-glyph">
         <AgentGlyph state={agent.state} />
       </span>
@@ -198,7 +228,7 @@ export function AgentListRow({ agent, depth, onOpen }: { agent: ChatAgent; depth
         </span>
         <span className="sub al-sub">
           <AgentMeta state={agent.state} type={agent.type} background={agent.background} steps={agent.steps} program={agent.program} model={agent.model} />
-          {running && agent.last ? ` · ${agent.last}` : ''}
+          {needsInput && permLine ? ` · ${permLine}` : running && agent.last ? ` · ${agent.last}` : ''}
         </span>
       </span>
       <span className="al-time">{ms ? duration(ms) : ''}</span>
@@ -207,11 +237,17 @@ export function AgentListRow({ agent, depth, onOpen }: { agent: ChatAgent; depth
 }
 
 /** The verb of a state for several agents: the labels are for one («закончил»), a count needs its plural. */
-const STATE_MANY: Record<ChatAgentState, string> = { running: 'работают', done: 'закончили', failed: 'упали', stopped: 'остановлены' };
+const STATE_MANY: Record<ChatAgentState, string> = {
+  needs_input: 'ждут ответа',
+  running: 'работают',
+  done: 'закончили',
+  failed: 'упали',
+  stopped: 'остановлены',
+};
 
-/** «2 работают · 3 закончили · 1 упал» — the head of the list. */
+/** «1 нужен твой ответ · 2 работают · 3 закончили · 1 упал» — the head of the list. */
 export function agentStateCounts(agents: readonly ChatAgent[]): string {
-  const order: ChatAgentState[] = ['running', 'done', 'failed', 'stopped'];
+  const order: ChatAgentState[] = ['needs_input', 'running', 'done', 'failed', 'stopped'];
   return order
     .map((st) => {
       const n = agents.filter((a) => a.state === st).length;

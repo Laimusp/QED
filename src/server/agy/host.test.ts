@@ -46,7 +46,7 @@ describe('qed agy-host', () => {
     for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
-  async function start(opts: { tuiMs?: string; hostOpts?: AgyHostOptions; readOnly?: boolean; fullAccess?: boolean } = {}): Promise<{ host: AgyHost; spec: AgyHostSpec; dir: string }> {
+  async function start(opts: { tuiMs?: string; hostOpts?: AgyHostOptions; readOnly?: boolean; readAutoExec?: boolean; fullAccess?: boolean } = {}): Promise<{ host: AgyHost; spec: AgyHostSpec; dir: string }> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-agyhost-'));
     dirs.push(dir);
     process.env.FAKE_AGY_STATE = path.join(dir, 'state');
@@ -60,6 +60,7 @@ describe('qed agy-host', () => {
       tui: { file: process.execPath, args: [FAKE], env: { FAKE_AGY_TUI_MS: opts.tuiMs ?? '50' } },
       fullAccess: opts.fullAccess,
       ...(opts.readOnly ? { readOnly: true } : {}),
+      ...(opts.readOnly && opts.readAutoExec ? { readAutoExec: true } : {}),
     };
     const host = new AgyHost(spec, { isTuiBusy: async () => false, tuiPollMs: 20, ...opts.hostOpts });
     hosts.push(host);
@@ -386,8 +387,8 @@ describe('qed agy-host', () => {
     expect(() => readSpec(badSpec)).toThrow(/нет токена/);
   });
 
-  it('T-279 H1 / T-306: readOnly host allows safe reads & read-only git commands via allow_once and denies mutating/unknown commands via reject_once (not reject_always)', async () => {
-    const { spec } = await start({ readOnly: true });
+  it('T-279 H1 / T-306 / T-349: readOnly host allows safe reads & full-policy read-only git commands via allow_once, denies shell in safe mode and mutating/unknown commands via reject_once', async () => {
+    const { spec } = await start({ readOnly: true, readAutoExec: true });
     const { c, seen } = await connect(spec);
     await c.request('initialize', { protocolVersion: 1 });
     const s = await c.request<{ sessionId: string }>('session/new', { cwd: '.', mcpServers: [] });
@@ -403,7 +404,7 @@ describe('qed agy-host', () => {
     await until(() => seen.some((e) => JSON.stringify(e.m).includes('permission:allow_once')));
     expect(seen.some((e) => JSON.stringify(e.m).includes('permission:allow_always'))).toBe(false);
 
-    // Safe read-only git command is allowed with allow_once
+    // Safe read-only git command is allowed with allow_once when readAutoExec is enabled (owner policy = full)
     seen.length = 0;
     await c.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'perm: git' }] });
     await until(() => seen.some((e) => JSON.stringify(e.m).includes('permission:allow_once')));
@@ -413,6 +414,18 @@ describe('qed agy-host', () => {
     await c.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'perm: write' }] });
     await until(() => seen.some((e) => JSON.stringify(e.m).includes('permission:reject_once')));
     expect(seen.some((e) => JSON.stringify(e.m).includes('permission:reject_always'))).toBe(false);
+
+    // Safe mode (readOnly without readAutoExec): verified read_file passes, but allowlisted shell command is refused
+    const safe = await start({ readOnly: true });
+    const safeConn = await connect(safe.spec);
+    await safeConn.c.request('initialize', { protocolVersion: 1 });
+    const safeSess = await safeConn.c.request<{ sessionId: string }>('session/new', { cwd: '.', mcpServers: [] });
+    safeConn.seen.length = 0;
+    await safeConn.c.request('session/prompt', { sessionId: safeSess.sessionId, prompt: [{ type: 'text', text: 'perm: read' }] });
+    await until(() => safeConn.seen.some((e) => JSON.stringify(e.m).includes('permission:allow_once')));
+    safeConn.seen.length = 0;
+    await safeConn.c.request('session/prompt', { sessionId: safeSess.sessionId, prompt: [{ type: 'text', text: 'perm: git' }] });
+    await until(() => safeConn.seen.some((e) => JSON.stringify(e.m).includes('permission:reject_once')));
   });
 
   it('T-326 (В8): writeNote reports ok: false and skips WS broadcast when journal append fails (ENOSPC)', async () => {

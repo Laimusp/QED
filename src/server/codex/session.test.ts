@@ -15,7 +15,7 @@ import { CODEX_CHAT_UNNAMED } from '../chats.js';
 import { CodexChat } from './chat.js';
 import { CodexDriver } from './driver.js';
 import { RELOAD_SERVER_HOLD_MS, ackFileOf, clearStaleReload, codexSpawnSpec, readHostAck, readSpec, readThreadFile, runCodexHost, waitChildExit } from './host.js';
-import { disabledMcpArgs, readOnlyMcpArgs, hostEnv, qedCodexMcpArgs, threadParams, TUI_ARGS, writeHostSpec } from './launch.js';
+import { CODEX_READONLY_FEATURE_FLAGS, disabledMcpArgs, readOnlyMcpArgs, hostEnv, qedCodexMcpArgs, threadParams, TUI_ARGS, writeHostSpec } from './launch.js';
 import { CodexSessions } from './registry.js';
 import { CODEX_REWOUND_DIR, readThreadRolloutPath } from './rolloutcut.js';
 import { CodexSession, LIMIT_BACK_NOTE, READY_WAIT_MS, developerItem, failureKind, hostFiles, keptNote, OPENED_NOTE, qedSkillsDir, readHistory, recoverInterruptedRewind, turnInput, type CodexApp, type CodexHostReloadOps, type CodexTurnOutcome } from './session.js';
@@ -80,6 +80,17 @@ class FakeAppServer {
         if (m.method) {
           this.calls.push({ method: m.method, params: m.params ?? {} });
           if (m.id !== undefined) {
+            const custom = this.rpcOverrides.get(m.method);
+            if (custom) {
+              const out = custom(m.params ?? {});
+              if (out === 'hang') return;
+              if (out && typeof out === 'object' && 'error' in out) {
+                ws.send(JSON.stringify({ id: m.id, error: (out as { error: { code: number; message: string } }).error }));
+                return;
+              }
+              ws.send(JSON.stringify({ id: m.id, result: out }));
+              return;
+            }
             try {
               ws.send(JSON.stringify({ id: m.id, result: this.result(m.method, m.params ?? {}) }));
             } catch (e) {
@@ -100,6 +111,8 @@ class FakeAppServer {
     this.port = (this.http.address() as { port: number }).port;
   }
   mcp: unknown = { data: [], nextCursor: null };
+  configRead: unknown = { config: { mcp_servers: {}, features: { apps: false, plugins: false, remote_plugin: false } } };
+  readonly rpcOverrides = new Map<string, (params: Record<string, unknown>) => unknown>();
   private result(method: string, params: Record<string, unknown>): unknown {
     switch (method) {
       case 'initialize':
@@ -116,7 +129,7 @@ class FakeAppServer {
           ...(this.resumeApprovalPolicy !== undefined ? { approvalPolicy: this.resumeApprovalPolicy } : {}),
         };
       case 'config/read':
-        return this.configLayers !== null ? { config: {}, origins: {}, layers: this.configLayers } : {};
+        return this.configLayers !== null ? { config: {}, origins: {}, layers: this.configLayers } : this.configRead;
       case 'turn/start':
         if (this.requireLoadedThread && !this.loadedOnSocket) throw new Error('thread not loaded');
         return { turn: { id: `turn-${++this.turnN}`, status: 'inProgress' } };
@@ -518,32 +531,97 @@ describe('a session on Codex over a fake app-server', () => {
     } finally { s.close(); }
   }, 15_000);
 
-  it('refuses to send any read-only turn when an MCP survived startup or its status is unreadable', async () => {
+  it('refuses to send any read-only turn when an MCP is active, unconfirmed, discrepant, missing method, failing, or incomplete; passes only when proven disabled (T-349)', async () => {
     const s = new CodexSession(app(), id, srv.port);
     try {
       await s.connect();
       await s.begin({ cwd: info.cwd, sandbox: 'read-only' }, {});
+
+      // Active server with tools, malformed status, null status -> blocked
       for (const v of [{ data: [{ name: 'demo', tools: { write: {} } }] }, {}, null]) {
         srv.mcp = v;
         await expect(s.send('проверь', [])).rejects.toThrow(/MCP/);
       }
-      expect(srv.of('turn/start')).toHaveLength(0);
+      // Built-in codex_apps or active feature flag -> blocked
       srv.mcp = { data: [] };
-      await s.send('проверка', []);
-      srv.mcp = { data: [{ name: 'demo' }] };
+      srv.configRead = { config: { mcp_servers: {}, features: { apps: true, plugins: false } } };
+      await expect(s.send('проверь apps', [])).rejects.toThrow(/apps/);
+      srv.configRead = { config: { mcp_servers: {}, features: { apps: false, plugins: true } } };
+      await expect(s.send('проверь plugins', [])).rejects.toThrow(/plugins/);
+
+      // List discrepancy: empty status list while config/read has an enabled server -> blocked
+      srv.configRead = { config: { mcp_servers: { demo: { command: 'node', enabled: true } }, features: { apps: false, plugins: false } } };
+      await expect(s.send('проверь расхождение', [])).rejects.toThrow(/расхождение/);
+
+      // Empty tools: {} WITHOUT runtimeStatus === 'disabled' (e.g. null, failed, lazy) -> NEVER proof, blocked!
+      srv.configRead = { config: { mcp_servers: { demo: { command: 'node', enabled: false } }, features: { apps: false, plugins: false } } };
+      srv.mcp = { data: [{ name: 'demo', runtimeStatus: null, tools: {}, resources: [], resourceTemplates: [], pluginId: null, toolsError: null }], nextCursor: null };
+      await expect(s.send('проверь без runtimeStatus', [])).rejects.toThrow(/runtimeStatus="disabled"/);
+      srv.mcp = { data: [{ name: 'demo', runtimeStatus: 'failed', tools: {}, toolsError: 'startup failed' }], nextCursor: null };
+      await expect(s.send('проверь failed', [])).rejects.toThrow(/активен или не отключён/);
+
+      // Server in mcpServerStatus/list absent from configDisabled (e.g. runtime plugin/codex_apps) -> blocked
+      srv.mcp = { data: [{ name: 'codex_apps', runtimeStatus: 'disabled', tools: {}, resources: [], resourceTemplates: [], pluginId: null, toolsError: null }], nextCursor: null };
+      await expect(s.send('проверь неизвестный', [])).rejects.toThrow(/расхождение/);
+
+      // Method missing (-32601), generic RPC error, incomplete config/read, cursor loop -> distinct diagnostics
+      srv.rpcOverrides.set('mcpServerStatus/list', () => ({ error: { code: -32601, message: 'Method not found' } }));
+      await expect(s.send('нет метода', [])).rejects.toThrow(/отсутствует/);
+      srv.rpcOverrides.set('mcpServerStatus/list', () => ({ error: { code: -32000, message: 'boom' } }));
+      await expect(s.send('ошибка rpc', [])).rejects.toThrow(/boom/);
+      srv.rpcOverrides.delete('mcpServerStatus/list');
+      srv.rpcOverrides.set('config/read', () => ({ error: { code: -32601, message: 'Method not found' } }));
+      await expect(s.send('нет config/read', [])).rejects.toThrow(/config\/read отсутствует/);
+      srv.rpcOverrides.delete('config/read');
+      srv.configRead = {};
+      await expect(s.send('неполный config/read', [])).rejects.toThrow(/неполный ответ/);
+      srv.configRead = { config: { mcp_servers: { demo: { enabled: false }, extra: { enabled: false } }, features: { apps: false, plugins: false } } };
+      srv.mcp = { data: [], nextCursor: 'loop-1' };
+      await expect(s.send('зацикленный курсор', [])).rejects.toThrow(/курсор/);
+
+      expect(srv.of('turn/start')).toHaveLength(0);
+
+      // Proven disabled servers across pagination WITH threadId -> PASSES!
+      let pageCalls = 0;
+      srv.rpcOverrides.set('mcpServerStatus/list', (params) => {
+        expect(params.threadId).toBe('thr-1');
+        pageCalls++;
+        if (pageCalls === 1) {
+          return {
+            data: [{ name: 'demo', runtimeStatus: 'disabled', tools: {}, resources: [], resourceTemplates: [], pluginId: null, toolsError: null }],
+            nextCursor: 'p2',
+          };
+        }
+        return {
+          data: [{ name: 'extra', runtimeStatus: 'disabled', tools: {}, resources: [], resourceTemplates: [], pluginId: null, toolsError: null }],
+          nextCursor: null,
+        };
+      });
+      await s.send('проверка с отключёнными', []);
+      expect(srv.of('turn/start')).toHaveLength(1);
+      srv.rpcOverrides.delete('mcpServerStatus/list');
+
+      // Active server appearing before turn/steer -> blocked
+      srv.mcp = { data: [{ name: 'demo', runtimeStatus: 'ready', tools: { ping: {} } }], nextCursor: null };
       await expect(s.send('дополнение', [])).rejects.toThrow(/MCP/);
       expect(srv.of('turn/steer')).toHaveLength(0);
     } finally { s.close(); }
   });
 
-  it('disables the entire merged Codex MCP list in plan mode, even project servers, and fails closed on bad output', async () => {
+  it('disables built-in app/plugin features and the entire merged Codex MCP list in plan mode, failing closed with exact diagnostics (T-349)', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-codex-mcp-'));
     const file = path.join(dir, 'fake.mjs');
     try {
       fs.writeFileSync(file, 'console.log(process.env.LIST)');
       const env = { ...process.env, QED_CODEX_BIN: file, LIST: '[{"name":"demo"},{"name":"project_tools"}]' };
-      expect(await readOnlyMcpArgs(dir, env)).toEqual(['-c', 'mcp_servers.demo.enabled=false', '-c', 'mcp_servers.project_tools.enabled=false']);
-      for (const LIST of ['bad', '[{"name":"a.b"}]']) await expect(readOnlyMcpArgs(dir, { ...env, LIST })).rejects.toThrow(/MCP/);
+      expect(await readOnlyMcpArgs(dir, env)).toEqual([
+        ...CODEX_READONLY_FEATURE_FLAGS,
+        '-c', 'mcp_servers.demo.enabled=false',
+        '-c', 'mcp_servers.project_tools.enabled=false',
+      ]);
+      await expect(readOnlyMcpArgs(dir, { ...env, LIST: 'bad' })).rejects.toThrow(/JSON/);
+      await expect(readOnlyMcpArgs(dir, { ...env, LIST: '{"not":"array"}' })).rejects.toThrow(/не массив/);
+      await expect(readOnlyMcpArgs(dir, { ...env, LIST: '[{"name":"a.b"}]' })).rejects.toThrow(/неподдерживаемые символы/);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 

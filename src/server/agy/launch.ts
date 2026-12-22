@@ -82,6 +82,8 @@ export interface HostSpecOptions {
   headless?: boolean;
   /** Keep the host's read-only policy as a second check for unexpected ACP requests. */
   readOnly?: boolean;
+  /** T-349: true only when owner policy is `full`, permitting verified in-scope read-only shell commands in `readOnly` mode. */
+  readAutoExec?: boolean;
 }
 
 /** Writes the host's spec with a fresh 32-byte auth token (0600 on POSIX): returns its path. */
@@ -101,6 +103,7 @@ export function writeHostSpec(id: string, port: number, cwd: string, env: NodeJS
     tui: opts.headless || opts.readOnly ? null : tuiCommand(env, home ?? opts.homeDir, fullAccess),
     ...(home ? { server: { home, args: [...c.pre, ...(fullAccess ? ['--dangerously-skip-permissions'] : []), 'server', 'run'], provider: !!opts.provider } } : {}),
     ...(opts.readOnly ? { readOnly: true } : {}),
+    ...(opts.readOnly && opts.readAutoExec ? { readAutoExec: true } : {}),
   };
   const dir = agyHostDir(env);
   fs.mkdirSync(dir, { recursive: true, ...(process.platform !== 'win32' ? { mode: 0o700 } : {}) });

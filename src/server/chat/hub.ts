@@ -1909,7 +1909,7 @@ function liveAgentItem(tool: ChatToolItem, agent: ChatAgent): ChatAgentItem {
     description: agent.description || tool.title,
     type: agent.type,
     background: agent.background,
-    status: agent.state === 'running' ? 'running' : agent.state === 'failed' ? 'error' : 'ok',
+    status: agent.state === 'running' || agent.state === 'needs_input' ? 'running' : agent.state === 'failed' ? 'error' : 'ok',
     ...(agent.state === 'done' && agent.files?.length ? { files: agent.files } : {}),
   };
 }
@@ -1923,7 +1923,7 @@ function syntheticAgentItem(agent: ChatAgent): ChatAgentItem {
     description: agent.description,
     type: agent.type,
     background: agent.background,
-    status: agent.state === 'running' ? 'running' : agent.state === 'failed' ? 'error' : 'ok',
+    status: agent.state === 'running' || agent.state === 'needs_input' ? 'running' : agent.state === 'failed' ? 'error' : 'ok',
     ...(agent.state === 'done' && agent.files?.length ? { files: agent.files } : {}),
   };
 }

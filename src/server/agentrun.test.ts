@@ -502,6 +502,47 @@ describe('qed agent: live inter-environment subagents over board HTTP server (T-
     );
   });
 
+  it('T-349: qed agent wait surfaces needs_input immediately in both human and JSON output', async () => {
+    await withMockServer(
+      (req, _body, res) => {
+        res.setHeader('content-type', 'application/json');
+        res.setHeader('connection', 'close');
+        if (req.method === 'GET' && req.url?.startsWith(`/api/sessions/subagent/${CHILD}/wait`)) {
+          res.statusCode = 200;
+          res.end(
+            JSON.stringify({
+              session_id: CHILD,
+              agent: 'claude',
+              status: 'needs_input',
+              result: '',
+              description: 'Проверка прав',
+              permission: { ask: 'ask-1', tool: 'Bash', title: 'git status -s' },
+              duration_ms: 900,
+            }),
+          );
+          return;
+        }
+        res.statusCode = 404;
+        res.end('{}');
+      },
+      async (port) => {
+        const human = await runLive(port, { action: 'wait', target: CHILD });
+        expect(human.out).toContain('ждёт подтверждения пользователя');
+        expect(human.out).toContain('Команда: git status -s');
+        expect(human.out).toContain('плашку субагента');
+        expect(human.err).toContain(`qed agent wait ${CHILD}`);
+
+        const asJson = await runLive(port, { action: 'wait', target: CHILD, json: true });
+        expect(JSON.parse(asJson.out)).toMatchObject({
+          session_id: CHILD,
+          status: 'needs_input',
+          needs_input: true,
+          permission: { tool: 'Bash', title: 'git status -s' },
+        });
+      },
+    );
+  });
+
   it('--list --agent codex/antigravity lists models from server; unknown --agent refused; Antigravity live launch & 404 fallback work (T-274, T-275)', async () => {
     vi.stubEnv('QED_CLAUDE_BIN', FAKE);
     const agyChild = 'cccccccc-0000-4000-8000-000000000003';

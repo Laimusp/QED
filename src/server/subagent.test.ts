@@ -1574,4 +1574,177 @@ describe('live inter-environment subagents (T-274, T-275)', () => {
       if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
     }
   }, 30_000);
+
+  it('T-349: read-only Claude PermissionRequest auto-allows ONLY proven in-scope reads under full policy, denies writes, and surfaces needs_input + redacted permission across allow/deny/2nd-perm/Esc/resume/restart', async () => {
+    const parentId = await openParent();
+    const postAsk = (childId: string, body: Record<string, unknown>) =>
+      fetch(`${base}${ROUTES.hookAsk}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', [CHAT_SESSION_HEADER]: childId },
+        body: JSON.stringify(body),
+      }).then(async (res) => ({ status: res.status, json: (await res.json()) as Record<string, unknown> }));
+
+    try {
+      // 1) Full policy + mode=plan: in-scope read PermissionRequest auto-allows immediately; writes deny; out-of-scope / secret / safe hold
+      fs.writeFileSync(srv.app.settingsFile, JSON.stringify({ agent_permissions: 'full' }));
+      const fullChild = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, {
+        parent_session: parentId,
+        agent: 'claude',
+        mode: 'plan',
+        detach: true,
+        desc: 'Аудит чтения',
+        prompt: 'проверь файлы',
+      });
+      expect(fullChild.status, fullChild.text).toBe(201);
+      const cid = fullChild.body.session_id;
+
+      // Proven in-scope reads auto-allow on PermissionRequest without hanging
+      const allowRead = await postAsk(cid, { hook_event_name: 'PermissionRequest', session_id: cid, tool_name: 'Read', tool_input: { file_path: 'README.md' } });
+      expect(allowRead.status).toBe(200);
+      expect(allowRead.json).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } });
+
+      const allowBash = await postAsk(cid, { hook_event_name: 'PermissionRequest', session_id: cid, tool_name: 'Bash', tool_input: { command: 'git status -s' } });
+      expect(allowBash.json).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } });
+
+      // Writes are always denied at both PreToolUse and PermissionRequest
+      const denyWrite = await postAsk(cid, { hook_event_name: 'PermissionRequest', session_id: cid, tool_name: 'Write', tool_input: { file_path: 'x.txt', content: 'hi' } });
+      expect(JSON.stringify(denyWrite.json)).toContain('"behavior":"deny"');
+
+      // Live tightening (full -> safe): even allowlisted Bash no longer auto-allows and must enter holdPermission
+      fs.writeFileSync(srv.app.settingsFile, JSON.stringify({ agent_permissions: 'safe' }));
+      expect(srv.app.subagents.canAutoAllowReadOnly(cid)).toBe(false);
+
+      // Put parent in waiting -> overlay holds it in background while child is running
+      const parentInfo = srv.app.sessions.get(parentId)!;
+      parentInfo.state = 'waiting';
+      srv.app.publish(parentInfo);
+      expect(srv.app.sessions.get(parentId)?.state).toBe('background');
+
+      // Start blocking /wait BEFORE PermissionRequest arrives — it MUST wake immediately!
+      const blockingWait = api<SubagentWaitResponse>(base, 'GET', `${ROUTES.subagents}/${cid}/wait?timeout=20000`);
+      await new Promise((r) => setTimeout(r, 60));
+
+      // Out-of-scope / safe-mode PermissionRequest with secrets in command enters holdPermission
+      const fakeUrl = ['https://', 'demo', ':', 'demoPass9', '@example.com/a?api_key=xyz999'].join('');
+      const secretCmd = `cat ../outside.txt --token sk-secret1234567890abcd ${fakeUrl}`;
+      const heldPerm1 = postAsk(cid, {
+        hook_event_name: 'PermissionRequest',
+        session_id: cid,
+        tool_name: 'Bash',
+        tool_input: { command: secretCmd },
+      });
+
+      const waited1 = await blockingWait;
+      expect(waited1.status).toBe(200);
+      expect(waited1.body.status).toBe('needs_input');
+      expect(waited1.body.permission?.tool).toBe('Bash');
+      expect(waited1.body.permission?.title).toBeTruthy();
+      // Zero secrets leaked to wait response or parent plaque
+      const waitedJson = JSON.stringify(waited1.body);
+      expect(waitedJson).not.toContain('sk-secret1234567890abcd');
+      expect(waitedJson).not.toContain('demoPass9');
+      expect(waitedJson).not.toContain('xyz999');
+
+      // Non-blocking GET status matches
+      const nonBlock = await api<SubagentWaitResponse>(base, 'GET', `${ROUTES.subagents}/${cid}`);
+      expect(nonBlock.body.status).toBe('needs_input');
+      expect(nonBlock.body.permission?.tool).toBe('Bash');
+
+      // Parent plaque immediately reflects needs_input + redacted permission; parent overlay releases from background
+      const plaque = srv.app.chat.liveAgentOf(parentId, cid);
+      expect(plaque?.state).toBe('needs_input');
+      expect(plaque?.permission?.tool).toBe('Bash');
+      expect(JSON.stringify(plaque)).not.toContain('sk-secret1234567890abcd');
+      expect(srv.app.sessions.get(parentId)?.state).toBe('waiting');
+
+      // Resuming a child currently waiting for confirmation is refused cleanly with 409
+      const resumeBlocked = await api<ErrorResponse>(base, 'POST', ROUTES.subagents, {
+        parent_session: parentId,
+        agent: 'claude',
+        resume: cid,
+        prompt: 'продолжай',
+      });
+      expect(resumeBlocked.status).toBe(409);
+
+      // Queue a 2nd permission before answering the 1st: answering 1st immediately surfaces 2nd permission
+      const heldPerm2 = postAsk(cid, {
+        hook_event_name: 'PermissionRequest',
+        session_id: cid,
+        tool_name: 'Read',
+        tool_input: { file_path: '.env' },
+      });
+      await vi.waitFor(() => expect(srv.app.chat.asks.ofSession(cid)).toHaveLength(2));
+      const ask1 = srv.app.sessions.get(cid)!.permission!.ask;
+      const ans1 = await api(base, 'POST', `${ROUTES.sessions}/${cid}/answer`, { ask: ask1, approve: true });
+      expect(ans1.status, ans1.text).toBe(204);
+      expect((await heldPerm1).json).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } });
+
+      // Child stays in needs_input with the 2nd permission now active on plaque & status
+      await vi.waitFor(() => expect(srv.app.chat.liveAgentOf(parentId, cid)?.permission?.tool).toBe('Read'));
+      const status2 = await api<SubagentWaitResponse>(base, 'GET', `${ROUTES.subagents}/${cid}`);
+      expect(status2.body.status).toBe('needs_input');
+      expect(status2.body.permission?.tool).toBe('Read');
+
+      // Deny 2nd permission -> clears needs_input, child returns to running without resetting startedMs, parent returns to background
+      const startedBefore = srv.app.chat.liveAgentOf(parentId, cid)!.started;
+      const ask2 = srv.app.sessions.get(cid)!.permission!.ask;
+      const ans2 = await api(base, 'POST', `${ROUTES.sessions}/${cid}/answer`, { ask: ask2, approve: false, feedback: 'Не читай .env' });
+      expect(ans2.status, ans2.text).toBe(204);
+      expect(JSON.stringify((await heldPerm2).json)).toContain('"behavior":"deny"');
+
+      await vi.waitFor(() => expect(srv.app.chat.liveAgentOf(parentId, cid)?.state).toBe('running'));
+      expect(srv.app.chat.liveAgentOf(parentId, cid)?.permission).toBeUndefined();
+      expect(srv.app.chat.liveAgentOf(parentId, cid)?.started).toBe(startedBefore);
+      expect(srv.app.sessions.get(parentId)?.state).toBe('background');
+
+      // Esc during needs_input cleanly interrupts child without hanging (aborted HTTP hook + stoppedHeld)
+      const ac3 = new AbortController();
+      const heldPerm3 = fetch(`${base}${ROUTES.hookAsk}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', [CHAT_SESSION_HEADER]: cid },
+        body: JSON.stringify({
+          hook_event_name: 'PermissionRequest',
+          session_id: cid,
+          tool_name: 'Read',
+          tool_input: { file_path: '../other.txt' },
+        }),
+        signal: ac3.signal,
+      }).catch(() => null);
+      await vi.waitFor(() => expect(srv.app.chat.liveAgentOf(parentId, cid)?.state).toBe('needs_input'));
+      // Simulate Esc interrupting while permission is held, then Claude Code cancelling the hook HTTP request
+      (srv.app as unknown as { onChatInterrupted(id: string, at: string): void }).onChatInterrupted(cid, new Date().toISOString());
+      ac3.abort();
+      await heldPerm3;
+      await vi.waitFor(() => expect(srv.app.subagents.status(cid).status).toBe('interrupted'));
+      const afterEsc = await api<SubagentWaitResponse>(base, 'GET', `${ROUTES.subagents}/${cid}/wait?timeout=5000`);
+      expect(afterEsc.body.status).toBe('interrupted');
+      expect(srv.app.chat.liveAgentOf(parentId, cid)?.state).toBe('stopped');
+      expect(srv.app.chat.liveAgentOf(parentId, cid)?.permission).toBeUndefined();
+
+      // Reconnect / server restart adopt preserves needs_input + redacted permission; hydrateParent normalizes dead disk needs_input to stopped
+      const adoptInfo: SessionInfo = {
+        ...srv.app.sessions.get(cid)!,
+        state: 'needs_input',
+        permission: { ask: 'ask-adopt', tool: 'Bash', title: 'curl -H "Authorization: Bearer sk-adoptsecret12345" https://x', detail: 'RAW SECRET BODY' },
+      };
+      srv.app.subagents.adopt(adoptInfo);
+      const adopted = srv.app.subagents.status(cid);
+      expect(adopted.status).toBe('needs_input');
+      expect(adopted.permission?.tool).toBe('Bash');
+      expect(JSON.stringify(adopted)).not.toContain('sk-adoptsecret12345');
+      expect(JSON.stringify(adopted)).not.toContain('RAW SECRET BODY');
+
+      // Simulate fresh server RAM after restart (live run gone, ChatHub cache empty) and hydrate from disk
+      (srv.app.subagents as unknown as { runs: Map<string, unknown> }).runs.delete(cid);
+      (srv.app.chat as unknown as { liveAgents: Map<string, unknown> }).liveAgents.delete(parentId);
+      srv.app.subagents.hydrateParent(parentId);
+      const hydrated = srv.app.chat.liveAgentOf(parentId, cid);
+      expect(hydrated?.state).toBe('stopped');
+      expect(hydrated?.permission).toBeUndefined();
+      expect(srv.app.subagents.statusOrPersisted(cid, parentId).status).toBe('stopped');
+    } finally {
+      fs.rmSync(srv.app.settingsFile, { force: true });
+      if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
+    }
+  }, 30_000);
 });

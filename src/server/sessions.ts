@@ -139,7 +139,7 @@ export function subagentClaudeSettings(port: number | undefined, readOnly: boole
       };
       // One matcher per tool, never `|` (Windows cmd shim safety, matching `chatHooks` in shared/api.ts)
       const extraMatchers: readonly string[] = readOnly
-        ? ['EnterPlanMode', 'mcp__.*', ...CLAUDE_READONLY_SHELL_TOOLS, ...CLAUDE_READONLY_DENY_TOOLS]
+        ? ['EnterPlanMode', 'mcp__.*', 'Agent', 'Task', 'WebFetch', 'WebSearch', ...CLAUDE_READONLY_SHELL_TOOLS, ...CLAUDE_READONLY_DENY_TOOLS]
         : ['EnterPlanMode'];
       const existing = hooks.PreToolUse as Array<Record<string, unknown>>;
       const seen = new Set(existing.map((e) => (typeof e?.matcher === 'string' ? e.matcher : '')));

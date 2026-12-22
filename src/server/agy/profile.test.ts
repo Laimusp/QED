@@ -157,19 +157,22 @@ describe('Antigravity profile serialization, cache and subagent isolation (T-275
     const gate = JSON.parse(fs.readFileSync(file, 'utf8'))['qed-readonly'].PreToolUse;
     expect(gate).toMatchObject([{ matcher: '*', hooks: [{ type: 'command' }] }]);
     const command: string = gate[0].hooks[0].command;
-    const run = (input: string, cmd = command) => new Promise<string>((resolve, reject) => {
-      const child = exec(cmd, { cwd, encoding: 'utf8', windowsHide: true, timeout: 20_000 }, (err, stdout) => err ? reject(err) : resolve(stdout));
+    const run = (input: string, cmd = command, extraEnv?: NodeJS.ProcessEnv) => new Promise<string>((resolve, reject) => {
+      const child = exec(cmd, { cwd, env: extraEnv ? { ...process.env, ...extraEnv } : process.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 }, (err, stdout) => err ? reject(err) : resolve(stdout));
       child.stdin!.end(input);
     });
-    const call = (name: string, args = {}) => run(JSON.stringify({ hookEventName: 'PreToolUse', toolCall: { name, args } }));
+    const call = (name: string, args = {}, extraEnv?: NodeJS.ProcessEnv) => run(JSON.stringify({ hookEventName: 'PreToolUse', toolCall: { name, args } }), command, extraEnv);
     const batch = await Promise.all([
       call('run_command', { CommandLine: 'Get-ChildItem | Where-Object { $_.Name }' }),
       call('read_file', { AbsolutePath: 'package.json' }),
       call('write_file', { TargetFile: 'blocked' }),
       call('run_command', { CommandLine: 'git status -s' }),
       run('{bad'),
+      call('read_file', { AbsolutePath: '../outside.txt' }, { QED_CWD: cwd }),
+      call('read_file', { AbsolutePath: '.env' }, { QED_CWD: cwd }),
+      call('run_command', { CommandLine: 'git status -s' }, { QED_CWD: cwd, QED_READ_AUTO_EXEC: '0' }),
     ]);
-    expect(batch.map(raw => JSON.parse(raw).decision)).toEqual(['deny', 'allow', 'deny', 'allow', 'deny']);
+    expect(batch.map(raw => JSON.parse(raw).decision)).toEqual(['deny', 'allow', 'deny', 'allow', 'deny', 'deny', 'deny', 'deny']);
     expect(JSON.parse(batch[0]).reason).toMatch(/read_file.*\{ \}/);
     const broken = command.replace(/readonly-hook\.(js|ts)/, 'missing-hook.$1');
     expect(broken).not.toBe(command);

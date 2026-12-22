@@ -1217,12 +1217,12 @@ ${text}` : back);
             {words && (
               <button
                 type="button"
-                className={`cmp-chip agents${menu === 'agents' ? ' on' : ''}${words.running ? ' live' : ''}`}
+                className={`cmp-chip agents${menu === 'agents' ? ' on' : ''}${words.needsInput ? ' needs' : words.running ? ' live' : ''}`}
                 aria-expanded={menu === 'agents'}
                 aria-haspopup="menu"
                 onClick={() => setMenu((m) => (m === 'agents' ? 'none' : 'agents'))}
               >
-                {words.running > 0 && <IcSpinner size={14} className="spin" />}
+                {words.needsInput > 0 ? <IcStateNeedsInput size={14} /> : words.running > 0 ? <IcSpinner size={14} className="spin" /> : null}
                 <span className="cmp-long">{words.text}</span>
                 <span className="cmp-short">{words.short}</span>
               </button>

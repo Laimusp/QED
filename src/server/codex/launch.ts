@@ -24,25 +24,54 @@ export { freePort, styleInstructions, stylePrompt };
 /** Codex's terminal never asks to update itself (an Enter of the board's input would run `npm install -g`; 18.11). */
 export const TUI_ARGS = ['-c', 'check_for_update_on_startup=false'];
 
+/** Built-in Codex features that can attach app/plugin MCP servers outside `[mcp_servers.*]` (T-349). */
+export const CODEX_READONLY_FEATURE_FLAGS = [
+  '-c', 'features.apps=false',
+  '-c', 'features.plugins=false',
+  '-c', 'features.remote_plugin=false',
+  '-c', 'features.skill_mcp_dependency_install=false',
+] as const;
+
 /** Ask Codex for its merged configuration, including project servers. An empty TOML table would merge, not clear it. */
 export async function readOnlyMcpArgs(cwd: string, env: NodeJS.ProcessEnv): Promise<string[]> {
   const cmd = codexCommand(env);
-  const refuse = () => new Error('Не удалось отключить MCP в Codex → проверь список серверов в папке проекта (codex mcp list --json)');
-  if (cmd.shell) throw refuse();
+  if (cmd.shell) {
+    throw new Error('Не удалось безопасно проверить список MCP в Codex (оболочка cmd/sh не поддерживается для чтения) → переустанови Codex CLI');
+  }
+  let stdout: string;
+  try {
+    ({ stdout } = await promisify(execFile)(cmd.file, [...cmd.pre, 'mcp', 'list', '--json'], {
+      cwd, env, windowsHide: true, encoding: 'utf8', timeout: 15_000,
+    }));
+  } catch (e) {
+    const err = e as NodeJS.ErrnoException & { killed?: boolean; stderr?: string };
+    const timedOut = err.killed === true || err.code === 'ETIMEDOUT';
+    const detail = timedOut
+      ? 'таймаут 15 с'
+      : String(err.stderr || err.message || 'ошибка запуска').replace(/\s+/g, ' ').trim().slice(0, 160);
+    throw new Error(`Не удалось получить список MCP в Codex (codex mcp list --json: ${detail}) → проверь настройки MCP и повтори запуск`);
+  }
   let list: unknown;
   try {
-    const { stdout } = await promisify(execFile)(cmd.file, [...cmd.pre, 'mcp', 'list', '--json'], {
-      cwd, env, windowsHide: true, encoding: 'utf8', timeout: 15_000,
-    });
     list = JSON.parse(stdout);
-  } catch { throw refuse(); }
-  if (!Array.isArray(list)) throw refuse();
+  } catch {
+    throw new Error('Не удалось разобрать список MCP в Codex (некорректный JSON от codex mcp list --json) → проверь настройки MCP');
+  }
+  if (!Array.isArray(list)) {
+    throw new Error('Не удалось проверить список MCP в Codex (codex mcp list --json вернул не массив) → проверь настройки MCP');
+  }
   const names = new Set<string>();
   for (const row of list) {
-    if (!row || typeof row.name !== 'string' || !/^[A-Za-z0-9_-]+$/.test(row.name)) throw refuse();
-    names.add(row.name);
+    const name = row && typeof row === 'object' ? (row as { name?: unknown }).name : undefined;
+    if (typeof name !== 'string' || !name.trim()) {
+      throw new Error('Не удалось отключить MCP в Codex (в списке codex mcp list --json есть сервер без имени) → проверь настройки MCP');
+    }
+    if (!/^[A-Za-z0-9_-]+$/.test(name)) {
+      throw new Error(`Не удалось отключить MCP-сервер «${name}» через флаг -c Codex (имя содержит неподдерживаемые символы) → отключи его вручную в config.toml`);
+    }
+    names.add(name);
   }
-  return [...names].flatMap(name => ['-c', `mcp_servers.${name}.enabled=false`]);
+  return [...CODEX_READONLY_FEATURE_FLAGS, ...[...names].flatMap(name => ['-c', `mcp_servers.${name}.enabled=false`])];
 }
 
 /** Disable only configured servers. An unknown transport would prevent app-server from starting. */

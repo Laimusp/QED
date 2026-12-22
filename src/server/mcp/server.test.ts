@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
+  CHAT_SESSION_HEADER,
   QED_MCP_SERVER_NAME,
   QED_MCP_TOOLS,
   ROUTES,
@@ -692,6 +693,96 @@ describe('built-in HTTP MCP bridge (/mcp, T-307)', () => {
       else process.env.QED_HOME = savedQedHome;
       fs.rmSync(tempHome, { recursive: true, force: true });
       await new Promise<void>((resolve) => cappedSrv.close(() => resolve()));
+      if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
+    }
+  }, 30_000);
+
+  it('T-349: blocking (already started) and non_blocking wait_agent immediately surface needs_input with who/what/where, no secrets, no false done wording, and resume cleanly after approval', async () => {
+    const parentId = await openParent();
+    try {
+      const started = await mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 60,
+        method: 'tools/call',
+        params: { name: 'start_agent', arguments: { agent: 'claude', mode: 'plan', desc: 'Проверка прав', prompt: 'проверь' } },
+      });
+      expect(started.status).toBe(200);
+      const childId = /session_id:\s*([0-9a-f-]{36})/i.exec(
+        (started.json as { result: { content: Array<{ text: string }> } }).result.content[0].text,
+      )?.[1]!;
+      expect(childId).toBeTruthy();
+
+      // Start blocking wait_agent BEFORE PermissionRequest fires
+      const blockingWait = mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 61,
+        method: 'tools/call',
+        params: { name: 'wait_agent', arguments: { session_id: childId, timeout_minutes: 5 } },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      // Fire PermissionRequest with secret token in command (safe mode -> held)
+      const permReq = fetch(`${base}${ROUTES.hookAsk}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', [CHAT_SESSION_HEADER]: childId },
+        body: JSON.stringify({
+          hook_event_name: 'PermissionRequest',
+          session_id: childId,
+          tool_name: 'Bash',
+          tool_input: { command: 'git status -s --token ghp_supersecret123456789' },
+        }),
+      });
+
+      const waited = await blockingWait;
+      expect(waited.status).toBe(200);
+      const waitRes = (waited.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+      expect(waitRes.isError).toBeFalsy();
+      const text = waitRes.content[0].text;
+      expect(text).toContain('подтверждения пользователя');
+      expect(text).toContain('Проверка прав');
+      expect(text).toContain('Команда');
+      expect(text).toContain('плашку субагента');
+      expect(text).toContain(`session_id="${childId}"`);
+      expect(text).not.toContain('ghp_supersecret123456789');
+      expect(claimsDone(text)).toBe(false);
+
+      // non_blocking wait_agent reports the exact same needs_input details immediately
+      const nonBlock = await mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 62,
+        method: 'tools/call',
+        params: { name: 'wait_agent', arguments: { session_id: childId, non_blocking: true } },
+      });
+      const nbText = (nonBlock.json as { result: { content: Array<{ text: string }> } }).result.content[0].text;
+      expect(nbText).toContain('подтверждения пользователя');
+      expect(nbText).toContain('плашку субагента');
+      expect(nbText).not.toContain('ghp_supersecret123456789');
+
+      // Owner approves -> child resumes and finishes -> next wait_agent returns final answer
+      const askId = srv.app.sessions.get(childId)!.permission!.ask;
+      const approved = await api(base, 'POST', `${ROUTES.sessions}/${childId}/answer`, { ask: askId, approve: true });
+      expect(approved.status, approved.text).toBe(204);
+      await permReq;
+
+      const resumedWait = mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 63,
+        method: 'tools/call',
+        params: { name: 'wait_agent', arguments: { session_id: childId, timeout_minutes: 5 } },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'stop',
+        session_id: childId,
+        qed_session: childId,
+        task: null,
+        cwd: root,
+        state: 'waiting',
+        payload: { last_assistant_message: 'Проверка пройдена без сбоев.', qed_subagent: true },
+      });
+      const finalWait = await resumedWait;
+      expect((finalWait.json as { result: { content: Array<{ text: string }> } }).result.content[0].text).toContain('Проверка пройдена без сбоев.');
+    } finally {
       if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
     }
   }, 30_000);

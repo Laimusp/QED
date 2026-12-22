@@ -24,7 +24,7 @@ import {
   type SubagentProgram,
   type SubagentWaitResponse,
 } from '../../shared/api.js';
-import { AGENT_LABEL, ROLE_ACCESS_LABEL, ROLE_CALL_LABEL, ROLE_TRIGGER_LABEL } from '../../shared/labels.js';
+import { AGENT_LABEL, ROLE_ACCESS_LABEL, ROLE_CALL_LABEL, ROLE_TRIGGER_LABEL, toolLabel } from '../../shared/labels.js';
 import { roleWhere } from '../../shared/roles.js';
 import { SESSION_ID_RE, nowIso } from '../../shared/schema.js';
 import { providerNameOf, readProfiles, readRoles } from '../../shared/settings.js';
@@ -957,6 +957,30 @@ export class QedMcpBridge {
       .filter(Boolean)
       .join(' · ');
 
+    if (last.status === 'needs_input') {
+      const parent = this.app.subagents.parentOf(last.session_id);
+      const live = parent ? this.app.chat.liveAgentOf(parent, last.session_id) : undefined;
+      const desc = last.description || live?.description || '';
+      const who = [desc ? `«${desc}»` : '', AGENT_LABEL[last.agent], last.model && last.model !== AGENT_LABEL[last.agent] ? last.model : '']
+        .filter(Boolean)
+        .join(' · ');
+      const perm = last.permission ?? live?.permission;
+      const what = perm
+        ? `${toolLabel(perm.tool)}${perm.title ? `: ${perm.title}` : ''}${perm.agent ? ` (вложенный агент: ${perm.agent})` : ''}`
+        : last.needs_input_reason || live?.needs_input_reason || 'подтверждение действия';
+      const where =
+        last.agent === 'claude'
+          ? 'открой плашку субагента в этом чате (кнопки «Разрешить» / «Запретить» или вкладка «Терминал»)'
+          : 'открой плашку субагента в этом чате и ответь на запрос';
+      return okTool(
+        [
+          `Субагент ждёт подтверждения пользователя (${who} · ${meta}).`,
+          `Что просит: ${what}.`,
+          `Где подтвердить пользователю: ${where}.`,
+          `Сообщи пользователю коротко, кто и что ждёт подтверждения и где нажать; после его ответа продолжи ожидание через wait_agent с session_id="${last.session_id}".`,
+        ].join('\n'),
+      );
+    }
     if (last.status === 'running') {
       const parent = this.app.subagents.parentOf(last.session_id);
       const live = parent ? this.app.chat.liveAgentOf(parent, last.session_id) : undefined;

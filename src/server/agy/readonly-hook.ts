@@ -7,7 +7,9 @@ import fs from 'node:fs';
 let allow = false;
 try {
   const { isReadOnlyAgyTool } = await import('../readonly-policy.js');
-  allow = isReadOnlyAgyTool(JSON.parse(fs.readFileSync(0, 'utf8')));
+  const cwd = process.env.QED_CWD?.trim() || process.cwd();
+  const allowShell = process.env.QED_READ_AUTO_EXEC !== '0';
+  allow = isReadOnlyAgyTool(JSON.parse(fs.readFileSync(0, 'utf8')), cwd, { allowShell });
 } catch {
   // Invalid input, a broken pipe or an unavailable policy must never grant access.
 }

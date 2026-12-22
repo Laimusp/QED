@@ -141,7 +141,7 @@ import { profileFile, profilesDir, providerNameOf, qedHome, readProfiles, readPr
 import { rolesContext, type SessionChoice } from '../shared/roles.js';
 import { DEV_UI_PORT } from './origin.js';
 import { AgentRows } from './agents.js';
-import { ChatRefusal, LET_GO, heldAskLine, parseAskInput, parsePermissionInput, parsePlanPermission, type HookAnswer } from './chat/asks.js';
+import { ChatRefusal, LET_GO, heldAskLine, parseAskInput, parsePermissionInput, parsePlanPermission, permissionAllowedBody, type HookAnswer } from './chat/asks.js';
 import { REWIND_BUSY, REWIND_FILES_CLAUDE, REWIND_GONE, REWIND_NOT_HERE, REWIND_RUNNING, REWIND_STARTING, rewindFiles, rewindInTerminal, rewindTarget } from './chat/rewind.js';
 import { ChatHub, parseDisplayInput } from './chat/hub.js';
 import { namedFileEntry, openInProgram, saveFileBytes } from './chat/files.js';
@@ -151,7 +151,7 @@ import { ChatImages, decodeImages, imageExt } from './chat/images.js';
 import { ChatMessageFiles, MessageOriginals, fileReferencePrompt, isChatCommand, messageFilesRoot, ruToEnLayout } from './chat/delivery.js';
 import { ChatInput, SEND_NOT_LIVE, SEND_WINDOW_OPEN, pasteText, type Pictures } from './chat/input.js';
 import { SubagentManager } from './subagent.js';
-import { isReadOnlyClaudeTool } from './readonly-policy.js';
+import { canAutoAllowReadOnlyClaudePermission, isReadOnlyClaudeTool } from './readonly-policy.js';
 import { QedMcpBridge } from './mcp/server.js';
 import { ESC_SETTLE_MS, createJournalChat } from './chat/journal.js';
 import { journalFile, samePath } from './chat/paths.js';
@@ -1286,8 +1286,7 @@ export class App extends EventEmitter {
   publish(info: SessionInfo): void {
     const id = info.session_id;
     if (info.parent_session) {
-      if (this.shownState.get(id)?.state !== info.state || !info.state_since) info.state_since = nowIso();
-      this.shownState.set(id, { state: info.state, ...(info.background_kinds && { background_kinds: [...info.background_kinds] }) });
+      this.trackNeeds(info);
       if (this.sessions.belongs(id)) this.broadcast({ type: 'session', session: info });
       this.subagents.onSessionChanged(info);
       if (info.state === 'running' || info.state === 'background') this.sleepOf(agentOf(info))?.checkLoad();
@@ -1333,8 +1332,9 @@ export class App extends EventEmitter {
     const id = info.session_id;
     if (info.parent_session) return false;
     const running = !this.stopping && this.subagents.runningCount(id) > 0;
+    const childNeeds = !this.stopping && this.subagents.needsInputCount(id) > 0;
     const interactive = this.hasOpenInteractiveAsk(info);
-    if (running && !interactive && (info.state === 'waiting' || info.state === 'background')) {
+    if (running && !childNeeds && !interactive && (info.state === 'waiting' || info.state === 'background')) {
       const own = this.ownBackground.get(id);
       const next = own?.length ? (own.includes('subagent') ? [...own] : [...own, 'subagent']) : ['subagent'];
       const changed =
@@ -3386,6 +3386,7 @@ export class App extends EventEmitter {
         }
       } else {
         this.subagents.adopt(s);
+        if (s.state === 'needs_input') this.trackNeeds(s);
         adoptedParents.add(s.parent_session);
       }
     }
@@ -3848,7 +3849,7 @@ export class App extends EventEmitter {
         await this.agentSleeps.get(agent)?.limits.hit?.();
       },
       quotaOf: (model) => this.agentSleeps.get(agent)?.limits.quotaOf?.(model) ?? null,
-      hasRunningSubagents: (id) => this.subagents.runningCount(id) > 0,
+      hasRunningSubagents: (id) => this.subagents.activeCount(id) > 0,
     };
   }
 
@@ -4087,6 +4088,11 @@ export class App extends EventEmitter {
       if (event === 'PermissionRequest') {
         const verdict = isReadOnlyClaudeTool(b);
         if (!verdict.allow) return deny(verdict.reason);
+        const cwd = this.sessions.get(childId)?.cwd ?? '';
+        if (canAutoAllowReadOnlyClaudePermission(b, { cwd, allowFull: this.subagents.canAutoAllowReadOnly(childId) })) {
+          return permissionAllowedBody();
+        }
+        return null;
       }
     }
 
@@ -5336,11 +5342,13 @@ export class App extends EventEmitter {
     }
     if (info.state !== 'waiting') return;
     // stopped (Esc) while the question waited: Claude does not work on — the person is waited for, with no question
-    info.state = this.stoppedHeld.delete(id) ? 'waiting' : 'running';
+    const wasStopped = this.stoppedHeld.delete(id);
+    info.state = wasStopped ? 'waiting' : 'running';
     this.ownBackground.delete(id);
     delete info.last_ask;
     this.persistSession(info);
     this.publish(info);
+    if (wasStopped && info.parent_session) this.subagents.onInterrupted(id);
   }
 
   /**
@@ -5364,10 +5372,12 @@ export class App extends EventEmitter {
     delete info.permission;
     const others = this.chat.asks.ofSession(id).length > 0;
     if (live && info.state === 'needs_input' && !others) {
-      if (this.stoppedHeld.delete(id)) info.state = 'waiting';
+      const wasStopped = this.stoppedHeld.delete(id);
+      if (wasStopped) info.state = 'waiting';
       else this.afterWindow(info);
       this.persistSession(info);
       this.publish(info);
+      if (wasStopped && info.parent_session) this.subagents.onInterrupted(id);
     } else if (had) this.publish(info);
     return false;
   }
@@ -5390,12 +5400,13 @@ export class App extends EventEmitter {
       return; // the journal unread: its note tells it, as before
     }
     const info = this.sessions.get(id);
-    if (!info || this.stopping || info.exit_code !== undefined || !this.pty.isLive(id) || info.state !== 'running') return;
+    if (!info || this.stopping || info.exit_code !== undefined || !this.pty.isLive(id) || (info.state !== 'running' && info.state !== 'needs_input')) return;
     if (this.chat.asks.ofSession(id).length) {
       this.stoppedHeld.add(id);
       return;
     }
     info.state = 'waiting';
+    delete info.permission;
     delete info.last_ask;
     delete info.background_kinds;
     this.ownBackground.delete(id);
@@ -5435,6 +5446,7 @@ export class App extends EventEmitter {
     if (info.state !== 'running' && info.state !== 'needs_input') return;
     this.cancelChatClose(id);
     info.state = 'waiting';
+    delete info.permission;
     delete info.last_ask;
     delete info.background_kinds;
     this.ownBackground.delete(id);
@@ -5593,7 +5605,7 @@ export class App extends EventEmitter {
         this.sessions.isOwned(info.session_id) &&
         info.state === 'background' &&
         !this.ownBackground.has(info.session_id) &&
-        this.subagents.runningCount(info.session_id) === 0
+        (this.subagents.runningCount(info.session_id) === 0 || this.subagents.needsInputCount(info.session_id) > 0)
       ) {
         // Guard against an in-flight `idle_prompt` hook reading a stale subagent-held `background` file right as the child ended
         info.state = 'waiting';
@@ -5760,9 +5772,9 @@ export class App extends EventEmitter {
     return { ok: true, session_id: sid, scheduled: true };
   }
 
-  /** True while `sid` has live QED child subagents or native Claude/Codex subagents still working. */
+  /** True while `sid` has live QED child subagents or native Claude/Codex subagents still working or awaiting input. */
   private hasRunningSubagents(sid: string): boolean {
-    return this.sessions.subagentCount(sid) > 0 || this.agentRows.running(sid) > 0 || this.codex.runningAgentCount(sid) > 0;
+    return this.subagents.activeCount(sid) > 0 || this.sessions.subagentCount(sid) > 0 || this.agentRows.running(sid) > 0 || this.codex.runningAgentCount(sid) > 0;
   }
 
   /** Cancels a scheduled chat close (e.g. user sent a new prompt, pressed Esc, or switched mode). */

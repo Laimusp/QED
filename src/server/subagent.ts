@@ -43,6 +43,8 @@ import {
   type RoleCallEntry,
   type RoleCallStatus,
   type SessionInfo,
+  type SessionPermission,
+  type SubagentPermission,
   type SubagentProgram,
   type SubagentStartResponse,
   type SubagentStatus,
@@ -291,11 +293,19 @@ interface SubagentRun {
   background: boolean;
   /** T-313: true when child runs in read-only (`mode: 'plan'`) mode */
   readOnly: boolean;
+  /** T-349: true only when owner policy was `full` at launch (and caller did not pass `mode: 'default'`) */
+  fullAccess: boolean;
   startedIso: string;
   startedMs: number;
   endedIso?: string;
   endedMs?: number;
   status: SubagentStatus;
+  /** T-349: status before entering `needs_input`, restored if a terminal window closes while idle */
+  statusBeforeInput?: SubagentStatus;
+  /** T-349: redacted permission waiting for owner confirmation while `status === 'needs_input'` */
+  permission?: SubagentPermission;
+  /** T-349: short redacted reason when `status === 'needs_input'` without a structured permission */
+  needsInputReason?: string;
   result: string;
   error?: string;
   usage?: ChatUsage;
@@ -346,10 +356,64 @@ function defaultDesc(prompt: string): string {
   return first ? shorten(first, DESC_MAX) : 'Субагент';
 }
 
+function isActiveSubagentStatus(status: SubagentStatus): boolean {
+  return status === 'running' || status === 'needs_input';
+}
+
+const PERM_TITLE_MAX = 140;
+
+/**
+ * Redacts credentials, tokens, passwords, and URL userinfo from a permission summary before surfacing it
+ * to the parent chat plaque, parent LLM (`wait_agent`), or CLI output (T-349).
+ */
+export function redactPermissionText(raw: string): string {
+  let s = oneLine(raw);
+  if (!s) return '';
+  // URL userinfo credentials -> [скрыто]
+  s = s.replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+:[^/\s@]+)@/gi, '$1[скрыто]@');
+  // Authorization headers & Bearer/Basic tokens
+  s = s.replace(/\b(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)[^\s"'`;&|]+/gi, '$1[скрыто]');
+  s = s.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [скрыто]');
+  // Known secret token prefixes & JWTs
+  s = s.replace(/\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b/g, '[скрыто]');
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[скрыто]');
+  // Key=value / key: value / --flag value assignments for secret-looking parameter names
+  s = s.replace(
+    /(\b(?:[A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?key|secret|token|password|passwd|pwd|cookie|private[_-]?key|client[_-]?secret|auth[_-]?token))\b\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s;&|]+)/gi,
+    '$1[скрыто]',
+  );
+  s = s.replace(
+    /(--?(?:api[_-]?key|token|secret|password|passwd|auth|cookie)\s+)("[^"]*"|'[^']*'|[^\s;&|]+)/gi,
+    '$1[скрыто]',
+  );
+  return shorten(s, PERM_TITLE_MAX);
+}
+
+/** Builds a secret-free single-line permission summary from a child `SessionPermission` (drops `detail` body). */
+export function sanitizeSubagentPermission(perm: SessionPermission): SubagentPermission {
+  const tool = oneLine(perm.tool || '').slice(0, 80) || 'инструмент';
+  const title = redactPermissionText(perm.title || '');
+  const agent = perm.agent ? redactPermissionText(perm.agent) : '';
+  return {
+    ...(perm.ask ? { ask: perm.ask } : {}),
+    tool,
+    title,
+    ...(agent ? { agent } : {}),
+  };
+}
+
+function sameSubagentPermission(a: SubagentPermission | undefined, b: SubagentPermission | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.ask === b.ask && a.tool === b.tool && a.title === b.title && a.agent === b.agent;
+}
+
 function agentStateOf(status: SubagentStatus): ChatAgentState {
   switch (status) {
     case 'running':
       return 'running';
+    case 'needs_input':
+      return 'needs_input';
     case 'done':
       return 'done';
     case 'failed':
@@ -581,6 +645,17 @@ export class SubagentManager {
     return this.store.getChild(sid)?.read_only === true;
   }
 
+  /**
+   * Whether a read-only child `id` may auto-approve proven in-scope read permissions without prompting (T-349):
+   * requires BOTH launch-time full policy (`run.fullAccess`) AND live `agent_permissions === 'full'` (immediate tightening).
+   */
+  canAutoAllowReadOnly(id: string): boolean {
+    const sid = this.app.sessions.resolve(id);
+    const run = this.runs.get(sid);
+    if (!run || !run.readOnly || !run.fullAccess) return false;
+    return readSettings(this.app.settingsFile).agent_permissions === 'full';
+  }
+
   /** Parent session id of child `id` (live run, live session, or persisted history). */
   parentOf(id: string): string | undefined {
     const sid = this.app.sessions.resolve(id);
@@ -609,6 +684,9 @@ export class SubagentManager {
       ...(status !== 'done' && rec.agent.result ? { error: rec.agent.result } : {}),
       ...(Number.isFinite(startMs) && Number.isFinite(endMs) ? { duration_ms: Math.max(0, endMs - startMs) } : {}),
       ...(rec.agent.model ? { model: rec.agent.model } : {}),
+      ...(rec.agent.description ? { description: rec.agent.description } : {}),
+      ...(typeof rec.agent.steps === 'number' ? { steps: rec.agent.steps } : {}),
+      ...(rec.agent.last ? { last: rec.agent.last } : {}),
       ...(status === 'done' && rec.read_only !== true && rec.agent.files?.length ? { files: rec.agent.files } : {}),
     };
   }
@@ -656,7 +734,7 @@ export class SubagentManager {
     }
     if (run) {
       this.clearRunTimers(run);
-      if (run.status === 'running') this.finishRun(run, 'stopped', '', reason);
+      if (isActiveSubagentStatus(run.status)) this.finishRun(run, 'stopped', '', reason);
     }
     if (info?.parent_session) {
       this.app.killSession(sid);
@@ -717,14 +795,25 @@ export class SubagentManager {
     return this.waitPayload(run);
   }
 
-  /** Server restart (`adoptPtys`): restore tracking & parent projection for a live child session (T-274, T-306). */
+  /** Server restart (`adoptPtys`): restore tracking & parent projection for a live child session (T-274, T-306, T-349). */
   adopt(info: SessionInfo): void {
     if (!info.parent_session) return;
     const saved = this.store.getChild(info.session_id);
     const agent = subagentProgramOf(info);
+    const needsInput = info.state === 'needs_input';
     const running = info.state === 'starting' || info.state === 'running' || info.state === 'background';
-    const agyFailed = !running && agent === 'antigravity' && saved?.agent.state === 'failed';
+    const active = running || needsInput;
+    const agyFailed = !active && agent === 'antigravity' && saved?.agent.state === 'failed';
     const roleName = info.subagent_role || saved?.agent.role;
+    const perm = needsInput
+      ? info.permission
+        ? sanitizeSubagentPermission(info.permission)
+        : saved?.agent.permission
+      : undefined;
+    const reason =
+      needsInput && !perm
+        ? redactPermissionText(info.last_ask || saved?.agent.needs_input_reason || 'требуется подтверждение в чате или терминале субагента')
+        : undefined;
     const run: SubagentRun = {
       id: info.session_id,
       parent: info.parent_session,
@@ -735,10 +824,14 @@ export class SubagentManager {
       instructions: saved?.instructions ?? false,
       background: saved?.agent.background ?? false,
       readOnly: saved?.read_only === true,
+      fullAccess: saved?.read_full_access === true,
       startedIso: saved?.agent.started || info.started,
       startedMs: Date.parse(saved?.agent.started || info.started) || Date.now(),
-      ...(running ? {} : { endedIso: info.ended || info.updated, endedMs: Date.parse(info.ended || info.updated) || Date.now() }),
-      status: running ? 'running' : info.state === 'crashed' || agyFailed ? 'failed' : 'done',
+      ...(active ? {} : { endedIso: info.ended || info.updated, endedMs: Date.parse(info.ended || info.updated) || Date.now() }),
+      status: needsInput ? 'needs_input' : running ? 'running' : info.state === 'crashed' || agyFailed ? 'failed' : 'done',
+      ...(needsInput ? { statusBeforeInput: 'running' as const } : {}),
+      ...(perm ? { permission: perm } : {}),
+      ...(reason ? { needsInputReason: reason } : {}),
       result: agyFailed ? '' : info.last_message ?? saved?.agent.result ?? '',
       ...(agyFailed ? { error: saved.agent.result || 'Ошибка Antigravity' } : {}),
       steps: saved?.agent.steps ?? 0,
@@ -776,12 +869,12 @@ export class SubagentManager {
     const list = this.store.listForParent(parentId);
     for (const rec of list) {
       if (this.runs.has(rec.agent.id)) continue;
-      const normalizedState = rec.agent.state === 'running' ? 'stopped' : rec.agent.state;
+      const normalizedState = rec.agent.state === 'running' || rec.agent.state === 'needs_input' ? 'stopped' : rec.agent.state;
       const allowFiles = normalizedState === 'done' && rec.read_only !== true && !!rec.agent.files?.length;
-      const { files: _oldFiles, ...restAgent } = rec.agent;
+      const { permission: _p, needs_input_reason: _r, files: _oldFiles, ...restAgent } = rec.agent;
       const agent: ChatAgent = {
         ...restAgent,
-        // Not live in `this.runs`: normalize any stale `running` state from an unexpected crash/restart
+        // Not live in `this.runs`: normalize any stale active state (`running`/`needs_input`) from an unexpected crash/restart
         state: normalizedState,
         ...(allowFiles ? { files: rec.agent.files } : {}),
       };
@@ -844,6 +937,9 @@ export class SubagentManager {
       run.stopSeq++;
       if (run.status !== 'running') {
         run.status = 'running';
+        delete run.statusBeforeInput;
+        delete run.permission;
+        delete run.needsInputReason;
         run.startedMs = Date.now();
         delete run.endedIso;
         delete run.endedMs;
@@ -867,7 +963,7 @@ export class SubagentManager {
       this.finishRun(run, 'failed', '', err);
       return;
     }
-    if (event === 'session-end' && run.status === 'running') {
+    if (event === 'session-end' && isActiveSubagentStatus(run.status)) {
       run.stopSeq++;
       this.finishRun(run, 'stopped', '', 'сессия субагента закрылась');
     }
@@ -920,17 +1016,17 @@ export class SubagentManager {
     this.finishRun(run, 'done', answer);
   }
 
-  /** User interrupted a child session with Esc (`App.escStopped`, `App.onChatInterrupted`). */
+  /** User interrupted a child session with Esc (`App.escStopped`, `App.onChatInterrupted`, `App.permissionAsks`). */
   onInterrupted(id: string): void {
     const run = this.runs.get(id);
-    if (!run || run.status !== 'running') return;
+    if (!run || !isActiveSubagentStatus(run.status)) return;
     this.finishRun(run, 'interrupted', '', 'остановлено пользователем');
   }
 
   /** Async start of a child Codex session failed (`CodexDriver.spawn`). */
   onStartFailed(id: string, why: string): void {
     const run = this.runs.get(id);
-    if (!run || run.status !== 'running') return;
+    if (!run || !isActiveSubagentStatus(run.status)) return;
     this.finishRun(run, 'failed', '', why);
   }
 
@@ -940,31 +1036,81 @@ export class SubagentManager {
     if (!run) return;
     const nextModel = this.modelLabelOf(info, run.agent);
     let dirty = false;
+    let wake = false;
     if (nextModel && nextModel !== run.modelLabel) {
       run.modelLabel = nextModel;
       dirty = true;
     }
-    if (info.state === 'running' && run.status !== 'running') {
-      run.status = 'running';
-      run.startedMs = Date.now();
-      delete run.endedIso;
-      delete run.endedMs;
-      delete run.error;
-      run.turnItemFloor = this.app.chat.items(run.id).length;
+
+    const openAsks = this.app.chat.asks.ofSession(info.session_id);
+    const waitingAsk = info.state === 'waiting' && openAsks.length > 0;
+    if (info.state === 'needs_input' || waitingAsk) {
+      this.noteStarted(run);
+      const nextPerm = info.permission ? sanitizeSubagentPermission(info.permission) : undefined;
+      const nextReason = nextPerm
+        ? undefined
+        : redactPermissionText(
+            info.last_ask || (waitingAsk ? 'субагент ждёт ответ на вопрос' : 'требуется подтверждение в чате или терминале субагента'),
+          );
+      if (run.status !== 'needs_input' || !sameSubagentPermission(run.permission, nextPerm) || run.needsInputReason !== nextReason) {
+        if (run.status !== 'needs_input') run.statusBeforeInput = run.status;
+        run.status = 'needs_input';
+        if (nextPerm) run.permission = nextPerm;
+        else delete run.permission;
+        if (nextReason) run.needsInputReason = nextReason;
+        else delete run.needsInputReason;
+        delete run.endedIso;
+        delete run.endedMs;
+        delete run.error;
+        dirty = true;
+        wake = true;
+      }
+    } else if (info.state === 'running' || info.state === 'background') {
+      if (run.status === 'needs_input') {
+        // Resumed mid-turn after confirmation/denial: preserve startedMs and turnItemFloor
+        run.status = 'running';
+        delete run.statusBeforeInput;
+        delete run.permission;
+        delete run.needsInputReason;
+        dirty = true;
+      } else if (info.state === 'running' && run.status !== 'running') {
+        run.status = 'running';
+        delete run.statusBeforeInput;
+        delete run.permission;
+        delete run.needsInputReason;
+        run.startedMs = Date.now();
+        delete run.endedIso;
+        delete run.endedMs;
+        delete run.error;
+        run.turnItemFloor = this.app.chat.items(run.id).length;
+        dirty = true;
+      }
+    } else if (info.state === 'waiting' && run.status === 'needs_input' && openAsks.length === 0) {
+      // Permission/prompt cleared without returning to `running`: restore prior status (never stay stuck in needs_input)
+      const prev = run.statusBeforeInput && run.statusBeforeInput !== 'needs_input' ? run.statusBeforeInput : 'running';
+      run.status = prev;
+      delete run.statusBeforeInput;
+      delete run.permission;
+      delete run.needsInputReason;
       dirty = true;
     }
+
     const metaChanged =
       (!!info.codex_thread && info.codex_thread !== run.persistedCodexThread) ||
       (!!info.agy_session && info.agy_session !== run.persistedAgySession);
     if (dirty) this.syncParent(run, { persist: true });
     else if (metaChanged) this.persistRun(run, info);
+    if (wake) {
+      for (const w of [...run.waiters]) w();
+      run.waiters.clear();
+    }
   }
 
   /** Child pty exited (`App.onPtyExit`). */
   onPtyExit(id: string, code: number, killed: boolean): void {
     const run = this.runs.get(id);
     if (!run) return;
-    if (run.status === 'running') {
+    if (isActiveSubagentStatus(run.status)) {
       const info = this.app.sessions.get(id);
       if (killed) this.finishRun(run, 'stopped', '', 'субагент остановлен');
       else this.finishRun(run, 'failed', '', info?.end_reason || `процесс субагента вышел (код ${code})`);
@@ -976,13 +1122,13 @@ export class SubagentManager {
     const run = this.runs.get(id);
     if (run) {
       this.clearRunTimers(run);
-      if (run.status === 'running') this.finishRun(run, 'stopped', '', 'субагент закрыт');
+      if (isActiveSubagentStatus(run.status)) this.finishRun(run, 'stopped', '', 'субагент закрыт');
       this.runs.delete(id);
     }
     for (const [cid, r] of [...this.runs]) {
       if (r.parent !== id) continue;
       this.clearRunTimers(r);
-      if (r.status === 'running') this.finishRun(r, 'stopped', '', 'родительская сессия закрыта');
+      if (isActiveSubagentStatus(r.status)) this.finishRun(r, 'stopped', '', 'родительская сессия закрыта');
       this.runs.delete(cid);
     }
   }
@@ -1186,7 +1332,11 @@ export class SubagentManager {
   ): Promise<{ status: number; body: SubagentStartResponse }> {
     const id = info.session_id;
     let run = this.runs.get(id);
+    if (run?.status === 'needs_input' || info.state === 'needs_input') {
+      throw new HttpError(409, { error: 'субагент ждёт подтверждения пользователя → открой его плашку в чате и ответь на запрос' });
+    }
     if (!run) {
+      const saved = this.store.getChild(id);
       run = {
         id,
         parent: info.parent_session!,
@@ -1195,7 +1345,8 @@ export class SubagentManager {
         modelLabel: this.modelLabelOf(info, agent),
         instructions: false,
         background: req.detach === true,
-        readOnly: this.store.getChild(id)?.read_only === true || req.mode === 'plan',
+        readOnly: saved?.read_only === true || req.mode === 'plan',
+        fullAccess: saved?.read_full_access === true && readSettings(this.app.settingsFile).agent_permissions === 'full' && req.mode !== 'default',
         startedIso: info.started,
         startedMs: Date.now(),
         status: 'running',
@@ -1220,6 +1371,9 @@ export class SubagentManager {
       }
       run.background = req.detach === true;
       run.status = 'running';
+      delete run.statusBeforeInput;
+      delete run.permission;
+      delete run.needsInputReason;
       run.startedMs = Date.now();
       run.stopSeq++;
       this.clearRunTimers(run);
@@ -1463,7 +1617,10 @@ export class SubagentManager {
     }
 
     const readOnly = req.mode === 'plan' || this.isReadOnly(info.session_id);
-    const permissionMode = childPermissionMode(readSettings(settingsFile).agent_permissions === 'full', readOnly, req.mode);
+    const fullNow = readSettings(settingsFile).agent_permissions === 'full';
+    const prevFull = resuming ? (this.runs.get(info.session_id)?.fullAccess ?? this.store.getChild(info.session_id)?.read_full_access === true) : true;
+    const fullAccess = fullNow && prevFull && req.mode !== 'default';
+    const permissionMode = childPermissionMode(fullNow, readOnly, req.mode);
     const settings = subagentClaudeSettings(this.app.port, readOnly, process.env, settingsFile, permissionMode === 'bypassPermissions');
     const args: string[] = resuming ? [...claudeResumeArgs(info.session_id, settings), '--system-prompt-snapshot', 'off'] : ['--session-id', info.session_id, '--settings', settings];
     const modelArg = choice?.model ?? profile?.model;
@@ -1477,7 +1634,7 @@ export class SubagentManager {
     if (permissionMode === 'bypassPermissions') ensureClaudeTrust(info.cwd, process.env, (l) => this.app.log(l));
 
     const modelName = choice?.name ?? (profile?.name || (modelArg ? modelLabel(modelArg, this.app.models.known() ?? []) : 'Claude Code'));
-    const run = this.createRun(info, 'claude', desc, modelName, choice?.name ?? profile?.name, instructions, req.detach === true, readOnly, req);
+    const run = this.createRun(info, 'claude', desc, modelName, choice?.name ?? profile?.name, instructions, req.detach === true, readOnly, fullAccess, req);
     run.pendingPrompt = req.prompt;
     run.startedSeen = false;
     try {
@@ -1578,8 +1735,9 @@ export class SubagentManager {
 
     const instructions = !!prof && !req.no_prompt && profileUsesBackgroundPrompt(prof);
     const readOnly = req.mode === 'plan' || this.isReadOnly(info.session_id);
+    const fullAccess = readSettings(settingsFile).agent_permissions === 'full' && req.mode !== 'default';
     const sandbox = readOnly ? 'read-only' : undefined;
-    const run = this.createRun(info, 'codex', desc, modelLabelText || info.codex_model || 'Codex', modelLabelText || undefined, instructions, req.detach === true, readOnly, req);
+    const run = this.createRun(info, 'codex', desc, modelLabelText || info.codex_model || 'Codex', modelLabelText || undefined, instructions, req.detach === true, readOnly, fullAccess, req);
     try {
       await driver.spawn(
         this.app,
@@ -1707,9 +1865,11 @@ export class SubagentManager {
 
     const instructions = !!prof && !req.no_prompt && profileUsesBackgroundPrompt(prof);
     const readOnly = req.mode === 'plan' || this.isReadOnly(info.session_id);
+    const fullAccess = readSettings(settingsFile).agent_permissions === 'full' && req.mode !== 'default';
     const sandbox = readOnly ? 'read-only' : undefined;
     // A second cold resume can race model lookup and profile preparation. Do not replace a reader's gate.
-    if (this.runs.get(info.session_id)?.status === 'running' || this.app.pty.isLive(info.session_id)) {
+    const existingStatus = this.runs.get(info.session_id)?.status;
+    if ((existingStatus && isActiveSubagentStatus(existingStatus)) || this.app.pty.isLive(info.session_id)) {
       throw new HttpError(409, { error: 'Субагент Antigravity уже запускается → дождись ответа и продолжи разговор' });
     }
     const run = this.createRun(
@@ -1721,6 +1881,7 @@ export class SubagentManager {
       instructions,
       req.detach === true,
       readOnly,
+      fullAccess,
       req,
     );
     try {
@@ -1768,6 +1929,7 @@ export class SubagentManager {
     instructions: boolean,
     background: boolean,
     readOnly: boolean,
+    fullAccess: boolean,
     req?: CreateSubagentRequest,
   ): SubagentRun {
     const role = req ? this.roleCalls.get(req) : undefined;
@@ -1782,6 +1944,7 @@ export class SubagentManager {
       instructions,
       background,
       readOnly,
+      fullAccess,
       startedIso: info.started,
       startedMs: Date.now(),
       status: 'running',
@@ -1799,7 +1962,7 @@ export class SubagentManager {
     return run;
   }
 
-  /** Actively running direct children of `parentId` (T-302, T-337: finished `waiting` children do not count). */
+  /** Actively running direct children of `parentId` (T-302, T-337: finished `waiting` and `needs_input` children do not count as background work). */
   runningCount(parentId: string): number {
     const owner = this.app.sessions.resolve(parentId);
     let n = 0;
@@ -1809,15 +1972,26 @@ export class SubagentManager {
     return n;
   }
 
-  private activeCount(parentId: string): number {
-    return this.runningCount(parentId);
+  /** Direct children of `parentId` currently waiting for human confirmation (`needs_input`, T-349). */
+  needsInputCount(parentId: string): number {
+    const owner = this.app.sessions.resolve(parentId);
+    let n = 0;
+    for (const r of this.runs.values()) {
+      if (r.parent === owner && r.status === 'needs_input') n++;
+    }
+    return n;
+  }
+
+  /** Active direct children (both `running` and `needs_input`). */
+  activeCount(parentId: string): number {
+    return this.runningCount(parentId) + this.needsInputCount(parentId);
   }
 
   /** Keeps idle live child processes bounded per parent: stops the oldest finished child PTY once > `SUBAGENT_PER_PARENT_MAX` idle children stay alive. */
   private trimIdleChildren(parentId: string): void {
     const idle: SubagentRun[] = [];
     for (const r of this.runs.values()) {
-      if (r.parent === parentId && r.status !== 'running' && this.app.pty.isLive(r.id)) idle.push(r);
+      if (r.parent === parentId && !isActiveSubagentStatus(r.status) && this.app.pty.isLive(r.id)) idle.push(r);
     }
     if (idle.length <= SUBAGENT_PER_PARENT_MAX) return;
     idle.sort((a, b) => (a.endedMs ?? a.startedMs) - (b.endedMs ?? b.startedMs));
@@ -1900,7 +2074,7 @@ export class SubagentManager {
       const scanFrom = stopScanOffset(tp);
       const deadline = Date.now() + this.timings.stopSettleMaxMs;
       for (;;) {
-        if (run.stopSeq !== seq || run.status !== 'running') return;
+        if (run.stopSeq !== seq || !isActiveSubagentStatus(run.status)) return;
         const outcome = inspectStopTranscript(tp, scanFrom);
         if (outcome === 'blocked') {
           // A third-party Stop hook blocked Stop: keep waiting for the second pass (T-302)
@@ -1916,20 +2090,23 @@ export class SubagentManager {
         await sleep(this.timings.stopPollMs);
       }
     }
-    if (run.stopSeq !== seq || run.status !== 'running') return;
+    if (run.stopSeq !== seq || !isActiveSubagentStatus(run.status)) return;
     let answer = hookMsg;
     if (!answer || this.app.attachments.hasGrants(run.id)) {
       await this.app.chat.readNow(run.id).catch(() => undefined);
-      if (run.stopSeq !== seq || run.status !== 'running') return;
+      if (run.stopSeq !== seq || !isActiveSubagentStatus(run.status)) return;
       if (!answer) answer = latestTextSince(this.app.chat.items(run.id), run.turnItemFloor);
     }
     this.finishRun(run, 'done', answer);
   }
 
   private finishRun(run: SubagentRun, status: SubagentStatus, result: string, error?: string): void {
-    if (run.status !== 'running' && status === 'stopped') return;
+    if (!isActiveSubagentStatus(run.status) && status === 'stopped') return;
     this.clearRunTimers(run);
     delete run.pendingPrompt;
+    delete run.statusBeforeInput;
+    delete run.permission;
+    delete run.needsInputReason;
     run.stopSeq++;
     run.status = status;
     run.endedMs = Date.now();
@@ -1950,7 +2127,7 @@ export class SubagentManager {
     const stats = lastStepOf(this.app.chat.items(run.id));
     if (stats.steps > run.steps) run.steps = stats.steps;
     if (stats.last) run.last = stats.last;
-    if (run.role && !run.role.logged && status !== 'running') {
+    if (run.role && !run.role.logged && !isActiveSubagentStatus(status)) {
       run.role.logged = true;
       this.logRole(run.role, null, run.parent, run, status as RoleCallStatus, run.endedMs - run.startedMs, result || error || '');
     }
@@ -1993,7 +2170,9 @@ export class SubagentManager {
       background: run.background,
       steps: run.steps,
       ...(run.last ? { last: run.last } : {}),
-      ...(run.result ? { result: run.result.slice(0, AGENT_RESULT_MAX) } : run.error && run.status !== 'running' ? { result: run.error.slice(0, LIMITS.lastMessageChars) } : {}),
+      ...(run.status === 'needs_input' && run.permission ? { permission: run.permission } : {}),
+      ...(run.status === 'needs_input' && run.needsInputReason ? { needs_input_reason: run.needsInputReason } : {}),
+      ...(run.result ? { result: run.result.slice(0, AGENT_RESULT_MAX) } : run.error && !isActiveSubagentStatus(run.status) ? { result: run.error.slice(0, LIMITS.lastMessageChars) } : {}),
       ...(run.status === 'done' && !run.readOnly && run.files?.length ? { files: run.files } : {}),
     };
   }
@@ -2028,6 +2207,7 @@ export class SubagentManager {
       ...(run.choiceName ? { choice_name: run.choiceName } : {}),
       ...(run.instructions ? { instructions: true } : {}),
       read_only: run.readOnly,
+      ...(run.readOnly ? { read_full_access: run.fullAccess } : {}),
       updated: nowIso(),
     };
     this.store.upsert(rec);
@@ -2071,6 +2251,11 @@ export class SubagentManager {
       duration_ms: Math.max(0, duration_ms),
       ...(usage ? { usage } : {}),
       ...(run.modelLabel ? { model: run.modelLabel } : {}),
+      ...(run.description ? { description: run.description } : {}),
+      steps: run.steps,
+      ...(run.last ? { last: run.last } : {}),
+      ...(run.status === 'needs_input' && run.permission ? { permission: run.permission } : {}),
+      ...(run.status === 'needs_input' && run.needsInputReason ? { needs_input_reason: run.needsInputReason } : {}),
       ...(run.status === 'done' && !run.readOnly && run.files?.length ? { files: run.files } : {}),
     };
   }

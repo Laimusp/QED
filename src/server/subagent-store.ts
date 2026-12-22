@@ -34,6 +34,8 @@ export interface PersistedSubagent {
   instructions?: boolean;
   /** Whether the child was launched in read-only (`mode: 'plan'`) mode (T-313). */
   read_only?: boolean;
+  /** T-349: whether owner policy was `full` at launch (never escalate a `safe`-launched child across restarts). */
+  read_full_access?: boolean;
   updated: string;
 }
 

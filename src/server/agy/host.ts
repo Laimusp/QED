@@ -64,6 +64,8 @@ export interface AgyHostSpec {
   tui: { file: string; args: string[]; env: Record<string, string> } | null;
   /** true for `--mode plan` subagents (T-279 H1, T-306): allow only safe read-only permissions, reject writes/mutating commands with `reject_once` */
   readOnly?: boolean;
+  /** T-349: true only when owner enabled `agent_permissions === 'full'` at launch so read-only shell commands inside cwd may auto-execute */
+  readAutoExec?: boolean;
   fullAccess?: boolean;
 }
 
@@ -103,6 +105,7 @@ export function readSpec(file: string): AgyHostSpec {
     tui,
     ...(raw.fullAccess === true && !raw.readOnly ? { fullAccess: true } : {}),
     ...(raw.readOnly === true ? { readOnly: true } : {}),
+    ...(raw.readOnly === true && raw.readAutoExec === true ? { readAutoExec: true } : {}),
   };
 }
 
@@ -497,7 +500,9 @@ export class AgyHost {
       const params = m.params && typeof m.params === 'object' ? (m.params as Record<string, unknown>) : {};
       const options = Array.isArray(params.options) ? (params.options as Array<Record<string, unknown>>) : [];
       const full = !this.spec.readOnly && this.spec.fullAccess === true;
-      const read = this.spec.readOnly && isReadOnlyAgyPermission(params);
+      const read =
+        this.spec.readOnly === true &&
+        isReadOnlyAgyPermission(params, { cwd: this.spec.cwd, allowShell: this.spec.readAutoExec === true });
       const option = full || read
         ? options.find(o => o?.kind === 'allow_once') ?? (full ? options.find(o => o?.kind === 'allow_always') : undefined)
         : options.find(o => o?.kind === 'reject_once');
