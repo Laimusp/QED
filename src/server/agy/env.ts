@@ -1,6 +1,6 @@
 /** agy inherits the endpoint supplied by the launching environment on every OS. */
 import net from 'node:net';
-import { agentNetworkEnv } from '../providers/agent-network.js';
+import { agentNetworkEnv, type AgentNetwork } from '../providers/agent-network.js';
 
 export const AGY_NO_UPDATE_ENV = { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' } as const;
 
@@ -8,12 +8,16 @@ export function cloudCodeUrl(env: NodeJS.ProcessEnv = process.env, _platform?: N
   return env.CLOUD_CODE_URL?.trim() || null;
 }
 
-export function agyRunEnv(base: NodeJS.ProcessEnv = process.env, platform?: NodeJS.Platform): NodeJS.ProcessEnv {
+export function agyRunEnv(
+  base: NodeJS.ProcessEnv = process.env,
+  platform?: NodeJS.Platform,
+  network?: string | AgentNetwork,
+): NodeJS.ProcessEnv {
   const url = cloudCodeUrl(base, platform);
   const env: NodeJS.ProcessEnv = { ...base, ...AGY_NO_UPDATE_ENV };
   if (url) env.CLOUD_CODE_URL = url;
   else delete env.CLOUD_CODE_URL;
-  return agentNetworkEnv(env, 'antigravity');
+  return agentNetworkEnv(env, 'antigravity', network);
 }
 
 /** The host and port of a proxy on this PC in `url`; null — Google itself or another machine (no check). */

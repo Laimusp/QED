@@ -46,10 +46,15 @@ describe('speech settings', () => {
   it('offers the three routes and labels experimental ChatGPT separately from OpenAI-compatible services', () => {
     setState({ voice: status });
     const network = renderToStaticMarkup(createElement(ProxyRow));
+    expect(network).toContain('Маршрут');
+    expect(network).toContain('Общий');
+    expect(network).toContain('Раздельный');
+    expect(network).toContain('Подключение к сети');
     expect(network).toContain('Только через прокси');
     expect(network).toContain('Сначала через прокси');
     expect(network).toContain('Напрямую');
     expect(network).toContain('proxy.example.org');
+    expect(network).not.toContain('Маршрут · Claude Code');
     const voice = renderToStaticMarkup(createElement(VoiceSettings));
     expect(voice).toContain('Groq');
     expect(voice).toContain('Адрес распознавания');
@@ -57,5 +62,41 @@ describe('speech settings', () => {
     expect(voice).toContain('ChatGPT через Codex (экспериментально)');
     expect(voice).not.toContain('Ключ OpenRouter');
     expect(voice).not.toContain('proxy.example.org');
+  });
+
+  it('renders per-agent controls in split mode, warns on SOCKS for Claude/Codex and keeps providers independent', () => {
+    setState({
+      voice: {
+        ...status,
+        network_mode: 'direct',
+        network_scope: 'split',
+        network_agents: { claude: 'proxy', codex: 'direct', antigravity: 'proxy' },
+        proxy: { kind: 'socks5', host: 'proxy.example.org', port: 1080, login: false },
+      },
+    });
+    const split = renderToStaticMarkup(createElement(ProxyRow));
+    expect(split).toContain('Сервисы и провайдеры');
+    expect(split).toContain('Требовать прокси');
+    expect(split).toContain('Маршрут · Claude Code');
+    expect(split).toContain('Маршрут · Codex');
+    expect(split).toContain('Маршрут · Antigravity');
+    expect(split).toContain('Через прокси');
+    expect(split).toContain('Claude Code поддерживает только HTTP или HTTPS');
+    expect(split).not.toContain('Codex поддерживает только HTTP или HTTPS');
+    expect(split).not.toContain('Antigravity поддерживает только HTTP или HTTPS');
+
+    // Without a saved proxy in split mode, «Через прокси» buttons are disabled
+    setState({
+      voice: {
+        ...status,
+        network_mode: 'direct',
+        network_scope: 'split',
+        network_agents: { claude: 'direct', codex: 'direct', antigravity: 'direct' },
+        proxy: null,
+      },
+    });
+    const noProxy = renderToStaticMarkup(createElement(ProxyRow));
+    expect(noProxy).toContain('Маршрут · Claude Code');
+    expect((noProxy.match(/disabled=""[^>]*>Через прокси/g) ?? []).length).toBe(3);
   });
 });

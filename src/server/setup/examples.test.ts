@@ -17,7 +17,12 @@ describe('first run templates', () => {
     const { network, ...board } = JSON.parse(read('examples/settings.example.json'));
     expect(settingsFromRaw(board)).toMatchObject(board);
     expect(board).toMatchObject({ agent_permissions: 'safe', answer_style: 'default', claude_notify: false, blocked_mcps: [], time_zone: null });
-    expect(networkFromRaw({ network })).toEqual({ mode: 'direct', proxy: null });
+    expect(networkFromRaw({ network })).toEqual({
+      mode: 'direct',
+      scope: 'shared',
+      agents: { claude: 'direct', codex: 'direct', antigravity: 'direct' },
+      proxy: null,
+    });
     const project = example('project');
     expect(mergeConfig(project)).toMatchObject(project);
     expect(mergeConfig(project).release).toEqual(DEFAULT_CONFIG.release);

@@ -19,7 +19,9 @@ import { ChatRefusal } from '../chat/asks.js';
 import { SEND_NOT_LIVE } from '../chat/input.js';
 import type { JournalChat, JournalChatOptions } from '../chat/types.js';
 import { PtySpawnError } from '../pty.js';
+import { networkForLaunch, type AgentNetwork } from '../providers/agent-network.js';
 import { agyBridgeToken } from '../providers/agy.js';
+import { savedAgentNetwork } from '../providers/net.js';
 import { readSettings } from '../settings.js';
 import { agyCommand, supportsSharedServer } from './bin.js';
 import { agyCommands } from './commands.js';
@@ -83,7 +85,7 @@ export class AgyDriver implements AgentDriver {
   constructor(private readonly host: AgyDriverHost) {
     const app: AgyApp = {
       ...host,
-      hookEnv: (info) => hostEnv(info, host.port()),
+      hookEnv: (info) => hostEnv(info, host.port(), process.env, host.settingsFile),
       sessionParams: (info, readOnly) =>
         sessionParams(info, undefined, {
           readOnly,
@@ -153,7 +155,13 @@ export class AgyDriver implements AgentDriver {
     let token: string;
     let agyData: string | undefined;
     let serverHome: string | undefined;
+    let env: NodeJS.ProcessEnv;
     try {
+      const network: AgentNetwork = info.agy_provider
+        ? savedAgentNetwork(app.settingsFile, 'antigravity')
+        : await networkForLaunch(app.settingsFile, 'antigravity');
+      if (opts.gone?.()) return false;
+      env = hostEnv(info, app.port, process.env, network);
       if (isSubagent) {
         const prof = await prepareSubagentProfile(id, { ...policy, cwd: info.cwd, readOnly, log: (l) => app.log(`${who}: ${l}`) });
         agyData = prof.dataDir;
@@ -188,7 +196,7 @@ export class AgyDriver implements AgentDriver {
     const session = this.sessions.create(id, port, { token, bridgeToken: agyBridgeToken(token), ...(readOnly ? { readOnly: true } : {}), ...(agyData ? { agyData } : {}) });
     try {
       const launch = hostLaunch(spec);
-      const { pid } = app.pty.spawn({ id, file: launch.file, args: launch.args, cwd: info.cwd, env: hostEnv(info, app.port), cols: info.cols, rows: info.rows, meta: app.ptyMeta(id) });
+      const { pid } = app.pty.spawn({ id, file: launch.file, args: launch.args, cwd: info.cwd, env, cols: info.cols, rows: info.rows, meta: app.ptyMeta(id) });
       if (pid > 0) info.pid = pid;
     } catch (e) {
       const reason = e instanceof PtySpawnError ? e.message : String((e as Error)?.message ?? e);

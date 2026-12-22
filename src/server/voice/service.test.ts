@@ -37,9 +37,27 @@ describe('the voice input service', () => {
 
   it('keeps the key, the model and the proxy beside the other settings; the board sees no secret, the log none either', () => {
     const none = { engine: 'openrouter', openai: { url: '', model: 'whisper-1', has_key: false }, codex: { login: 'none', plan: '', email: '' } };
-    expect(voice.status()).toEqual({ network_mode: 'direct', key: null, model: null, default_model: 'openai/gpt-4o-mini-transcribe', proxy: null, ...none });
+    expect(voice.status()).toEqual({
+      network_mode: 'direct',
+      network_scope: 'shared',
+      network_agents: { claude: 'direct', codex: 'direct', antigravity: 'direct' },
+      key: null,
+      model: null,
+      default_model: 'openai/gpt-4o-mini-transcribe',
+      proxy: null,
+      ...none,
+    });
     const s = voice.update({ key: ` ${or.key} `, proxy: sampleLoginUrl('socks5://1.2.3.4:1080', 'user', 's3cret'), model: 'openai/whisper-1' });
-    expect(s).toEqual({ network_mode: 'strict-proxy', key: 'sk-or-v1-…cdef', model: 'openai/whisper-1', default_model: 'openai/gpt-4o-mini-transcribe', proxy: { kind: 'socks5', host: '1.2.3.4', port: 1080, login: true }, ...none });
+    expect(s).toEqual({
+      network_mode: 'strict-proxy',
+      network_scope: 'shared',
+      network_agents: { claude: 'proxy', codex: 'proxy', antigravity: 'proxy' },
+      key: 'sk-or-v1-…cdef',
+      model: 'openai/whisper-1',
+      default_model: 'openai/gpt-4o-mini-transcribe',
+      proxy: { kind: 'socks5', host: '1.2.3.4', port: 1080, login: true },
+      ...none,
+    });
     expect(saved()).toEqual({
       chat_effort: 'high',
       helpers: { codex: { enabled: true } },
@@ -80,7 +98,14 @@ describe('the voice input service', () => {
     expect(() => voice.update({ network_mode: 'strict-proxy' })).toThrow(/прокси/);
     expect(() => voice.update({ network_mode: 'wrong' as never })).toThrow(/режим/);
     expect(saved()).toEqual(original);
-    for (const network of [{ mode: 'strict-proxy' }, { mode: 'strict-proxy', proxy: 'invalid' }, { mode: 'broken' }]) {
+    for (const network of [
+      { mode: 'strict-proxy' },
+      { mode: 'strict-proxy', proxy: 'invalid' },
+      { mode: 'broken' },
+      { mode: 'direct', scope: 'broken' },
+      { mode: 'direct', scope: 'split', agents: { claude: 'broken' } },
+      { mode: 'direct', scope: 'split', agents: [] },
+    ]) {
       fs.writeFileSync(file, JSON.stringify({ network, openrouter: { key: or.key } }));
       expect((await voice.check({})).ok).toBe(false);
       await expect(voice.transcribe(Buffer.from('x'), 'audio/wav')).rejects.toMatchObject({ status: 502 });
@@ -89,6 +114,60 @@ describe('the voice input service', () => {
     expect(() => voice.update({ key: or.key })).toThrow(/settings.json/);
     expect(fs.readFileSync(file, 'utf8')).toBe('{bad');
     expect(or.sent).toHaveLength(0);
+  });
+
+  it('supports shared and split network routing, migrates legacy openrouter.proxy and resets agents when proxy is removed', async () => {
+    // Cannot set an agent to proxy without a saved proxy
+    expect(() => voice.update({ network_scope: 'split', network_agents: { claude: 'proxy' } })).toThrow(/прокси/);
+    expect(() => voice.update({ network_scope: 'weird' as never })).toThrow(/маршрут/);
+    expect(() => voice.update({ network_agents: { claude: 'weird' as never } })).toThrow(/Claude Code/);
+    expect(() => voice.update({ network_agents: { unknown: 'direct' } as never })).toThrow(/неизвестный агент/);
+
+    // Migrating legacy openrouter.proxy directly into split mode keeps key and removes openrouter.proxy
+    px = await fakeProxy('http');
+    fs.writeFileSync(file, JSON.stringify({ openrouter: { key: or.key, proxy: `http://127.0.0.1:${px.port}` } }));
+    const split = voice.update({ network_scope: 'split', network_agents: { claude: 'direct', codex: 'direct' } });
+    expect(split).toMatchObject({
+      network_mode: 'strict-proxy',
+      network_scope: 'split',
+      network_agents: { claude: 'direct', codex: 'direct', antigravity: 'proxy' },
+      proxy: { kind: 'http', host: '127.0.0.1', port: px.port, login: false },
+    });
+    expect(saved().openrouter).toEqual({ key: or.key });
+    expect(saved().network).toEqual({
+      mode: 'strict-proxy',
+      proxy: `http://127.0.0.1:${px.port}`,
+      scope: 'split',
+      agents: { claude: 'direct', codex: 'direct', antigravity: 'proxy' },
+    });
+
+    // Services can be direct while an agent keeps proxy:
+    // check({}) (proxy row) still tests the saved proxy, while check({ engine: 'openrouter' }) (voice key row) goes direct
+    voice.update({ network_mode: 'direct' });
+    const tunnelsBefore = px.tunnels.length;
+    const checked = await voice.check({});
+    expect(checked).toMatchObject({ ok: true, proxy: { kind: 'http', port: px.port } });
+    expect(px.tunnels.length).toBeGreaterThan(tunnelsBefore);
+    const tunnelsAfterProxyCheck = px.tunnels.length;
+    const checkedVoice = await voice.check({ engine: 'openrouter' });
+    expect(checkedVoice).toMatchObject({ ok: true, proxy: null, key: { ok: true } });
+    expect(px.tunnels.length).toBe(tunnelsAfterProxyCheck);
+
+    // Toggling shared → split remembers per-agent selections
+    voice.update({ network_scope: 'shared' });
+    expect(voice.status().network_scope).toBe('shared');
+    expect((saved().network as Record<string, unknown>).scope).toBeUndefined();
+    voice.update({ network_scope: 'split' });
+    expect(voice.status().network_agents).toEqual({ claude: 'direct', codex: 'direct', antigravity: 'proxy' });
+
+    // Removing proxy resets all agents to direct so no broken reference remains
+    const cleared = voice.update({ proxy: null, network_mode: 'direct' });
+    expect(cleared).toMatchObject({
+      network_mode: 'direct',
+      network_scope: 'split',
+      network_agents: { claude: 'direct', codex: 'direct', antigravity: 'direct' },
+      proxy: null,
+    });
   });
 
   it('refuses a field of a wrong form in words', () => {

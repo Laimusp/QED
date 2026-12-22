@@ -14,7 +14,7 @@ afterEach(() => {
   for (const dir of made.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 });
 
-function setup() {
+function setup(withTarget = false) {
   vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-sync-'));
   made.push(base);
@@ -24,7 +24,7 @@ function setup() {
   const target = path.join(base, 'target');
   const env = { QED_HOME: home };
   initCachedTestRepo(work);
-  initCachedTestRepo(target);
+  if (withTarget) initCachedTestRepo(target);
   const config = (key: string, value: string) => git(work, ['config', '--local', 'qed.public.' + key, value]);
   config('slug', slug);
   config('policy', policy);
@@ -50,7 +50,8 @@ function setup() {
   return { work, home, policy, env, target, head, config, check, commit };
 }
 
-describe('local publication safeguards', () => {
+// Each sync check runs ~40 git spawns; the first case runs three full checks (~140 git spawns), which exceeds 30 s under parallel Windows load.
+describe('local publication safeguards', { timeout: 120_000 }, () => {
   it('exports only the pinned commit, without linking the source repository or recording a push', () => {
     const s = setup();
     expect(s.check(s.head)).toMatch(/^[a-f0-9]{40}$/);
@@ -90,7 +91,7 @@ describe('local publication safeguards', () => {
   });
 
   it('keeps only the public parent and neutral metadata, skipping identical snapshots', () => {
-    const s = setup();
+    const s = setup(true);
     git(s.target, ['remote', 'add', 'origin', 'https://github.com/' + slug + '.git']);
     const { commit: first } = exportRoot(['--target', s.target], s.env, quiet, s.work, s.head);
     const markers = ['hidden-word', 'hidden-project'];

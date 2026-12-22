@@ -13,6 +13,7 @@ import { qedHome } from '../../shared/settings.js';
 import { writeFileAtomic } from '../../shared/store.js';
 import { stylePrompt } from '../agent/launch.js';
 import { agyBridgeUrl } from '../providers/agy.js';
+import type { AgentNetwork } from '../providers/agent-network.js';
 import { bridgeBase } from '../providers/launch.js';
 import { scrubEnv } from '../sessionenv.js';
 import { agyCommand } from './bin.js';
@@ -151,8 +152,9 @@ export function hostEnv(
   info: Pick<SessionInfo, 'task' | 'session_id' | 'cwd' | 'parent_session' | 'subagent_depth'>,
   port: number,
   base: NodeJS.ProcessEnv = process.env,
+  network?: string | AgentNetwork,
 ): NodeJS.ProcessEnv {
-  const env = agyRunEnv(scrubEnv(base));
+  const env = agyRunEnv(scrubEnv(base), undefined, network);
   const noProxy = [env.NO_PROXY ?? env.no_proxy, '127.0.0.1', 'localhost'].filter(Boolean).join(',');
   return {
     ...env,

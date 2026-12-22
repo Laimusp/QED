@@ -1,9 +1,31 @@
 /** Voice engines and the shared network route. Secrets are write-only. */
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { NETWORK_MODES, VOICE_ENGINES, type NetworkMode, type VoiceCheckResponse, type VoiceEngine } from '@shared/api';
-import { NETWORK_MODE_LABEL, VOICE_ENGINE_LABEL, proxyLabel } from '@shared/labels';
+import {
+  AGENT_KINDS,
+  NETWORK_AGENT_MODES,
+  NETWORK_MODES,
+  NETWORK_SCOPES,
+  VOICE_ENGINES,
+  type AgentKind,
+  type NetworkAgentMode,
+  type NetworkAgents,
+  type NetworkMode,
+  type NetworkScope,
+  type VoiceCheckResponse,
+  type VoiceEngine,
+} from '@shared/api';
+import {
+  AGENT_LABEL,
+  NETWORK_AGENT_MODE_LABEL,
+  NETWORK_MODE_LABEL,
+  NETWORK_SCOPE_LABEL,
+  PROXY_KIND_LABEL,
+  VOICE_ENGINE_LABEL,
+  proxyLabel,
+} from '@shared/labels';
 import { IcChevronDown } from '../icons2';
 import { planLabel } from '../lib/helpers';
+import { loadProviders } from '../providers';
 import { useStore } from '../store';
 import { voiceReady, checkVoice, loadVoice, loadVoiceModels, notReadyWords, saveVoice } from '../voice/settings';
 import { SettingRow } from './Settings';
@@ -38,7 +60,7 @@ function KeyRow() {
     if (!k || busy) return;
     setBusy('save');
     setNote(null);
-    const c = await checkVoice({ key: k });
+    const c = await checkVoice({ engine: 'openrouter', key: k });
     if (c.key?.ok === false || (!c.ok && c.error && !c.key)) {
       setBusy(null);
       setNote(<Err text={c.key?.error ?? c.error ?? 'ключ не принят'} />);
@@ -58,7 +80,7 @@ function KeyRow() {
   const check = async () => {
     setBusy('check');
     setNote(null);
-    const c = await checkVoice({});
+    const c = await checkVoice({ engine: 'openrouter' });
     setBusy(null);
     if (!c.ok) setNote(wayWords(c));
     else if (c.key?.ok === false) setNote(<Err text={c.key.error ?? 'OpenRouter не принял ключ'} />);
@@ -130,12 +152,17 @@ function KeyRow() {
   );
 }
 
-/** The mode is shared by voice, models, catalogs and quota reads. */
+/** Shared or split network routing for QED services, providers and ordinary agents. */
 export function ProxyRow() {
   const status = useStore((s) => s.voice);
   const saved = status?.proxy ?? null;
   const mode = status?.network_mode ?? (saved ? 'strict-proxy' : 'direct');
+  const scope: NetworkScope = status?.network_scope ?? 'shared';
+  const defaultAgent: NetworkAgentMode = mode === 'direct' ? 'direct' : 'proxy';
+  const agents: NetworkAgents = status?.network_agents ?? { claude: defaultAgent, codex: defaultAgent, antigravity: defaultAgent };
   const saveMode = mode === 'direct' && !saved ? 'strict-proxy' : mode;
+  const anyAgentProxy = scope === 'split' && AGENT_KINDS.some((a) => agents[a] === 'proxy');
+  const isSocks = saved?.kind === 'socks4' || saved?.kind === 'socks5';
   const [editing, setEditing] = useState(false);
   const [line, setLine] = useState('');
   const [busy, setBusy] = useState<'check' | 'save' | 'forget' | null>(null);
@@ -163,6 +190,7 @@ export function ProxyRow() {
       setError(why);
       return;
     }
+    void loadProviders();
     setLine('');
     setEditing(false);
     setLast({ c });
@@ -175,6 +203,7 @@ export function ProxyRow() {
     setBusy(null);
     if (why) setError(why);
     else {
+      void loadProviders();
       setLine('');
       setEditing(false);
       setLast(null);
@@ -188,12 +217,13 @@ export function ProxyRow() {
     setLast({ c });
   };
   const forget = async () => {
-    if (busy || (mode !== 'direct' && !window.confirm('Убрать прокси и разрешить прямые подключения?'))) return;
+    if (busy || ((mode !== 'direct' || anyAgentProxy) && !window.confirm('Убрать прокси и переключить все подключения на прямое?'))) return;
     setBusy('forget');
     const why = await saveVoice({ proxy: null, network_mode: 'direct' });
     setBusy(null);
     setLast(null);
     if (why) setError(why);
+    else void loadProviders();
   };
 
   const choose = async (value: NetworkMode) => {
@@ -204,26 +234,96 @@ export function ProxyRow() {
     setBusy(null);
     setError(why || null);
   };
-  const result = error ? <Err text={error} /> : busy === 'check' ? 'Проверяю, отвечает ли OpenRouter…' : busy === 'save' ? 'Сохраняю…' : last ? wayWords(last.c) : null;
+  const chooseScope = async (value: NetworkScope) => {
+    if (busy || value === scope) return;
+    setBusy('save');
+    setLast(null);
+    const why = await saveVoice({ network_scope: value });
+    setBusy(null);
+    setError(why || null);
+  };
+  const chooseAgent = async (agent: AgentKind, value: NetworkAgentMode) => {
+    if (busy || agents[agent] === value) return;
+    setBusy('save');
+    setLast(null);
+    const why = await saveVoice({ network_agents: { [agent]: value } });
+    setBusy(null);
+    setError(why || null);
+  };
 
-  if (!editing) {
-    const hint = result ?? (saved ? proxyLabel(saved) : 'Не задан. Добавь адрес, чтобы включить прокси');
-    const detail = mode === 'strict-proxy' ? 'Если прокси недоступен, запросы остановятся' :
-      mode === 'prefer-proxy' ? 'Если прокси недоступен, QED сможет подключиться напрямую' :
-      'QED подключается без прокси';
-    return (
-      <>
-        <SettingRow label="Подключение к сети" hint={`Модели, голосовой ввод, каталоги и квоты Antigravity. ${detail}`}>
-          <span className="select">
-            <select aria-label="Режим подключения" value={mode} disabled={!!busy} onChange={(e) => void choose(e.target.value as NetworkMode)}>
-              {NETWORK_MODES.map((m) => (
-                <option key={m} value={m} disabled={m !== 'direct' && !saved}>{NETWORK_MODE_LABEL[m]}</option>
-              ))}
-            </select>
-            <IcChevronDown size={16} />
-          </span>
-        </SettingRow>
-        <SettingRow label="Прокси" hint={hint}>
+  const result = error ? <Err text={error} /> : busy === 'check' ? 'Проверяю, отвечает ли OpenRouter…' : busy === 'save' ? 'Сохраняю…' : last ? wayWords(last.c) : null;
+  const modeHint =
+    scope === 'split'
+      ? mode === 'strict-proxy'
+        ? 'Голос, каталоги и провайдеры. Если прокси недоступен, запросы остановятся'
+        : mode === 'prefer-proxy'
+          ? 'Голос, каталоги и провайдеры. При сбое прокси — напрямую, кроме провайдеров с «Требовать прокси»'
+          : saved
+            ? 'Голос и каталоги — напрямую; провайдеры с «Требовать прокси» — через прокси'
+            : 'Голос, каталоги и провайдеры идут напрямую'
+      : mode === 'strict-proxy'
+        ? 'Агенты, провайдеры, голос и квоты. Если прокси недоступен, запросы остановятся'
+        : mode === 'prefer-proxy'
+          ? 'Агенты, провайдеры, голос и квоты. Если прокси недоступен, QED сможет подключиться напрямую'
+          : saved
+            ? 'QED подключается без прокси; провайдеры с «Требовать прокси» идут через прокси'
+            : 'QED подключается без прокси';
+
+  const agentHint = (agent: AgentKind): ReactNode => {
+    if (agents[agent] !== 'proxy' || agent === 'antigravity' || !isSocks || !saved?.kind) return undefined;
+    if (mode === 'prefer-proxy') return `${AGENT_LABEL[agent]} не поддерживает ${PROXY_KIND_LABEL[saved.kind]} — пойдёт напрямую`;
+    return <Err text={`${AGENT_LABEL[agent]} поддерживает только HTTP или HTTPS`} />;
+  };
+
+  const proxyHint = result ?? (saved ? proxyLabel(saved) : 'Не задан. Добавь адрес, чтобы включить прокси');
+  return (
+    <>
+      <SettingRow label="Маршрут" hint={scope === 'split' ? 'Агенты настраиваются отдельно от сервисов и провайдеров QED' : undefined}>
+        <div className="seg" role="radiogroup" aria-label="Маршрут сети">
+          {NETWORK_SCOPES.map((s) => (
+            <button key={s} type="button" role="radio" aria-checked={scope === s} className={scope === s ? 'on' : ''} disabled={!!busy} onClick={() => void chooseScope(s)}>
+              {NETWORK_SCOPE_LABEL[s]}
+            </button>
+          ))}
+        </div>
+      </SettingRow>
+      <SettingRow label={scope === 'split' ? 'Сервисы и провайдеры' : 'Подключение к сети'} hint={modeHint}>
+        <span className="select">
+          <select aria-label="Режим подключения" value={mode} disabled={!!busy} onChange={(e) => void choose(e.target.value as NetworkMode)}>
+            {NETWORK_MODES.map((m) => (
+              <option key={m} value={m} disabled={m !== 'direct' && !saved}>
+                {NETWORK_MODE_LABEL[m]}
+              </option>
+            ))}
+          </select>
+          <IcChevronDown size={16} />
+        </span>
+      </SettingRow>
+      {scope === 'split' && (
+        <div className="set-sub">
+          {AGENT_KINDS.map((agent) => (
+            <SettingRow key={agent} label={AGENT_LABEL[agent]} hint={agentHint(agent)}>
+              <div className="seg" role="radiogroup" aria-label={`Маршрут · ${AGENT_LABEL[agent]}`}>
+                {NETWORK_AGENT_MODES.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    role="radio"
+                    aria-checked={agents[agent] === m}
+                    className={agents[agent] === m ? 'on' : ''}
+                    disabled={!!busy || (m === 'proxy' && !saved)}
+                    onClick={() => void chooseAgent(agent, m)}
+                  >
+                    {NETWORK_AGENT_MODE_LABEL[m]}
+                  </button>
+                ))}
+              </div>
+            </SettingRow>
+          ))}
+        </div>
+      )}
+      {!editing ? (
+        <SettingRow label="Прокси" hint={proxyHint}>
           <button className="btn sm" disabled={!!busy} onClick={() => void check()}>
             {busy === 'check' ? 'Проверяю…' : 'Проверить'}
           </button>
@@ -244,64 +344,67 @@ export function ProxyRow() {
             </button>
           )}
         </SettingRow>
-      </>
-    );
-  }
-  return (
-    <SettingRow label="Прокси" hint={result ?? `Проверка через OpenRouter. После сохранения — «${NETWORK_MODE_LABEL[saveMode]}»`} wide>
-      <form
-        className="remote-key"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void tryLine(line);
-        }}
-      >
-        <input
-          className="input"
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          autoFocus
-          placeholder="proxy.example.org:8080:логин:пароль или socks5://…"
-          aria-label="Строка прокси"
-          value={line}
-          disabled={!!busy}
-          onChange={(e) => {
-            setLine(e.target.value);
-            if (last) setLast(null);
-          }}
-          // pasted — checked at once: nothing to press
-          onPaste={(e) => {
-            const pasted = e.clipboardData.getData('text');
-            if (!pasted.trim()) return;
-            e.preventDefault();
-            setLine(pasted.trim());
-            void tryLine(pasted);
-          }}
-        />
-        <button className="btn" type="submit" disabled={!line.trim() || !!busy}>
-          {busy === 'check' ? 'Проверяю…' : 'Проверить'}
-        </button>
-        {last?.failedLine && (
-          <button className="btn ghost" type="button" disabled={!!busy} onClick={() => void saveAnyway()}>
-            Сохранить всё равно
-          </button>
-        )}
-        <button
-          className="btn ghost"
-          type="button"
-          disabled={!!busy}
-          onClick={() => {
-            setEditing(false);
-            setLine('');
-            setLast(null);
-            setError(null);
-          }}
+      ) : (
+        <SettingRow
+          label="Прокси"
+          hint={result ?? `Проверка через OpenRouter. После сохранения${scope === 'split' ? ' для сервисов' : ''} — «${NETWORK_MODE_LABEL[saveMode]}»`}
+          wide
         >
-          Отмена
-        </button>
-      </form>
-    </SettingRow>
+          <form
+            className="remote-key"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void tryLine(line);
+            }}
+          >
+            <input
+              className="input"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              autoFocus
+              placeholder="proxy.example.org:8080:логин:пароль или socks5://…"
+              aria-label="Строка прокси"
+              value={line}
+              disabled={!!busy}
+              onChange={(e) => {
+                setLine(e.target.value);
+                if (last) setLast(null);
+              }}
+              // pasted — checked at once: nothing to press
+              onPaste={(e) => {
+                const pasted = e.clipboardData.getData('text');
+                if (!pasted.trim()) return;
+                e.preventDefault();
+                setLine(pasted.trim());
+                void tryLine(pasted);
+              }}
+            />
+            <button className="btn" type="submit" disabled={!line.trim() || !!busy}>
+              {busy === 'check' ? 'Проверяю…' : 'Проверить'}
+            </button>
+            {last?.failedLine && (
+              <button className="btn ghost" type="button" disabled={!!busy} onClick={() => void saveAnyway()}>
+                Сохранить всё равно
+              </button>
+            )}
+            <button
+              className="btn ghost"
+              type="button"
+              disabled={!!busy}
+              onClick={() => {
+                setEditing(false);
+                setLine('');
+                setLast(null);
+                setError(null);
+              }}
+            >
+              Отмена
+            </button>
+          </form>
+        </SettingRow>
+      )}
+    </>
   );
 }
 

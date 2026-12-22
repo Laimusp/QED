@@ -51,7 +51,9 @@ import type {
   TaskAction,
   UpdateRunStatus,
   VoiceEngine,
+  NetworkAgentMode,
   NetworkMode,
+  NetworkScope,
 } from './api.js';
 import type {
   Confidence,
@@ -699,6 +701,16 @@ export const NETWORK_MODE_LABEL: Record<NetworkMode, string> = {
   direct: 'Напрямую',
   'prefer-proxy': 'Сначала через прокси',
   'strict-proxy': 'Только через прокси',
+};
+
+export const NETWORK_SCOPE_LABEL: Record<NetworkScope, string> = {
+  shared: 'Общий',
+  split: 'Раздельный',
+};
+
+export const NETWORK_AGENT_MODE_LABEL: Record<NetworkAgentMode, string> = {
+  direct: 'Напрямую',
+  proxy: 'Через прокси',
 };
 
 /** Прокси одной строкой без пароля: «SOCKS5 1.2.3.4:1080, с логином»; вид не назван — «1.2.3.4:1080». */

@@ -2328,6 +2328,19 @@ export const NETWORK_MODES = ['direct', 'prefer-proxy', 'strict-proxy'] as const
 export type NetworkMode = (typeof NETWORK_MODES)[number];
 export const isNetworkMode = (v: unknown): v is NetworkMode => typeof v === 'string' && (NETWORK_MODES as readonly string[]).includes(v);
 
+/** Whether one route governs every connection (`shared`) or each agent chooses directly vs proxy (`split`). */
+export const NETWORK_SCOPES = ['shared', 'split'] as const;
+export type NetworkScope = (typeof NETWORK_SCOPES)[number];
+export const isNetworkScope = (v: unknown): v is NetworkScope => typeof v === 'string' && (NETWORK_SCOPES as readonly string[]).includes(v);
+
+/** Per-agent route in split mode: directly (no QED proxy) or through the configured QED proxy. */
+export const NETWORK_AGENT_MODES = ['direct', 'proxy'] as const;
+export type NetworkAgentMode = (typeof NETWORK_AGENT_MODES)[number];
+export const isNetworkAgentMode = (v: unknown): v is NetworkAgentMode => typeof v === 'string' && (NETWORK_AGENT_MODES as readonly string[]).includes(v);
+
+/** Per-agent routing table used when `network_scope` is `'split'`. */
+export type NetworkAgents = Record<AgentKind, NetworkAgentMode>;
+
 /** A proxy as the board may see it: never the password. `kind` null — the line did not say it; the check finds it. */
 export interface ProxyView {
   kind: ProxyKind | null;
@@ -2371,6 +2384,8 @@ export interface VoiceCodex {
  */
 export interface VoiceStatus {
   network_mode?: NetworkMode;
+  network_scope?: NetworkScope;
+  network_agents?: NetworkAgents;
   /** The full transcription URL. The key is never returned, even partially. */
   openai?: { url: string; model: string; has_key: boolean };
   key: string | null;
@@ -2389,6 +2404,8 @@ export interface VoiceStatus {
  */
 export interface VoiceUpdate {
   network_mode?: NetworkMode;
+  network_scope?: NetworkScope;
+  network_agents?: Partial<NetworkAgents>;
   /** Stored separately from OpenRouter. Changing the URL clears the old key. */
   openai?: { url?: string; model?: string; key?: string | null };
   key?: string | null;

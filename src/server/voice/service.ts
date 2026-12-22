@@ -3,9 +3,30 @@
  * All engines follow the same network settings as model providers. Requests sharing an id share
  * one recognition and can recover the transcript for VOICE_KEEP_MS after a dropped connection.
  */
-import { MODELS_RETRY_MS, MODELS_TTL_MS, VOICE_KEEP_MS, isNetworkMode, isProxyKind, isVoiceEngine, type ProxyKind, type TranscribeResponse, type VoiceCheckRequest, type VoiceCheckResponse, type VoiceEngine, type VoiceModel, type VoiceModelsResponse, type VoiceStatus, type VoiceUpdate } from '../../shared/api.js';
-import { NETWORK_MODE_LABEL, PROXY_KIND_LABEL, VOICE_ENGINE_LABEL, proxyLabel } from '../../shared/labels.js';
-import { activeProxy, networkFile, networkFromRaw, type Network } from './network.js';
+import {
+  AGENT_KINDS,
+  MODELS_RETRY_MS,
+  MODELS_TTL_MS,
+  VOICE_KEEP_MS,
+  isAgentKind,
+  isNetworkAgentMode,
+  isNetworkMode,
+  isNetworkScope,
+  isProxyKind,
+  isVoiceEngine,
+  type NetworkAgents,
+  type ProxyKind,
+  type TranscribeResponse,
+  type VoiceCheckRequest,
+  type VoiceCheckResponse,
+  type VoiceEngine,
+  type VoiceModel,
+  type VoiceModelsResponse,
+  type VoiceStatus,
+  type VoiceUpdate,
+} from '../../shared/api.js';
+import { AGENT_LABEL, NETWORK_AGENT_MODE_LABEL, NETWORK_MODE_LABEL, NETWORK_SCOPE_LABEL, PROXY_KIND_LABEL, VOICE_ENGINE_LABEL, proxyLabel } from '../../shared/labels.js';
+import { activeProxy, defaultNetworkAgents, networkFile, networkFromRaw, type Network } from './network.js';
 import { speechKey, speechModel, speechRequest, speechSettings, speechUrl, type OpenAiSpeech } from './openai.js';
 import { writeFileAtomic } from '../../shared/store.js';
 import { authOfToken, CODEX_AUDIO, codexAuthFile, codexLoginRefused, codexMessage, codexRefusalWords, codexTimingWords, codexTranscribe, codexView, codexWarm, readCodexAuth, silenceWav, type CodexAnswer, type CodexAuth } from './codex.js';
@@ -157,14 +178,35 @@ export class VoiceService {
       else o[k] = v;
     };
     put(or, 'key', patch.key);
-    if (patch.network_mode !== undefined || patch.proxy !== undefined) {
+    if (patch.network_mode !== undefined || patch.network_scope !== undefined || patch.network_agents !== undefined || patch.proxy !== undefined) {
       const current = networkFromRaw(raw);
       const network = obj(raw.network);
-      const mode = patch.network_mode ?? (patch.proxy === null ? 'direct' : current.mode === 'direct' ? 'strict-proxy' : current.mode);
-      const line = patch.proxy === undefined ? current.proxy && proxyLine(current.proxy) : patch.proxy;
-      if (mode !== 'direct' && !line) throw new VoiceRefusal(400, 'сначала добавь адрес прокси в настройках сети');
+      const hadAgents = !!network.agents && typeof network.agents === 'object' && !Array.isArray(network.agents);
+      const line = patch.proxy === undefined ? (current.proxy ? proxyLine(current.proxy) : null) : patch.proxy;
+      const scope = patch.network_scope ?? current.scope;
+      const mode =
+        patch.network_mode ??
+        (patch.proxy === null ? 'direct' : current.mode === 'direct' && patch.proxy !== undefined ? 'strict-proxy' : current.mode);
+      const baseAgents = patch.proxy === null ? defaultNetworkAgents('direct') : { ...current.agents };
+      const agents: NetworkAgents = {
+        claude: patch.network_agents?.claude ?? baseAgents.claude,
+        codex: patch.network_agents?.codex ?? baseAgents.codex,
+        antigravity: patch.network_agents?.antigravity ?? baseAgents.antigravity,
+      };
+      const anyAgentProxy = scope === 'split' && AGENT_KINDS.some((a) => agents[a] === 'proxy');
+      if ((mode !== 'direct' || anyAgentProxy) && !line) throw new VoiceRefusal(400, 'сначала добавь адрес прокси в настройках сети');
       network.mode = mode;
       put(network, 'proxy', line);
+      if (scope === 'split') {
+        network.scope = 'split';
+        network.agents = agents;
+      } else {
+        delete network.scope;
+        if (hadAgents || patch.network_agents !== undefined) {
+          if (patch.proxy === null) delete network.agents;
+          else network.agents = agents;
+        }
+      }
       raw.network = network;
       delete or.proxy;
     }
@@ -197,6 +239,8 @@ export class VoiceService {
       model: s.model,
       default_model: this.defaultModel(),
       network_mode: s.mode,
+      network_scope: s.scope,
+      network_agents: { ...s.agents },
       openai: { url: s.openai.url, model: s.openai.model, has_key: !!s.openai.key },
       proxy: s.proxy ? proxyView(s.proxy) : null,
       engine: s.engine,
@@ -239,6 +283,24 @@ export class VoiceService {
       if (!isNetworkMode(u.network_mode)) throw new VoiceRefusal(400, 'выбери режим подключения к сети');
       patch.network_mode = u.network_mode;
       log.push(`сеть: ${NETWORK_MODE_LABEL[u.network_mode]}`);
+    }
+    if (u.network_scope !== undefined) {
+      if (!isNetworkScope(u.network_scope)) throw new VoiceRefusal(400, 'выбери общий или раздельный маршрут сети');
+      patch.network_scope = u.network_scope;
+      log.push(`сеть: маршрут — ${NETWORK_SCOPE_LABEL[u.network_scope].toLowerCase()}`);
+    }
+    if (u.network_agents !== undefined) {
+      if (!u.network_agents || typeof u.network_agents !== 'object' || Array.isArray(u.network_agents)) {
+        throw new VoiceRefusal(400, 'маршруты агентов должны быть объектом');
+      }
+      const nextAgents: Partial<NetworkAgents> = {};
+      for (const [k, v] of Object.entries(u.network_agents)) {
+        if (!isAgentKind(k)) throw new VoiceRefusal(400, `неизвестный агент ${k}`);
+        if (!isNetworkAgentMode(v)) throw new VoiceRefusal(400, `для ${AGENT_LABEL[k]} выбери «Напрямую» или «Через прокси»`);
+        nextAgents[k] = v;
+        log.push(`сеть: ${AGENT_LABEL[k]} — ${NETWORK_AGENT_MODE_LABEL[v].toLowerCase()}`);
+      }
+      if (Object.keys(nextAgents).length) patch.network_agents = nextAgents;
     }
     if (u.proxy !== undefined) {
       if (u.proxy === null || (typeof u.proxy === 'string' && !u.proxy.trim())) {
@@ -306,7 +368,7 @@ export class VoiceService {
     if (!used || saved.kind) return;
     try {
       const now = this.read();
-      if (!now.proxy || now.mode === 'direct' || proxyLine(now.proxy) !== proxyLine(saved)) return;
+      if (!now.proxy || proxyLine(now.proxy) !== proxyLine(saved)) return;
       this.write({ proxy: proxyLine(used), network_mode: now.mode });
       this.o.log(`сеть: прокси оказался ${PROXY_KIND_LABEL[used.kind]}`);
     } catch {
@@ -358,7 +420,8 @@ export class VoiceService {
     if (saved.mode === 'strict-proxy' && (r.proxy === null || (typeof r.proxy === 'string' && !r.proxy.trim()) || (r.proxy === undefined && !saved.proxy))) {
       return { ok: false, proxy: null, latency_ms: null, error: 'включён обязательный прокси → проверь адрес в настройках сети' };
     }
-    if (r.proxy === undefined) proxy = saved.mode === 'direct' ? null : saved.proxy;
+    const voiceCheck = r.engine === 'openrouter' || r.key !== undefined;
+    if (r.proxy === undefined) proxy = voiceCheck ? (saved.mode === 'direct' ? null : saved.proxy) : saved.proxy;
     else if (r.proxy === null || (typeof r.proxy === 'string' && !r.proxy.trim())) proxy = null;
     else {
       if (typeof r.proxy !== 'string') throw new VoiceRefusal(400, 'прокси — строка');

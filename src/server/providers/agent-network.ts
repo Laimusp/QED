@@ -4,9 +4,9 @@ import tls from 'node:tls';
 import { settingsPath } from '../../shared/settings.js';
 import { PROXY_ENV_VARS } from '../voice/network.js';
 import { ProxyError, proxyLine } from '../voice/proxy.js';
-import { proxyUrl, savedNetwork } from './net.js';
+import { proxyUrl, savedAgentNetwork } from './net.js';
 
-export type AgentNetwork = ReturnType<typeof savedNetwork>;
+export type AgentNetwork = ReturnType<typeof savedAgentNetwork>;
 type Agent = 'claude' | 'codex' | 'antigravity';
 const LOCAL = '127.0.0.1,localhost,::1';
 const PROXY_NAMES = new Set<string>(PROXY_ENV_VARS);
@@ -29,7 +29,7 @@ export function agentNetworkEnv(
   // A sanitized child environment can omit QED_HOME. The launching process still owns its settings.
   source: string | AgentNetwork = settingsPath(base.QED_HOME ? base : process.env),
 ): NodeJS.ProcessEnv {
-  const network = typeof source === 'string' ? savedNetwork(source) : source;
+  const network = typeof source === 'string' ? savedAgentNetwork(source, agent) : source;
   const env = { ...base };
   if (network.configured) {
     for (const key of Object.keys(env)) if (PROXY_NAMES.has(key.toUpperCase())) delete env[key];
@@ -71,7 +71,7 @@ function reachable(proxy: NonNullable<AgentNetwork['proxy']>): Promise<boolean> 
 
 /** Run immediately before spawning an ordinary client, including resume and command-line launches. */
 export async function networkForLaunch(file: string, agent: Agent): Promise<AgentNetwork> {
-  const network = savedNetwork(file);
+  const network = savedAgentNetwork(file, agent);
   const proxy = network.proxy;
   if (!proxy) return network;
   if (clientProxy(agent, proxy) && (await reachable(proxy).catch(() => false))) return network;

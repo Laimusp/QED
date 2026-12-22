@@ -19,7 +19,7 @@ import { withoutCallerProvider } from '../../shared/callerenv.js';
 import { codexMcpNames, codexProgram } from '../../shared/codexbin.js';
 import { claudeSpawn, cmdSafeLine } from '../../shared/self.js';
 import { agyCommand } from '../agy/bin.js';
-import { agyRunEnv } from '../agy/env.js';
+import { AGY_NO_UPDATE_ENV, agyRunEnv, cloudCodeUrl } from '../agy/env.js';
 import { PROXY_ENV_VARS } from '../voice/network.js';
 import { killChild } from '../proc.js';
 import { orderLevels } from './store.js';
@@ -594,7 +594,17 @@ function spawnAgyDocs(o: DocsRunOptions, dir: string): ChildProcess {
   );
   const schemaFile = path.join(dir, 'schema.json');
   fs.writeFileSync(schemaFile, JSON.stringify(DOCS_SCHEMA), 'utf8');
-  const env = agyRunEnv(baseDocsEnv(o));
+  const base = baseDocsEnv(o);
+  const env =
+    o.configuredNetwork || o.proxy
+      ? (() => {
+          const url = cloudCodeUrl(base);
+          const out: NodeJS.ProcessEnv = { ...base, ...AGY_NO_UPDATE_ENV };
+          if (url) out.CLOUD_CODE_URL = url;
+          else delete out.CLOUD_CODE_URL;
+          return out;
+        })()
+      : agyRunEnv(base);
   for (const k of AGY_SESSION_VARS) delete env[k];
   env.USERPROFILE = home;
   env.HOME = home;

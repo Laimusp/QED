@@ -62,12 +62,13 @@ import { selfCommandLine } from '../../shared/self.js';
 import { qedHome, readProfiles, readSettings } from '../../shared/settings.js';
 import { writeFileAtomic } from '../../shared/store.js';
 import { proxyLabel } from '../../shared/labels.js';
-import { proxyView } from '../voice/proxy.js';
+import { networkFile, networkFromRaw } from '../voice/network.js';
+import { proxyLine, proxyView } from '../voice/proxy.js';
 import { completeModel, fillFrom, modelsDevIndex, readCatalog, readEndpoints, type ListedModel, type ModelsDevIndex } from './catalog.js';
 import { AI_TIMEOUT_MS, aiPrompt, runDocs, docsPrompt, type DocsModel, type DocsResult, type DocsRunning, type DocsRunOptions } from './docs.js';
 import { defaultKeyStore, keyHint, type KeyStore } from './keys.js';
 import { launchForProfile, withRoute, type ProviderLaunch } from './launch.js';
-import { netRequest, proxyUrl, savedNetwork, savedProxy } from './net.js';
+import { configuredProxy, netRequest, proxyUrl, savedAgentNetwork, savedNetwork, savedProxy } from './net.js';
 import { checkModel, detectFormat } from './probe.js';
 import { saveLearned, serviceById, serviceOfUrl } from './services.js';
 import { hostOf, orderLevels, priceFromRaw, PROVIDER_MODEL_RE, readProviders, writeProviders } from './store.js';
@@ -302,7 +303,7 @@ export class ProvidersService {
   list(): ProvidersResponse {
     let proxy;
     try {
-      proxy = savedProxy(this.o.settingsFile);
+      proxy = configuredProxy(this.o.settingsFile);
     } catch {
       // A broken route must not hide the list or prevent fixing the settings.
       proxy = null;
@@ -1012,7 +1013,7 @@ export class ProvidersService {
     if (running?.state === 'running') return view(running);
     const cfg = this.chatModel();
     const who = AGENT_WHO[cfg.agent];
-    const outgoingProxy = this.runProxy(p.proxy);
+    const outgoingProxy = this.runProxy(cfg.agent, p.proxy);
     const job: Job = { provider: id, state: 'running', started: this.now().toISOString(), lines: [`${who} ищет документацию сервиса — это несколько минут`], run: null };
     this.jobs.set(id, job);
     const catalogIds = this.catalogs.get(id)?.models.map((m) => m.id) ?? [];
@@ -1123,11 +1124,27 @@ export class ProvidersService {
     return { agent: 'claude', model: '', effort: s.chat_effort ?? '' };
   }
 
-  /** A child CLI that cannot use a mandatory proxy must not be launched directly. */
-  private runProxy(required: boolean) {
-    const { configured, proxy } = this.networkFor({ proxy: required, name: 'Чтение документации' });
+  /** A child CLI that cannot use a mandatory proxy must not be launched directly. In split mode follows the chosen agent's route. */
+  private runProxy(agent: AgentKind, required: boolean) {
+    let net;
+    try {
+      net = networkFromRaw(networkFile(this.o.settingsFile));
+    } catch (e) {
+      throw new ProviderRefusal(400, (e as Error).message);
+    }
+    let route;
+    if (net.scope === 'split') {
+      try {
+        route = savedAgentNetwork(this.o.settingsFile, agent);
+      } catch (e) {
+        throw new ProviderRefusal(400, (e as Error).message);
+      }
+    } else {
+      route = this.networkFor({ proxy: required, name: 'Чтение документации' });
+    }
+    const { configured, proxy } = route;
     if (!proxy) return { proxy: null, configuredNetwork: configured };
-    const url = proxyUrl(proxy);
+    const url = agent === 'antigravity' ? proxyLine(proxy) : proxyUrl(proxy);
     if (!url && !proxy.allowDirect) throw new ProviderRefusal(400, 'чтение документации требует прокси HTTP или HTTPS → проверь настройки сети');
     return { proxy: url, configuredNetwork: configured };
   }
@@ -1157,7 +1174,9 @@ export class ProvidersService {
     } else if (b.key !== undefined && b.key !== null && b.key !== '') throw new ProviderRefusal(400, 'ключ — строка без пробелов, как её дал сервис');
     if (b.proxy !== undefined && typeof b.proxy !== 'boolean') throw new ProviderRefusal(400, 'proxy — true или false');
     const proxy = target ? target.proxy : b.proxy === true;
-    const outgoingProxy = this.runProxy(proxy);
+    if (proxy) this.proxyFor({ proxy: true, name: target?.name ?? 'Провайдер' });
+    const cfg = this.chatModel();
+    const outgoingProxy = this.runProxy(cfg.agent, proxy);
     const running = [...this.aiJobs.values()].filter((j) => j.state === 'running');
     if (target && running.some((j) => j.provider === target.id)) throw new ProviderRefusal(409, `«${target.name}» нейросеть уже настраивает → дождись её или останови`);
     if (running.length >= AI_RUNNING_MAX) throw new ProviderRefusal(409, `нейросеть уже настраивает ${AI_RUNNING_MAX} провайдера → дождись одного из них`);
@@ -1176,7 +1195,6 @@ export class ProvidersService {
     };
     this.aiJobs.set(id, job);
     this.trimAi();
-    const cfg = this.chatModel();
     const who = AGENT_WHO[cfg.agent];
     const run = (this.o.docs ?? runDocs)({
       prompt: aiPrompt(text, this.read(), target, !!key || !!target?.key_hint, cfg.agent),

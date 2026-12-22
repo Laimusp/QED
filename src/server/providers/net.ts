@@ -7,9 +7,9 @@ import http from 'node:http';
 import https from 'node:https';
 import type net from 'node:net';
 import tls from 'node:tls';
-import type { ProxyKind } from '../../shared/api.js';
+import type { AgentKind, ProxyKind } from '../../shared/api.js';
 import { ProxyError, socketWords, openTunnel, type Proxy } from '../voice/proxy.js';
-import { activeProxy, networkFile, networkFromRaw } from '../voice/network.js';
+import { agentProxy, networkFile, networkFromRaw, providerProxy } from '../voice/network.js';
 
 /** The longest answer read: OpenRouter's list of ~450 models is ~0.8 MB, models.dev ~6 MB. */
 export const MAX_ANSWER_BYTES = 16 * 1024 * 1024;
@@ -211,11 +211,25 @@ function netError(e: Error, timeout: AbortSignal, timeoutMs: number, host: strin
 export function savedNetwork(settingsFile: string, requireProxy = false): { configured: boolean; proxy: (Proxy & { kind: ProxyKind }) | null } {
   const raw = networkFile(settingsFile);
   const network = networkFromRaw(raw);
-  // A provider explicitly marked «Через прокси» must never use the optional direct fallback.
-  if (requireProxy && network.mode === 'prefer-proxy') network.mode = 'strict-proxy';
-  const p = activeProxy(network);
+  const p = providerProxy(network, requireProxy);
   // Existing CLI installations can inherit a system proxy until the person selects an explicit route.
   return { configured: raw.network !== undefined || !!p, proxy: p && { ...p, kind: p.kind ?? 'http' } };
+}
+
+/** Per-agent network selection (shared mode follows `network.mode`, split mode follows `network.agents[agent]`). */
+export function savedAgentNetwork(settingsFile: string, agent: AgentKind): { configured: boolean; proxy: (Proxy & { kind: ProxyKind }) | null } {
+  const raw = networkFile(settingsFile);
+  const network = networkFromRaw(raw);
+  const p = agentProxy(network, agent);
+  return { configured: raw.network !== undefined || !!p, proxy: p && { ...p, kind: p.kind ?? 'http' } };
+}
+
+/** Configured proxy address regardless of whether global `mode` is direct (used by «Модели → Провайдеры» to toggle «Требовать прокси»). */
+export function configuredProxy(settingsFile: string): (Proxy & { kind: ProxyKind }) | null {
+  const raw = networkFile(settingsFile);
+  const network = networkFromRaw(raw);
+  const p = network.proxy;
+  return p && { ...p, kind: p.kind ?? 'http' };
 }
 
 export function savedProxy(settingsFile: string, requireProxy = false): (Proxy & { kind: ProxyKind }) | null {

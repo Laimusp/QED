@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { HelperLimitWindow, HelperLimitsProblem } from '../../shared/api.js';
 import { isModelValue } from '../../shared/api.js';
-import { netRequest, savedProxy } from '../providers/net.js';
+import { netRequest, savedAgentNetwork } from '../providers/net.js';
 import { qedHome, settingsPath } from '../../shared/settings.js';
 import { throttleWaitMs, userAgent } from '../limits.js';
 import { killChild } from '../proc.js';
@@ -468,9 +468,9 @@ export function cloudCodeUrl(env: NodeJS.ProcessEnv = process.env): string {
  */
 export async function fetchAgyQuota(token: string, opts: AgyQuotaOptions = {}): Promise<AgyQuotaOutcome> {
   const base = (opts.baseUrl ?? cloudCodeUrl()).replace(/\/+$/, '');
-  let proxy: ReturnType<typeof savedProxy>;
+  let proxy: ReturnType<typeof savedAgentNetwork>['proxy'];
   try {
-    proxy = savedProxy(opts.settingsFile ?? settingsPath());
+    proxy = savedAgentNetwork(opts.settingsFile ?? settingsPath(), 'antigravity').proxy;
   } catch {
     return { problem: 'offline' };
   }

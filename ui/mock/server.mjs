@@ -3367,6 +3367,9 @@ const voice = {
   key: VOICE_OFF ? null : 'sk-or-v1-…cdef',
   model: null,
   default_model: 'openai/gpt-4o-mini-transcribe',
+  network_mode: 'direct',
+  network_scope: 'shared',
+  network_agents: { claude: 'direct', codex: 'direct', antigravity: 'direct' },
   proxy: null,
   engine: arg('--voice-engine', 'openrouter'),
   codex: VOICE_CODEX === 'ready' ? { login: 'ready', plan: 'plus', email: 'me@example.com' } : { login: VOICE_CODEX, plan: '', email: '' },
@@ -3410,11 +3413,31 @@ async function voiceRoute(req, res, url) {
       voice.engine = b.engine;
     }
     if ('proxy' in b) {
-      if (!b.proxy) voice.proxy = null;
-      else {
+      if (!b.proxy) {
+        voice.proxy = null;
+        voice.network_mode = 'direct';
+        voice.network_agents = { claude: 'direct', codex: 'direct', antigravity: 'direct' };
+      } else {
         const px = mockProxy(b.proxy);
         if (!px) return json(res, 400, { error: 'прокси: строка не похожа на прокси → нужен адрес и порт, например 1.2.3.4:8080' }), true;
         voice.proxy = { ...px, kind: px.kind ?? b.proxy_kind ?? null };
+        if (voice.network_mode === 'direct' && !('network_mode' in b)) voice.network_mode = 'strict-proxy';
+      }
+    }
+    if ('network_mode' in b) {
+      if (!['direct', 'prefer-proxy', 'strict-proxy'].includes(b.network_mode)) return json(res, 400, { error: 'выбери режим подключения к сети' }), true;
+      if (b.network_mode !== 'direct' && !voice.proxy) return json(res, 400, { error: 'сначала добавь адрес прокси в настройках сети' }), true;
+      voice.network_mode = b.network_mode;
+    }
+    if ('network_scope' in b) {
+      if (!['shared', 'split'].includes(b.network_scope)) return json(res, 400, { error: 'выбери общий или раздельный маршрут сети' }), true;
+      voice.network_scope = b.network_scope;
+    }
+    if ('network_agents' in b && b.network_agents && typeof b.network_agents === 'object') {
+      for (const [k, v] of Object.entries(b.network_agents)) {
+        if (!['claude', 'codex', 'antigravity'].includes(k) || !['direct', 'proxy'].includes(v)) continue;
+        if (v === 'proxy' && !voice.proxy) return json(res, 400, { error: 'сначала добавь адрес прокси в настройках сети' }), true;
+        voice.network_agents[k] = v;
       }
     }
     return json(res, 200, voice), true;

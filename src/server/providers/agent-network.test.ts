@@ -162,3 +162,85 @@ it('preserves profile effort, provider-specific routes and the Antigravity endpo
   expect(agyRunEnv(base)).toMatchObject({ CLOUD_CODE_URL: base.CLOUD_CODE_URL, HTTPS_PROXY: endpoint });
   expect(agyRunEnv(base).Https_Proxy).toBeUndefined();
 });
+
+describe('split network routing per agent', () => {
+  it('routes Claude Code directly without probing while Codex and Antigravity use the proxy', async () => {
+    save({
+      mode: 'strict-proxy',
+      scope: 'split',
+      proxy: endpoint,
+      agents: { claude: 'direct', codex: 'proxy', antigravity: 'proxy' },
+    });
+    // Even if the proxy is completely down, Claude Code configured direct never probes or fails
+    event = 'error';
+    const claudeNet = await networkForLaunch(file, 'claude');
+    expect(claudeNet).toEqual({ configured: true, proxy: null });
+    expect(sockets).toHaveLength(0);
+    const claudeEnv = child('claude', old, claudeNet);
+    expect(claudeEnv.HTTP_PROXY).toBeUndefined();
+    expect(claudeEnv.HTTPS_PROXY).toBeUndefined();
+    expect(claudeEnv.ALL_PROXY).toBeUndefined();
+
+    // Codex and Antigravity configured proxy still enforce strict-proxy and reject when down
+    await expect(networkForLaunch(file, 'codex')).rejects.toThrow(/прокси недоступен/);
+    await expect(networkForLaunch(file, 'antigravity')).rejects.toThrow(/прокси недоступен/);
+
+    // When the proxy is up, Codex and Antigravity get the proxy while Claude stays direct
+    event = 'connect';
+    const codexNet = await networkForLaunch(file, 'codex');
+    const agyNet = await networkForLaunch(file, 'antigravity');
+    expect(child('codex', old, codexNet).HTTPS_PROXY).toBe(endpoint);
+    expect(agyRunEnv({ ...old, QED_HOME: home }, undefined, agyNet).HTTPS_PROXY).toBe(endpoint);
+  });
+
+  it('allows SOCKS5 for Antigravity and providers while Claude Code and Codex stay direct', async () => {
+    const socks = 'socks5://proxy.example.invalid:1080';
+    save({
+      mode: 'strict-proxy',
+      scope: 'split',
+      proxy: socks,
+      agents: { claude: 'direct', codex: 'direct', antigravity: 'proxy' },
+    });
+    expect(await networkForLaunch(file, 'claude')).toEqual({ configured: true, proxy: null });
+    expect(await networkForLaunch(file, 'codex')).toEqual({ configured: true, proxy: null });
+    const agyNet = await networkForLaunch(file, 'antigravity');
+    expect(agyRunEnv({ QED_HOME: home }, undefined, agyNet).HTTPS_PROXY).toBe(socks);
+  });
+
+  it('honors prefer-proxy fallback for agents set to proxy, and enforces strict proxy when mode is direct but agent is proxy', async () => {
+    event = 'error';
+    save({
+      mode: 'prefer-proxy',
+      scope: 'split',
+      proxy: endpoint,
+      agents: { claude: 'direct', codex: 'proxy', antigravity: 'direct' },
+    });
+    const fallback = await networkForLaunch(file, 'codex');
+    expect(fallback).toEqual({ configured: true, proxy: null });
+    expect(sockets).toHaveLength(1);
+
+    // Explicit agent='proxy' under mode='direct' does NOT fall back to direct
+    save({
+      mode: 'direct',
+      scope: 'split',
+      proxy: endpoint,
+      agents: { claude: 'direct', codex: 'proxy', antigravity: 'direct' },
+    });
+    await expect(networkForLaunch(file, 'codex')).rejects.toThrow(/прокси недоступен/);
+    expect(await networkForLaunch(file, 'claude')).toEqual({ configured: true, proxy: null });
+  });
+
+  it('fails closed when split scope or agents table is malformed or proxy is missing for a proxied agent', async () => {
+    save({ mode: 'strict-proxy', scope: 'split', agents: { claude: 'proxy', codex: 'direct', antigravity: 'direct' } });
+    await expect(networkForLaunch(file, 'claude')).rejects.toThrow(/прокси/);
+    // Explicit direct agent still launches when proxy is absent but mode/scope/agents are valid
+    save({ mode: 'direct', scope: 'split', agents: { claude: 'proxy', codex: 'direct', antigravity: 'direct' } });
+    await expect(networkForLaunch(file, 'claude')).rejects.toThrow(/прокси/);
+    expect(await networkForLaunch(file, 'codex')).toEqual({ configured: true, proxy: null });
+
+    save({ mode: 'direct', scope: 'invalid', proxy: endpoint });
+    await expect(networkForLaunch(file, 'claude')).rejects.toThrow(/прокси/);
+    save({ mode: 'direct', scope: 'split', agents: { claude: 'invalid' }, proxy: endpoint });
+    await expect(networkForLaunch(file, 'claude')).rejects.toThrow(/прокси/);
+  });
+});

@@ -35,6 +35,34 @@ describe('Antigravity without machine-specific defaults', () => {
       fs.writeFileSync(file, JSON.stringify({ agy_bridge_family: 'invalid id', network: { mode: 'strict-proxy' } }));
       expect(agyBridgeFamily(file)).toBe(fallback);
       expect(() => agyRunEnv({ QED_HOME: home })).toThrow(/прокси/);
+      // Split mode: Antigravity configured direct scrubs proxy vars; configured proxy applies even SOCKS5
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          network: {
+            mode: 'strict-proxy',
+            scope: 'split',
+            proxy: 'socks5://proxy.example.org:1080',
+            agents: { claude: 'proxy', codex: 'proxy', antigravity: 'direct' },
+          },
+        }),
+      );
+      const splitDirect = agyRunEnv({ ...base, CLOUD_CODE_URL: 'https://cloud.example.org' });
+      expect(splitDirect.HTTPS_PROXY).toBeUndefined();
+      expect(splitDirect.HTTP_PROXY).toBeUndefined();
+      expect(splitDirect.CLOUD_CODE_URL).toBe('https://cloud.example.org');
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          network: {
+            mode: 'direct',
+            scope: 'split',
+            proxy: 'socks5://proxy.example.org:1080',
+            agents: { claude: 'direct', codex: 'direct', antigravity: 'proxy' },
+          },
+        }),
+      );
+      expect(agyRunEnv({ QED_HOME: home })).toMatchObject({ HTTPS_PROXY: 'socks5://proxy.example.org:1080', NO_PROXY: '127.0.0.1,localhost,::1' });
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

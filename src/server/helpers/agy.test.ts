@@ -301,6 +301,35 @@ describe('fetchAgyQuota against a fake Google', () => {
       set(1);
       expect(await fetchAgyQuota('tok', opts)).toEqual({ problem: 'offline' });
       expect(g.calls).toHaveLength(3);
+      // Split mode: Antigravity configured direct bypasses proxy even when global mode is strict-proxy
+      fs.writeFileSync(
+        settingsFile,
+        JSON.stringify({
+          network: {
+            mode: 'strict-proxy',
+            scope: 'split',
+            proxy: 'http://127.0.0.1:1',
+            agents: { claude: 'direct', codex: 'direct', antigravity: 'direct' },
+          },
+        }),
+      );
+      expect(await fetchAgyQuota('tok', opts)).toHaveProperty('windows');
+      expect(g.calls).toHaveLength(6);
+      expect(proxy.tunnels).toHaveLength(3);
+      // Split mode: Antigravity configured proxy uses proxy even when global services mode is direct
+      fs.writeFileSync(
+        settingsFile,
+        JSON.stringify({
+          network: {
+            mode: 'direct',
+            scope: 'split',
+            proxy: `http://127.0.0.1:${proxy.port}`,
+            agents: { claude: 'direct', codex: 'direct', antigravity: 'proxy' },
+          },
+        }),
+      );
+      expect(await fetchAgyQuota('tok', opts)).toHaveProperty('windows');
+      expect(proxy.tunnels).toHaveLength(6);
     } finally {
       await proxy.close();
       fs.rmSync(home, { recursive: true, force: true });
