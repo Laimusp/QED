@@ -105,3 +105,16 @@ describe('chatFileEditable (T-309): what the board saves back', () => {
     expect(no.filter((n) => chatFileEditable(n))).toEqual([]);
   });
 });
+
+describe('explicitly attached TXT files (T-350)', () => {
+  it('opens empty, ~1.15 MB and >4 MB TXT in viewer on PC and device, downloads via Blob up to 25 MB, never launches in PC program', () => {
+    for (const size of [0, 1_206_000, 6 * 1024 * 1024]) {
+      const f = { path: '/tmp/Отчёт с пробелами.txt', name: 'Отчёт с пробелами.txt', size, kind: 'file' as const };
+      expect(fileFormat(f)).toBe('text');
+      expect(fileAction(f, false)).toBe('view');
+      expect(fileAction(f, true)).toBe('view');
+      expect(opensInProgram(f, false)).toBe(false);
+      expect(shouldBlobDownload(f, true)).toBe(true);
+    }
+  });
+});

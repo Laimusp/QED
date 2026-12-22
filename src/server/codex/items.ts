@@ -352,7 +352,7 @@ function mcpItem(raw: Obj, id: string, at: string, ctx: MapContext): ChatToolIte
   const input = argsOf(raw.arguments);
   const error = isObj(raw.error) ? str(raw.error.message) : '';
   let status = statusOf(raw.status, ctx.done);
-  if (error && status !== 'running') status = 'error';
+  if ((error || (isObj(raw.result) && raw.result.isError === true)) && status !== 'running') status = 'error';
   const t: ChatToolItem = { kind: 'tool', id, at, name, title: toolTitle(name, input, ctx.cwd), status, ...toolDetail(name, input, ctx.cwd) };
   if (status !== 'running') {
     let out = error;

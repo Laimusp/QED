@@ -128,18 +128,18 @@ export interface ChatActions {
   discard(localId: string): void;
   /** shows the terminal of this session instead of the chat */
   openTerminal(): void;
-  /** where the board takes a file Claude named in the chat (T-206, `ChatTextItem.files`); `download` — as a download; `ticket` — device single-file ticket (T-299) */
-  fileUrl(path: string, download?: boolean, ticket?: string): string;
+  /** where the board takes a file Claude named in the chat (T-206, `ChatTextItem.files`); `download` — as a download; `ticket` — device single-file ticket (T-299); `item` — optional item id binding (T-350) */
+  fileUrl(path: string, download?: boolean, ticket?: string, item?: string): string;
   /** where the board takes a picture attached by the person to a user chat message (`item` — `ChatUserItem.id`, `index` — 0-based, T-329) */
   userImageUrl(item: string, index: number): string;
-  /** short-lived single-file ticket for opening a tab or large download on a device (T-299); null — unavailable */
-  fileTicket(path: string): Promise<string | null>;
+  /** short-lived single-file ticket for opening a tab or large download on a device (T-299, T-350); null — unavailable */
+  fileTicket(path: string, item?: string): Promise<string | null>;
   /** a table or a document of the chat opens in its program on the PC (T-206); false — not (a notice why) */
-  openFile(path: string): Promise<boolean>;
+  openFile(path: string, item?: string): Promise<boolean>;
   /** saves a file of the chat the viewer edited (T-309): its new bytes whole, `etag` — the one it was read with */
-  saveFile(path: string, body: Blob | Uint8Array | string, etag: string): Promise<ChatSaveOutcome>;
+  saveFile(path: string, body: Blob | Uint8Array | string, etag: string, item?: string): Promise<ChatSaveOutcome>;
   /** a SQLite base of the chat (T-309): its tables and a page of rows, or a query's rows; throws an Error with the server's words */
-  fileDb(path: string, ask: ChatDbAsk): Promise<ChatFileDbResponse>;
+  fileDb(path: string, ask: ChatDbAsk, item?: string): Promise<ChatFileDbResponse>;
   /** the session is over: «Продолжить» — the conversation goes on (`claude --resume`): a task's last one, a chat's own */
   restart(): void;
   /** closes the tab of the session (a live one is stopped first — after the person's confirmation) */

@@ -570,6 +570,7 @@ export class Conversation {
     switch (item.kind) {
       case 'tool': {
         const t: ChatToolItem = { ...item, status: ev.error ? 'error' : 'ok' };
+        if (ev.error && t.files) delete t.files;
         if (ev.text) t.result = ev.text;
         const ms = this.msSince(ev.call, at);
         if (ms !== undefined) t.ms = ms;

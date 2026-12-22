@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import type http from 'node:http';
 import path from 'node:path';
 import {
+  CHAT_FILES_MAX,
   CHAT_SESSION_HEADER,
   QED_MCP_SERVER_NAME,
   SUBAGENT_PROMPT_MAX,
@@ -25,7 +26,7 @@ import {
 } from '../../shared/api.js';
 import { AGENT_LABEL, ROLE_ACCESS_LABEL, ROLE_CALL_LABEL, ROLE_TRIGGER_LABEL } from '../../shared/labels.js';
 import { roleWhere } from '../../shared/roles.js';
-import { SESSION_ID_RE } from '../../shared/schema.js';
+import { SESSION_ID_RE, nowIso } from '../../shared/schema.js';
 import { providerNameOf, readProfiles, readRoles } from '../../shared/settings.js';
 import {
   AGENT_MODES,
@@ -38,6 +39,12 @@ import {
 } from '../agentrun.js';
 import { HttpError, packageVersion, type App } from '../app.js';
 import { readHostSpec } from '../agy/launch.js';
+import {
+  formatAttachmentMarker,
+  newGrantId,
+  validateAttachPath,
+  type StoredAttachmentFile,
+} from '../chat/attachments.js';
 import { WAIT_SLICE_DEFAULT_MS } from '../subagent.js';
 
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
@@ -181,10 +188,34 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
+  {
+    name: 'attach_file',
+    description:
+      'Явно прикрепить существующие файлы с диска (TXT, логи, заметки, таблицы, документы, PDF, HTML, архивы, картинки и др.) кнопками в текущий чат доски QED. Случайные пути в тексте не прикрепляют TXT и служебные файлы. Сообщай пользователю, что файл прикреплён, только после успешного ответа этого инструмента.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          maxItems: CHAT_FILES_MAX,
+          description: `Список путей к существующим файлам на диске (абсолютные, ~/… или относительно рабочей папки; от 1 до ${CHAT_FILES_MAX}).`,
+        },
+        caption: {
+          type: 'string',
+          description: 'Короткая подпись к вложению для строки вызова в чате (необязательно).',
+        },
+      },
+      required: ['files'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
 ];
 
 const SERVER_INSTRUCTIONS =
-  'Единый MCP-мост доски QED: call_agent и start_agent открывают живой дочерний чат с кликабельной плашкой (модели и роли — list_agents, параллельная работа — start_agent + wait_agent, продолжить — resume); close_chat закрывает текущий обычный чат без задачи по явной просьбе пользователя после конца хода.';
+  'Единый MCP-мост доски QED: call_agent и start_agent открывают живой дочерний чат с кликабельной плашкой (модели и роли — list_agents, параллельная работа — start_agent + wait_agent, продолжить — resume); attach_file явно прикрепляет файлы с диска (включая TXT) кнопками в чат; close_chat закрывает текущий обычный чат без задачи по явной просьбе пользователя после конца хода.';
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
@@ -239,6 +270,13 @@ function agyChoiceLine(m: AgyModel): string {
   const levels = m.efforts.length ? `уровни: ${m.efforts.join(', ')}` : '';
   const tail = [where, levels].filter(Boolean).join(' · ');
   return `${m.id} «${m.name}»${tail ? ` — ${tail}` : ''}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} КБ`;
+  const mb = (bytes / (1024 * 1024)).toFixed(2).replace('.', ',').replace(/,00$/, '');
+  return `${mb} МБ`;
 }
 
 const AGY_PROBLEM_TEXT: Record<string, string> = {
@@ -512,8 +550,10 @@ export class QedMcpBridge {
         return this.toolWaitAgent(args, parentRaw, req, res, onProgress);
       case 'close_chat':
         return this.toolCloseChat(parentRaw);
+      case 'attach_file':
+        return this.toolAttachFile(args, params, parentRaw);
       default:
-        return errTool(`неизвестный инструмент «${name}» → доступны: call_agent, start_agent, wait_agent, list_agents, close_chat`);
+        return errTool(`неизвестный инструмент «${name}» → доступны: call_agent, start_agent, wait_agent, list_agents, close_chat, attach_file`);
     }
   }
 
@@ -601,6 +641,54 @@ export class QedMcpBridge {
     return okTool(
       'Закрытие этого чата запланировано: доска закроет его сразу после конца твоего ответа. Напиши пользователю короткий итог без вопросов и строки «Тебе: …» и закончи ответ.',
     );
+  }
+
+  private toolAttachFile(args: Record<string, unknown>, params: Record<string, unknown>, parentRaw: string): McpToolResult {
+    const parent = this.resolveParent(parentRaw);
+    if ('error' in parent) return errTool(parent.error);
+    if (this.app.subagents.isReadOnly(parent.parentId)) return errTool('В режиме чтения инструменты MCP недоступны.');
+
+    const rawFiles = args.files;
+    if (!Array.isArray(rawFiles) || rawFiles.length === 0) {
+      return errTool('передай непустой список путей к файлам в поле files');
+    }
+    if (rawFiles.length > CHAT_FILES_MAX) {
+      return errTool(`за один вызов можно прикрепить не больше ${CHAT_FILES_MAX} файлов`);
+    }
+    if (args.caption !== undefined && typeof args.caption !== 'string') {
+      return errTool('поле caption должно быть строкой');
+    }
+    const caption = typeof args.caption === 'string' && args.caption.trim() ? args.caption.trim().slice(0, 200) : undefined;
+
+    const ctx = this.app.attachSecurityContext(parent.parentId);
+    const platform = ctx.platform ?? process.platform;
+    const verified: StoredAttachmentFile[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawFiles) {
+      if (typeof raw !== 'string') return errTool('каждый элемент files должен быть строкой с путём к файлу');
+      const res = validateAttachPath(raw, ctx);
+      if (!res.ok) return errTool(`файл не прикреплён: ${res.reason}`);
+      const key = platform === 'win32' || platform === 'darwin' ? res.file.realPath.toLowerCase() : res.file.realPath;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      verified.push(res.file);
+    }
+    if (!verified.length) return errTool('нет файлов для прикрепления');
+
+    const grantId = newGrantId();
+    const mcpToolUseId = extractMcpToolUseId(params);
+    this.app.attachments.record({
+      id: grantId,
+      sessionId: parent.parentId,
+      ...(mcpToolUseId ? { mcpToolUseId } : {}),
+      at: nowIso(),
+      ...(caption ? { caption } : {}),
+      files: verified,
+    });
+    this.app.log(`вложения чата ${parent.parentId}: прикреплено ${verified.length} (${verified.map((f) => f.name).join(', ')})`);
+
+    const lines = verified.map((f) => `- ${f.name} (${formatBytes(f.size)}) — ${f.path}`);
+    return okTool(`Прикреплено в чат (${verified.length}):\n${lines.join('\n')}\n${formatAttachmentMarker(grantId)}`);
   }
 
   private resolveParent(parentRaw: string): { parentId: string; cwd: string } | { error: string } {
@@ -895,7 +983,8 @@ export class QedMcpBridge {
       return errTool(`субагент (${AGENT_LABEL[last.agent]}) не дал ответа: ${last.error || last.status} (session_id=${last.session_id})`);
     }
     const body = last.result?.trim() ? last.result.trim() : '(пустой ответ)';
-    return okTool(`${body}\n\n[QED subagent: ${meta}]`);
+    const attached = last.files?.length ? `\n\nПрикреплённые файлы результата: ${last.files.map((f) => `${f.name} (${f.path})`).join(', ')}` : '';
+    return okTool(`${body}${attached}\n\n[QED subagent: ${meta}]`);
   }
 
   private sendJsonRpc(res: http.ServerResponse, status: number, payload: unknown): void {

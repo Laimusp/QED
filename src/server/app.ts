@@ -144,17 +144,20 @@ import { AgentRows } from './agents.js';
 import { ChatRefusal, LET_GO, heldAskLine, parseAskInput, parsePermissionInput, parsePlanPermission, type HookAnswer } from './chat/asks.js';
 import { REWIND_BUSY, REWIND_FILES_CLAUDE, REWIND_GONE, REWIND_NOT_HERE, REWIND_RUNNING, REWIND_STARTING, rewindFiles, rewindInTerminal, rewindTarget } from './chat/rewind.js';
 import { ChatHub, parseDisplayInput } from './chat/hub.js';
-import { namedFile, openInProgram, saveFileBytes } from './chat/files.js';
+import { namedFileEntry, openInProgram, saveFileBytes } from './chat/files.js';
+import { AttachmentStore, MCP_ATTACH_FILE_TOOL, verifyServingPath, type AttachSecurityContext } from './chat/attachments.js';
 import { readDb } from './chat/sqlite.js';
 import { ChatImages, decodeImages, imageExt } from './chat/images.js';
-import { ChatMessageFiles, MessageOriginals, fileReferencePrompt, isChatCommand, ruToEnLayout } from './chat/delivery.js';
+import { ChatMessageFiles, MessageOriginals, fileReferencePrompt, isChatCommand, messageFilesRoot, ruToEnLayout } from './chat/delivery.js';
 import { ChatInput, SEND_NOT_LIVE, SEND_WINDOW_OPEN, pasteText, type Pictures } from './chat/input.js';
 import { SubagentManager } from './subagent.js';
 import { isReadOnlyClaudeTool } from './readonly-policy.js';
 import { QedMcpBridge } from './mcp/server.js';
 import { ESC_SETTLE_MS, createJournalChat } from './chat/journal.js';
 import { journalFile, samePath } from './chat/paths.js';
-import { agyTranscript } from '../shared/agypaths.js';
+import { agyTranscript, agyMainHome } from '../shared/agypaths.js';
+import { agyHostDir, readHostSpec as readAgyHostSpec } from './agy/launch.js';
+import { codexHostDir } from './codex/session.js';
 import { keepRewindMark, rewindMark, writeRewindMark } from './chat/rewindmark.js';
 import { compactionAfter, planCut } from './chat/journalcut.js';
 import type { CreateJournalChat, UserImageBytes } from './chat/types.js';
@@ -678,6 +681,8 @@ export class App extends EventEmitter {
   readonly originals: MessageOriginals;
   /** temporary files for profile file-mode outgoing messages inside `<cwd>/.qed/sessions/messages/` (T-328) */
   readonly messageFiles: ChatMessageFiles;
+  /** persisted server-verified explicit `attach_file` grants per session (T-350) */
+  readonly attachments: AttachmentStore;
   /** the second opinion (T-072): «Второе мнение» runs `qed review --run` in the background, the answers go to the session */
   readonly reviews: ReviewService;
   /** the merges waiting for the main checkout, tried again by the server; a conflict goes to the task's session (T-117) */
@@ -949,6 +954,7 @@ export class App extends EventEmitter {
     this.agyModels = opts.agyModels ?? new AgyModelsService({ log: this.log });
     this.originals = new MessageOriginals(path.dirname(this.settingsFile), this.log);
     this.messageFiles = new ChatMessageFiles(undefined, this.log);
+    this.attachments = new AttachmentStore(this.settingsFile, this.log);
     const journal = opts.createJournal ?? createJournalChat;
     // a session of a driven agent (T-229, T-249): its chat is told by its driver, not by a journal of Claude Code
     this.chat = new ChatHub({
@@ -956,6 +962,7 @@ export class App extends EventEmitter {
       log: this.log,
       onLiveAgentBind: (parent, childId, toolUse) => this.subagents.onAgentBound(parent, childId, toolUse),
       resolveUserItems: (session, items) => this.originals.resolveItems(session, items),
+      resolveToolFiles: (session, item) => this.attachments.resolveForToolItem(session, item),
     });
     this.subagents = new SubagentManager(this);
     this.mcp = new QedMcpBridge(this);
@@ -5081,19 +5088,64 @@ export class App extends EventEmitter {
     return { text, files: back, ...(warning ? { warning } : {}) };
   }
 
+  /** Security context for validating or serving chat attachments for session `id` (T-350). */
+  attachSecurityContext(id: string): AttachSecurityContext {
+    const owner = this.sessions.resolve(id);
+    const info = this.sessions.get(owner) ?? this.subagents.historicalSession(owner);
+    const cwd = info?.cwd ?? '';
+    const extraBlockedDirs: string[] = [this.images.rootDir, codexHostDir(), agyHostDir(), messageFilesRoot('')];
+    if (cwd) extraBlockedDirs.push(messageFilesRoot(cwd));
+    const allowedScratchDirs: string[] = [];
+    if (info && agentOf(info) === 'antigravity' && info.agy_session) {
+      const serverHome = readAgyHostSpec(owner)?.server?.home;
+      if (serverHome) {
+        allowedScratchDirs.push(path.join(serverHome, '.gemini', 'antigravity-cli', 'brain', info.agy_session, 'scratch'));
+      }
+      allowedScratchDirs.push(path.join(agyMainHome(), '.gemini', 'antigravity-cli', 'brain', info.agy_session, 'scratch'));
+    }
+    return {
+      cwd,
+      settingsFile: this.settingsFile,
+      qedHomeDir: qedHome(),
+      extraBlockedDirs,
+      ...(allowedScratchDirs.length ? { allowedScratchDirs } : {}),
+    };
+  }
+
   /**
-   * `GET /api/sessions/:id/file?path=` (T-206): a file Claude named in the chat of the session (`ChatTextItem.files`) or
-   * sent with SendUserFile (`ChatToolItem.files`, T-221) — no other path is reachable from here. The chat is opened if no board follows it now (a tab of a page reloaded later),
-   * its journal read first. 404 — no such session, or no text or call of it names the file.
+   * `GET /api/sessions/:id/file?path=[&item=]` (T-206, T-221, T-350): a file the chat named, explicitly attached via
+   * `SendUserFile` / `mcp__qed__attach_file`, or surfaced from an allowed finished child subagent result — no other path
+   * is reachable from here. Re-verifies symlink, TOCTOU and service-path protections on every request.
    */
-  async chatFile(id: string, file: string): Promise<ChatFile> {
+  async chatFile(id: string, file: string, itemId?: string, opts?: { requireExists?: boolean }): Promise<ChatFile> {
     if (!file) throw new HttpError(400, { error: 'какой файл — нужен ?path=' });
     const owner = this.openChat(id);
     if (!owner) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
     await this.chat.whenReady(owner);
-    const f = namedFile(this.chat.items(owner), file);
-    if (!f) throw new HttpError(404, { error: 'этого файла в чате нет' });
-    return f;
+    const hit = namedFileEntry(this.chat.composedItems(owner), file, itemId);
+    if (!hit) throw new HttpError(404, { error: 'этого файла в чате нет' });
+
+    let expectedRealPath: string | undefined;
+    let secOwner = owner;
+    if (hit.item.kind === 'tool' && hit.item.name === MCP_ATTACH_FILE_TOOL) {
+      if (hit.item.status !== 'ok') throw new HttpError(404, { error: 'этого файла в чате нет' });
+      const grant = this.attachments.findGrantForFile(owner, hit.file.path, hit.item.id);
+      if (!grant) throw new HttpError(404, { error: 'этого файла в чате нет' });
+      expectedRealPath = grant.file.realPath;
+    } else if (hit.item.kind === 'agent') {
+      if (!hit.item.agent || hit.item.status !== 'ok') throw new HttpError(404, { error: 'этого файла в чате нет' });
+      const access = this.subagents.canParentAccessChildFile(owner, hit.item.agent, hit.file.path);
+      if (!access.allowed) throw new HttpError(404, { error: 'этого файла в чате нет' });
+      expectedRealPath = access.expectedRealPath;
+      secOwner = hit.item.agent;
+    }
+
+    const check = verifyServingPath(hit.file.path, this.attachSecurityContext(secOwner), expectedRealPath);
+    if (!check.ok) {
+      if (check.kind === 'denied') throw new HttpError(404, { error: 'этого файла в чате нет' });
+      if (opts?.requireExists) throw new HttpError(404, { error: 'файла уже нет на диске' });
+    }
+    return hit.file;
   }
 
   /**
@@ -5118,7 +5170,8 @@ export class App extends EventEmitter {
    * is gone from the disk; 409 — it cannot be started (why).
    */
   async openChatFile(id: string, body: Record<string, unknown>): Promise<void> {
-    const f = await this.chatFile(id, typeof body.path === 'string' ? body.path : '');
+    const item = typeof body.item === 'string' && body.item ? body.item : undefined;
+    const f = await this.chatFile(id, typeof body.path === 'string' ? body.path : '', item);
     if (f.kind !== 'table' && f.kind !== 'doc') throw new HttpError(400, { error: 'в программе ПК открываются только таблицы и документы — остальное открывается в чате' });
     if (!fs.existsSync(f.path)) throw new HttpError(404, { error: 'файла уже нет на диске' });
     const why = openInProgram(f.path);
@@ -5131,8 +5184,8 @@ export class App extends EventEmitter {
    * of a workbook — the PC board and the devices alike. 400 — not a kind the board edits; 404 — as `chatFile`, or the
    * file is gone; 409 — changed on the disk since the board read it, or a program holds it; 428 — no `If-Match`.
    */
-  async saveChatFile(id: string, file: string, bytes: Buffer, ifMatch: string | undefined): Promise<ChatFileSaveResponse> {
-    const f = await this.chatFile(id, file);
+  async saveChatFile(id: string, file: string, bytes: Buffer, ifMatch: string | undefined, itemId?: string): Promise<ChatFileSaveResponse> {
+    const f = await this.chatFile(id, file, itemId);
     if (!chatFileEditable(f.path)) throw new HttpError(400, { error: 'этот файл в чате не правится — открой его в программе' });
     const r = await saveFileBytes(f.path, bytes, ifMatch);
     if (!r.ok) throw new HttpError(r.status, { error: r.error, ...(r.code ? { code: r.code } : {}) });
@@ -5145,8 +5198,8 @@ export class App extends EventEmitter {
    * (`table`), or the rows of the person's query (`sql`), read in a process of its own (sqlite.ts); `signal` — the asker
    * went away, the read is stopped. 400 — not a base, a wrong or too long query (why); 404 — as `chatFile`.
    */
-  async chatFileDb(id: string, file: string, ask: { table?: string; offset?: number; limit?: number; sql?: string }, signal?: AbortSignal): Promise<ChatFileDbResponse> {
-    const f = await this.chatFile(id, file);
+  async chatFileDb(id: string, file: string, ask: { table?: string; offset?: number; limit?: number; sql?: string }, signal?: AbortSignal, itemId?: string): Promise<ChatFileDbResponse> {
+    const f = await this.chatFile(id, file, itemId);
     const r = await readDb(ask.sql !== undefined ? { mode: 'query', file: f.path, sql: ask.sql } : { mode: 'table', file: f.path, table: ask.table, offset: ask.offset ?? 0, limit: ask.limit ?? CHAT_DB_ROWS_MAX }, undefined, signal);
     if (!r.ok) throw new HttpError(400, { error: r.error });
     return r.data;

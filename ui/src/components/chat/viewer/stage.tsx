@@ -12,8 +12,16 @@ export interface StageProps {
   file: ChatFile;
   /** where its bytes are: `GET` with the cookie of the board (a device too) */
   url: string;
+  /** Optional chat item id binding the file to a specific message/call/agent result (T-350). */
+  itemId?: string;
   /** it cannot be shown: the card «Не открылось» with `why` (for a person) and «Скачать» */
   onFail(why?: string): void;
+}
+
+export class LoadHttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
 }
 
 export interface Loaded<T> {
@@ -32,7 +40,7 @@ async function load(url: string, signal?: AbortSignal, range?: number): Promise<
     } catch {
       /* not JSON */
     }
-    throw new Error(why);
+    throw new LoadHttpError(res.status, why);
   }
   return res;
 }

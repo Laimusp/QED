@@ -143,10 +143,10 @@ export interface DeviceHttp {
   authenticate(cookieHeader: string | string[] | undefined): DeviceAuth | null;
   /** the device has the «Настройки» right (board && settings; T-341) */
   canSettings?(auth: DeviceAuth): boolean;
-  /** POST /api/sessions/:id/file/ticket (T-299): short-lived single-file ticket for this device, session and file path */
-  issueFileTicket?(auth: DeviceAuth, session: string, filePath: string): ChatFileTicketResponse;
-  /** GET /api/sessions/:id/file?path=&ticket= (T-299): authenticate a single file fetch when an external browser lacks the PWA cookie */
-  authenticateFileTicket?(ticket: string | null, session: string, filePath: string): DeviceAuth | null;
+  /** POST /api/sessions/:id/file/ticket (T-299, T-350): short-lived single-file ticket for this device, session, file path and optional item */
+  issueFileTicket?(auth: DeviceAuth, session: string, filePath: string, item?: string): ChatFileTicketResponse;
+  /** GET /api/sessions/:id/file?path=&ticket=[&item=] (T-299, T-350): authenticate a single file fetch when an external browser lacks the PWA cookie */
+  authenticateFileTicket?(ticket: string | null, session: string, filePath: string, item?: string): DeviceAuth | null;
   /** GET /api/me of a paired device; `setCookie` — the cookie again when it is old */
   me(auth: DeviceAuth): { body: MeResponse; setCookie: string | null };
   /** DELETE /api/me: the device unpairs itself; returns the Set-Cookie that removes its cookie */
@@ -786,18 +786,20 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     res.end(method === 'HEAD' ? undefined : img.bytes);
     return;
   }
-  // a file Claude named in the chat (T-206): the PC board and the devices alike — a picture, a video that seeks
+  // a file Claude named in the chat (T-206, T-350): the PC board and the devices alike — a picture, a video that seeks
   m = matchPath(p, `${ROUTES.sessions}/:id/file`);
   if (m && (method === 'GET' || method === 'HEAD')) {
-    const f = await app.chatFile(m.id, url.searchParams.get('path') ?? '');
+    const item = url.searchParams.get('item') || undefined;
+    const f = await app.chatFile(m.id, url.searchParams.get('path') ?? '', item);
     await sendChatFile(req, res, f, url.searchParams.get('download') === '1', method === 'HEAD', opts.log, deviceViaTicket.has(res));
     return;
   }
   // the board saves a file of the chat it edited (T-309): a text, a csv, a workbook's cells — the new bytes whole
   if (m && method === 'PUT') {
     const ifMatch = typeof req.headers['if-match'] === 'string' ? req.headers['if-match'] : undefined;
+    const item = url.searchParams.get('item') || undefined;
     const bytes = await readBytes(req, CHAT_FILE_SAVE_BYTES, `файл больше ${Math.round(CHAT_FILE_SAVE_BYTES / (1024 * 1024))} МБ — правь его в программе`);
-    const saved = await app.saveChatFile(m.id, url.searchParams.get('path') ?? '', bytes, ifMatch);
+    const saved = await app.saveChatFile(m.id, url.searchParams.get('path') ?? '', bytes, ifMatch, item);
     noteBoard();
     sendJson(res, 200, saved satisfies ChatFileSaveResponse);
     return;
@@ -809,13 +811,15 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
       const v = url.searchParams.get(k);
       return v === null || v === '' ? undefined : Number(v);
     };
-    sendJson(res, 200, (await app.chatFileDb(m.id, url.searchParams.get('path') ?? '', { table: url.searchParams.get('table') ?? undefined, offset: num('offset'), limit: num('limit') }, closedSignal(res))) satisfies ChatFileDbResponse);
+    const item = url.searchParams.get('item') || undefined;
+    sendJson(res, 200, (await app.chatFileDb(m.id, url.searchParams.get('path') ?? '', { table: url.searchParams.get('table') ?? undefined, offset: num('offset'), limit: num('limit') }, closedSignal(res), item)) satisfies ChatFileDbResponse);
     return;
   }
   if (m && method === 'POST') {
     const body = asObject(await readJson(req));
     if (typeof body.sql !== 'string') throw new HttpError(400, { error: 'запрос: sql — строка' });
-    sendJson(res, 200, (await app.chatFileDb(m.id, typeof body.path === 'string' ? body.path : '', { sql: body.sql }, closedSignal(res))) satisfies ChatFileDbResponse);
+    const item = typeof body.item === 'string' && body.item ? body.item : undefined;
+    sendJson(res, 200, (await app.chatFileDb(m.id, typeof body.path === 'string' ? body.path : '', { sql: body.sql }, closedSignal(res), item)) satisfies ChatFileDbResponse);
     return;
   }
   m = matchPath(p, `${ROUTES.sessions}/:id/file/open`);
@@ -826,7 +830,7 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     res.end();
     return;
   }
-  // short-lived single-file ticket for an external tab or large download on a paired device (T-299)
+  // short-lived single-file ticket for an external tab or large download on a paired device (T-299, T-350)
   m = matchPath(p, `${ROUTES.sessions}/:id/file/ticket`);
   if (m && method === 'POST') {
     if (!device) throw new HttpError(400, { error: DEVICE_ONLY_ERROR, code: 'device-only' } satisfies ErrorResponse);
@@ -834,8 +838,9 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     const auth = deviceAuthed.get(res);
     if (!auth) throw new HttpError(401, { error: UNPAIRED_ERROR, code: 'unpaired' } satisfies ErrorResponse);
     const body = asObject(await readJson(req));
-    const f = await app.chatFile(m.id, typeof body.path === 'string' ? body.path : '');
-    sendJson(res, 200, device.issueFileTicket(auth, m.id, f.path) satisfies ChatFileTicketResponse);
+    const item = typeof body.item === 'string' && body.item ? body.item : undefined;
+    const f = await app.chatFile(m.id, typeof body.path === 'string' ? body.path : '', item, { requireExists: true });
+    sendJson(res, 200, device.issueFileTicket(auth, m.id, f.path, item) satisfies ChatFileTicketResponse);
     return;
   }
   m = matchPath(p, `${ROUTES.sessions}/:id/answer`);
@@ -1411,7 +1416,7 @@ async function deviceRoutes(dev: DeviceHttp, req: http.IncomingMessage, res: htt
     const fileMatch = matchPath(p, `${ROUTES.sessions}/:id/file`);
     const ticket = fileMatch ? url.searchParams.get('ticket') : null;
     if (fileMatch && ticket && dev.authenticateFileTicket) {
-      auth = dev.authenticateFileTicket(ticket, fileMatch.id, url.searchParams.get('path') ?? '');
+      auth = dev.authenticateFileTicket(ticket, fileMatch.id, url.searchParams.get('path') ?? '', url.searchParams.get('item') || undefined);
       if (auth) deviceViaTicket.add(res);
     }
   }
@@ -2086,16 +2091,17 @@ async function sendChatFile(req: http.IncomingMessage, res: http.ServerResponse,
   if (!type) throw new HttpError(404, { error: 'этого файла в чате нет' });
   let big: fs.BigIntStats;
   try {
-    big = await fs.promises.stat(f.path, { bigint: true });
+    big = await fs.promises.lstat(f.path, { bigint: true });
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') throw new HttpError(404, { error: 'файла уже нет на диске' });
     throw e;
   }
-  if (!big.isFile()) throw new HttpError(404, { error: 'файла уже нет на диске' });
+  if (big.isSymbolicLink() || !big.isFile()) throw new HttpError(404, { error: 'файла уже нет на диске' });
   const etag = fileEtag(big);
   const st = { size: Number(big.size), mtime: big.mtime };
   res.setHeader('Content-Type', type.mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', noStore ? 'private, no-store' : 'private, no-cache');
   res.setHeader('ETag', etag);

@@ -214,7 +214,7 @@ export const TextBlock = memo(function TextBlock({ item }: { item: ChatTextItem 
   return (
     <>
       <ChatMarkdown text={item.text} refs={refs} />
-      <ChatFiles files={item.files} />
+      <ChatFiles files={item.files} itemId={item.id} />
     </>
   );
 });

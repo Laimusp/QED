@@ -3,10 +3,10 @@
  * line ends as they were — a save writes the file back the way it was written.
  */
 
-/** A text of the file as it was written: UTF-8 (a BOM kept apart), else Windows-1251 (old Russian files); null — not a text. */
+/** A text of the file as it was written: UTF-8 (a BOM kept apart), UTF-16 LE/BE with BOM, or Windows-1251; null — not a text. */
 export interface DecodedText {
   text: string;
-  encoding: 'utf-8' | 'windows-1251';
+  encoding: 'utf-8' | 'windows-1251' | 'utf-16le' | 'utf-16be';
   bom: boolean;
   /** most line ends are `\r\n`: a new line of an edit gets them */
   crlf: boolean;
@@ -17,13 +17,41 @@ export interface DecodedText {
   mixed?: { lines: string[]; ends: string[] };
 }
 
+function finalizeDecoded(text: string, encoding: DecodedText['encoding'], bom: boolean): DecodedText {
+  const crlfs = text.match(/\r\n/g)?.length ?? 0;
+  const lfs = (text.match(/\n/g)?.length ?? 0) - crlfs;
+  const crs = (text.match(/\r/g)?.length ?? 0) - crlfs;
+  const crlf = crlfs > lfs + crs;
+  const kinds = (crlfs > 0 ? 1 : 0) + (lfs > 0 ? 1 : 0) + (crs > 0 ? 1 : 0);
+  if (kinds < 2) return { text, encoding, bom, crlf };
+  const ends = text.match(/\r\n|\n|\r/g) ?? [];
+  return { text, encoding, bom, crlf, mixed: { lines: text.split(/\r\n|\n|\r/), ends } };
+}
+
 /**
- * Bytes → text, or null when they are no text (a zero byte in the first 8 КБ, as git decides). `partial` — the bytes are
- * the start of a larger file: a letter cut at their end is dropped (a whole file with a bad last byte is no UTF-8 — it
- * is read as Windows-1251 and not edited, never saved without its last letter).
+ * Bytes → text, or null when they are no text (a zero byte in the first 8 КБ, as git decides; UTF-16 LE/BE with BOM
+ * is decoded first because ASCII letters in UTF-16 carry zero high bytes). `partial` — the bytes are the start of a
+ * larger file: a letter cut at their end is dropped.
  */
 export function decodeText(buf: ArrayBuffer | Uint8Array, opts: { partial?: boolean } = {}): DecodedText | null {
   const b = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const isUtf16Le = b.length >= 2 && b[0] === 0xff && b[1] === 0xfe && !(b.length >= 4 && b[2] === 0x00 && b[3] === 0x00);
+  const isUtf16Be = b.length >= 2 && b[0] === 0xfe && b[1] === 0xff;
+  if (isUtf16Le || isUtf16Be) {
+    const encoding: DecodedText['encoding'] = isUtf16Le ? 'utf-16le' : 'utf-16be';
+    let body = b.subarray(2);
+    if (body.length % 2 === 1) {
+      if (!opts.partial) return null;
+      body = body.subarray(0, body.length - 1);
+    }
+    if (opts.partial && body.length >= 2) {
+      const hi = isUtf16Le ? (body[body.length - 1] << 8) | body[body.length - 2] : (body[body.length - 2] << 8) | body[body.length - 1];
+      if (hi >= 0xd800 && hi <= 0xdbff) body = body.subarray(0, body.length - 2);
+    }
+    const text = new TextDecoder(encoding).decode(body);
+    if (text.slice(0, 4096).includes('\u0000')) return null;
+    return finalizeDecoded(text, encoding, true);
+  }
   const head = b.subarray(0, Math.min(b.length, 8192));
   if (head.includes(0)) return null;
   const bom = b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf;
@@ -42,14 +70,7 @@ export function decodeText(buf: ArrayBuffer | Uint8Array, opts: { partial?: bool
       encoding = 'windows-1251';
     }
   }
-  const crlfs = text.match(/\r\n/g)?.length ?? 0;
-  const lfs = (text.match(/\n/g)?.length ?? 0) - crlfs;
-  const crs = (text.match(/\r/g)?.length ?? 0) - crlfs;
-  const crlf = crlfs > lfs + crs;
-  const kinds = (crlfs > 0 ? 1 : 0) + (lfs > 0 ? 1 : 0) + (crs > 0 ? 1 : 0);
-  if (kinds < 2) return { text, encoding, bom, crlf };
-  const ends = text.match(/\r\n|\n|\r/g) ?? [];
-  return { text, encoding, bom, crlf, mixed: { lines: text.split(/\r\n|\n|\r/), ends } };
+  return finalizeDecoded(text, encoding, bom);
 }
 
 /** The length of `b` without a UTF-8 letter cut at its end. */

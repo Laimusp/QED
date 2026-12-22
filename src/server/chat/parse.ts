@@ -999,6 +999,7 @@ export function toolTitle(name: string, input: Obj, cwd: string): string {
       t = questionsOf(input)[0]?.question ?? '';
       break;
     case 'SendUserFile':
+    case 'mcp__qed__attach_file':
       // the caption; without one — the names of the files sent (not its `status`, the first other string)
       t = firstLine(s('caption')) || (Array.isArray(input.files) ? input.files.filter((f): f is string => typeof f === 'string').map((f) => path.posix.basename(f.replace(/\\/g, '/'))).join(', ') : '');
       break;

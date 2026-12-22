@@ -151,8 +151,8 @@ export interface FindOptions {
 
 function diskSize(file: string): number | undefined {
   try {
-    const st = fs.statSync(file, { throwIfNoEntry: false });
-    return st?.isFile() ? st.size : undefined;
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    return st && !st.isSymbolicLink() && st.isFile() ? st.size : undefined;
   } catch {
     return undefined; // a name the OS refuses (too long, a device name)
   }
@@ -362,19 +362,45 @@ export function sentFiles(paths: unknown, cwd: string, o: FindOptions = {}): Cha
   return files;
 }
 
+export interface NamedFileHit {
+  file: ChatFile;
+  item: Extract<ChatItem, { kind: 'text' | 'tool' | 'agent' }>;
+}
+
 /**
- * The file `file` (a `ChatFile.path` as the board sends it back) a text of the conversation names or a SendUserFile call
- * of it sent; undefined — none does.
+ * Resolves `file` (a `ChatFile.path` as the board sends it back) together with the specific chat item authorizing it:
+ * a settled text naming a known file type, a confirmed non-error SendUserFile / attach_file / ImageGeneration tool call,
+ * or a finished child agent result (`ChatAgentItem.files`). When `itemId` is given, only that exact item is accepted.
  */
-export function namedFile(items: readonly ChatItem[], file: string): ChatFile | undefined {
+export function namedFileEntry(items: readonly ChatItem[], file: string, itemId?: string): NamedFileHit | undefined {
   if (!file) return undefined;
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
-    if ((it.kind !== 'text' && it.kind !== 'tool') || !it.files) continue;
-    const f = it.files.find((x) => x.path === file);
-    if (f) return f;
+    if (itemId && it.id !== itemId) continue;
+    if (it.kind === 'text') {
+      if (it.live || !it.files) continue;
+      const f = it.files.find((x) => x.path === file);
+      if (f) return { file: f, item: it };
+    } else if (it.kind === 'tool') {
+      if (!it.files || it.status === 'error') continue;
+      if (it.name === 'mcp__qed__attach_file' && it.status !== 'ok') continue;
+      const f = it.files.find((x) => x.path === file);
+      if (f) return { file: f, item: it };
+    } else if (it.kind === 'agent') {
+      if (!it.files || it.status !== 'ok') continue;
+      const f = it.files.find((x) => x.path === file);
+      if (f) return { file: f, item: it };
+    }
   }
   return undefined;
+}
+
+/**
+ * The file `file` (a `ChatFile.path` as the board sends it back) a text of the conversation names, a SendUserFile /
+ * attach_file call sent, or an allowed finished child agent attached; undefined — none does.
+ */
+export function namedFile(items: readonly ChatItem[], file: string, itemId?: string): ChatFile | undefined {
+  return namedFileEntry(items, file, itemId)?.file;
 }
 
 /** The bytes a `Range` asks for (inclusive). */

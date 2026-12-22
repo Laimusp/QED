@@ -8,6 +8,7 @@ import type { AgentKind, ChatAgent, ChatAgentItem, ChatAgentState } from '@share
 import { AGENT_LABEL, CHAT_AGENT_STATE_LABEL, plural } from '@shared/labels';
 import { IcCheck, IcChevronRight, IcSpinner, IcStop } from '../../icons2';
 import { ChatMarkdown } from './ChatMarkdown';
+import { ChatFiles } from './Files';
 import { useChatEnv } from './env';
 import { agentCounts, agentRows, agentTime, duration } from './feed';
 import { useNow } from './useNow';
@@ -103,6 +104,7 @@ export const AgentCall = memo(function AgentCall({ item, agent, defaultOpen = fa
   const isLiveChild = !!agent?.session_id;
   const expandable = !isLiveChild && (!running || !!agent);
   const expanded = expandable && open;
+  const files = state === 'done' ? (item.files?.length ? item.files : agent?.files) : undefined;
   return (
     <div className={`ca${expanded ? ' open' : ''}${flat ? ' flat' : ''}${isLiveChild ? ' live-child' : ''} st-${state}`} data-rw={item.id}>
       <button
@@ -137,6 +139,7 @@ export const AgentCall = memo(function AgentCall({ item, agent, defaultOpen = fa
           </span>
         )}
       </button>
+      {files && files.length > 0 && <ChatFiles files={files} itemId={item.id} />}
       {expanded && (
         <div className="ca-body">
           {agent?.result ? (

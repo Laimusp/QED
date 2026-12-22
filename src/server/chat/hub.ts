@@ -39,6 +39,7 @@ import {
   CHAT_RING,
   type ChatAgent,
   type ChatAgentItem,
+  type ChatFile,
   type ChatItem,
   type ChatOp,
   type ChatPlanItem,
@@ -108,6 +109,8 @@ export interface ChatHubOptions {
   onLiveAgentBind?: (parent: string, childId: string, toolUse: string) => void;
   /** resolves transformed user messages (`ChatUserItem.id → originalText`) so the feed always shows the person's text (T-328) */
   resolveUserItems?: (session: string, items: readonly ChatItem[]) => ReadonlyMap<string, string>;
+  /** resolves server-verified files attached by `mcp__qed__attach_file` for a confirmed tool item (T-350) */
+  resolveToolFiles?: (session: string, item: ChatToolItem) => ChatFile[] | undefined;
 }
 
 /** How to open the channel of a session. */
@@ -745,6 +748,15 @@ export class ChatHub extends EventEmitter {
     return ch && !ch.closed ? ch.journal.items() : [];
   }
 
+  /**
+   * The composed conversation of `session` as the boards see it (hydrated `mcp__qed__attach_file` tool rows, projected
+   * child agent plaques, hook overlays); used by file authorization (`App.chatFile`, T-350).
+   */
+  composedItems(session: string): readonly ChatItem[] {
+    const ch = this.channels.get(session);
+    return ch && !ch.closed ? this.compose(ch) : [];
+  }
+
   /** The person's original text for user item `itemId` when transformed by a profile (T-328), else `fallback`. */
   displayUserText(session: string, itemId: string, fallback: string): string {
     const ch = this.channels.get(session);
@@ -1132,6 +1144,11 @@ export class ChatHub extends EventEmitter {
             if (projected.newlyBound) this.collectSuppressedBgNotes(ch, item.id, out);
             continue;
           }
+          const hydrated = this.hydrateToolItem(ch.session, item);
+          if (hydrated !== item) {
+            out.push({ ...op, item: hydrated });
+            continue;
+          }
         }
         if (this.isSuppressedBgNote(ch, item)) continue;
         if (item.kind === 'user') {
@@ -1418,6 +1435,8 @@ export class ChatHub extends EventEmitter {
           if (projected.item.kind === 'agent' && projected.item.agent) pairedChildren.add(projected.item.agent);
           continue;
         }
+        rawProjected.push(this.hydrateToolItem(ch.session, item));
+        continue;
       }
       if (item.kind === 'user') {
         const original = userText?.get(item.id);
@@ -1522,6 +1541,18 @@ export class ChatHub extends EventEmitter {
         }
       }
     }
+  }
+
+  /** Hydrates `mcp__qed__attach_file` tool rows ONLY with server-verified attachment grants for this exact session and item (T-350). */
+  private hydrateToolItem(session: string, item: ChatToolItem): ChatToolItem {
+    if (item.name !== 'mcp__qed__attach_file') return item;
+    const verified = item.status === 'ok' ? this.o.resolveToolFiles?.(session, item) : undefined;
+    if (verified?.length) return { ...item, files: verified };
+    if (item.files) {
+      const { files: _dropped, ...rest } = item;
+      return rest;
+    }
+    return item;
   }
 
   private projectToolItem(
@@ -1739,7 +1770,7 @@ const QED_AGENT_SHELL = new Set(['Bash', 'PowerShell']);
 const MCP_QED_CALL = 'mcp__qed__call_agent';
 const MCP_QED_START = 'mcp__qed__start_agent';
 const MCP_QED_PLAQUE = new Set([MCP_QED_CALL, MCP_QED_START]);
-const MCP_QED_NON_PLAQUE = new Set(['mcp__qed__wait_agent', 'mcp__qed__list_agents', 'mcp__qed__close_chat']);
+const MCP_QED_NON_PLAQUE = new Set(['mcp__qed__wait_agent', 'mcp__qed__list_agents', 'mcp__qed__close_chat', 'mcp__qed__attach_file']);
 const MCP_MOVED_BG_RE = /\bmoved to the background as task ([A-Za-z0-9_-]+)\b/i;
 const MCP_BG_TASK_NOTE_RE = /^MCP task ([A-Za-z0-9_-]+)(?:\s+\(([^)]+)\))?/;
 const QED_AGENT_CMD_RE = /(?:^|[\n;&|(]|(?:-c|-lc|-Command)\s+["']?)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:&\s*)?(?:"[^"]*qed(?:\.cmd)?"|'[^']*qed(?:\.cmd)?'|qed(?:\.cmd)?|node\s+\S*cli\.js)\s+agent\b([^\n;&|]*)/i;
@@ -1879,6 +1910,7 @@ function liveAgentItem(tool: ChatToolItem, agent: ChatAgent): ChatAgentItem {
     type: agent.type,
     background: agent.background,
     status: agent.state === 'running' ? 'running' : agent.state === 'failed' ? 'error' : 'ok',
+    ...(agent.state === 'done' && agent.files?.length ? { files: agent.files } : {}),
   };
 }
 
@@ -1892,6 +1924,7 @@ function syntheticAgentItem(agent: ChatAgent): ChatAgentItem {
     type: agent.type,
     background: agent.background,
     status: agent.state === 'running' ? 'running' : agent.state === 'failed' ? 'error' : 'ok',
+    ...(agent.state === 'done' && agent.files?.length ? { files: agent.files } : {}),
   };
 }
 

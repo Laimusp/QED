@@ -134,7 +134,7 @@ async function readBook(data: ArrayBuffer, ext: string): Promise<{ book: Book; t
   return { book, text: null };
 }
 
-export default function SheetStage({ file, url, onFail }: StageProps) {
+export default function SheetStage({ file, url, itemId, onFail }: StageProps) {
   const { actions } = useChatEnv();
   const { touch } = useViewer();
   const ext = chatFileExt(file.name);
@@ -591,7 +591,7 @@ export default function SheetStage({ file, url, onFail }: StageProps) {
         setNotice({ text: `Не сохранилось: с правками файл больше ${fileSizeWords(CHAT_FILE_SAVE_BYTES)} — правь его в Excel`, error: true });
         return;
       }
-      const res = await actions.saveFile(file.path, bytes, l.etag);
+      const res = await actions.saveFile(file.path, bytes, l.etag, itemId);
       if (!res.ok) {
         setNotice(
           res.code === 'changed'

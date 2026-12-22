@@ -2749,10 +2749,14 @@ button.ct-row:hover .ct-title,
   gap: 8px;
   margin-top: 12px;
 }
-/* files Claude sent (SendUserFile, T-221): under the call's row, from where its title starts (8 + icon 16 + gap 10) */
+/* files Claude sent (SendUserFile, T-221) or explicitly attached (attach_file, T-350): under the call's row, from where its title starts (8 + icon 16 + gap 10) */
 .ct > .cf-row {
   margin: 4px 0 8px;
   padding-left: 34px;
+}
+/* files explicitly attached by a finished live child subagent (T-350): under its plaque */
+.ca > .cf-row {
+  margin: 0 12px 10px 38px;
 }
 /* a card of the chat (as an agent's): the face 40, the name over «Таблица · 24 КБ»; a press — the whole card */
 .cf {

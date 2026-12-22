@@ -149,13 +149,17 @@ describe('hook session-start', () => {
     expect(claimsDone(OUTSIDE_TASKS_RULE)).toBe(false);
     expect(claimsDone(ASK_RULE)).toBe(false);
     expect(claimsDone(FILE_RULE)).toBe(false);
-    // T-242: «приложи в чат» goes straight to SendUserFile (how to load it when deferred), else the path on a line;
-    // «сделай артефакт» stays a link
+    // T-242 / T-350: «приложи в чат» goes straight to MCP `attach_file` (or SendUserFile in Claude Code), else the path on a line;
+    // «сделай артефакт» stays a link; distinguish «прикрепил» vs «создан»
+    expect(FILE_RULE).toContain('`attach_file` MCP `qed`');
+    expect(FILE_RULE).toContain('включая `.txt`');
     expect(FILE_RULE).toContain('ToolSearch «select:SendUserFile»');
+    expect(FILE_RULE).toContain('«Прикрепил» — лишь после ответа инструмента; иначе файл только создан.');
     expect(FILE_RULE).toContain('Инструмента нет — полный путь к файлу отдельной строкой ответа');
+    expect(FILE_RULE).toContain('(не `.txt`)');
     // T-327: recommend backticks around paths so spaces work reliably inline as well
     expect(FILE_RULE).toContain('в обратных кавычках `…`');
-    expect(FILE_RULE).toContain('«Сделай артефакт» — ссылка инструментом Artifact; «…и приложи в чат» — сам файл через SendUserFile, без публикации');
+    expect(FILE_RULE).toContain('«Сделай артефакт» — ссылка Artifact; «…и приложи в чат» — файл через `attach_file`/SendUserFile, без публикации');
     // T-299: any HTML file/report is self-contained and adaptive for phone, laptop and PC by default
     expect(FILE_RULE).toContain('автономный файл без CDN');
     expect(FILE_RULE).toContain('viewport-fit=cover');

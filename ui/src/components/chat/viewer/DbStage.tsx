@@ -21,7 +21,7 @@ function Cell({ v }: { v: ChatDbCell }) {
 
 type Shown = { kind: 'loading' } | { kind: 'ok'; d: ChatFileDbResponse; initial: boolean };
 
-export default function DbStage({ file, onFail }: StageProps) {
+export default function DbStage({ file, itemId, onFail }: StageProps) {
   const { actions } = useChatEnv();
   const { touch } = useViewer();
   const [shown, setShown] = useState<Shown>({ kind: 'loading' });
@@ -43,7 +43,7 @@ export default function DbStage({ file, onFail }: StageProps) {
       const n = ++seq.current;
       setBusy(true);
       try {
-        const d = await actions.fileDb(file.path, ask);
+        const d = await actions.fileDb(file.path, ask, itemId);
         if (n !== seq.current) return;
         // a query counts no tables (their rows null): the counts of the last page stay
         setTables((old) => d.tables.map((t) => (t.rows !== null || !old ? t : { ...t, rows: old.find((o) => o.name === t.name)?.rows ?? null })));
@@ -57,7 +57,7 @@ export default function DbStage({ file, onFail }: StageProps) {
         if (n === seq.current) setBusy(false);
       }
     },
-    [actions, file.path],
+    [actions, file.path, itemId],
   );
 
   useEffect(() => {

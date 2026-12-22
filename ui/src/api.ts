@@ -200,7 +200,7 @@ export const rest = {
   /** Short-lived single-file ticket for an external tab or large download on a device (T-299); PC → 400. */
   fileTicket: (id: string, body: ChatFileTicketRequest) => request<ChatFileTicketResponse>('POST', `${ROUTES.sessions}/${encodeURIComponent(id)}/file/ticket`, body),
   /** A SQLite base of the chat (T-309): its tables and a page of rows of one. */
-  fileDb: (id: string, file: string, table: string | undefined, offset: number | undefined, limit: number | undefined) => request<ChatFileDbResponse>('GET', chatFileDbUrl(id, file, table, offset, limit)),
+  fileDb: (id: string, file: string, table: string | undefined, offset: number | undefined, limit: number | undefined, item?: string) => request<ChatFileDbResponse>('GET', chatFileDbUrl(id, file, table, offset, limit, item)),
   /** The rows of a read-only query of a SQLite base of the chat (T-309). */
   fileDbQuery: (id: string, body: ChatFileDbQueryRequest) => request<ChatFileDbResponse>('POST', `${ROUTES.sessions}/${encodeURIComponent(id)}/file/db`, body),
   /** The answer to a question or the plan the hook holds; 409 — answered already (another board) or gone. */

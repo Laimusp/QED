@@ -163,13 +163,26 @@ function cp1251Table(): Map<string, number> {
 }
 
 /** A text → the bytes of a file of `encoding`, a BOM ahead when the file had one. */
-export function encodeCsv(text: string, how: { encoding: 'utf-8' | 'windows-1251'; bom: boolean }): Uint8Array {
+export function encodeCsv(text: string, how: { encoding: 'utf-8' | 'windows-1251' | 'utf-16le' | 'utf-16be'; bom: boolean }): Uint8Array {
   if (how.encoding === 'utf-8') {
     const body = new TextEncoder().encode(text);
     if (!how.bom) return body;
     const out = new Uint8Array(body.length + 3);
     out.set([0xef, 0xbb, 0xbf]);
     out.set(body, 3);
+    return out;
+  }
+  if (how.encoding === 'utf-16le' || how.encoding === 'utf-16be') {
+    const le = how.encoding === 'utf-16le';
+    const offset = how.bom ? 2 : 0;
+    const out = new Uint8Array(offset + text.length * 2);
+    if (how.bom) out.set(le ? [0xff, 0xfe] : [0xfe, 0xff]);
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      const pos = offset + i * 2;
+      out[pos] = le ? code & 0xff : (code >> 8) & 0xff;
+      out[pos + 1] = le ? (code >> 8) & 0xff : code & 0xff;
+    }
     return out;
   }
   const table = cp1251Table();

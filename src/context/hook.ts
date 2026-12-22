@@ -596,11 +596,12 @@ export const ASK_RULE =
  * rides with the consent rule, so it comes back after `/clear` and a compaction. No «готово»/«сделано» — Claude may repeat it.
  */
 export const FILE_RULE =
-  '«Приложи в чат» (файл, картинку, HTML, таблицу) — сразу, без поиска по QED: SendUserFile (отложен — сначала ToolSearch «select:SendUserFile»), ' +
-  '`files` — полные пути, `status: "normal"`; доска покажет файлы кнопками. ' +
-  'Инструмента нет — полный путь к файлу отдельной строкой ответа (лучше в обратных кавычках `…`, особенно если в пути есть пробелы или он внутри текста): кнопкой станут картинка, видео, звук, таблица, документ, pdf и html. ' +
-  '«Сделай артефакт» — ссылка инструментом Artifact; «…и приложи в чат» — сам файл через SendUserFile, без публикации; новый — во временную папку сессии (scratchpad), не в проект. ' +
-  'HTML-файл и отчёт — автономный файл без CDN, `localStorage` и `fetch`, адаптивный UI/UX в тёмной палитре QED под телефон (`viewport-fit=cover`, цели ≥ 44 px, таблицы с прокруткой), ноутбук и ПК; для схем и отчётов бери шаблоны `/qed-visual`.';
+  '«Приложи в чат» (TXT, файл, картинку, HTML, таблицу) — сразу: `attach_file` MCP `qed` ' +
+  '(Codex, Antigravity, Claude Code; включая `.txt`) или `SendUserFile` (ToolSearch «select:SendUserFile», `files` — полные пути, `status: "normal"`). ' +
+  '«Прикрепил» — лишь после ответа инструмента; иначе файл только создан. ' +
+  'Инструмента нет — полный путь к файлу отдельной строкой ответа (в обратных кавычках `…`): кнопкой станут только картинка, видео, звук, таблица, документ, pdf и html (не `.txt`). ' +
+  '«Сделай артефакт» — ссылка Artifact; «…и приложи в чат» — файл через `attach_file`/SendUserFile, без публикации; новый — в scratchpad, не в проект. ' +
+  'HTML и отчёт — автономный файл без CDN, `localStorage` и `fetch`, адаптивный UI/UX в тёмной палитре QED под телефон (`viewport-fit=cover`, цели ≥ 44 px, таблицы с прокруткой), ноутбук и ПК; `/qed-visual`.';
 
 /**
  * The rule of a task started at once on the person's word in a chat (T-207, `qed open --now`, the note `startedNow`):

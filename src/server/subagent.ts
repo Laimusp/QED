@@ -31,6 +31,7 @@ import {
   type AgyModel,
   type ChatAgent,
   type ChatAgentState,
+  type ChatFile,
   type ChatItem,
   type ChatUsage,
   type CodexEffort,
@@ -320,6 +321,8 @@ interface SubagentRun {
   toolUses: Set<string>;
   persistedCodexThread?: string;
   persistedAgySession?: string;
+  /** T-350: confirmed files explicitly attached by this finished non-read-only child subagent */
+  files?: ChatFile[];
 }
 
 /** A call by a role (T-293): what its line in `~/.qed/roles-log.jsonl` says. */
@@ -606,7 +609,37 @@ export class SubagentManager {
       ...(status !== 'done' && rec.agent.result ? { error: rec.agent.result } : {}),
       ...(Number.isFinite(startMs) && Number.isFinite(endMs) ? { duration_ms: Math.max(0, endMs - startMs) } : {}),
       ...(rec.agent.model ? { model: rec.agent.model } : {}),
+      ...(status === 'done' && rec.read_only !== true && rec.agent.files?.length ? { files: rec.agent.files } : {}),
     };
+  }
+
+  /**
+   * Authorizes a parent session to access a file surfaced on one of its finished child agent plaques (T-350).
+   * Requires strict parent ownership, non-read-only child, `done` state, and presence in the child's verified result files.
+   */
+  canParentAccessChildFile(parentId: string, childId: string, filePath: string): { allowed: boolean; expectedRealPath?: string } {
+    const cid = this.app.sessions.resolve(childId);
+    const pid = this.app.sessions.resolve(parentId);
+    const run = this.runs.get(cid);
+    if (run) {
+      if (run.parent !== pid || run.readOnly || run.status !== 'done' || !run.files?.length) return { allowed: false };
+      if (!run.files.some((f) => f.path === filePath)) return { allowed: false };
+      const grant = this.app.attachments.findGrantForFile(cid, filePath);
+      if (grant) return { allowed: true, expectedRealPath: grant.file.realPath };
+      // Allow confirmed SendUserFile from the child's own chat (status === 'ok')
+      const sent = this.app.chat.composedItems(cid).some(
+        (it) => it.kind === 'tool' && it.name === 'SendUserFile' && it.status === 'ok' && !!it.files?.some((f) => f.path === filePath),
+      );
+      return { allowed: sent };
+    }
+    const rec = this.store.getChild(cid);
+    if (!rec || rec.parent !== pid || rec.read_only === true || rec.agent.state !== 'done' || !rec.agent.files?.length) {
+      return { allowed: false };
+    }
+    if (!rec.agent.files.some((f) => f.path === filePath)) return { allowed: false };
+    const grant = this.app.attachments.findGrantForFile(cid, filePath);
+    if (grant) return { allowed: true, expectedRealPath: grant.file.realPath };
+    return { allowed: true };
   }
 
   /** `DELETE /api/sessions/subagent/:id`: cancel and stop a child subagent (with `onlyUnstarted`, never kills an already-working child — T-306). */
@@ -718,6 +751,7 @@ export class SubagentManager {
       toolUses: new Set([...(saved?.tool_uses ?? []), ...(saved?.agent.tool_use ? [saved.agent.tool_use] : [])]),
       ...(info.codex_thread ? { persistedCodexThread: info.codex_thread } : {}),
       ...(info.agy_session ? { persistedAgySession: info.agy_session } : {}),
+      ...(saved?.read_only !== true && saved?.agent.state === 'done' && saved?.agent.files?.length ? { files: saved.agent.files } : {}),
       ...(roleName ? { role: { id: '', name: roleName, mode: 'edit' as const, reason: '', project: '', task: null, logged: true } } : {}),
     };
     this.runs.set(info.session_id, run);
@@ -742,10 +776,14 @@ export class SubagentManager {
     const list = this.store.listForParent(parentId);
     for (const rec of list) {
       if (this.runs.has(rec.agent.id)) continue;
+      const normalizedState = rec.agent.state === 'running' ? 'stopped' : rec.agent.state;
+      const allowFiles = normalizedState === 'done' && rec.read_only !== true && !!rec.agent.files?.length;
+      const { files: _oldFiles, ...restAgent } = rec.agent;
       const agent: ChatAgent = {
-        ...rec.agent,
+        ...restAgent,
         // Not live in `this.runs`: normalize any stale `running` state from an unexpected crash/restart
-        state: rec.agent.state === 'running' ? 'stopped' : rec.agent.state,
+        state: normalizedState,
+        ...(allowFiles ? { files: rec.agent.files } : {}),
       };
       this.app.chat.hydrateLiveAgent(parentId, agent, rec.tool_uses);
     }
@@ -867,6 +905,16 @@ export class SubagentManager {
     const answer = outcome.answer.trim();
     if (!answer) {
       this.finishRun(run, 'failed', '', 'Antigravity не вернул ответ → повтори запрос.');
+      return;
+    }
+    if (this.app.attachments.hasGrants(id)) {
+      const seq = ++run.stopSeq;
+      void this.app.chat
+        .readNow(id)
+        .catch(() => undefined)
+        .finally(() => {
+          if (run.stopSeq === seq && run.status === 'running') this.finishRun(run, 'done', answer);
+        });
       return;
     }
     this.finishRun(run, 'done', answer);
@@ -1870,10 +1918,10 @@ export class SubagentManager {
     }
     if (run.stopSeq !== seq || run.status !== 'running') return;
     let answer = hookMsg;
-    if (!answer) {
+    if (!answer || this.app.attachments.hasGrants(run.id)) {
       await this.app.chat.readNow(run.id).catch(() => undefined);
       if (run.stopSeq !== seq || run.status !== 'running') return;
-      answer = latestTextSince(this.app.chat.items(run.id), run.turnItemFloor);
+      if (!answer) answer = latestTextSince(this.app.chat.items(run.id), run.turnItemFloor);
     }
     this.finishRun(run, 'done', answer);
   }
@@ -1889,6 +1937,13 @@ export class SubagentManager {
     run.result = result;
     if (error) run.error = error;
     else delete run.error;
+    if (status === 'done' && !run.readOnly) {
+      const files = this.app.attachments.collectConfirmedFiles(run.id, this.app.chat.composedItems(run.id), this.app.attachSecurityContext(run.id));
+      if (files.length) run.files = files;
+      else delete run.files;
+    } else {
+      delete run.files;
+    }
     const snap = this.app.chat.snapshot(run.id);
     if (snap?.usage) run.usage = snap.usage;
     if (snap?.model && !run.modelLabel) run.modelLabel = snap.model;
@@ -1939,6 +1994,7 @@ export class SubagentManager {
       steps: run.steps,
       ...(run.last ? { last: run.last } : {}),
       ...(run.result ? { result: run.result.slice(0, AGENT_RESULT_MAX) } : run.error && run.status !== 'running' ? { result: run.error.slice(0, LIMITS.lastMessageChars) } : {}),
+      ...(run.status === 'done' && !run.readOnly && run.files?.length ? { files: run.files } : {}),
     };
   }
 
@@ -2015,6 +2071,7 @@ export class SubagentManager {
       duration_ms: Math.max(0, duration_ms),
       ...(usage ? { usage } : {}),
       ...(run.modelLabel ? { model: run.modelLabel } : {}),
+      ...(run.status === 'done' && !run.readOnly && run.files?.length ? { files: run.files } : {}),
     };
   }
 }

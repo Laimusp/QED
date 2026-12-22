@@ -350,9 +350,9 @@ async function switchAgy(sessionId: string, change: SessionAgyRequest): Promise<
 }
 
 /** A table or a document Claude named opens in its program on the PC (T-206); false — not, a notice with the server's words. */
-async function openFile(sessionId: string, file: string): Promise<boolean> {
+async function openFile(sessionId: string, file: string, item?: string): Promise<boolean> {
   try {
-    await rest.openFile(sessionId, { path: file });
+    await rest.openFile(sessionId, { path: file, ...(item ? { item } : {}) });
     return true;
   } catch (e) {
     addToast('error', `${who(sessionId)}: файл не открылся: ${reason(e)}`);
@@ -361,9 +361,9 @@ async function openFile(sessionId: string, file: string): Promise<boolean> {
 }
 
 /** Short-lived single-file ticket for an external tab or large download on a paired device (T-299); null — unavailable or older server. */
-async function requestFileTicket(sessionId: string, file: string): Promise<string | null> {
+async function requestFileTicket(sessionId: string, file: string, item?: string): Promise<string | null> {
   try {
-    return (await rest.fileTicket(sessionId, { path: file })).ticket;
+    return (await rest.fileTicket(sessionId, { path: file, ...(item ? { item } : {}) })).ticket;
   } catch {
     return null;
   }
@@ -373,10 +373,10 @@ async function requestFileTicket(sessionId: string, file: string): Promise<strin
  * Saves a file of the chat the viewer edited (T-309, `PUT …/file`): the new bytes whole with the `ETag` they were read
  * with; the refusal comes back with the server's words (the viewer shows it beside «Сохранить», not as a notice).
  */
-async function saveFile(sessionId: string, file: string, body: Blob | Uint8Array | string, etag: string): Promise<ChatSaveOutcome> {
+async function saveFile(sessionId: string, file: string, body: Blob | Uint8Array | string, etag: string, item?: string): Promise<ChatSaveOutcome> {
   let res: Response;
   try {
-    res = await fetch(chatFileUrl(sessionId, file), { method: 'PUT', headers: { 'if-match': etag, 'content-type': 'application/octet-stream' }, body: body as BodyInit });
+    res = await fetch(chatFileUrl(sessionId, file, false, undefined, item), { method: 'PUT', headers: { 'if-match': etag, 'content-type': 'application/octet-stream' }, body: body as BodyInit });
   } catch (e) {
     return { ok: false, error: `сервер недоступен (${(e as Error).message})` };
   }
@@ -394,10 +394,10 @@ async function saveFile(sessionId: string, file: string, body: Blob | Uint8Array
 }
 
 /** A SQLite base of the chat (T-309): a page of a table or a query's rows; an Error with the server's words. */
-async function fileDb(sessionId: string, file: string, ask: ChatDbAsk) {
+async function fileDb(sessionId: string, file: string, ask: ChatDbAsk, item?: string) {
   try {
-    if ('sql' in ask) return await rest.fileDbQuery(sessionId, { path: file, sql: ask.sql });
-    return await rest.fileDb(sessionId, file, ask.table, ask.offset, ask.limit);
+    if ('sql' in ask) return await rest.fileDbQuery(sessionId, { path: file, sql: ask.sql, ...(item ? { item } : {}) });
+    return await rest.fileDb(sessionId, file, ask.table, ask.offset, ask.limit, item);
   } catch (e) {
     throw new Error(reason(e));
   }
@@ -430,12 +430,12 @@ export function chatActions(sessionId: string): ChatActions {
     retry: (localId) => retryMessage(sessionId, localId),
     discard: (localId) => chatHub.dropLocal(sessionId, localId),
     openTerminal: () => setTabView(sessionId, 'term'),
-    fileUrl: (file, download, ticket) => chatFileUrl(sessionId, file, download, ticket),
+    fileUrl: (file, download, ticket, item) => chatFileUrl(sessionId, file, download, ticket, item),
     userImageUrl: (item, index) => chatImageUrl(sessionId, item, index),
-    fileTicket: (file) => requestFileTicket(sessionId, file),
-    openFile: (file) => openFile(sessionId, file),
-    saveFile: (file, body, etag) => saveFile(sessionId, file, body, etag),
-    fileDb: (file, ask) => fileDb(sessionId, file, ask),
+    fileTicket: (file, item) => requestFileTicket(sessionId, file, item),
+    openFile: (file, item) => openFile(sessionId, file, item),
+    saveFile: (file, body, etag, item) => saveFile(sessionId, file, body, etag, item),
+    fileDb: (file, ask, item) => fileDb(sessionId, file, ask, item),
     restart: () => restartSession(sessionId),
     // as «×» of the tab: a live session is stopped after the person's confirmation
     closeTab: () => void closeTabAsking(sessionId),

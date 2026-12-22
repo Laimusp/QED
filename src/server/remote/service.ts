@@ -959,8 +959,8 @@ export class RemoteService extends EventEmitter {
       hostAllowed: (host) => hostIs(host, new URL(remoteOrigin(cfg)).host),
       authenticate: (cookie) => this.devices.authenticate(cookie),
       canSettings: (auth: DeviceAuth) => this.devices.canSettings(auth.id),
-      issueFileTicket: (auth: DeviceAuth, session: string, filePath: string) => refusal(() => this.devices.issueFileTicket(auth.id, session, filePath)),
-      authenticateFileTicket: (ticket: string | null, session: string, filePath: string) => this.devices.authenticateFileTicket(ticket, session, filePath),
+      issueFileTicket: (auth: DeviceAuth, session: string, filePath: string, item?: string) => refusal(() => this.devices.issueFileTicket(auth.id, session, filePath, item)),
+      authenticateFileTicket: (ticket: string | null, session: string, filePath: string, item?: string) => this.devices.authenticateFileTicket(ticket, session, filePath, item),
       me: (auth: DeviceAuth) => {
         const device = this.devices.get(auth.id);
         if (!device) throw new HttpError(401, { error: UNPAIRED_ERROR, code: 'unpaired' });

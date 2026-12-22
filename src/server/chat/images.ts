@@ -91,6 +91,10 @@ export class ChatImages {
     private readonly log: (line: string) => void = () => {},
   ) {}
 
+  get rootDir(): string {
+    return this.dir;
+  }
+
   /** Writes the pictures of a message of `session`: their absolute paths, in order. Rejects when the disk refuses. */
   save(session: string, images: readonly Buffer[]): Promise<string[]> {
     if (!images.length) return Promise.resolve([]);

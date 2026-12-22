@@ -170,6 +170,7 @@ interface FileTicket {
   device: string;
   session: string;
   path: string;
+  item?: string;
   until: number;
 }
 
@@ -563,14 +564,14 @@ export class DeviceRegistry extends EventEmitter {
    * (iPhone/MacBook/Android) open a chat file in an external browser tab or stream a large download without losing auth.
    * Only the SHA-256 hash lives in memory; revoked immediately when the device loses access.
    */
-  issueFileTicket(deviceId: string, session: string, filePath: string): { ticket: string; expires_at: string } {
+  issueFileTicket(deviceId: string, session: string, filePath: string, item?: string): { ticket: string; expires_at: string } {
     this.sync();
     if (!this.has(deviceId)) throw new Refusal(401, 'это устройство не привязано к ПК → привяжи его кодом с экрана ПК', 'unpaired');
     this.sweepFileTickets();
     const now = this.now();
     const until = now + FILE_TICKET_TTL_MS;
     const ticket = randomSecret();
-    this.fileTickets.set(sha256hex(ticket), { device: deviceId, session, path: filePath, until });
+    this.fileTickets.set(sha256hex(ticket), { device: deviceId, session, path: filePath, ...(item ? { item } : {}), until });
     while (this.fileTickets.size > MAX_FILE_TICKETS) {
       const oldest = this.fileTickets.keys().next().value;
       if (oldest === undefined) break;
@@ -580,14 +581,14 @@ export class DeviceRegistry extends EventEmitter {
   }
 
   /**
-   * Checks a single-file ticket for `GET /api/sessions/:id/file?path=&ticket=` (T-299): valid only while unexpired,
-   * matching the exact session + file path, and while its issuing device is still paired in `devices.json`.
+   * Checks a single-file ticket for `GET /api/sessions/:id/file?path=&ticket=[&item=]` (T-299, T-350): valid only while
+   * unexpired, matching the exact session + file path (+ bound item, if any), and while its issuing device is still paired.
    */
-  authenticateFileTicket(ticket: string | null | undefined, session: string, filePath: string): DeviceAuth | null {
+  authenticateFileTicket(ticket: string | null | undefined, session: string, filePath: string, item?: string): DeviceAuth | null {
     if (!ticket || !SECRET_RE.test(ticket)) return null;
     this.sweepFileTickets();
     const entry = this.fileTickets.get(sha256hex(ticket));
-    if (!entry || entry.session !== session || entry.path !== filePath) return null;
+    if (!entry || entry.session !== session || entry.path !== filePath || (entry.item ?? '') !== (item ?? '')) return null;
     this.sync();
     const d = this.byId(entry.device);
     if (!d || !(d.permissions ?? BOARD_ONLY).board) {

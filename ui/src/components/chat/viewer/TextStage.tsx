@@ -14,7 +14,7 @@ import { useChatEnv } from '../env';
 import { fileSizeWords, fileFormat } from '../fileview';
 import { highlight, type Run } from '../highlight';
 import { keepDraft, peekDraft, takeDraft } from './drafts';
-import { StageTools, TooBigError, decodeText, encodeText, loadBytes, type DecodedText, type StageProps } from './stage';
+import { LoadHttpError, StageTools, TooBigError, decodeText, encodeText, loadBytes, type DecodedText, type StageProps } from './stage';
 import { useDocZoom, useViewer } from './useZoom';
 
 /** A text longer than this is shown by its start (TEXT_HEAD_BYTES) and not edited: a phone would choke on the page. */
@@ -30,6 +30,12 @@ const LANG_OF: Readonly<Record<string, string>> = { mdx: 'md', jsonl: 'json', nd
 
 /** Prose wraps its lines; code keeps them whole (scrolls sideways) with their numbers. */
 const PROSE = new Set(['txt', 'text', 'md', 'markdown', 'mdx', 'rst', 'adoc', 'org', 'log', 'out', 'err', 'srt', 'vtt', 'tex', '']);
+
+const ENCODING_LABEL: Record<Exclude<DecodedText['encoding'], 'utf-8'>, string> = {
+  'windows-1251': 'Windows-1251',
+  'utf-16le': 'UTF-16 LE',
+  'utf-16be': 'UTF-16 BE',
+};
 
 type State = { kind: 'loading' } | { kind: 'ready'; dec: DecodedText; etag: string | null; partial: boolean };
 
@@ -53,7 +59,7 @@ export function highlightLong(text: string, lang: string): Run[] {
   return out;
 }
 
-export default function TextStage({ file, url, onFail }: StageProps) {
+export default function TextStage({ file, url, itemId, onFail }: StageProps) {
   const { actions } = useChatEnv();
   const { touch } = useViewer();
   const ext = chatFileExt(file.name);
@@ -78,9 +84,13 @@ export default function TextStage({ file, url, onFail }: StageProps) {
   useEffect(() => {
     const ctl = new AbortController();
     setSt({ kind: 'loading' });
-    // the size the chat gave may be old: a file that grew past TEXT_FULL_BYTES is read by its start after all
+    // the size the chat gave may be old: a file that grew past TEXT_FULL_BYTES is read by its start after all;
+    // a previously large file truncated to 0 bytes returns 416 on Range → fall back to a whole read
+    const whole = () => loadBytes(url, ctl.signal, undefined, TEXT_FULL_BYTES);
     const head = () => loadBytes(url, ctl.signal, TEXT_HEAD_BYTES);
-    (file.size > TEXT_FULL_BYTES ? head() : loadBytes(url, ctl.signal, undefined, TEXT_FULL_BYTES).catch((e: unknown) => (e instanceof TooBigError ? head() : Promise.reject(e))))
+    (file.size > TEXT_FULL_BYTES
+      ? head().catch((e: unknown) => (e instanceof LoadHttpError && e.status === 416 ? whole() : Promise.reject(e)))
+      : whole().catch((e: unknown) => (e instanceof TooBigError ? head() : Promise.reject(e))))
       .then(({ data, etag, total }) => {
         const partial = data.byteLength < total;
         const dec = decodeText(data, { partial });
@@ -128,7 +138,7 @@ export default function TextStage({ file, url, onFail }: StageProps) {
     const bytes = encodeText(sent, ready.dec);
     setSaving(true);
     setNote(null);
-    const r = await actions.saveFile(file.path, bytes, ready.etag);
+    const r = await actions.saveFile(file.path, bytes, ready.etag, itemId);
     setSaving(false);
     if (!r.ok) {
       setNote({ text: `Не сохранилось: ${r.error}`, error: true, changed: r.code === 'changed' });
@@ -142,7 +152,7 @@ export default function TextStage({ file, url, onFail }: StageProps) {
       keepDraft(draftKey, null);
       setNote({ text: `Сохранено · ${fileSizeWords(r.size)}` });
     } else setNote({ text: `Сохранено · ${fileSizeWords(r.size)} — новые правки ещё не сохранены` });
-  }, [actions, dirty, draftKey, edit, file.path, ready, saving]);
+  }, [actions, dirty, draftKey, edit, file.path, itemId, ready, saving]);
 
   // Ctrl+S saves (never the browser's «save the page»)
   useEffect(() => {
@@ -237,7 +247,7 @@ export default function TextStage({ file, url, onFail }: StageProps) {
       </StageTools>
       {(note || ready.partial || (ready.dec.encoding !== 'utf-8' && chatFileEditable(file.path))) && (
         <div className={`fv-bar${note?.error ? ' err' : ''}`} role={note?.error ? 'alert' : 'status'}>
-          {note ? <span>{note.text}</span> : ready.partial ? <span>Показано начало: {fileSizeWords(TEXT_HEAD_BYTES)} из {fileSizeWords(file.size)} — весь файл в программе или «Скачать»</span> : <span>Кодировка Windows-1251: здесь только чтение, правь в программе</span>}
+          {note ? <span>{note.text}</span> : ready.partial ? <span>Показано начало: {fileSizeWords(TEXT_HEAD_BYTES)} из {fileSizeWords(file.size)} — весь файл в программе или «Скачать»</span> : <span>Кодировка {ready.dec.encoding !== 'utf-8' ? ENCODING_LABEL[ready.dec.encoding] : 'UTF-8'}: здесь только чтение, правь в программе</span>}
           {stale !== null && (
             <>
               {editable && (

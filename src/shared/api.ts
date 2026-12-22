@@ -3271,8 +3271,8 @@ export const CHAT_FILES_MAX = 8;
  * `ticket` — short-lived single-file access ticket from `POST /api/sessions/:id/file/ticket` (for opening a tab or a
  * large download on a device whose standalone PWA cookie jar is isolated from the external browser).
  */
-export function chatFileUrl(session: string, file: string, download = false, ticket?: string): string {
-  return `${ROUTES.sessions}/${encodeURIComponent(session)}/file?path=${encodeURIComponent(file)}${download ? '&download=1' : ''}${ticket ? `&ticket=${encodeURIComponent(ticket)}` : ''}`;
+export function chatFileUrl(session: string, file: string, download = false, ticket?: string, item?: string): string {
+  return `${ROUTES.sessions}/${encodeURIComponent(session)}/file?path=${encodeURIComponent(file)}${download ? '&download=1' : ''}${ticket ? `&ticket=${encodeURIComponent(ticket)}` : ''}${item ? `&item=${encodeURIComponent(item)}` : ''}`;
 }
 
 /**
@@ -3289,6 +3289,8 @@ export function chatImageUrl(session: string, item: string, index: number): stri
  */
 export interface ChatFileOpenRequest {
   path: string;
+  /** Optional chat item id binding the file to a specific message/call/agent result (T-350). */
+  item?: string;
 }
 
 /**
@@ -3298,6 +3300,8 @@ export interface ChatFileOpenRequest {
  */
 export interface ChatFileTicketRequest {
   path: string;
+  /** Optional chat item id bound into the issued ticket (T-350). */
+  item?: string;
 }
 
 export interface ChatFileTicketResponse {
@@ -3381,6 +3385,8 @@ export interface ChatFileDbResponse {
 export interface ChatFileDbQueryRequest {
   path: string;
   sql: string;
+  /** Optional chat item id binding the database file to a specific message/call/agent result (T-350). */
+  item?: string;
 }
 
 /** Rows of a table one page of the base viewer takes. */
@@ -3389,8 +3395,8 @@ export const CHAT_DB_ROWS_MAX = 500;
 export const CHAT_DB_QUERY_ROWS_MAX = 2000;
 
 /** Where the board reads a SQLite base of the chat (T-309): its tables and a page of rows of one of them. */
-export function chatFileDbUrl(session: string, file: string, table?: string, offset = 0, limit = CHAT_DB_ROWS_MAX): string {
-  return `${ROUTES.sessions}/${encodeURIComponent(session)}/file/db?path=${encodeURIComponent(file)}${table ? `&table=${encodeURIComponent(table)}` : ''}&offset=${offset}&limit=${limit}`;
+export function chatFileDbUrl(session: string, file: string, table?: string, offset = 0, limit = CHAT_DB_ROWS_MAX, item?: string): string {
+  return `${ROUTES.sessions}/${encodeURIComponent(session)}/file/db?path=${encodeURIComponent(file)}${table ? `&table=${encodeURIComponent(table)}` : ''}&offset=${offset}&limit=${limit}${item ? `&item=${encodeURIComponent(item)}` : ''}`;
 }
 
 export type ChatToolStatus = 'running' | 'ok' | 'error';
@@ -3429,6 +3435,8 @@ export interface ChatAgentItem extends ChatItemBase {
   /** started in the background: the call returned at once, the agent works on */
   background: boolean;
   status: ChatToolStatus;
+  /** Confirmed files explicitly attached by an allowed finished live child subagent (T-350), ≤ CHAT_FILES_MAX */
+  files?: ChatFile[];
 }
 
 export interface ChatQuestionOption {
@@ -3524,6 +3532,8 @@ export interface ChatAgent {
   model?: string;
   /** T-293: the role a live child subagent was called by (`qed agent --role`): a badge on its plaque */
   role?: string;
+  /** T-350: confirmed files explicitly attached by this finished non-read-only live child subagent */
+  files?: ChatFile[];
 }
 
 // ---------- live inter-environment subagents (T-274, T-275) -----------------------------------------------
@@ -3593,6 +3603,8 @@ export interface SubagentWaitResponse {
   duration_ms?: number;
   usage?: ChatUsage;
   model?: string;
+  /** T-350: confirmed files explicitly attached by this finished non-read-only child subagent */
+  files?: ChatFile[];
 }
 
 /** The chat of a session as the server holds it now: what a board gets when it opens the chat (`chat-open`). */
@@ -3980,7 +3992,7 @@ export function mcpDenyRules(names: readonly string[] = []): string[] {
 /** Built-in QED MCP server name exposed to Claude Code, Codex and Antigravity sessions (T-307). */
 export const QED_MCP_SERVER_NAME = 'qed';
 /** Tool names exposed by the built-in QED MCP bridge (`/mcp?session=<id>`). */
-export const QED_MCP_TOOLS = ['call_agent', 'start_agent', 'wait_agent', 'list_agents', 'close_chat'] as const;
+export const QED_MCP_TOOLS = ['call_agent', 'start_agent', 'wait_agent', 'list_agents', 'close_chat', 'attach_file'] as const;
 export type QedMcpTool = (typeof QED_MCP_TOOLS)[number];
 /** Full MCP tool name for a QED bridge tool (`mcp__qed__call_agent`, etc.). */
 export const qedMcpToolName = (tool: QedMcpTool): string => `mcp__${QED_MCP_SERVER_NAME}__${tool}`;

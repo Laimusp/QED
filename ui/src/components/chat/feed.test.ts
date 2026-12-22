@@ -52,10 +52,11 @@ describe('feed', () => {
     expect(feed[0].id).toBe('a1');
   });
 
-  it('a call that sent files is a row of its own, not folded into a group: its files stay seen (T-221)', () => {
+  it('a call that sent files is a row of its own, not folded into a group: its files stay seen (T-221, T-350)', () => {
     const send: ChatToolItem = { ...tool('s', 'SendUserFile'), files: [{ path: 'C:\\out\\a.png', name: 'a.png', size: 1, kind: 'image' }] };
-    const feed = buildFeed([tool('a'), tool('b'), tool('c'), send, tool('d'), tool('e'), tool('f'), text('t1')]);
-    expect(feed.map((e) => (e.k === 'tools' ? `group:${e.items.length}` : e.id))).toEqual(['group:3', 's', 'group:3', 't1']);
+    const attach: ChatToolItem = { ...tool('at1', 'mcp__qed__attach_file'), files: [{ path: 'C:\\out\\отчёт.txt', name: 'отчёт.txt', size: 1_206_000, kind: 'file' }] };
+    const feed = buildFeed([tool('a'), tool('b'), tool('c'), send, tool('d'), tool('e'), tool('f'), attach, text('t1')]);
+    expect(feed.map((e) => (e.k === 'tools' ? `group:${e.items.length}` : e.id))).toEqual(['group:3', 's', 'group:3', 'at1', 't1']);
     expect(buildFeed([tool('a'), send, tool('b')]).map((e) => e.id)).toEqual(['a', 's', 'b']);
   });
 

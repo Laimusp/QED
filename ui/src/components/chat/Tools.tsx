@@ -49,6 +49,7 @@ export function toolKind(name: string): ToolKind | undefined {
 
 /** The icon of a tool by Claude Code's name: commands, files, edits, searches, the internet, lists, plugged-in servers. */
 export function toolIcon(name: string): (p: IconProps) => ReactElement {
+  if (name === 'mcp__qed__attach_file') return IcFile;
   if (name.startsWith('mcp__')) return IcPlug;
   const kind = toolKind(name);
   if (kind) return KIND_ICON[kind];
@@ -75,7 +76,7 @@ export function toolIcon(name: string): (p: IconProps) => ReactElement {
 
 /** Calls whose title is a phrase (a search, a task, a message), not code: it takes the face of the text. A plugged-in
  *  server's title is its task (codex, antigravity) — a phrase too, unless it is an address or a path. */
-const WORD_TITLES = new Set(['WebSearch', 'Agent', 'Task', 'TodoWrite', 'TaskCreate', 'SendMessage', 'ScheduleWakeup', 'AskUserQuestion', 'ExitPlanMode', 'SendUserFile']);
+const WORD_TITLES = new Set(['WebSearch', 'Agent', 'Task', 'TodoWrite', 'TaskCreate', 'SendMessage', 'ScheduleWakeup', 'AskUserQuestion', 'ExitPlanMode', 'SendUserFile', 'mcp__qed__attach_file']);
 const MACHINE_TEXT = /^(https?:\/\/|[A-Za-z]:[\\/]|\.{0,2}\/|~\/)/;
 const titleClass = (name: string, title: string) =>
   WORD_TITLES.has(name) || (name.startsWith('mcp__') && !MACHINE_TEXT.test(title)) ? 'ct-title words' : 'ct-title';
@@ -192,7 +193,7 @@ export const ToolRow = memo(function ToolRow({ item, defaultOpen = false }: { it
         </div>
       )}
       {open && can && <Details item={item} />}
-      {item.files && item.files.length > 0 && <ChatFiles files={item.files} />}
+      {item.files && item.files.length > 0 && <ChatFiles files={item.files} itemId={item.id} />}
     </div>
   );
 });

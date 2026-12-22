@@ -37,10 +37,10 @@ function triggerAnchorDownload(href: string, name: string): void {
 }
 
 /** Downloads a file inside the PWA cookie jar (same-origin fetch → Blob), falling back to a ticketed URL for large files. */
-async function downloadDeviceFile(actions: ChatActions, file: ChatFile, device: boolean): Promise<void> {
+async function downloadDeviceFile(actions: ChatActions, file: ChatFile, device: boolean, itemId?: string): Promise<void> {
   if (shouldBlobDownload(file, device)) {
     try {
-      const res = await fetch(actions.fileUrl(file.path, true));
+      const res = await fetch(actions.fileUrl(file.path, true, undefined, itemId));
       if (res.ok) {
         const blob = await res.blob();
         const obj = URL.createObjectURL(blob);
@@ -48,12 +48,15 @@ async function downloadDeviceFile(actions: ChatActions, file: ChatFile, device: 
         setTimeout(() => URL.revokeObjectURL(obj), 60_000);
         return;
       }
+      // Server returned an explicit HTTP error (404 disappeared file, 401/403 denied): never save JSON error as the file
+      if (res.status >= 400) return;
     } catch {
       /* fall through to ticketed download */
     }
   }
-  const ticket = device ? await actions.fileTicket(file.path) : null;
-  triggerAnchorDownload(actions.fileUrl(file.path, true, ticket ?? undefined), file.name);
+  const ticket = device ? await actions.fileTicket(file.path, itemId) : null;
+  if (device && !ticket) return;
+  triggerAnchorDownload(actions.fileUrl(file.path, true, ticket ?? undefined, itemId), file.name);
 }
 
 /**
@@ -62,10 +65,18 @@ async function downloadDeviceFile(actions: ChatActions, file: ChatFile, device: 
  * single-file ticket, and navigates the tab to the ticketed URL. Falls back to same-window navigation if a standalone
  * PWA refused the blank popup.
  */
-async function openDeviceTab(actions: ChatActions, file: ChatFile): Promise<void> {
+async function openDeviceTab(actions: ChatActions, file: ChatFile, itemId?: string): Promise<void> {
   const tab = window.open('', '_blank');
-  const ticket = await actions.fileTicket(file.path);
-  const url = actions.fileUrl(file.path, false, ticket ?? undefined);
+  const ticket = await actions.fileTicket(file.path, itemId);
+  if (!ticket) {
+    try {
+      tab?.close();
+    } catch {
+      /* cross-context */
+    }
+    return;
+  }
+  const url = actions.fileUrl(file.path, false, ticket, itemId);
   if (tab && !tab.closed) {
     try {
       tab.opener = null;
@@ -102,23 +113,23 @@ function kindWords(file: ChatFile): string {
   return CHAT_FILE_FORMAT_LABEL[fileFormat(file) ?? ''] ?? CHAT_FILE_KIND_LABEL.file;
 }
 
-export const ChatFiles = memo(function ChatFiles({ files }: { files: readonly ChatFile[] }) {
+export const ChatFiles = memo(function ChatFiles({ files, itemId }: { files: readonly ChatFile[]; itemId?: string }) {
   const device = useAccess(isDevice);
   const [shown, setShown] = useState<number | null>(null);
   const viewable = files.filter((f) => fileAction(f, device) === 'view');
   return (
     <div className="cf-row">
       {files.map((f) => (
-        <FileButton key={f.path} file={f} action={fileAction(f, device)} onView={() => setShown(viewable.indexOf(f))} />
+        <FileButton key={f.path} file={f} itemId={itemId} action={fileAction(f, device)} onView={() => setShown(viewable.indexOf(f))} />
       ))}
       {/* in <body>, not in the entry: an entry of the feed is `content-visibility: auto` (FeedList), the window is not its part */}
-      {shown !== null && viewable.length > 0 && createPortal(<FileViewer files={viewable} index={Math.min(shown, viewable.length - 1)} onIndex={setShown} onClose={() => setShown(null)} />, document.body)}
+      {shown !== null && viewable.length > 0 && createPortal(<FileViewer files={viewable} itemId={itemId} index={Math.min(shown, viewable.length - 1)} onIndex={setShown} onClose={() => setShown(null)} />, document.body)}
     </div>
   );
 });
 
 /** The face of a file: a picture's thumbnail (its icon while it loads or when it does not), otherwise the icon of its kind. */
-function FileFace({ file, busy }: { file: ChatFile; busy: boolean }) {
+function FileFace({ file, itemId, busy }: { file: ChatFile; itemId?: string; busy: boolean }) {
   const { actions } = useChatEnv();
   const [broken, setBroken] = useState(false);
   const format = fileFormat(file);
@@ -126,19 +137,19 @@ function FileFace({ file, busy }: { file: ChatFile; busy: boolean }) {
   return (
     <span className={`cf-face k-${file.kind}`}>
       {busy ? <IcSpinner size={16} className="spin" /> : <Icon size={20} />}
-      {file.kind === 'image' && !broken && !busy && <img src={actions.fileUrl(file.path)} alt="" loading="lazy" draggable={false} onError={() => setBroken(true)} />}
+      {file.kind === 'image' && !broken && !busy && <img src={actions.fileUrl(file.path, false, undefined, itemId)} alt="" loading="lazy" draggable={false} onError={() => setBroken(true)} />}
     </span>
   );
 }
 
-function FileButton({ file, action, onView }: { file: ChatFile; action: FileAction; onView: () => void }) {
+function FileButton({ file, itemId, action, onView }: { file: ChatFile; itemId?: string; action: FileAction; onView: () => void }) {
   const { actions } = useChatEnv();
   const device = useAccess(isDevice);
   const [busy, setBusy] = useState(false);
   const { stem, ext } = nameParts(file.name);
   const body = (
     <>
-      <FileFace file={file} busy={busy} />
+      <FileFace file={file} itemId={itemId} busy={busy} />
       <span className="cf-text">
         <span className="cf-name">
           <span className="cf-stem">{stem}</span>
@@ -153,13 +164,13 @@ function FileButton({ file, action, onView }: { file: ChatFile; action: FileActi
   const title = `${file.name} — ${FILE_ACTION_HINT[action].toLowerCase()}`;
   if (action === 'tab' && !device)
     return (
-      <a className="cf" href={actions.fileUrl(file.path)} target="_blank" rel="noopener noreferrer" title={title}>
+      <a className="cf" href={actions.fileUrl(file.path, false, undefined, itemId)} target="_blank" rel="noopener noreferrer" title={title}>
         {body}
       </a>
     );
   if (action === 'download' && !device)
     return (
-      <a className="cf" href={actions.fileUrl(file.path, true)} download={file.name} title={title}>
+      <a className="cf" href={actions.fileUrl(file.path, true, undefined, itemId)} download={file.name} title={title}>
         {body}
       </a>
     );
@@ -167,7 +178,7 @@ function FileButton({ file, action, onView }: { file: ChatFile; action: FileActi
     if (action === 'view') return onView();
     if (busy) return;
     setBusy(true);
-    const work = action === 'tab' ? openDeviceTab(actions, file) : action === 'download' ? downloadDeviceFile(actions, file, device) : actions.openFile(file.path);
+    const work = action === 'tab' ? openDeviceTab(actions, file, itemId) : action === 'download' ? downloadDeviceFile(actions, file, device, itemId) : actions.openFile(file.path, itemId);
     void work.finally(() => setBusy(false));
   };
   return (
@@ -185,7 +196,7 @@ function FileButton({ file, action, onView }: { file: ChatFile; action: FileActi
  * the keys (they seek there) or the stage is a document (its arrows stay in the head so they never cover its controls).
  * While it is open the page itself never zooms (T-309): Ctrl + the wheel, a pinch, Ctrl + / − / 0 zoom the file.
  */
-function FileViewer({ files, index, onIndex, onClose }: { files: readonly ChatFile[]; index: number; onIndex: (i: number) => void; onClose: () => void }) {
+function FileViewer({ files, itemId, index, onIndex, onClose }: { files: readonly ChatFile[]; itemId?: string; index: number; onIndex: (i: number) => void; onClose: () => void }) {
   const { actions, touch } = useChatEnv();
   const device = useAccess(isDevice);
   const ref = useRef<HTMLDialogElement>(null);
@@ -234,7 +245,7 @@ function FileViewer({ files, index, onIndex, onClose }: { files: readonly ChatFi
     if (!device || !tabbed) return;
     let alive = true;
     const load = () => {
-      void actions.fileTicket(f.path).then((t) => {
+      void actions.fileTicket(f.path, itemId).then((t) => {
         if (alive && t) setTabTicket(t);
       });
     };
@@ -246,12 +257,12 @@ function FileViewer({ files, index, onIndex, onClose }: { files: readonly ChatFi
       alive = false;
       clearInterval(timer);
     };
-  }, [actions, device, tabbed, f.path]);
+  }, [actions, device, tabbed, f.path, itemId]);
 
   const onSave = () => {
     if (saving) return;
     setSaving(true);
-    void downloadDeviceFile(actions, f, device).finally(() => setSaving(false));
+    void downloadDeviceFile(actions, f, device, itemId).finally(() => setSaving(false));
   };
 
   return (
@@ -302,7 +313,7 @@ function FileViewer({ files, index, onIndex, onClose }: { files: readonly ChatFi
           </>
         )}
         {opensInProgram(f, device) && (
-          <button type="button" className="btn ghost fv-save" onClick={() => void actions.openFile(f.path)} title={`Открыть ${f.name} в программе компьютера`} aria-label="Открыть в программе">
+          <button type="button" className="btn ghost fv-save" onClick={() => void actions.openFile(f.path, itemId)} title={`Открыть ${f.name} в программе компьютера`} aria-label="Открыть в программе">
             <IcExpand size={16} />
             <span className="fv-save-word">В программе</span>
           </button>
@@ -311,7 +322,7 @@ function FileViewer({ files, index, onIndex, onClose }: { files: readonly ChatFi
           (!device || tabTicket ? (
             <a
               className="btn ghost fv-save"
-              href={actions.fileUrl(f.path, false, tabTicket ?? undefined)}
+              href={actions.fileUrl(f.path, false, tabTicket ?? undefined, itemId)}
               target="_blank"
               rel="noopener noreferrer"
               title={`Открыть ${f.name} в новой вкладке`}
@@ -324,7 +335,7 @@ function FileViewer({ files, index, onIndex, onClose }: { files: readonly ChatFi
             <button
               type="button"
               className="btn ghost fv-save"
-              onClick={() => void openDeviceTab(actions, f)}
+              onClick={() => void openDeviceTab(actions, f, itemId)}
               title={`Открыть ${f.name} в новой вкладке`}
               aria-label="Открыть в новой вкладке"
             >
@@ -345,7 +356,7 @@ function FileViewer({ files, index, onIndex, onClose }: { files: readonly ChatFi
             <span className="fv-save-word">Скачать</span>
           </button>
         ) : (
-          <a className="btn ghost fv-save" href={actions.fileUrl(f.path, true)} download={f.name} title={`Скачать ${f.name} · ${fileSizeWords(f.size)}`} aria-label="Скачать">
+          <a className="btn ghost fv-save" href={actions.fileUrl(f.path, true, undefined, itemId)} download={f.name} title={`Скачать ${f.name} · ${fileSizeWords(f.size)}`} aria-label="Скачать">
             <IcDownload size={16} />
             <span className="fv-save-word">Скачать</span>
           </a>
@@ -361,7 +372,7 @@ function FileViewer({ files, index, onIndex, onClose }: { files: readonly ChatFi
           </button>
         )}
         <ViewerContext.Provider value={viewerApi}>
-          <FileStage key={f.path} file={f} format={format} />
+          <FileStage key={f.path} file={f} itemId={itemId} format={format} />
         </ViewerContext.Provider>
         {many && !headArrows && (
           <button type="button" className="btn icon ghost pv-btn pv-next" onClick={() => go(1)} title="Следующий (→)" aria-label="Следующий файл">
@@ -390,15 +401,15 @@ const STAGES: Partial<Record<FileFormat, LazyExoticComponent<ComponentType<Stage
 };
 
 /** The file itself on the stage; one that does not open (gone from the disk, a kind the browser does not play) — why, and «Скачать». */
-function FileStage({ file, format }: { file: ChatFile; format: FileFormat }) {
+function FileStage({ file, itemId, format }: { file: ChatFile; itemId?: string; format: FileFormat }) {
   const { actions } = useChatEnv();
   const [failed, setFailed] = useState<string | null>(null);
   const onFail = useCallback((why?: string) => setFailed(why ?? ''), []);
-  const url = actions.fileUrl(file.path);
-  if (failed !== null) return <StageFail file={file} why={failed} />;
+  const url = actions.fileUrl(file.path, false, undefined, itemId);
+  if (failed !== null) return <StageFail file={file} itemId={itemId} why={failed} />;
   switch (format) {
     case 'image':
-      return <ImageStage file={file} url={url} onFail={onFail} />;
+      return <ImageStage file={file} url={url} itemId={itemId} onFail={onFail} />;
     case 'video':
       return <video className="fv-video" src={url} controls autoPlay playsInline preload="metadata" onError={() => setFailed('')} />;
     case 'audio':
@@ -413,7 +424,7 @@ function FileStage({ file, format }: { file: ChatFile; format: FileFormat }) {
       return <PageStage file={file} url={url} onFail={() => setFailed('')} />;
   }
   const Stage = STAGES[format];
-  if (!Stage) return <StageFail file={file} why="" />;
+  if (!Stage) return <StageFail file={file} itemId={itemId} why="" />;
   return (
     <StageGuard onFail={onFail}>
       <Suspense
@@ -424,7 +435,7 @@ function FileStage({ file, format }: { file: ChatFile; format: FileFormat }) {
           </div>
         }
       >
-        <Stage file={file} url={url} onFail={onFail} />
+        <Stage file={file} url={url} itemId={itemId} onFail={onFail} />
       </Suspense>
     </StageGuard>
   );
@@ -461,7 +472,7 @@ function PageStage({ file, url, onFail }: { file: ChatFile; url: string; onFail:
 }
 
 /** «Не открылось» with why (the stage's words; none — the file is gone or the browser does not show its kind), «В программе» on the PC, «Скачать». */
-function StageFail({ file, why }: { file: ChatFile; why: string }) {
+function StageFail({ file, itemId, why }: { file: ChatFile; itemId?: string; why: string }) {
   const { actions } = useChatEnv();
   const device = useAccess(isDevice);
   const [saving, setSaving] = useState(false);
@@ -469,7 +480,7 @@ function StageFail({ file, why }: { file: ChatFile; why: string }) {
     <div className="fv-fail" role="alert">
       <span>Не открылось: {why || 'файла уже нет на диске или браузер не показывает такой вид'}</span>
       {opensInProgram(file, device) && (
-        <button type="button" className="btn sm" onClick={() => void actions.openFile(file.path)}>
+        <button type="button" className="btn sm" onClick={() => void actions.openFile(file.path, itemId)}>
           <IcExpand size={16} />
           Открыть в программе
         </button>
@@ -482,14 +493,14 @@ function StageFail({ file, why }: { file: ChatFile; why: string }) {
           onClick={() => {
             if (saving) return;
             setSaving(true);
-            void downloadDeviceFile(actions, file, true).finally(() => setSaving(false));
+            void downloadDeviceFile(actions, file, true, itemId).finally(() => setSaving(false));
           }}
         >
           {saving ? <IcSpinner size={16} className="spin" /> : <IcDownload size={16} />}
           Скачать
         </button>
       ) : (
-        <a className="btn sm" href={actions.fileUrl(file.path, true)} download={file.name}>
+        <a className="btn sm" href={actions.fileUrl(file.path, true, undefined, itemId)} download={file.name}>
           <IcDownload size={16} />
           Скачать
         </a>
