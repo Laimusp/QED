@@ -1,8 +1,12 @@
 /**
- * The microphone of the voice input (T-105, T-315, T-330, T-340):
- * - Opens `getUserMedia` with echoCancellation, noiseSuppression and autoGainControl disabled on Chrome, Firefox and
- *   mobile browsers; on desktop macOS Safari uses standard `echoCancellation: true` to work around WebKit bug 320452
- *   (unconditional CoreAudio VPIO prewarm + 3 s deallocateStoredVPIOUnit interrupting HALOutput mid-dictation).
+ * The microphone of the voice input (T-105, T-315, T-330, T-340, T-366):
+ * - Opens `getUserMedia` with echoCancellation, noiseSuppression and autoGainControl disabled on Chrome, Firefox,
+ *   mobile browsers and desktop macOS Safari 27+ (WebKit 318164@main fixed bug 320452); on desktop macOS Safari < 27
+ *   (or unparseable version) keeps standard `echoCancellation: true` to work around WebKit bug 320452 (unconditional
+ *   CoreAudio VPIO prewarm + 3 s deallocateStoredVPIOUnit interrupting HALOutput mid-dictation).
+ * - Reuses a single AudioContext and loaded AudioWorklet module across recordings via `ctx.suspend()` on stop/cancel
+ *   (always disconnecting the graph and stopping all MediaStream tracks), closing and recreating from scratch on
+ *   `closed` state, resume timeout/failure, or node/connection errors.
  * - On Android, when `enumerateDevices()` reports a Bluetooth audio input without a wired/USB headset, targets the
  *   phone's built-in microphone (`Speakerphone`, fallback `Headset earpiece`) via `deviceId` so Chromium does not
  *   switch Bluetooth headphones from A2DP stereo into HFP/SCO call mode; falls back safely to default constraints.
@@ -256,43 +260,286 @@ async function loadWorkletModule(ctx: AudioContext): Promise<boolean> {
   }
 }
 
-async function awaitResumeOnce(p: Promise<void>, signal?: AbortSignal): Promise<void> {
+interface AudioEngine {
+  ctor: AudioCtor;
+  ctx: AudioContext;
+  pooled: boolean;
+  inUse: boolean;
+  worklet: Promise<boolean>;
+  workletFailed: boolean;
+  suspending: Promise<void> | null;
+  resumePending: Promise<'ok' | 'rejected'> | null;
+  resumeSettled: 'none' | 'ok' | 'rejected';
+  resumeRacedSuspend: boolean;
+}
+
+let sharedEngine: AudioEngine | null = null;
+
+/** Drops and closes any cached suspended AudioContext (used by tests and explicit teardown). */
+export function resetSharedAudioContext(): void {
+  const prev = sharedEngine;
+  sharedEngine = null;
+  if (!prev) return;
+  prev.inUse = false;
+  prev.suspending = null;
+  prev.resumePending = null;
+  try {
+    if (prev.ctx.state !== 'closed') {
+      void prev.ctx.close().catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function unpoolEngine(engine: AudioEngine | null): void {
+  if (!engine) return;
+  engine.pooled = false;
+  if (sharedEngine === engine) sharedEngine = null;
+}
+
+function disposeEngine(engine: AudioEngine | null): void {
+  if (!engine) return;
+  engine.inUse = false;
+  engine.pooled = false;
+  engine.suspending = null;
+  engine.resumePending = null;
+  if (sharedEngine === engine) sharedEngine = null;
+  try {
+    if (engine.ctx.state !== 'closed') {
+      void engine.ctx.close().catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function startResume(engine: AudioEngine): void {
+  engine.resumeSettled = 'none';
+  engine.resumeRacedSuspend = engine.suspending !== null;
+  const state = engine.ctx.state as string;
+  if (state === 'closed') return;
+  if (state !== 'running' || engine.suspending !== null) {
+    try {
+      const p = engine.ctx.resume();
+      const tracked: Promise<'ok' | 'rejected'> = p.then(
+        () => {
+          if (engine.resumePending === tracked) {
+            engine.resumePending = null;
+            engine.resumeSettled = 'ok';
+          }
+          return 'ok' as const;
+        },
+        () => {
+          if (engine.resumePending === tracked) {
+            engine.resumePending = null;
+            engine.resumeSettled = 'rejected';
+          }
+          return 'rejected' as const;
+        },
+      );
+      engine.resumePending = tracked;
+    } catch {
+      engine.resumePending = null;
+      engine.resumeSettled = 'rejected';
+    }
+  }
+}
+
+function createEngine(Ctx: AudioCtor, pooled: boolean): AudioEngine | null {
+  let ctx: AudioContext;
+  try {
+    ctx = new Ctx();
+  } catch {
+    return null;
+  }
+  const g = globals();
+  const hasWorkletApi = !!ctx.audioWorklet && typeof g.AudioWorkletNode !== 'undefined' && typeof g.URL?.createObjectURL === 'function';
+  const engine: AudioEngine = {
+    ctor: Ctx,
+    ctx,
+    pooled,
+    inUse: true,
+    worklet: Promise.resolve(false),
+    workletFailed: false,
+    suspending: null,
+    resumePending: null,
+    resumeSettled: 'none',
+    resumeRacedSuspend: false,
+  };
+  startResume(engine);
+  if (hasWorkletApi) {
+    engine.worklet = loadWorkletModule(ctx).then((ok) => {
+      engine.workletFailed = !ok;
+      return ok;
+    });
+  }
+  if (pooled) sharedEngine = engine;
+  return engine;
+}
+
+function acquireEngine(Ctx: AudioCtor): { engine: AudioEngine; reused: boolean } | null {
+  if (sharedEngine && sharedEngine.ctor !== Ctx) {
+    // Constructor changed (e.g. fresh test stub): drop stale reference without mutating the old stub.
+    sharedEngine = null;
+  }
+  if (sharedEngine) {
+    if (sharedEngine.inUse) {
+      const isolated = createEngine(Ctx, false);
+      return isolated ? { engine: isolated, reused: false } : null;
+    }
+    const state = sharedEngine.ctx.state as string;
+    if (state === 'closed' || sharedEngine.workletFailed) {
+      disposeEngine(sharedEngine);
+    } else {
+      const engine = sharedEngine;
+      engine.inUse = true;
+      startResume(engine);
+      return { engine, reused: true };
+    }
+  }
+  const fresh = createEngine(Ctx, true);
+  return fresh ? { engine: fresh, reused: false } : null;
+}
+
+function suspendEngine(engine: AudioEngine): void {
+  if (engine.inUse || sharedEngine !== engine) return;
+  if (engine.ctx.state === 'closed' || engine.workletFailed || typeof engine.ctx.suspend !== 'function') {
+    disposeEngine(engine);
+    return;
+  }
+  if (engine.ctx.state === 'suspended' && !engine.suspending) return;
+  try {
+    const sp = engine.ctx.suspend();
+    engine.suspending = sp;
+    void sp.then(
+      () => {
+        if (engine.suspending === sp) engine.suspending = null;
+        if (!engine.inUse && sharedEngine === engine && engine.ctx.state === 'closed') {
+          disposeEngine(engine);
+        }
+      },
+      () => {
+        if (engine.suspending === sp) engine.suspending = null;
+        if (!engine.inUse && sharedEngine === engine) {
+          disposeEngine(engine);
+        }
+      },
+    );
+  } catch {
+    disposeEngine(engine);
+  }
+}
+
+function releaseEngine(engine: AudioEngine | null): void {
+  if (!engine) return;
+  if (
+    !engine.pooled ||
+    sharedEngine !== engine ||
+    engine.workletFailed ||
+    engine.resumePending !== null ||
+    engine.resumeSettled === 'rejected' ||
+    engine.ctx.state === 'closed' ||
+    typeof engine.ctx.suspend !== 'function'
+  ) {
+    disposeEngine(engine);
+    return;
+  }
+  engine.inUse = false;
+  engine.resumeSettled = 'none';
+  suspendEngine(engine);
+}
+
+async function awaitWithTimeout<T>(p: Promise<T>, onTimeout: T, signal?: AbortSignal): Promise<T> {
   if (signal?.aborted) throw abortError();
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     let settled = false;
-    const done = (err?: Error) => {
+    const done = (val?: T, err?: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       if (err) reject(err);
-      else resolve();
+      else resolve(val as T);
     };
-    const onAbort = () => done(abortError());
-    const timer = setTimeout(() => done(), RESUME_TIMEOUT_MS);
+    const onAbort = () => done(undefined, abortError());
+    const timer = setTimeout(() => done(onTimeout), RESUME_TIMEOUT_MS);
     signal?.addEventListener('abort', onAbort, { once: true });
     p.then(
-      () => done(),
-      () => done(),
+      (v) => done(v),
+      () => done(onTimeout),
     );
   });
 }
 
-async function resumeContext(ctx: AudioContext, initialResume: Promise<void> | null, signal?: AbortSignal): Promise<boolean> {
-  const state = (): AudioContextState => ctx.state;
+async function resumeEngine(engine: AudioEngine, signal?: AbortSignal): Promise<boolean> {
+  const state = (): AudioContextState => engine.ctx.state;
   if (signal?.aborted) throw abortError();
+  if (state() === 'closed') return false;
+
+  const hadSuspendInFlight = engine.suspending !== null || engine.resumeRacedSuspend;
+  if (engine.suspending) {
+    const spResult = await awaitWithTimeout(
+      engine.suspending.then(
+        () => 'ok' as const,
+        () => 'rejected' as const,
+      ),
+      'timeout' as const,
+      signal,
+    );
+    if (signal?.aborted) throw abortError();
+    if (spResult === 'timeout' || state() === 'closed') return false;
+  }
+
+  let initialResult: 'none' | 'ok' | 'rejected' | 'timeout' = engine.resumeSettled;
+  if (engine.resumePending) {
+    initialResult = await awaitWithTimeout(engine.resumePending, 'timeout' as const, signal);
+    if (signal?.aborted) throw abortError();
+  }
+
   if (state() === 'running') return true;
   if (state() === 'closed') return false;
-  if (initialResume) await awaitResumeOnce(initialResume, signal);
+  if (initialResult === 'timeout') return false;
+  if (initialResult === 'rejected' && !hadSuspendInFlight) return false;
+
+  let retryP: Promise<'ok' | 'rejected'>;
+  try {
+    const p = engine.ctx.resume();
+    const tracked: Promise<'ok' | 'rejected'> = p.then(
+      () => {
+        if (engine.resumePending === tracked) {
+          engine.resumePending = null;
+          engine.resumeSettled = 'ok';
+        }
+        return 'ok' as const;
+      },
+      () => {
+        if (engine.resumePending === tracked) {
+          engine.resumePending = null;
+          engine.resumeSettled = 'rejected';
+        }
+        return 'rejected' as const;
+      },
+    );
+    engine.resumePending = tracked;
+    retryP = tracked;
+  } catch {
+    engine.resumeSettled = 'rejected';
+    return false;
+  }
+
+  const retryResult = await awaitWithTimeout(retryP, 'timeout' as const, signal);
   if (signal?.aborted) throw abortError();
-  if (state() === 'running') return true;
-  if (state() === 'closed') return false;
-  await awaitResumeOnce(ctx.resume(), signal);
-  if (signal?.aborted) throw abortError();
-  return state() === 'running';
+  return retryResult === 'ok' && state() === 'running';
 }
 
-async function tryStartWorklet(ctx: AudioContext, stream: MediaStream, signalTimeoutMs: number, signal?: AbortSignal): Promise<Recording | null> {
+async function tryStartWorklet(
+  ctx: AudioContext,
+  stream: MediaStream,
+  signalTimeoutMs: number,
+  onRelease: () => void,
+  signal?: AbortSignal,
+): Promise<Recording | null> {
   const g = globals();
   const WorkletNodeCtor = g.AudioWorkletNode;
   if (!WorkletNodeCtor) return null;
@@ -353,7 +600,7 @@ async function tryStartWorklet(ctx: AudioContext, stream: MediaStream, signalTim
     done?.();
     disconnectGraph();
     for (const t of stream.getTracks()) t.stop();
-    void ctx.close().catch(() => {});
+    onRelease();
   };
 
   const acceptChunk = (samples: Float32Array) => {
@@ -547,16 +794,18 @@ async function waitForAnalyserSignal(analyser: AnalyserNode, frame: Float32Array
 }
 
 async function startMediaRecorder(
-  ctx: AudioContext | null,
+  engine: AudioEngine | null,
   resumed: boolean,
   stream: MediaStream,
   signalTimeoutMs: number,
+  onRelease: () => void,
   signal?: AbortSignal,
 ): Promise<Recording> {
   const g = globals();
+  const ctx = engine?.ctx ?? null;
   const stopAll = () => {
     for (const t of stream.getTracks()) t.stop();
-    void ctx?.close().catch(() => {});
+    onRelease();
   };
   if (signal?.aborted) {
     stopAll();
@@ -597,7 +846,26 @@ async function startMediaRecorder(
       }
       frame = new Float32Array(analyser.fftSize);
     } catch {
+      try {
+        src?.disconnect();
+      } catch {
+        // ignore
+      }
+      try {
+        analyser?.disconnect();
+      } catch {
+        // ignore
+      }
+      try {
+        sink?.disconnect();
+      } catch {
+        // ignore
+      }
+      src = null;
       analyser = null;
+      sink = null;
+      frame = null;
+      unpoolEngine(engine);
     }
   }
   let ended = false;
@@ -620,7 +888,7 @@ async function startMediaRecorder(
       // ignore
     }
     for (const t of stream.getTracks()) t.stop();
-    void ctx?.close().catch(() => {});
+    onRelease();
   };
 
   if (analyser && frame && resumed) {
@@ -688,15 +956,40 @@ function isConcreteDeviceId(deviceId: string): boolean {
   return id.length > 0 && id !== 'default' && id !== 'communications';
 }
 
+/** First macOS Safari major version containing WebKit fix 318164@main (bug 320452, STP 251 / Safari 27). */
+const MAC_SAFARI_VPIO_FIX_MAJOR = 27;
+
+/** Matches Safari's `Version/<major>[.<minor>...]` token without lookbehind (Safari 16 compatible). */
+const SAFARI_VERSION_RE = /(?:^|\s)Version\/(\d+)(?:[.\s]|$)/;
+
+/** Extracts the major Safari version from a `Version/X` UA token, or `null` when absent or unparseable. */
+export function safariMajorVersion(ua: string): number | null {
+  if (!ua) return null;
+  const match = SAFARI_VERSION_RE.exec(ua);
+  if (!match) return null;
+  const major = Number.parseInt(match[1], 10);
+  return Number.isFinite(major) ? major : null;
+}
+
 /**
  * Desktop macOS Safari (excluding iPhone, iPad desktop UA with touch, and non-Safari browsers on Mac).
- * Affected by WebKit bug 320452: GPUConnectionToWebProcess prewarms a VPIO unit unconditionally on macOS capture
- * start, interrupting `echoCancellation: false` capture both on start and 3 s later on `deallocateStoredVPIOUnit`.
  */
 export function isMacSafari(env?: RecorderEnv | null): boolean {
   const ua = env?.userAgent ?? '';
   if (!ua) return false;
   return deviceOs({ ua, touch: env?.maxTouchPoints ?? 0 }) === 'Mac' && deviceBrowser(ua) === 'Safari';
+}
+
+/**
+ * Desktop macOS Safari versions affected by WebKit bug 320452 (`Version/<major> < 27`, or unparseable version as a
+ * safe fallback): GPUConnectionToWebProcess prewarms a VPIO unit unconditionally on macOS capture start, interrupting
+ * `echoCancellation: false` capture both on start and 3 s later on `deallocateStoredVPIOUnit`.
+ * Desktop macOS Safari 27+ includes WebKit 318164@main and uses fast raw HALOutput capture like Chrome and mobile.
+ */
+export function needsMacSafariEchoWorkaround(env?: RecorderEnv | null): boolean {
+  if (!isMacSafari(env)) return false;
+  const major = safariMajorVersion(env?.userAgent ?? '');
+  return major === null || major < MAC_SAFARI_VPIO_FIX_MAJOR;
 }
 
 /** Android browsers (`deviceOs === 'Android'`); excludes desktop OSes, iPhone and iPad. */
@@ -737,9 +1030,9 @@ export function pickAndroidBuiltInMic(devices: readonly AudioDeviceLike[]): stri
   return earpieceId;
 }
 
-/** `getUserMedia` constraints: standard echo cancellation on desktop macOS Safari; raw mono capture elsewhere. */
+/** `getUserMedia` constraints: echo cancellation on affected macOS Safari (< 27); raw mono capture elsewhere. */
 export function audioConstraints(env?: RecorderEnv | null, deviceId?: string | null): MediaStreamConstraints {
-  const audio: MediaTrackConstraints = isMacSafari(env)
+  const audio: MediaTrackConstraints = needsMacSafariEchoWorkaround(env)
     ? {
         echoCancellation: true,
         channelCount: 1,
@@ -757,9 +1050,9 @@ export function audioConstraints(env?: RecorderEnv | null, deviceId?: string | n
 }
 
 /**
- * Starts recording. Call it from the press itself: the AudioContext is made and resumed before the first await, so
- * Safari/iOS unlocks it within the user gesture. Resolves once live audio begins (first non-zero sample or safety
- * timeout).
+ * Starts recording. Call it from the press itself: the AudioContext is acquired/created and resumed before the first
+ * await, so Safari/iOS unlocks it within the user gesture. Resolves once live audio begins (first non-zero sample or
+ * safety timeout).
  */
 export async function startRecording(options?: StartRecordingOptions): Promise<Recording> {
   const signal = options?.signal;
@@ -772,24 +1065,22 @@ export async function startRecording(options?: StartRecordingOptions): Promise<R
   const hasMediaRecorder = typeof g.MediaRecorder !== 'undefined';
   if (!Ctx && !hasMediaRecorder) throw new MicError('unsupported', 'Этот браузер не умеет записывать звук');
 
-  let ctx: AudioContext | null = null;
-  try {
-    ctx = Ctx ? new Ctx() : null;
-  } catch {
-    ctx = null;
-  }
-  let initialResume: Promise<void> | null = null;
-  if (ctx && ctx.state === 'suspended') {
-    initialResume = ctx.resume().then(
-      () => {
-        initialResume = null;
-      },
-      () => {
-        initialResume = null;
-      },
-    );
-  }
-  const workletReady = ctx ? loadWorkletModule(ctx) : Promise.resolve(false);
+  const acquired = Ctx ? acquireEngine(Ctx) : null;
+  let engine: AudioEngine | null = acquired?.engine ?? null;
+  let reused = acquired?.reused ?? false;
+  let engineOwned = engine !== null;
+
+  const releaseOwned = () => {
+    if (!engineOwned) return;
+    engineOwned = false;
+    releaseEngine(engine);
+  };
+  const disposeOwned = () => {
+    if (!engineOwned) return;
+    engineOwned = false;
+    disposeEngine(engine);
+    engine = null;
+  };
 
   const mediaDevices = g.navigator.mediaDevices;
   let preferredDeviceId: string | null = null;
@@ -799,7 +1090,7 @@ export async function startRecording(options?: StartRecordingOptions): Promise<R
       preferredDeviceId = pickAndroidBuiltInMic(devices);
     } catch {
       if (signal?.aborted) {
-        void ctx?.close().catch(() => {});
+        releaseOwned();
         throw abortError();
       }
       preferredDeviceId = null;
@@ -831,42 +1122,65 @@ export async function startRecording(options?: StartRecordingOptions): Promise<R
       stream = await openStream();
     }
   } catch (e) {
-    void ctx?.close().catch(() => {});
+    releaseOwned();
     if (signal?.aborted) throw abortError();
     throw micError(e);
   }
 
-  const stopAll = () => {
+  const stopStream = () => {
     for (const t of stream.getTracks()) t.stop();
-    void ctx?.close().catch(() => {});
+  };
+
+  const tryWorkletWithEngine = async (
+    eng: AudioEngine,
+  ): Promise<{ ok: true; rec: Recording } | { ok: false; resumed: boolean; broken: boolean }> => {
+    const resumed = await resumeEngine(eng, signal);
+    if (!resumed) return { ok: false, resumed: false, broken: true };
+    const canWorklet = await raceAbort(eng.worklet, signal);
+    if (!canWorklet) return { ok: false, resumed: true, broken: eng.workletFailed };
+    const workletRec = await tryStartWorklet(eng.ctx, stream, signalTimeoutMs, releaseOwned, signal);
+    if (workletRec) return { ok: true, rec: workletRec };
+    return { ok: false, resumed: true, broken: true };
   };
 
   let resumed = false;
-  if (ctx) {
-    try {
-      resumed = await resumeContext(ctx, initialResume, signal);
-    } catch (e) {
-      stopAll();
-      throw e;
+  try {
+    if (engine) {
+      let attempt = await tryWorkletWithEngine(engine);
+      if (attempt.ok) return attempt.rec;
+      resumed = attempt.resumed;
+
+      if (reused && attempt.broken && Ctx) {
+        // Reused AudioContext failed (closed, resume timeout/error, worklet or graph error): close and recreate fresh.
+        disposeOwned();
+        engine = createEngine(Ctx, true);
+        engineOwned = engine !== null;
+        reused = false;
+        resumed = false;
+        if (engine) {
+          attempt = await tryWorkletWithEngine(engine);
+          if (attempt.ok) return attempt.rec;
+          resumed = attempt.resumed;
+        }
+      }
+
+      if (engine && attempt.broken) {
+        if (!resumed || engine.ctx.state !== 'running') {
+          disposeOwned();
+          resumed = false;
+        } else {
+          // Keep the running context for MediaRecorder's AnalyserNode, but close it on stop/cancel instead of caching.
+          unpoolEngine(engine);
+        }
+      }
     }
+  } catch (e) {
+    stopStream();
+    releaseOwned();
+    throw e;
   }
 
-  let canWorklet = false;
-  if (ctx && resumed) {
-    try {
-      canWorklet = await raceAbort(workletReady, signal);
-    } catch (e) {
-      stopAll();
-      throw e;
-    }
-  }
-
-  if (ctx && resumed && canWorklet) {
-    const workletRec = await tryStartWorklet(ctx, stream, signalTimeoutMs, signal);
-    if (workletRec) return workletRec;
-  }
-
-  return startMediaRecorder(ctx, resumed, stream, signalTimeoutMs, signal);
+  return startMediaRecorder(engine, resumed, stream, signalTimeoutMs, releaseOwned, signal);
 }
 
 /**

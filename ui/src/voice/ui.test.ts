@@ -1,0 +1,174 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  MicButton,
+  STARTING_LABEL_DELAY_MS,
+  VoiceBar,
+  createMicPressController,
+  voiceBarLabel,
+  type VoiceInput,
+} from '../components/chat/Voice';
+
+function makeFakeWindow() {
+  const listeners = new Map<string, Set<EventListener>>();
+  const win = {
+    addEventListener(type: string, fn: EventListenerOrEventListenerObject) {
+      const cb = typeof fn === 'function' ? fn : (e: Event) => fn.handleEvent(e);
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(cb);
+    },
+    removeEventListener(type: string, fn: EventListenerOrEventListenerObject) {
+      const cb = typeof fn === 'function' ? fn : (e: Event) => fn.handleEvent(e);
+      listeners.get(type)?.delete(cb);
+    },
+    dispatch(type: string) {
+      for (const fn of [...(listeners.get(type) ?? [])]) {
+        listeners.get(type)?.delete(fn);
+        fn({} as Event);
+      }
+    },
+    count(type: string) {
+      return listeners.get(type)?.size ?? 0;
+    },
+  };
+  return win;
+}
+
+function makeVoice(over: Partial<VoiceInput> = {}): VoiceInput {
+  return {
+    phase: { kind: 'starting' },
+    secs: 0,
+    problem: null,
+    chunked: null,
+    start: () => {},
+    stop: () => {},
+    cancel: () => {},
+    retry: () => {},
+    retryWhole: () => {},
+    dismiss: () => {},
+    ...over,
+  };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('MicButton mouse pointerdown start without double invocation (T-366)', () => {
+  it('starts immediately on left mouse pointerdown with preventDefault and suppresses the paired click', () => {
+    const win = makeFakeWindow();
+    const ctrl = createMicPressController(win as unknown as Window);
+    const onStart = vi.fn();
+    const preventDefault = vi.fn();
+
+    ctrl.onPointerDown({ pointerType: 'mouse', button: 0, preventDefault }, false, onStart);
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(onStart).toHaveBeenCalledTimes(1);
+
+    // Paired browser click right after pointerup must NOT trigger a second start.
+    win.dispatch('pointerup');
+    ctrl.onClick({ detail: 1 }, false, onStart);
+    expect(onStart).toHaveBeenCalledTimes(1);
+    ctrl.dispose();
+  });
+
+  it('ignores non-primary mouse buttons and disabled state', () => {
+    const win = makeFakeWindow();
+    const ctrl = createMicPressController(win as unknown as Window);
+    const onStart = vi.fn();
+
+    for (const button of [1, 2]) {
+      const preventDefault = vi.fn();
+      ctrl.onPointerDown({ pointerType: 'mouse', button, preventDefault }, false, onStart);
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+      expect(onStart).not.toHaveBeenCalled();
+    }
+
+    const preventDefault = vi.fn();
+    ctrl.onPointerDown({ pointerType: 'mouse', button: 0, preventDefault }, true, onStart);
+    ctrl.onClick({ detail: 1 }, true, onStart);
+    expect(onStart).not.toHaveBeenCalled();
+    ctrl.dispose();
+  });
+
+  it('leaves touch, pen, and keyboard activation on onClick without starting on pointerdown', () => {
+    const win = makeFakeWindow();
+    const ctrl = createMicPressController(win as unknown as Window);
+    const onStart = vi.fn();
+
+    for (const pointerType of ['touch', 'pen'] as const) {
+      const preventDefault = vi.fn();
+      ctrl.onPointerDown({ pointerType, button: 0, preventDefault }, false, onStart);
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+      expect(onStart).not.toHaveBeenCalled();
+      ctrl.onClick({ detail: 1 }, false, onStart);
+      expect(onStart).toHaveBeenCalledTimes(1);
+      onStart.mockClear();
+    }
+
+    // Keyboard Enter/Space fires click with detail === 0 and no pointerdown.
+    ctrl.onClick({ detail: 0 }, false, onStart);
+    expect(onStart).toHaveBeenCalledTimes(1);
+    ctrl.dispose();
+  });
+
+  it('does not swallow a later click when a mouse press is released outside the button (no paired click)', () => {
+    vi.useFakeTimers();
+    const win = makeFakeWindow();
+    const ctrl = createMicPressController(win as unknown as Window);
+    const onStart = vi.fn();
+
+    // Mouse down starts, then user drags cursor off the button and releases (pointerup, no click).
+    ctrl.onPointerDown({ pointerType: 'mouse', button: 0, preventDefault: vi.fn() }, false, onStart);
+    expect(onStart).toHaveBeenCalledTimes(1);
+    win.dispatch('pointerup');
+    vi.runAllTimers();
+
+    // Next click (e.g. touch, keyboard, or synthetic) must still work.
+    ctrl.onClick({ detail: 1 }, false, onStart);
+    expect(onStart).toHaveBeenCalledTimes(2);
+
+    // Keyboard activation (detail === 0) also works even before pointerup macrotask.
+    ctrl.onPointerDown({ pointerType: 'mouse', button: 0, preventDefault: vi.fn() }, false, onStart);
+    expect(onStart).toHaveBeenCalledTimes(3);
+    ctrl.onClick({ detail: 0 }, false, onStart);
+    expect(onStart).toHaveBeenCalledTimes(4);
+
+    ctrl.dispose();
+    expect(win.count('pointerup')).toBe(0);
+    expect(win.count('pointercancel')).toBe(0);
+  });
+
+  it('renders MicButton with accessible label and hotkey tooltip', () => {
+    const html = renderToStaticMarkup(createElement(MicButton, { onStart: () => {}, hotkey: 'Alt+Q' }));
+    expect(html).toContain('aria-label="Голосовой ввод"');
+    expect(html).toContain('title="Сказать голосом (Alt+Q)"');
+  });
+});
+
+describe('VoiceBar delayed «Включаю микрофон…» label (T-366)', () => {
+  it('uses a ~150 ms delay and keeps the bar calm before the delay expires', () => {
+    expect(STARTING_LABEL_DELAY_MS).toBe(150);
+
+    // Before 150 ms in starting phase: no flashing label and no premature 0:00 timer.
+    expect(voiceBarLabel({ kind: 'starting' }, 0, null, false)).toBe('');
+    // After 150 ms in starting phase: shows «Включаю микрофон…».
+    expect(voiceBarLabel({ kind: 'starting' }, 0, null, true)).toBe('Включаю микрофон…');
+
+    // Recording phase begins timer strictly at live signal (0:00), ignoring stale showStartingLabel.
+    const rec = { level: () => 0, seconds: () => 0, stop: async () => new Blob(), cancel: () => {} };
+    expect(voiceBarLabel({ kind: 'recording', rec }, 0, null, true)).toBe('0:00');
+    expect(voiceBarLabel({ kind: 'recording', rec }, 7, null, false)).toBe('0:07');
+    expect(voiceBarLabel({ kind: 'busy', then: 'field' }, 7, null, false)).toBe('Распознаю…');
+  });
+
+  it('renders VoiceBar without «Включаю микрофон…» or «0:00» on initial entry into starting phase', () => {
+    const html = renderToStaticMarkup(createElement(VoiceBar, { v: makeVoice({ phase: { kind: 'starting' }, secs: 0 }), touch: false }));
+    expect(html).toContain('class="vb-time"');
+    expect(html).not.toContain('Включаю микрофон…');
+    expect(html).not.toContain('0:00');
+    // Stop and send buttons remain aria-disabled until live recording starts (T-315 protection intact).
+    expect(html).toContain('aria-disabled="true"');
+  });
+});

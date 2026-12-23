@@ -8,7 +8,10 @@ import {
   audioConstraints,
   isAndroid,
   isMacSafari,
+  needsMacSafariEchoWorkaround,
   pickAndroidBuiltInMic,
+  resetSharedAudioContext,
+  safariMajorVersion,
   startRecording,
   toWav,
   type AudioDeviceLike,
@@ -59,7 +62,11 @@ function makePort(autoFlush = true): FakePort {
 interface EnvOptions {
   sampleRate?: number;
   initialState?: AudioContextState;
-  resumeGate?: () => Promise<void>;
+  resumeGate?: (ctxIndex: number, call: number) => Promise<void>;
+  onResume?: (ctxIndex: number, call: number) => Promise<void> | void;
+  onSuspend?: (ctxIndex: number, call: number) => Promise<void> | void;
+  onCreateSource?: (ctxIndex: number) => void;
+  onCreateWorkletNode?: (ctxIndex: number) => void;
   getUserMedia?: (c: MediaStreamConstraints) => Promise<MediaStream>;
   enumerateDevices?: () => Promise<AudioDeviceLike[]>;
   workletModule?: 'ok' | 'fail' | 'missing';
@@ -69,15 +76,38 @@ interface EnvOptions {
   maxTouchPoints?: number;
 }
 
+interface FakeCtxRecord {
+  index: number;
+  ctx: {
+    readonly state: AudioContextState;
+    sampleRate: number;
+    destination: { kind: string; ctxIndex: number };
+    audioWorklet?: { addModule: ReturnType<typeof vi.fn> };
+    resume: ReturnType<typeof vi.fn>;
+    suspend: ReturnType<typeof vi.fn>;
+    close: ReturnType<typeof vi.fn>;
+    createMediaStreamSource: ReturnType<typeof vi.fn>;
+    createGain: ReturnType<typeof vi.fn>;
+    createAnalyser: ReturnType<typeof vi.fn>;
+  };
+  readonly state: AudioContextState;
+  readonly closed: boolean;
+  readonly resumeCalls: number;
+  readonly suspendCalls: number;
+  readonly addModuleCalls: number;
+  setState: (s: AudioContextState) => void;
+}
+
 function installEnv(opts: EnvOptions = {}) {
   const constraintsSeen: MediaStreamConstraints[] = [];
   const streams: Array<ReturnType<typeof makeStream>> = [];
   const createdUrls: string[] = [];
   const revokedUrls: string[] = [];
-  const nodes: Array<{ port: FakePort; disconnected: boolean; connectedTo: unknown[] }> = [];
-  const sinks: Array<{ gain: { value: number }; disconnected: boolean; connectedTo: unknown[] }> = [];
-  const sources: Array<{ disconnected: boolean; connectedTo: unknown[] }> = [];
-  const analysers: Array<{ fftSize: number; frame: Float32Array; disconnected: boolean }> = [];
+  const nodes: Array<{ port: FakePort; disconnected: boolean; connectedTo: unknown[]; ctxIndex: number }> = [];
+  const sinks: Array<{ gain: { value: number }; disconnected: boolean; connectedTo: unknown[]; ctxIndex: number }> = [];
+  const sources: Array<{ disconnected: boolean; connectedTo: unknown[]; ctxIndex: number }> = [];
+  const analysers: Array<{ fftSize: number; frame: Float32Array; disconnected: boolean; ctxIndex: number }> = [];
+  const contexts: FakeCtxRecord[] = [];
   const mediaRecorders: Array<{
     state: string;
     mimeType: string;
@@ -92,83 +122,126 @@ function installEnv(opts: EnvOptions = {}) {
     emitChunk: (data: Blob) => void;
   }> = [];
 
-  let ctxState: AudioContextState = opts.initialState ?? 'suspended';
-  let ctxClosed = false;
-  let resumeCalls = 0;
+  const makeCtxRecord = (index: number): FakeCtxRecord => {
+    let ctxState: AudioContextState = opts.initialState ?? 'suspended';
+    let ctxClosed = false;
+    let resumeCalls = 0;
+    let suspendCalls = 0;
+    let addModuleCalls = 0;
+    const destination = { kind: 'destination', ctxIndex: index };
 
-  const ctx = {
-    get state() {
-      return ctxState;
-    },
-    sampleRate: opts.sampleRate ?? 48000,
-    destination: { kind: 'destination' },
-    audioWorklet:
-      opts.workletModule === 'missing'
-        ? undefined
-        : {
-            addModule: vi.fn(async () => {
-              if (opts.workletModule === 'fail') throw new Error('worklet load failed');
-            }),
+    const ctx = {
+      get state() {
+        return ctxState;
+      },
+      sampleRate: opts.sampleRate ?? 48000,
+      destination,
+      audioWorklet:
+        opts.workletModule === 'missing'
+          ? undefined
+          : {
+              addModule: vi.fn(async () => {
+                addModuleCalls++;
+                if (opts.workletModule === 'fail') throw new Error('worklet load failed');
+              }),
+            },
+      resume: vi.fn(async () => {
+        resumeCalls++;
+        if (opts.onResume) await opts.onResume(index, resumeCalls);
+        if (opts.resumeGate) await opts.resumeGate(index, resumeCalls);
+        if (!ctxClosed) ctxState = 'running';
+      }),
+      suspend: vi.fn(async () => {
+        suspendCalls++;
+        if (opts.onSuspend) await opts.onSuspend(index, suspendCalls);
+        if (!ctxClosed) ctxState = 'suspended';
+      }),
+      close: vi.fn(async () => {
+        ctxClosed = true;
+        ctxState = 'closed';
+      }),
+      createMediaStreamSource: vi.fn(() => {
+        opts.onCreateSource?.(index);
+        const s = {
+          ctxIndex: index,
+          disconnected: false,
+          connectedTo: [] as unknown[],
+          connect(target: unknown) {
+            this.connectedTo.push(target);
           },
-    resume: vi.fn(async () => {
-      resumeCalls++;
-      if (opts.resumeGate) await opts.resumeGate();
-      if (!ctxClosed) ctxState = 'running';
-    }),
-    close: vi.fn(async () => {
-      ctxClosed = true;
-      ctxState = 'closed';
-    }),
-    createMediaStreamSource: vi.fn(() => {
-      const s = {
-        disconnected: false,
-        connectedTo: [] as unknown[],
-        connect(target: unknown) {
-          this.connectedTo.push(target);
-        },
-        disconnect() {
-          this.disconnected = true;
-        },
-      };
-      sources.push(s);
-      return s;
-    }),
-    createGain: vi.fn(() => {
-      const g = {
-        gain: { value: 1 },
-        disconnected: false,
-        connectedTo: [] as unknown[],
-        connect(target: unknown) {
-          this.connectedTo.push(target);
-        },
-        disconnect() {
-          this.disconnected = true;
-        },
-      };
-      sinks.push(g);
-      return g;
-    }),
-    createAnalyser: vi.fn(() => {
-      const a = {
-        fftSize: 1024,
-        frame: new Float32Array(1024),
-        disconnected: false,
-        connect: vi.fn(),
-        disconnect() {
-          this.disconnected = true;
-        },
-        getFloatTimeDomainData(out: Float32Array) {
-          out.set(a.frame.subarray(0, out.length));
-        },
-      };
-      analysers.push(a);
-      return a;
-    }),
+          disconnect() {
+            this.disconnected = true;
+          },
+        };
+        sources.push(s);
+        return s;
+      }),
+      createGain: vi.fn(() => {
+        const g = {
+          ctxIndex: index,
+          gain: { value: 1 },
+          disconnected: false,
+          connectedTo: [] as unknown[],
+          connect(target: unknown) {
+            this.connectedTo.push(target);
+          },
+          disconnect() {
+            this.disconnected = true;
+          },
+        };
+        sinks.push(g);
+        return g;
+      }),
+      createAnalyser: vi.fn(() => {
+        const a = {
+          ctxIndex: index,
+          fftSize: 1024,
+          frame: new Float32Array(1024),
+          disconnected: false,
+          connect: vi.fn(),
+          disconnect() {
+            this.disconnected = true;
+          },
+          getFloatTimeDomainData(out: Float32Array) {
+            out.set(a.frame.subarray(0, out.length));
+          },
+        };
+        analysers.push(a);
+        return a;
+      }),
+    };
+
+    const rec: FakeCtxRecord = {
+      index,
+      ctx,
+      get state() {
+        return ctxState;
+      },
+      get closed() {
+        return ctxClosed;
+      },
+      get resumeCalls() {
+        return resumeCalls;
+      },
+      get suspendCalls() {
+        return suspendCalls;
+      },
+      get addModuleCalls() {
+        return addModuleCalls;
+      },
+      setState(s: AudioContextState) {
+        ctxState = s;
+        if (s === 'closed') ctxClosed = true;
+      },
+    };
+    contexts.push(rec);
+    return rec;
   };
 
   class FakeAudioContext {
     constructor() {
-      return ctx as unknown as FakeAudioContext;
+      const rec = makeCtxRecord(contexts.length);
+      return rec.ctx as unknown as FakeAudioContext;
     }
   }
 
@@ -176,8 +249,11 @@ function installEnv(opts: EnvOptions = {}) {
     port: FakePort;
     disconnected = false;
     connectedTo: unknown[] = [];
-    constructor(_ctx: unknown, name: string) {
+    ctxIndex: number;
+    constructor(ctxArg: { destination?: { ctxIndex?: number } }, name: string) {
+      this.ctxIndex = ctxArg?.destination?.ctxIndex ?? 0;
       if (name !== PCM_WORKLET_NAME) throw new Error(`unknown worklet: ${name}`);
+      opts.onCreateWorkletNode?.(this.ctxIndex);
       this.port = makePort(opts.autoFlush ?? true);
       nodes.push(this);
     }
@@ -262,7 +338,10 @@ function installEnv(opts: EnvOptions = {}) {
   );
 
   return {
-    ctx,
+    get ctx() {
+      return contexts[contexts.length - 1]?.ctx;
+    },
+    contexts,
     constraintsSeen,
     enumerateDevices,
     streams,
@@ -274,13 +353,22 @@ function installEnv(opts: EnvOptions = {}) {
     analysers,
     mediaRecorders,
     get ctxClosed() {
-      return ctxClosed;
+      return contexts.length > 0 && contexts[contexts.length - 1].closed;
+    },
+    get ctxSuspended() {
+      return contexts.length > 0 && contexts[contexts.length - 1].state === 'suspended';
     },
     get resumeCalls() {
-      return resumeCalls;
+      return contexts.reduce((acc, c) => acc + c.resumeCalls, 0);
+    },
+    get suspendCalls() {
+      return contexts.reduce((acc, c) => acc + c.suspendCalls, 0);
+    },
+    get addModuleCalls() {
+      return contexts.reduce((acc, c) => acc + c.addModuleCalls, 0);
     },
     setCtxState(s: AudioContextState) {
-      ctxState = s;
+      contexts[contexts.length - 1]?.setState(s);
     },
   };
 }
@@ -307,6 +395,7 @@ const flushMicrotasks = async (n = 8) => {
 };
 
 afterEach(() => {
+  resetSharedAudioContext();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -366,7 +455,9 @@ describe('voice recorder (T-315)', () => {
     expect(env.nodes[0].port.posted).toContainEqual({ type: 'flush' });
     expect(env.nodes[0].port.posted).toContainEqual({ type: 'stop' });
     expect(env.streams[0].track.stopped).toBe(true);
-    expect(env.ctxClosed).toBe(true);
+    expect(env.ctxClosed).toBe(false);
+    expect(env.ctxSuspended).toBe(true);
+    expect(env.suspendCalls).toBe(1);
 
     const wav = readWavHeader(await blob.arrayBuffer());
     expect(wav.riff).toBe('RIFF');
@@ -457,7 +548,8 @@ describe('voice recorder (T-315)', () => {
     ac1.abort();
     await expect(p1).rejects.toMatchObject({ name: 'AbortError' });
     expect(env1.streams[0].track.stopped).toBe(true);
-    expect(env1.ctxClosed).toBe(true);
+    expect(env1.ctxSuspended).toBe(true);
+    expect(env1.ctxClosed).toBe(false);
     expect(env1.nodes[0].disconnected).toBe(true);
     expect(env1.nodes[0].port.posted).toContainEqual({ type: 'stop' });
 
@@ -473,12 +565,13 @@ describe('voice recorder (T-315)', () => {
     await flushMicrotasks();
     ac2.abort();
     await expect(p2).rejects.toMatchObject({ name: 'AbortError' });
-    expect(env2.ctxClosed).toBe(true);
+    expect(env2.ctxSuspended).toBe(true);
+    expect(env2.ctxClosed).toBe(false);
     resolveGum(late.stream);
     await flushMicrotasks();
     expect(late.track.stopped).toBe(true);
 
-    // 3) Cancel while ctx.resume() is pending.
+    // 3) Cancel while ctx.resume() is pending — disposes the unfinished AudioContext cleanly.
     let releaseResume!: () => void;
     const env3 = installEnv({
       initialState: 'suspended',
@@ -535,6 +628,7 @@ describe('voice recorder (T-315)', () => {
     const blob = await rec.stop();
     expect(blob.type).toBe('audio/webm;codecs=opus');
     expect(env.streams[0].track.stopped).toBe(true);
+    // Worklet addModule failed on this context, so it is closed on stop rather than cached.
     expect(env.ctxClosed).toBe(true);
 
     // Cancel during AnalyserNode wait releases everything without starting MediaRecorder.
@@ -547,7 +641,8 @@ describe('voice recorder (T-315)', () => {
     await expect(pCancel).rejects.toMatchObject({ name: 'AbortError' });
     expect(envCancel.mediaRecorders[0].started).toBe(false);
     expect(envCancel.streams[0].track.stopped).toBe(true);
-    expect(envCancel.ctxClosed).toBe(true);
+    expect(envCancel.ctxSuspended).toBe(true);
+    expect(envCancel.ctxClosed).toBe(false);
 
     // Safety timeout in MediaRecorder fallback starts recording for a muted mic.
     const envMuted = installEnv({ initialState: 'running', workletModule: 'missing' });
@@ -754,7 +849,8 @@ describe('macOS Safari WebKit 320452 workaround and capture parity (T-330)', () 
     ac.abort();
     await expect(pCancel).rejects.toMatchObject({ name: 'AbortError' });
     expect(envCancel.streams[0].track.stopped).toBe(true);
-    expect(envCancel.ctxClosed).toBe(true);
+    expect(envCancel.ctxSuspended).toBe(true);
+    expect(envCancel.ctxClosed).toBe(false);
 
     // 2) MediaRecorder fallback on macOS Safari still keeps echoCancellation: true and waits for first live sample.
     const envFallback = installEnv({
@@ -774,7 +870,7 @@ describe('macOS Safari WebKit 320452 workaround and capture parity (T-330)', () 
     recFallback.cancel();
     expect(envFallback.streams[0].track.stopped).toBe(true);
 
-    // 3) Repeated start on macOS Safari works cleanly on both runs.
+    // 3) Repeated start on macOS Safari reuses the suspended AudioContext + loaded worklet across both runs.
     const envRepeat = installEnv({ initialState: 'running', userAgent: UA_MAC_SAFARI_26, maxTouchPoints: 0 });
     const p1 = startRecording({ signalTimeoutMs: 1800 });
     await flushMicrotasks();
@@ -783,10 +879,12 @@ describe('macOS Safari WebKit 320452 workaround and capture parity (T-330)', () 
     const b1 = await r1.stop();
     expect(readWavHeader(await b1.arrayBuffer()).samples.length).toBe(100);
     expect(envRepeat.streams[0].track.stopped).toBe(true);
+    expect(envRepeat.ctxSuspended).toBe(true);
 
-    envRepeat.setCtxState('running');
     const p2 = startRecording({ signalTimeoutMs: 1800 });
     await flushMicrotasks();
+    expect(envRepeat.contexts).toHaveLength(1);
+    expect(envRepeat.addModuleCalls).toBe(1);
     expect(envRepeat.nodes).toHaveLength(2);
     envRepeat.nodes[1].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.3), signal: true });
     const r2 = await p2;
@@ -1080,7 +1178,7 @@ describe('Android Bluetooth built-in mic selection (T-340)', () => {
     });
     await expect(startRecording()).rejects.toMatchObject({ problem: 'denied' });
     expect(envDenied.constraintsSeen).toHaveLength(1);
-    expect(envDenied.ctxClosed).toBe(true);
+    expect(envDenied.ctxSuspended).toBe(true);
 
     // enumerateDevices missing, rejecting, or returning empty labels → default getUserMedia without deviceId.
     for (const enumerateDevices of [
@@ -1119,7 +1217,7 @@ describe('Android Bluetooth built-in mic selection (T-340)', () => {
     const p1 = startRecording({ signal: ac1.signal });
     ac1.abort();
     await expect(p1).rejects.toMatchObject({ name: 'AbortError' });
-    expect(env1.ctxClosed).toBe(true);
+    expect(env1.ctxSuspended).toBe(true);
     resolveEnum([dev('spk-1', 'Speakerphone'), dev('bt-1', 'Bluetooth headset')]);
     await flushMicrotasks();
     expect(env1.constraintsSeen).toHaveLength(0);
@@ -1140,7 +1238,7 @@ describe('Android Bluetooth built-in mic selection (T-340)', () => {
     expect(env2.constraintsSeen).toHaveLength(1);
     ac2.abort();
     await expect(p2).rejects.toMatchObject({ name: 'AbortError' });
-    expect(env2.ctxClosed).toBe(true);
+    expect(env2.ctxSuspended).toBe(true);
     expect(env2.constraintsSeen).toHaveLength(1);
     resolveGum(late.stream);
     await flushMicrotasks();
@@ -1186,5 +1284,365 @@ describe('Android Bluetooth built-in mic selection (T-340)', () => {
       env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
       (await p).cancel();
     }
+  });
+});
+
+const UA_MAC_SAFARI_27_3 = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15';
+const UA_MAC_SAFARI_27_0 = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15';
+const UA_MAC_SAFARI_28 = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/28.1 Safari/605.1.15';
+const UA_MAC_SAFARI_BAD_VER = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/beta Safari/605.1.15';
+const UA_MAC_SAFARI_NO_VER = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Safari/605.1.15';
+
+describe('Safari 27+ raw capture and AudioContext/AudioWorklet reuse (T-366)', () => {
+  it('parses Safari major versions and limits the WebKit 320452 echoCancellation workaround to desktop macOS Safari < 27 or unparseable version', () => {
+    expect(safariMajorVersion(UA_MAC_SAFARI_27_3)).toBe(27);
+    expect(safariMajorVersion(UA_MAC_SAFARI_27_0)).toBe(27);
+    expect(safariMajorVersion(UA_MAC_SAFARI_28)).toBe(28);
+    expect(safariMajorVersion(UA_MAC_SAFARI_26)).toBe(26);
+    expect(safariMajorVersion(UA_MAC_SAFARI_18)).toBe(18);
+    expect(safariMajorVersion('Version/27 Safari/605.1.15')).toBe(27);
+    expect(safariMajorVersion('Version/27')).toBe(27);
+    expect(safariMajorVersion(UA_MAC_SAFARI_BAD_VER)).toBeNull();
+    expect(safariMajorVersion(UA_MAC_SAFARI_NO_VER)).toBeNull();
+    expect(safariMajorVersion('Version/27beta Safari/605.1.15')).toBeNull();
+    expect(safariMajorVersion('')).toBeNull();
+
+    // Desktop macOS Safari 27+ is still macOS Safari, but no longer needs the VPIO workaround.
+    for (const ua of [UA_MAC_SAFARI_27_3, UA_MAC_SAFARI_27_0, UA_MAC_SAFARI_28]) {
+      const env = { userAgent: ua, maxTouchPoints: 0 };
+      expect(isMacSafari(env)).toBe(true);
+      expect(needsMacSafariEchoWorkaround(env)).toBe(false);
+      expect(audioConstraints(env)).toEqual({
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 1,
+        },
+      });
+    }
+
+    // Desktop macOS Safari < 27 and unparseable versions safely keep the workaround.
+    for (const ua of [UA_MAC_SAFARI_26, UA_MAC_SAFARI_18, UA_MAC_SAFARI_BAD_VER, UA_MAC_SAFARI_NO_VER]) {
+      const env = { userAgent: ua, maxTouchPoints: 0 };
+      expect(isMacSafari(env)).toBe(true);
+      expect(needsMacSafariEchoWorkaround(env)).toBe(true);
+      expect(audioConstraints(env)).toEqual({
+        audio: { echoCancellation: true, channelCount: 1 },
+      });
+    }
+
+    // iPadOS with Safari 27 or Safari 26 desktop UA (maxTouchPoints > 1) never triggers the macOS workaround.
+    expect(needsMacSafariEchoWorkaround({ userAgent: UA_MAC_SAFARI_27_3, maxTouchPoints: 5 })).toBe(false);
+    expect(needsMacSafariEchoWorkaround({ userAgent: UA_MAC_SAFARI_26, maxTouchPoints: 5 })).toBe(false);
+  });
+
+  it('uses raw constraints in startRecording on desktop macOS Safari 27.3.1 while reusing AudioContext and AudioWorklet across recordings', async () => {
+    const env = installEnv({
+      sampleRate: 48000,
+      initialState: 'suspended',
+      userAgent: UA_MAC_SAFARI_27_3,
+      maxTouchPoints: 0,
+    });
+
+    // Recording 1: creates AudioContext, loads worklet once, stops tracks and suspends context on stop.
+    const p1 = startRecording({ signalTimeoutMs: 1800 });
+    await flushMicrotasks();
+    expect(env.constraintsSeen).toEqual([
+      { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } },
+    ]);
+    expect(env.contexts).toHaveLength(1);
+    expect(env.addModuleCalls).toBe(1);
+    expect(env.createdUrls).toHaveLength(1);
+    expect(env.resumeCalls).toBe(1);
+
+    env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.4), signal: true });
+    const rec1 = await p1;
+    const blob1 = await rec1.stop();
+    expect(readWavHeader(await blob1.arrayBuffer()).samples.length).toBe(100);
+    expect(env.streams[0].track.stopped).toBe(true);
+    expect(env.sources[0].disconnected).toBe(true);
+    expect(env.nodes[0].disconnected).toBe(true);
+    expect(env.sinks[0].disconnected).toBe(true);
+    expect(env.contexts[0].closed).toBe(false);
+    expect(env.contexts[0].state).toBe('suspended');
+    expect(env.contexts[0].suspendCalls).toBe(1);
+
+    // Recording 2: reuses the SAME AudioContext and loaded worklet (no second addModule/Blob URL), still waits for live signal.
+    let rec2Resolved = false;
+    const p2 = startRecording({ signalTimeoutMs: 1800 }).then((r) => {
+      rec2Resolved = true;
+      return r;
+    });
+    // ctx.resume() was called synchronously inside startRecording before any await.
+    expect(env.contexts).toHaveLength(1);
+    expect(env.contexts[0].resumeCalls).toBe(2);
+    await flushMicrotasks();
+    expect(env.addModuleCalls).toBe(1);
+    expect(env.createdUrls).toHaveLength(1);
+    expect(env.nodes).toHaveLength(2);
+    // Leading zeros still hold recording 2 until first non-zero sample (T-315 protection intact).
+    env.nodes[1].port.emit({ type: 'pcm', samples: new Float32Array(4800) });
+    await flushMicrotasks();
+    expect(rec2Resolved).toBe(false);
+
+    env.nodes[1].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(-0.25), signal: true });
+    const rec2 = await p2;
+    expect(rec2Resolved).toBe(true);
+    rec2.cancel();
+    expect(env.streams[1].track.stopped).toBe(true);
+    expect(env.sources[1].disconnected).toBe(true);
+    expect(env.nodes[1].disconnected).toBe(true);
+    expect(env.sinks[1].disconnected).toBe(true);
+    expect(env.contexts[0].closed).toBe(false);
+    expect(env.contexts[0].state).toBe('suspended');
+    expect(env.contexts[0].suspendCalls).toBe(2);
+  });
+
+  it('cleanly resumes when a second recording starts while ctx.suspend() from the first is still in flight', async () => {
+    let finishSuspend!: () => void;
+    let suspendPending = true;
+    const env = installEnv({
+      initialState: 'running',
+      onSuspend: async (_idx, call) => {
+        if (call === 1 && suspendPending) {
+          await new Promise<void>((r) => (finishSuspend = r));
+          suspendPending = false;
+        }
+      },
+    });
+
+    const p1 = startRecording({ signalTimeoutMs: 1800 });
+    await flushMicrotasks();
+    env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+    const r1 = await p1;
+    r1.cancel();
+    expect(env.streams[0].track.stopped).toBe(true);
+    expect(env.contexts[0].suspendCalls).toBe(1);
+
+    // Start recording 2 BEFORE suspend() from recording 1 resolves.
+    const p2 = startRecording({ signalTimeoutMs: 1800 });
+    expect(env.contexts).toHaveLength(1);
+    expect(env.contexts[0].resumeCalls).toBe(1);
+    finishSuspend();
+    await flushMicrotasks(16);
+
+    expect(env.contexts).toHaveLength(1);
+    expect(env.contexts[0].state).toBe('running');
+    expect(env.nodes).toHaveLength(2);
+    env.nodes[1].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.3), signal: true });
+    const r2 = await p2;
+    r2.cancel();
+    expect(env.streams[1].track.stopped).toBe(true);
+  });
+
+  it('recreates AudioContext and reloads worklet when cached context is closed, resume() fails/times out, node creation throws, or suspend() fails', async () => {
+    // 1) Cached context closed externally before next start.
+    {
+      const env = installEnv({ initialState: 'running' });
+      const p1 = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks();
+      env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+      (await p1).cancel();
+      await flushMicrotasks();
+      expect(env.contexts[0].state).toBe('suspended');
+
+      env.contexts[0].setState('closed');
+      const p2 = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks();
+      expect(env.contexts).toHaveLength(2);
+      expect(env.addModuleCalls).toBe(2);
+      env.nodes[1].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.3), signal: true });
+      const r2 = await p2;
+      r2.cancel();
+      expect(env.streams[1].track.stopped).toBe(true);
+      expect(env.contexts[1].state).toBe('suspended');
+    }
+
+    // 2) Reused context rejects resume() → closes broken context and recreates fresh.
+    {
+      const env = installEnv({
+        initialState: 'suspended',
+        onResume: async (ctxIndex, call) => {
+          if (ctxIndex === 0 && call >= 2) throw new Error('InvalidStateError');
+        },
+      });
+      const p1 = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks();
+      env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+      (await p1).cancel();
+      await flushMicrotasks();
+
+      const p2 = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks(16);
+      expect(env.contexts).toHaveLength(2);
+      expect(env.contexts[0].closed).toBe(true);
+      expect(env.contexts[1].state).toBe('running');
+      expect(env.addModuleCalls).toBe(2);
+      env.nodes[1].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.3), signal: true });
+      const r2 = await p2;
+      r2.cancel();
+      expect(env.streams[1].track.stopped).toBe(true);
+    }
+
+    // 3) Reused context hangs resume() (timeout) → closes broken context and recreates fresh.
+    {
+      vi.useFakeTimers();
+      const env = installEnv({
+        initialState: 'suspended',
+        onResume: async (ctxIndex, call) => {
+          if (ctxIndex === 0 && call >= 2) {
+            await new Promise<void>(() => {});
+          }
+        },
+      });
+      const p1 = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks();
+      env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+      (await p1).cancel();
+      await flushMicrotasks();
+
+      const p2 = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(1550);
+      await flushMicrotasks(16);
+      expect(env.contexts).toHaveLength(2);
+      expect(env.contexts[0].closed).toBe(true);
+      expect(env.contexts[1].state).toBe('running');
+      env.nodes[1].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.3), signal: true });
+      const r2 = await p2;
+      r2.cancel();
+      expect(env.streams[1].track.stopped).toBe(true);
+      vi.useRealTimers();
+    }
+
+    // 4) Reused context throws during node creation/connection → closes broken context and recreates fresh.
+    {
+      let createCount = 0;
+      const env = installEnv({
+        initialState: 'running',
+        onCreateWorkletNode: (ctxIndex) => {
+          createCount++;
+          if (ctxIndex === 0 && createCount === 2) throw new Error('worklet node lost');
+        },
+      });
+      const p1 = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks();
+      env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+      (await p1).cancel();
+      await flushMicrotasks();
+
+      const p2 = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks(16);
+      expect(env.contexts).toHaveLength(2);
+      expect(env.contexts[0].closed).toBe(true);
+      expect(env.sources[1].disconnected).toBe(true);
+      expect(env.nodes).toHaveLength(2);
+      expect(env.nodes[1].ctxIndex).toBe(1);
+      env.nodes[1].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.35), signal: true });
+      const r2 = await p2;
+      const b2 = await r2.stop();
+      expect(b2.type).toBe('audio/wav');
+      expect(env.streams[1].track.stopped).toBe(true);
+    }
+
+    // 5) ctx.suspend() rejection on stop/cancel closes & evicts the broken context so the next start creates fresh.
+    {
+      const env = installEnv({
+        initialState: 'running',
+        onSuspend: async (ctxIndex) => {
+          if (ctxIndex === 0) throw new Error('suspend failed');
+        },
+      });
+      const p1 = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks();
+      env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+      (await p1).cancel();
+      await flushMicrotasks();
+      expect(env.contexts[0].closed).toBe(true);
+
+      const p2 = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks();
+      expect(env.contexts).toHaveLength(2);
+      env.nodes[1].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.3), signal: true });
+      (await p2).cancel();
+      expect(env.streams[1].track.stopped).toBe(true);
+    }
+
+    // 6) Cached context becomes closed during getUserMedia → closes broken context and recreates fresh.
+    {
+      let gumCalls = 0;
+      const env = installEnv({
+        initialState: 'running',
+        getUserMedia: async () => {
+          gumCalls++;
+          if (gumCalls === 2) env.contexts[0].setState('closed');
+          const s = makeStream();
+          env.streams.push(s);
+          return s.stream;
+        },
+      });
+      const p1 = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks();
+      env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+      (await p1).cancel();
+      await flushMicrotasks();
+
+      const p2 = startRecording({ signalTimeoutMs: 1800 });
+      await flushMicrotasks(16);
+      expect(env.contexts).toHaveLength(2);
+      expect(env.contexts[0].closed).toBe(true);
+      expect(env.contexts[1].state).toBe('running');
+      env.nodes[1].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.3), signal: true });
+      (await p2).cancel();
+      expect(env.streams[1].track.stopped).toBe(true);
+    }
+  });
+
+  it('on Android Bluetooth repeated recording keeps ctx.resume() synchronous before enumerateDevices and reuses AudioContext', async () => {
+    let resolveEnum2!: (list: AudioDeviceLike[]) => void;
+    let enumCall = 0;
+    const btDevices = [
+      dev('default', 'Default'),
+      dev('spk-1', 'Speakerphone'),
+      dev('ear-1', 'Headset earpiece'),
+      dev('bt-1', 'Bluetooth headset'),
+    ];
+    const env = installEnv({
+      initialState: 'suspended',
+      userAgent: UA_ANDROID_CHROME,
+      maxTouchPoints: 5,
+      enumerateDevices: () => {
+        enumCall++;
+        if (enumCall === 1) return Promise.resolve(btDevices);
+        return new Promise<AudioDeviceLike[]>((r) => (resolveEnum2 = r));
+      },
+    });
+
+    // First recording
+    const p1 = startRecording({ signalTimeoutMs: 1800 });
+    expect(env.contexts).toHaveLength(1);
+    expect(env.contexts[0].resumeCalls).toBe(1);
+    await flushMicrotasks();
+    env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.2), signal: true });
+    (await p1).cancel();
+    expect(env.contexts[0].state).toBe('suspended');
+    expect(env.streams[0].track.stopped).toBe(true);
+
+    // Second recording: reuses AudioContext and invokes ctx.resume() synchronously BEFORE enumerateDevices settles.
+    const p2 = startRecording({ signalTimeoutMs: 1800 });
+    expect(env.contexts).toHaveLength(1);
+    expect(env.contexts[0].resumeCalls).toBe(2);
+    expect(env.constraintsSeen).toHaveLength(1);
+
+    resolveEnum2(btDevices);
+    await flushMicrotasks();
+    expect(env.addModuleCalls).toBe(1);
+    expect(env.constraintsSeen).toHaveLength(2);
+    expect((env.constraintsSeen[1].audio as MediaTrackConstraints).deviceId).toEqual({ exact: 'spk-1' });
+    env.nodes[1].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.25), signal: true });
+    const r2 = await p2;
+    r2.cancel();
+    expect(env.streams[1].track.stopped).toBe(true);
   });
 });

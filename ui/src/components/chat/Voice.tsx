@@ -371,6 +371,114 @@ function Wave({ level, live }: { level: (() => number) | null; live: boolean }) 
   return <canvas ref={ref} className="vb-wave" aria-hidden />;
 }
 
+/** Delay before showing «Включаю микрофон…» while starting, preventing a text flash on fast (<150 ms) mic starts. */
+export const STARTING_LABEL_DELAY_MS = 150;
+
+export function voiceBarLabel(
+  phase: VoiceInput['phase'],
+  secs: number,
+  chunked: VoiceChunkProgress | null,
+  showStartingLabel: boolean,
+): string {
+  if (phase.kind === 'busy') return 'Распознаю…';
+  if (phase.kind === 'starting') return showStartingLabel ? 'Включаю микрофон…' : '';
+  if (phase.kind === 'recording' && chunked) {
+    if (chunked.stoppedEarly) return `накопление · ${clock(secs)}`;
+    if (chunked.sent > 0) return `передаю · ${clock(secs)}`;
+    return `по частям · ${clock(secs)}`;
+  }
+  return clock(secs);
+}
+
+export interface MicPointerEventLike {
+  pointerType: string;
+  button: number;
+  preventDefault(): void;
+}
+
+export interface MicClickEventLike {
+  detail?: number;
+}
+
+export interface MicPressController {
+  onPointerDown(e: MicPointerEventLike, disabled: boolean, onStart: () => void): void;
+  onClick(e: MicClickEventLike, disabled: boolean, onStart: () => void): void;
+  dispose(): void;
+}
+
+/**
+ * Starts mouse left-clicks on `pointerdown` (saving ~80–150 ms over `click` while remaining a full WebKit user
+ * gesture) and suppresses the paired `click` without swallowing touch, pen, keyboard, or drag-off releases.
+ */
+export function createMicPressController(
+  win: Pick<Window, 'addEventListener' | 'removeEventListener'> | null = typeof window !== 'undefined' ? window : null,
+): MicPressController {
+  let skipClick = false;
+  let clearTimer: ReturnType<typeof setTimeout> | null = null;
+  let detachWin: (() => void) | null = null;
+
+  const clearPending = () => {
+    if (clearTimer !== null) {
+      clearTimeout(clearTimer);
+      clearTimer = null;
+    }
+    detachWin?.();
+    detachWin = null;
+  };
+
+  const armResetOnPointerEnd = () => {
+    clearPending();
+    if (!win) return;
+    const onEnd = () => {
+      detachWin?.();
+      detachWin = null;
+      // Clear in a macrotask so a paired click fired right after pointerup is still suppressed, while a release
+      // outside the button (no click event) does not swallow a later keyboard, touch, or mouse click.
+      clearTimer = setTimeout(() => {
+        clearTimer = null;
+        skipClick = false;
+      }, 0);
+    };
+    win.addEventListener('pointerup', onEnd, { once: true, capture: true });
+    win.addEventListener('pointercancel', onEnd, { once: true, capture: true });
+    detachWin = () => {
+      win.removeEventListener('pointerup', onEnd, true);
+      win.removeEventListener('pointercancel', onEnd, true);
+    };
+  };
+
+  return {
+    onPointerDown(e, disabled, onStart) {
+      e.preventDefault();
+      if (e.pointerType === 'mouse' && e.button === 0 && !disabled) {
+        skipClick = true;
+        armResetOnPointerEnd();
+        onStart();
+        return;
+      }
+      if (skipClick) {
+        skipClick = false;
+        clearPending();
+      }
+    },
+    onClick(e, disabled, onStart) {
+      if (disabled) return;
+      if (skipClick && e.detail !== 0) {
+        skipClick = false;
+        clearPending();
+        return;
+      }
+      skipClick = false;
+      clearPending();
+      onStart();
+    },
+    dispose() {
+      skipClick = false;
+      clearPending();
+    },
+  };
+}
+
 /**
  * The bar in place of the field while recording or OpenRouter listens. `touch` — no focus moves (a phone's keyboard);
  * `send` — ↑ (stop and send at once), the chat's; the field of a new task has ■ alone.
@@ -378,8 +486,20 @@ function Wave({ level, live }: { level: (() => number) | null; live: boolean }) 
 export function VoiceBar({ v, touch, send = true, hotkey = null, className = '' }: { v: VoiceInput; touch: boolean; send?: boolean; hotkey?: string | null; className?: string }) {
   const { phase } = v;
   const busy = phase.kind === 'busy';
+  const starting = phase.kind === 'starting';
   const recording = phase.kind === 'recording';
+  const [showStartingLabel, setShowStartingLabel] = useState(false);
   const stopBtn = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!starting) {
+      setShowStartingLabel(false);
+      return;
+    }
+    const timer = setTimeout(() => setShowStartingLabel(true), STARTING_LABEL_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [starting]);
+
   // a computer: Enter or Space on ■ ends the recording into the field
   useLayoutEffect(() => {
     if (recording && !touch) stopBtn.current?.focus();
@@ -403,17 +523,7 @@ export function VoiceBar({ v, touch, send = true, hotkey = null, className = '' 
             : undefined
         }
       >
-        {busy
-          ? 'Распознаю…'
-          : phase.kind === 'starting'
-            ? 'Включаю микрофон…'
-            : recording && v.chunked
-              ? v.chunked.stoppedEarly
-                ? `накопление · ${clock(v.secs)}`
-                : v.chunked.sent > 0
-                  ? `передаю · ${clock(v.secs)}`
-                  : `по частям · ${clock(v.secs)}`
-              : clock(v.secs)}
+        {voiceBarLabel(phase, v.secs, v.chunked, showStartingLabel)}
       </span>
       <button
         ref={stopBtn}
@@ -446,6 +556,9 @@ export function VoiceBar({ v, touch, send = true, hotkey = null, className = '' 
 
 /** The microphone at «Отправить»: an icon only, no frame and no fill (the person asked for it so). */
 export function MicButton({ onStart, disabled = false, hotkey = null, className = '' }: { onStart: () => void; disabled?: boolean; hotkey?: string | null; className?: string }) {
+  const press = useRef<MicPressController | null>(null);
+  if (!press.current) press.current = createMicPressController();
+  useEffect(() => () => press.current?.dispose(), []);
   return (
     <button
       type="button"
@@ -453,8 +566,8 @@ export function MicButton({ onStart, disabled = false, hotkey = null, className 
       title={hotkey ? `Сказать голосом (${hotkey})` : 'Сказать голосом'}
       aria-label="Голосовой ввод"
       disabled={disabled}
-      onPointerDown={(e) => e.preventDefault()}
-      onClick={onStart}
+      onPointerDown={(e) => press.current?.onPointerDown(e, disabled, onStart)}
+      onClick={(e) => press.current?.onClick(e, disabled, onStart)}
     >
       <IcMic size={18} />
     </button>
