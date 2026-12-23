@@ -168,11 +168,12 @@ function PicturesBubble({ n }: { n: number }) {
 
 /** A message of this board not in the journal yet: dimmed until its echo; refused — why, and «Повторить» / «Убрать». */
 export const LocalBubble = memo(function LocalBubble({ msg }: { msg: LocalMessage }) {
-  const { actions } = useChatEnv();
+  const { actions, agent, openModelPicker } = useChatEnv();
   const command = !msg.questionReply && /^\/\S/.test(msg.text.trim());
   const urls = useMemo(() => (msg.pictures?.length ? msg.pictures.map(base64ImageDataUrl) : []), [msg.pictures]);
   const { resolved, onBroken } = useMessageImages(urls);
   const fallbackPics = !!msg.images && !resolved.showGrid;
+  const pickAnotherModel = msg.failedCode === 'agy-model-unavailable' && agent === 'antigravity' && !!openModelPicker;
   return (
     <div className={`cu local${msg.failed ? ' failed' : ''}`}>
       {resolved.showGrid && <MessagePictures itemKey={msg.id} urls={urls} resolved={resolved} onBroken={onBroken} />}
@@ -198,6 +199,11 @@ export const LocalBubble = memo(function LocalBubble({ msg }: { msg: LocalMessag
             <IcRetry size={16} />
             Повторить
           </button>
+          {pickAnotherModel && (
+            <button type="button" className="linklike" onClick={() => openModelPicker()}>
+              Выбрать другую модель
+            </button>
+          )}
           <button type="button" className="linklike dim" onClick={() => actions.discard(msg.id)}>
             <IcClose size={16} />
             Убрать

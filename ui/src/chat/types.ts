@@ -23,6 +23,8 @@ export interface LocalMessage {
   pictures?: readonly string[];
   /** the server refused it or the connection was down: why, one line — the view offers to send it again */
   failed?: string;
+  /** machine-readable failure code from the server (e.g. `agy-model-unavailable` → offer picking another model, T-363) */
+  failedCode?: string;
   /** structured target when this outgoing message is a Codex quick-question reply (T-353) */
   questionReply?: ChatQuestionReply;
 }

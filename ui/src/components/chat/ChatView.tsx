@@ -203,7 +203,9 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
   /** agents limited to whole-turn rewind (`AGENT_CAPS.rewind === 'turns'`) restrict right-click to person's messages only */
   const turnsHere = useRef(false);
   turnsHere.current = AGENT_CAPS[agent].rewind === 'turns';
-  const env = useMemo<ChatEnv>(() => ({ actions: stable, refs, phone, touch, openAgent, agent }), [stable, refs, phone, touch, openAgent, agent]);
+  const fieldModelPicker = useRef<(() => void) | null>(null);
+  const openModelPicker = useCallback(() => fieldModelPicker.current?.(), []);
+  const env = useMemo<ChatEnv>(() => ({ actions: stable, refs, phone, touch, openAgent, openModelPicker, agent }), [stable, refs, phone, touch, openAgent, openModelPicker, agent]);
 
   const entries = useMemo(() => buildFeed(model.items, model.local), [model.items, model.local]);
   const task = model.session.task;
@@ -799,6 +801,7 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
                   send={fieldSend}
                   stash={fieldStash}
                   dropTarget={fieldDrop}
+                  openModelPicker={fieldModelPicker}
                   rewindAt={rewindAt}
                   onRewindAt={setRewindAt}
                   voiceHotkeyActive={visible && !layer}

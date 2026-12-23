@@ -17,7 +17,7 @@
  * Code picks — not the owner's Bypass. No decision waiting (`terminal: true`, no board, too late) → `{}`: its window.
  */
 import { randomUUID } from 'node:crypto';
-import { CHAT_SEND_MAX, type ChatPlanItem, type ChatQuestion, type ChatQuestionItem } from '../../shared/api.js';
+import { CHAT_SEND_MAX, type ChatPlanItem, type ChatQuestion, type ChatQuestionItem, type ErrorResponse } from '../../shared/api.js';
 
 /** The tools whose calls the PreToolUse hook holds, and the item each becomes in the chat. */
 export const ASK_TOOLS: Readonly<Record<string, 'question' | 'plan'>> = { AskUserQuestion: 'question', ExitPlanMode: 'plan' };
@@ -44,11 +44,12 @@ export const ASK_KEEPALIVE_MS = 30_000;
 export type HookAnswer = Record<string, unknown>;
 export const LET_GO: HookAnswer = {};
 
-/** A refusal of a chat request a board reads: the HTTP status and one line for a person. */
+/** A refusal of a chat request a board reads: the HTTP status, one line for a person, and an optional machine code. */
 export class ChatRefusal extends Error {
   constructor(
     readonly status: 400 | 404 | 409,
     message: string,
+    readonly code?: ErrorResponse['code'],
   ) {
     super(message);
     this.name = 'ChatRefusal';

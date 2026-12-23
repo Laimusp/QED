@@ -20,6 +20,8 @@ export interface ChatEnv {
   touch: boolean;
   /** the layer with an agent's conversation */
   openAgent(id: string): void;
+  /** opens the session's model picker directly (e.g. from an unavailable-model refusal, T-363) */
+  openModelPicker?: () => void;
   /** the program the session runs on (T-229): the words name it — «Codex пишет», «Сообщение для Codex» */
   agent: AgentKind;
 }

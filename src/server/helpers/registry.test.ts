@@ -132,7 +132,7 @@ async function waitFor(ok: () => boolean, ms = 5000): Promise<boolean> {
   return ok();
 }
 
-function make(opts: { missing?: HelperId[]; ttlMs?: number; refreshMinMs?: number; limitsWaitMs?: number; onAgyModels?: (stdout: string) => void; wantedAgents?: () => Iterable<AgentKind> } = {}): HelperRegistry {
+function make(opts: { missing?: HelperId[]; ttlMs?: number; refreshMinMs?: number; limitsWaitMs?: number; onAgyModels?: (stdout: string) => void; onAgyPlanModelsFailed?: () => void; wantedAgents?: () => Iterable<AgentKind> } = {}): HelperRegistry {
   const reg = new HelperRegistry({
     log: (l) => logs.push(l),
     broadcast: (m) => messages.push(m),
@@ -160,6 +160,7 @@ function make(opts: { missing?: HelperId[]; ttlMs?: number; refreshMinMs?: numbe
     mainAgent: () => main,
     wantedAgents: opts.wantedAgents,
     onAgyModels: opts.onAgyModels,
+    onAgyPlanModelsFailed: opts.onAgyPlanModelsFailed,
     readClaudeLogin: () => claudeLogin,
     claudeLimits: {
       get: async () => {
@@ -645,6 +646,69 @@ describe('Antigravity', () => {
     await reg.patch('antigravity', { model: 'gemini-3.8-flash-low' });
     expect((await reg.preflight())[0]).toMatchObject({ ok: true, model: 'gemini-3.8-flash-low' });
     expect(reg.list().find((h) => h.id === 'antigravity')).toMatchObject({ model: 'gemini-3.8-flash-low', effort: null });
+  });
+
+  it('T-363: plan change in limits refreshes agy models automatically without manual recheck, deduplicates concurrent triggers, and signals failure', async () => {
+    process.env.FAKE_AGY_MODELS = 'gemini-4-helium-high,gemini-4-helium-low,gemini-4-hydrogen-high';
+    let plan = 'Google AI Pro';
+    google.answer = (method) =>
+      method === 'loadCodeAssist'
+        ? { status: 200, body: { currentTier: { id: 'g1-pro-tier' }, paidTier: { id: 'g1-pro-tier', name: plan }, cloudaicompanionProject: 'proj' } }
+        : method === 'retrieveUserQuotaSummary'
+          ? { status: 200, body: SUMMARY(0.9) }
+          : { status: 200, body: { buckets: [] } };
+    const offered: string[] = [];
+    let failedSignals = 0;
+    const reg = make({
+      ttlMs: 3 * MIN,
+      refreshMinMs: MIN,
+      onAgyModels: (out) => offered.push(out),
+      onAgyPlanModelsFailed: () => {
+        failedSignals++;
+      },
+    });
+
+    await reg.connect('antigravity');
+    // Wait for initial force readLimits triggered by connect so check.plan is populated as 'Google AI Pro'
+    expect(await waitFor(() => reg.list().find((h) => h.id === 'antigravity')?.plan === 'Google AI Pro')).toBe(true);
+    expect(count(runs, 'antigravity models')).toBe(1);
+    expect(offered).toHaveLength(1);
+    expect(reg.list().find((h) => h.id === 'antigravity')?.models).toEqual(['gemini-4-helium-high', 'gemini-4-helium-low', 'gemini-4-hydrogen-high']);
+
+    // Subscription renews to Ultra: limits read detects plan change and refreshes agy models automatically!
+    plan = 'Google AI Ultra';
+    process.env.FAKE_AGY_MODELS = 'gemini-4-neon-xhigh,gemini-4-neon-high,gemini-4-helium-high,gemini-4-hydrogen-high';
+    now += 4 * MIN;
+    await Promise.all([reg.limits(), reg.limits()]);
+    expect(await waitFor(() => reg.list().find((h) => h.id === 'antigravity')?.models?.includes('gemini-4-neon-xhigh') === true)).toBe(true);
+    expect(reg.list().find((h) => h.id === 'antigravity')?.plan).toBe('Google AI Ultra');
+    expect(count(runs, 'antigravity models')).toBe(2);
+    expect(offered).toHaveLength(2);
+    expect(offered[1]).toContain('gemini-4-neon-xhigh');
+    expect(messages.filter((m) => m.type === 'helpers').at(-1)).toMatchObject({
+      helpers: expect.arrayContaining([expect.objectContaining({ id: 'antigravity', plan: 'Google AI Ultra', models: expect.arrayContaining(['gemini-4-neon-xhigh']) })]),
+    });
+
+    // Same plan again after TTL: NO redundant agy models refresh
+    now += 4 * MIN;
+    await reg.limits();
+    expect(count(runs, 'antigravity models')).toBe(2);
+
+    // Plan changes again while agy models fails: keeps old list, notifies failure so cache invalidates, never loops
+    plan = 'free-tier';
+    process.env.FAKE_AGY_FAIL = '1';
+    now += 4 * MIN;
+    await reg.limits();
+    expect(await waitFor(() => failedSignals === 1)).toBe(true);
+    expect(count(runs, 'antigravity models')).toBe(3);
+    expect(reg.list().find((h) => h.id === 'antigravity')?.models).toContain('gemini-4-neon-xhigh');
+    delete process.env.FAKE_AGY_FAIL;
+
+    // External AgyModelsService refresh syncs into HelperRegistry via noteAgyModels without triggering onAgyModels loop
+    const beforeOffered = offered.length;
+    reg.noteAgyModels(['gemini-4-helium-high', 'gemini-4-helium-low'], [{ id: 'gemini-4-helium', name: 'Gemini 4 Helium', efforts: ['low', 'high'], default_effort: 'high', group: 'Gemini' }]);
+    expect(reg.list().find((h) => h.id === 'antigravity')?.models).toEqual(['gemini-4-helium-high', 'gemini-4-helium-low']);
+    expect(offered).toHaveLength(beforeOffered);
   });
 });
 

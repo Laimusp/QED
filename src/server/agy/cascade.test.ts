@@ -359,6 +359,11 @@ describe('agy server run', () => {
       selfTurnIdleMs?: number;
       trackState?: boolean;
       onHook?: (event: string, payload: Record<string, unknown>) => Promise<void> | void;
+      getModelConfig?: () => Promise<{ status?: number; body: unknown }> | { status?: number; body: unknown };
+      initialInfo?: Partial<SessionInfo>;
+      beginPrompt?: string;
+      agyModelName?: (id: string) => string | undefined;
+      onAgySessionModels?: (ids: readonly string[]) => void;
     } = {},
   ) {
     const dir = tmp();
@@ -411,9 +416,19 @@ describe('agy server run', () => {
         return res.writeHead(503).end('offline');
       }
       if (method === 'HandleCascadeUserInteraction' && failAnswer) return res.writeHead(400).end('retry');
-      if (method === 'GetCascadeModelConfigData') reply = { clientModelConfigs: ['low', 'high'].map(level => ({
-        modelId: 'gemini-4-neon-' + level, modelOrAlias: { model: 'M_' + level },
-      })) };
+      if (method === 'GetCascadeModelConfigData') {
+        if (opts.getModelConfig) {
+          const custom = await opts.getModelConfig();
+          if (custom.status && custom.status !== 200) {
+            return res.writeHead(custom.status).end(typeof custom.body === 'string' ? custom.body : JSON.stringify(custom.body));
+          }
+          reply = custom.body as Record<string, unknown>;
+        } else {
+          reply = { clientModelConfigs: ['low', 'high'].map(level => ({
+            modelId: 'gemini-4-neon-' + level, modelOrAlias: { model: 'M_' + level },
+          })) };
+        }
+      }
       if (method === 'GetCascadeTrajectory') reply = { status: select().status, trajectory: { trajectoryId: 'tr', steps } };
       if (method === 'SendUserCascadeMessage') {
         if (noEcho) return res.end('{}');
@@ -448,14 +463,18 @@ describe('agy server run', () => {
     };
     let host = new AgyHost(spec);
     let stopped = host.run();
-    const info = { session_id: id, cwd: dir, state: 'starting' } as SessionInfo;
+    const info = { session_id: id, cwd: dir, state: 'starting', ...opts.initialInfo } as SessionInfo;
     const stops: unknown[] = [];
     const stopPayloads: Array<Record<string, unknown>> = [];
+    const hooks: string[] = [];
     const app: AgyApp = {
       log: vi.fn(), version: 'test', info: () => info, changed: vi.fn(), live: () => true,
-      markIdle: vi.fn(), port: () => 0, sleepHold: () => null, limitHit: async () => undefined,
+      markIdle: vi.fn(() => { info.state = 'idle'; }), port: () => 0, sleepHold: () => null, limitHit: async () => undefined,
       hookEnv: () => ({}), sessionParams: () => ({ cwd: dir, systemPrompt: 'system rules' }),
+      ...(opts.agyModelName ? { agyModelName: opts.agyModelName } : {}),
+      ...(opts.onAgySessionModels ? { onAgySessionModels: opts.onAgySessionModels } : {}),
       runHook: async (event, p) => {
+        hooks.push(event);
         if (opts.onHook) await opts.onHook(event, p);
         if (opts.trackState) {
           if (event === 'user-prompt-submit') {
@@ -517,11 +536,11 @@ describe('agy server run', () => {
       await chat.start();
       expect(await s.waitReady(12_000)).toBe(true);
       await s.connect();
-      await s.begin(app.sessionParams(info), {});
+      await s.begin(app.sessionParams(info), opts.beginPrompt ? { prompt: opts.beginPrompt } : {});
       expect(s.sharedServer()?.port).toBe(port);
       await check(() => expect(stream).toBeDefined());
       return {
-        dir, steps, rpc, sends, select, update, spec, info, stops, stopPayloads, chat, connect, restart, close,
+        dir, steps, rpc, sends, select, update, spec, info, stops, stopPayloads, hooks, chat, connect, restart, close,
         get s() { return s; }, get host() { return host; },
         get stream() { return stream; }, get sid() { return sid; },
         set running(value: boolean) { running = value; }, set failLoads(n: number) { failLoads = n; },
@@ -1082,4 +1101,162 @@ describe('agy server run', () => {
       await t.close();
     }
   }, 30_000);
+
+  it('T-363: refuses silent fallback when chosen model is missing or refresh fails, shares concurrent checks, and sends once on Neon after recovery without plan change', async () => {
+    const mkConfigs = (ids: string[]) => ({
+      clientModelConfigs: ids.map((modelId) => ({ modelId, modelOrAlias: { model: `M_${modelId}` } })),
+      defaultOverrideModelConfig: { modelOrAlias: { model: `M_${ids[0]}` } },
+    });
+    const heliumOnly = ['gemini-4-helium-high', 'gemini-4-helium-low', 'gemini-4-hydrogen-low'];
+    const withNeon = ['gemini-4-neon-xhigh', 'gemini-4-neon-high', 'gemini-4-helium-high', 'gemini-4-hydrogen-low'];
+    let mode: 'helium' | 'fail503' | 'neon' | 'hold-neon' = 'helium';
+    let releaseHold!: () => void;
+    let holdReady!: () => void;
+    let holdPromise = new Promise<void>((r) => { holdReady = r; });
+    const sessionModelsSeen: string[][] = [];
+
+    const t = await openHost(tmp(), {
+      initialInfo: { agy_model: 'gemini-4-neon', agy_effort: 'xhigh' },
+      agyModelName: (id) => (id === 'gemini-4-neon' ? 'Gemini 4 Neon' : id === 'gemini-4-helium' ? 'Gemini 4 Helium' : undefined),
+      onAgySessionModels: (ids) => sessionModelsSeen.push([...ids]),
+      getModelConfig: async () => {
+        if (mode === 'fail503') return { status: 503, body: 'upstream unavailable' };
+        if (mode === 'hold-neon') {
+          holdReady();
+          await new Promise<void>((r) => { releaseHold = r; });
+          return { body: mkConfigs(withNeon) };
+        }
+        return { body: mkConfigs(mode === 'neon' ? withNeon : heliumOnly) };
+      },
+    });
+    try {
+      const modelRpcCount = () => t.rpc.filter((r) => r.method === 'GetCascadeModelConfigData').length;
+      // initialize read models once; begin() did not trigger a redundant refresh
+      expect(modelRpcCount()).toBe(1);
+      expect(t.info.agy_model).toBe('gemini-4-neon');
+      expect(t.info.agy_effort).toBe('xhigh');
+
+      // 1) Neon still absent: send rechecks ONCE in this session, refuses with 409 agy-model-unavailable, sends NOTHING on Helium
+      await expect(t.s.send('первая попытка', [])).rejects.toMatchObject({
+        status: 409,
+        code: 'agy-model-unavailable',
+        message: expect.stringContaining('Gemini 4 Neon'),
+      });
+      expect(modelRpcCount()).toBe(2);
+      expect(t.sends()).toHaveLength(0);
+      expect(t.hooks.filter((h) => h === 'user-prompt-submit')).toHaveLength(0);
+      expect(t.info.agy_model).toBe('gemini-4-neon');
+      expect(t.info.agy_effort).toBe('xhigh');
+
+      // 2) Network/503 error during session model refresh: refuses without substitution and keeps previous model catalog
+      mode = 'fail503';
+      await expect(t.s.send('вторая попытка', [])).rejects.toMatchObject({
+        status: 409,
+        code: 'agy-model-unavailable',
+        message: expect.stringMatching(/не удалось проверить доступ.*Gemini 4 Neon.*503/),
+      });
+      expect(modelRpcCount()).toBe(3);
+      expect(t.sends()).toHaveLength(0);
+      expect(t.info.agy_model).toBe('gemini-4-neon');
+
+      // 3) Parallel syncModel() calls share a single GetCascadeModelConfigData RPC (single-flight)
+      mode = 'hold-neon';
+      holdPromise = new Promise<void>((r) => { holdReady = r; });
+      const p1 = t.s.syncModel({ strict: true });
+      const p2 = t.s.syncModel({ strict: true });
+      await holdPromise;
+      releaseHold();
+      await Promise.all([p1, p2]);
+      expect(modelRpcCount()).toBe(4); // only +1 RPC for both concurrent calls
+      expect(sessionModelsSeen.at(-1)).toEqual(withNeon);
+
+      // 4) Now send delivers ONCE on Neon XHigh without an extra GetCascadeModelConfigData call
+      mode = 'neon';
+      await t.s.send('работаем на неоне', []);
+      await check(() => expect(t.sends()).toHaveLength(1));
+      expect(modelRpcCount()).toBe(4);
+      expect(t.sends()[0].args).toMatchObject({
+        items: [{ text: 'работаем на неоне' }],
+        cascadeConfig: { plannerConfig: { planModel: 'M_gemini-4-neon-xhigh' } },
+      });
+      // Steering mid-turn does not re-check or alter the running turn's model
+      await t.s.send('уточнение в ходе', []);
+      await check(() => expect(t.sends()).toHaveLength(2));
+      expect(modelRpcCount()).toBe(4);
+      t.running = false;
+      t.update(t.steps.length - 1, { plannerResponse: { response: 'готово на неоне' }, status: 'CORTEX_STEP_STATUS_DONE' });
+      await check(() => expect(t.stops).toEqual(['готово на неоне']));
+
+      // 5) Explicit fallback choice by the user: switch to Helium and send cleanly
+      await t.s.changeSelection(t.info, { model: 'gemini-4-helium', effort: 'high' });
+      await t.s.send('на гелии по выбору', []);
+      await check(() => expect(t.sends()).toHaveLength(3));
+      expect(t.sends()[2].args).toMatchObject({
+        cascadeConfig: { plannerConfig: { planModel: 'M_gemini-4-helium-high' } },
+      });
+      t.running = false;
+      t.update(t.steps.length - 1, { plannerResponse: { response: 'готово на гелии' }, status: 'CORTEX_STEP_STATUS_DONE' });
+      await check(() => expect(t.stops).toHaveLength(2));
+
+      // 6) Stale session where Neon appears only after /model neon: /model refreshes session models once and switches
+      mode = 'helium';
+      const t2 = await openHost(tmp(), {
+        initialInfo: { agy_model: 'gemini-4-neon', agy_effort: 'high' },
+        getModelConfig: () => ({ body: mkConfigs(mode === 'neon' ? withNeon : heliumOnly) }),
+      });
+      try {
+        // Recover Neon without plan change and immediately send in the stale session
+        mode = 'neon';
+        await t2.s.send('восстановился неон', []);
+        await check(() => expect(t2.sends()).toHaveLength(1));
+        expect(t2.rpc.filter((r) => r.method === 'GetCascadeModelConfigData')).toHaveLength(2);
+        expect(t2.sends()[0].args).toMatchObject({
+          items: [{ text: 'восстановился неон' }],
+          cascadeConfig: { plannerConfig: { planModel: 'M_gemini-4-neon-high' } },
+        });
+      } finally {
+        await t2.close();
+      }
+    } finally {
+      await t.close();
+    }
+  }, 30_000);
+
+  it('T-363: startup prompt refuses silent fallback, keeps interactive session open with error note, while standard auto-selection still sends normally', async () => {
+    const mkConfigs = (ids: string[]) => ({
+      clientModelConfigs: ids.map((modelId) => ({ modelId, modelOrAlias: { model: `M_${modelId}` } })),
+      defaultOverrideModelConfig: { modelOrAlias: { model: `M_${ids[0]}` } },
+    });
+    const heliumOnly = ['gemini-4-helium-high', 'gemini-4-hydrogen-low'];
+
+    // 1) Interactive session with explicit Neon + startup prompt while Neon is missing: no send, stays open & idle with error note
+    const t = await openHost(tmp(), {
+      initialInfo: { agy_model: 'gemini-4-neon', agy_effort: 'high' },
+      beginPrompt: '/qed-task T-363',
+      agyModelName: (id) => (id === 'gemini-4-neon' ? 'Gemini 4 Neon' : undefined),
+      getModelConfig: () => ({ body: mkConfigs(heliumOnly) }),
+    });
+    try {
+      expect(t.sends()).toHaveLength(0);
+      expect(t.info.agy_model).toBe('gemini-4-neon');
+      expect(t.info.state).toBe('idle');
+      await t.chat.readNow();
+      expect(t.chat.items()).toContainEqual(
+        expect.objectContaining({
+          kind: 'note',
+          note: 'error',
+          text: expect.stringMatching(/Gemini 4 Neon.*\/qed-task T-363/),
+        }),
+      );
+      // User can switch explicitly to standard auto-selection («Как решит Antigravity») and send normally
+      await t.s.changeSelection(t.info, { model: null, effort: null });
+      await t.s.send('автовыбор', []);
+      await check(() => expect(t.sends()).toHaveLength(1));
+      expect(t.sends()[0].args).toMatchObject({
+        cascadeConfig: { plannerConfig: { planModel: 'M_gemini-4-helium-high' } },
+      });
+    } finally {
+      await t.close();
+    }
+  }, 20_000);
 });

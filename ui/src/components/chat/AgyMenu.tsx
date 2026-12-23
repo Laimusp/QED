@@ -178,14 +178,17 @@ export function AgyModelPage({
   );
 }
 
-export function AgyMenu({ model, onClose, onRewind }: { model: ChatModel; onClose: () => void; onRewind: (() => void) | null }) {
+export function AgyMenu({ model, onClose, onRewind, initialPage = 'main' }: { model: ChatModel; onClose: () => void; onRewind: (() => void) | null; initialPage?: Page }) {
   const { actions, phone, touch } = useChatEnv();
   // the style of answers in the menu — on a phone, as Claude Code's (on the PC its buttons stand over the chat)
   const styles = useStore((st) => phone && !!st.settings && !noAnswerStyle(st.settings));
   const list = useStore((s) => s.agyModels);
   const listError = useStore((s) => s.agyModelsError);
   const profiles = useStore((s) => s.profiles)?.profiles;
-  const [page, setPage] = useState<Page>('main');
+  const [page, setPage] = useState<Page>(initialPage);
+  useEffect(() => {
+    setPage(initialPage);
+  }, [initialPage]);
   // the list lives in the store (the settings read it too); asked on each open — a login may have changed it
   useEffect(() => {
     void loadAgyModels();

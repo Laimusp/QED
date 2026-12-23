@@ -446,6 +446,7 @@ export function Composer({
   send,
   stash,
   dropTarget,
+  openModelPicker,
   rewindAt = null,
   onRewindAt,
   voiceHotkeyActive = false,
@@ -463,6 +464,8 @@ export function Composer({
   stash?: RefObject<(() => void) | null>;
   /** OS file drag-and-drop bridge from ChatView (T-322): shares photo intake, remaining slots and availability */
   dropTarget?: RefObject<ChatDropTarget | null>;
+  /** opens the Antigravity model picker directly on its model page (T-363) */
+  openModelPicker?: RefObject<(() => void) | null>;
   /** a rewind chosen in the feed by the right button (T-212): its confirmation opens over the field */
   rewindAt?: ChatItem | null;
   onRewindAt?: (item: ChatItem | null) => void;
@@ -540,6 +543,7 @@ export function Composer({
   /** why a pasted picture did not go in ('' — nothing to say) */
   const [shotWhy, setShotWhy] = useState('');
   const [menu, setMenu] = useState<'none' | 'photo' | 'commands' | 'agents' | 'review'>('none');
+  const [agyMenuPage, setAgyMenuPage] = useState<'main' | 'model'>('main');
   const tools = useRef<HTMLDivElement>(null);
   const card = useRef<HTMLDivElement>(null);
   /** the text at which Esc (or a press outside) put the «/» list away: it comes back once the text changes (T-078) */
@@ -577,7 +581,10 @@ export function Composer({
   }, []);
   const task = model.session.task;
   const review = useStore((s) => (task ? s.reviews.get(task) : undefined));
-  const close = useRef(() => setMenu('none')).current;
+  const close = useRef(() => {
+    setMenu('none');
+    setAgyMenuPage('main');
+  }).current;
 
   const state = model.session.state;
   const idleAsleep = !inLayer && isIdleAsleep(model.session);
@@ -1003,6 +1010,15 @@ ${text}` : back);
   useLayoutEffect(() => {
     send.current = shown ? () => void submit() : null;
     if (stash) stash.current = shown && can && !recording && menu === 'none' && !rewinding && !rewindAt ? toggleStash : null;
+    if (openModelPicker) {
+      openModelPicker.current =
+        shown && agy && !recording
+          ? () => {
+              setAgyMenuPage('model');
+              setMenu('commands');
+            }
+          : null;
+    }
     if (dropTarget) {
       const canAccept = shown && can && !pending && !recording;
       const blockedReason = over
@@ -1042,6 +1058,7 @@ ${text}` : back);
       send.current = null;
       if (stash) stash.current = null;
       if (dropTarget) dropTarget.current = null;
+      if (openModelPicker) openModelPicker.current = null;
     };
   });
   if (over) return <Ended model={model} inLayer={inLayer} onLayerBack={onLayerBack} />;
@@ -1216,7 +1233,10 @@ ${text}` : back);
                 aria-expanded={menu === 'commands'}
                 aria-haspopup="menu"
                 title="Модель и сжатие разговора"
-                onClick={() => setMenu((m) => (m === 'commands' ? 'none' : 'commands'))}
+                onClick={() => {
+                  setAgyMenuPage('main');
+                  setMenu((m) => (m === 'commands' ? 'none' : 'commands'));
+                }}
               >
                 <span className="cmp-model">{name || 'Модель'}</span>
                 {mode && <span className="cmp-mode">{mode}</span>}
@@ -1226,7 +1246,7 @@ ${text}` : back);
                 (codex ? (
                   <CodexMenu model={model} onClose={close} onRewind={canRewind ? () => setRewinding(true) : null} />
                 ) : agy ? (
-                  <AgyMenu model={model} onClose={close} onRewind={canRewind ? () => setRewinding(true) : null} />
+                  <AgyMenu model={model} initialPage={agyMenuPage} onClose={close} onRewind={canRewind ? () => setRewinding(true) : null} />
                 ) : (
                   <CommandMenu model={model} onClose={close} onRewind={canRewind ? () => setRewinding(true) : null} />
                 ))}

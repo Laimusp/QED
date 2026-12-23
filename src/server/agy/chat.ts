@@ -264,7 +264,10 @@ export class ModelState {
 
   fromSession(result: Obj): void {
     const models = isObj(result.models) ? result.models : {};
-    for (const m of Array.isArray(models.availableModels) ? models.availableModels : []) if (isObj(m) && str(m.modelId)) this.ids.add(str(m.modelId));
+    if (Array.isArray(models.availableModels)) {
+      this.ids.clear();
+      for (const m of models.availableModels) if (isObj(m) && str(m.modelId)) this.ids.add(str(m.modelId));
+    }
     if (str(models.currentModelId)) this.current = str(models.currentModelId);
     this.fromOptions(result.configOptions);
   }

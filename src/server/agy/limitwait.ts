@@ -50,6 +50,8 @@ export interface AgyLimitWaitHost {
   resumed(): void;
   /** in the session's own order of work (its queue of hooks and prompts); `'user'` = parked user messages, `'auto'` = limit/stop continuation */
   run(fn: () => Promise<unknown>, kind?: 'user' | 'auto'): void;
+  /** delivery failed after waking (e.g. selected model unavailable): record a clear error note and restore waiting state (T-363) */
+  onDeliverFailed?(why: string): void;
   log(line: string): void;
 }
 
@@ -211,8 +213,15 @@ export class AgyLimitWait {
           try {
             if (entry.cancelled || this.closed) return;
             entry.started = true;
-            this.host.dropRow(m.row, false);
-            await this.host.deliver(m.payload, i === 0 ? note : null).catch((e: unknown) => this.host.log(`сессия ${this.host.id}: сообщение после сна у лимита не отправлено: ${(e as Error).message}`));
+            try {
+              await this.host.deliver(m.payload, i === 0 ? note : null);
+              this.host.dropRow(m.row, false);
+            } catch (e: unknown) {
+              const why = (e as Error).message;
+              this.host.log(`сессия ${this.host.id}: сообщение после сна у лимита не отправлено: ${why}`);
+              this.host.dropRow(m.row, true);
+              this.host.onDeliverFailed?.(why);
+            }
           } finally {
             const idx = this.draining.indexOf(entry);
             if (idx >= 0) this.draining.splice(idx, 1);
@@ -225,7 +234,11 @@ export class AgyLimitWait {
     this.host.run(async () => {
       if (this.host.active()) return;
       if (goOn) this.host.resumed();
-      await this.host.goOn(note).catch((e: unknown) => this.host.log(`сессия ${this.host.id}: ход после сна у лимита не начат: ${(e as Error).message}`));
+      await this.host.goOn(note).catch((e: unknown) => {
+        const why = (e as Error).message;
+        this.host.log(`сессия ${this.host.id}: ход после сна у лимита не начат: ${why}`);
+        this.host.onDeliverFailed?.(why);
+      });
     }, 'auto');
   }
 

@@ -12,7 +12,7 @@ import { hookPayload, runQedHook } from '../agent/hooks.js';
 import { isObj, str } from './items.js';
 import { isQedContext, qedContextPart, stripQedContext } from './journal.js';
 import { AgyLs, ConversationMissing, type AgentUpdate, type AgyStep } from './ls.js';
-import { CascadeModels, additionalPrompt, cascadeSettings, workspaceUris } from './cascade-config.js';
+import { CascadeModels, additionalPrompt, cascadeSettings, workspaceUris, type CascadeModelConfigData } from './cascade-config.js';
 import { approval, questionResponse, StepJournal, userParts, type Question } from './cascade-steps.js';
 import type { CascadeRoute } from './cascade-route.js';
 
@@ -189,6 +189,12 @@ export class CascadeEngine {
           this.changedModel(false);
           this.respond(id, { configOptions: this.models.options });
           break;
+        case 'qed/refresh_models': {
+          const data = await this.ls.call<CascadeModelConfigData>('GetCascadeModelConfigData', {});
+          this.models = new CascadeModels(data, this.models.current);
+          this.respond(id, this.models.session);
+          break;
+        }
         case 'qed/context':
           if (typeof p.system === 'string') {
             this.system = p.system;

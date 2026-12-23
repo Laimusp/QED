@@ -74,6 +74,10 @@ export type AgyDriverHost = AgentHost & {
   rolesPrompt?: (info: SessionInfo) => string | undefined;
   /** T-303: QED provider models reachable by Antigravity (for `/model` in chat) */
   providerModels?: () => import('../../shared/api.js').AgyModel[];
+  /** T-363: human-readable name of an Antigravity model family/id from the global list */
+  agyModelName?: (id: string) => string | undefined;
+  /** T-363: called when a session learns or refreshes its `availableModels` */
+  onAgySessionModels?: (ids: readonly string[]) => void;
 };
 
 export class AgyDriver implements AgentDriver {

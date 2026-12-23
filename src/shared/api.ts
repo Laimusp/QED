@@ -885,7 +885,7 @@ export interface ErrorResponse {
    * 'pc-only' (403) = only the board on the PC may do this; 'device-only' (400) = a route of other devices asked on the PC;
    * 'too-many' (429) = too many attempts (wrong pairing codes) → wait or start pairing again on the PC
    */
-  code?: 'no-qed' | 'unpaired' | 'pc-only' | 'device-only' | 'too-many' | 'agent-offline' | 'no-agent' | 'refused';
+  code?: 'no-qed' | 'unpaired' | 'pc-only' | 'device-only' | 'too-many' | 'agent-offline' | 'no-agent' | 'refused' | 'agy-model-unavailable';
 }
 
 // ---------- Claude subscription limits (SPEC §«HTTP/WS API», GET /api/limits) ------------------------------
@@ -3963,6 +3963,8 @@ export type ServerMessage =
   | { type: 'helpers'; helpers: HelperInfo[] }
   /** fresh limits of the connected models (T-072): the board needs not poll while it is connected */
   | { type: 'helper-limits'; limits: HelperLimitsResponse }
+  /** Antigravity's model list updated (T-363: plan change in limits, session discovery, or refresh) */
+  | { type: 'agy-models'; agy_models: AgyModelsResponse }
   /** the sleep at the limit began, moved its wake-up or ended (T-101): null — the agents are awake */
   | { type: 'limit-sleep'; sleep: LimitSleep | null }
   /** the same of the sessions on Codex, at Codex's own limit (T-232) */

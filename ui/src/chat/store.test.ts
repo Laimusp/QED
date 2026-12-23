@@ -754,3 +754,37 @@ describe('T-353: local quick-question replies keep sendText across retry and rec
     expect(hub.get('s1')!.local.map((m) => m.id)).toEqual([l1.id]);
   });
 });
+
+describe('T-363: failedCode on unavailable Antigravity model survives park/reopen and clears on retry', () => {
+  it('stores failedCode, keeps text and pictures on park/reopen, and clears failedCode when retried', () => {
+    const hub = new ChatHub(() => true, () => T0 + 2000);
+    hub.connected();
+    hub.reopen();
+    hub.want(['s1']);
+    hub.receive({ type: 'chat', snapshot: snap([], 1) });
+
+    const loc = hub.addLocal('s1', 'сохрани этот текст', ['IMG1'])!;
+    expect(hub.failLocal('s1', loc.id, 'модель Gemini 4 Neon сейчас недоступна', 'agy-model-unavailable')).toBe(true);
+    expect(hub.get('s1')?.local[0]).toMatchObject({
+      text: 'сохрани этот текст',
+      images: 1,
+      failed: 'модель Gemini 4 Neon сейчас недоступна',
+      failedCode: 'agy-model-unavailable',
+    });
+
+    // Park and reopen (project switch): text, warning, and failedCode remain intact
+    hub.want(['s2']);
+    hub.want(['s1']);
+    expect(hub.get('s1')?.local[0]).toMatchObject({
+      text: 'сохрани этот текст',
+      failed: 'модель Gemini 4 Neon сейчас недоступна',
+      failedCode: 'agy-model-unavailable',
+    });
+
+    // Retry clears failed and failedCode while keeping text and pictures
+    const retried = hub.retryLocal('s1', loc.id)!;
+    expect(retried).toMatchObject({ text: 'сохрани этот текст', images: 1, pictures: ['IMG1'] });
+    expect(retried.failed).toBeUndefined();
+    expect(retried.failedCode).toBeUndefined();
+  });
+});

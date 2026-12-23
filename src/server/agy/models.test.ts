@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { HelperRun } from '../helpers/proc.js';
-import { AgyModelsService, agyChoiceProblem, agyTurnConfig, agyEffortFor, agyModelCommand, agyModelOf, agyModelsOutcome, agyRunModel, agySplitChoice, orderAgyModels, parseAgyModelList, splitAgyLevel } from './models.js';
+import { AgyModelsService, agyChoiceProblem, agyTurnConfig, agyEffortFor, agyModelCommand, agyModelOf, agyModelsOutcome, agyRunModel, agySplitChoice, applyAgyChange, orderAgyModels, parseAgyModelList, splitAgyLevel } from './models.js';
 
 /** `agy models` of agy 1.5.14, 22.11.2026 — stdout as it printed it («Fetching available models...» went to stderr). */
 const AGY_MODELS_1514 = fs.readFileSync(path.resolve('fixtures/helpers/agy-models-1.5.14.txt'), 'utf8');
@@ -186,5 +186,86 @@ describe('the read', () => {
   it('no list yet and the read fails: the problem', async () => {
     const svc = new AgyModelsService({ read: async () => ({ problem: 'no-agy' }) });
     expect(await svc.get()).toEqual({ models: [], fetched_at: null, problem: 'no-agy' });
+  });
+
+  it('T-363: refresh bypasses TTL, deduplicates parallel calls, runs one follow-up on mid-flight invalidate, notifies onChange, and handles network failures cleanly', async () => {
+    let now = 1_000;
+    let reads = 0;
+    let release!: () => void;
+    let currentList = parseAgyModelList('gemini-4-helium-high\tGemini 4 Helium (High)\ngemini-4-helium-low\tGemini 4 Helium (Low)\n');
+    let fail = false;
+    let gate: Promise<void> | null = null;
+    const updates: string[][] = [];
+    const svc = new AgyModelsService({
+      now: () => now,
+      ttlMs: 30 * 60_000,
+      retryMs: 60_000,
+      read: async () => {
+        reads++;
+        if (gate) {
+          const g = gate;
+          gate = null;
+          await g;
+        }
+        return fail ? { problem: 'failed', detail: 'offline' } : { list: currentList };
+      },
+      onChange: (res) => updates.push(res.models.map((m) => m.id)),
+    });
+
+    await svc.get();
+    expect(reads).toBe(1);
+    expect(updates).toEqual([['gemini-4-helium']]);
+
+    // Parallel refresh calls share ONE read past TTL
+    currentList = LIST;
+    gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const p1 = svc.refresh();
+    const p2 = svc.refresh();
+    const p3 = svc.refresh();
+    release();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(reads).toBe(2);
+    expect(r1.models.map((m) => m.id)).toContain('gemini-4-neon');
+    expect(r2.models).toEqual(r1.models);
+    expect(r3.models).toEqual(r1.models);
+    expect(updates).toHaveLength(2);
+
+    // minIntervalMs throttles rapid background discrepancy refreshes
+    const throttled = await svc.refresh({ minIntervalMs: 60_000 });
+    expect(reads).toBe(2);
+    expect(throttled.models).toHaveLength(11);
+
+    // Mid-flight invalidate causes at most ONE follow-up read
+    gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const inFlight = svc.refresh();
+    svc.invalidate();
+    const followerA = svc.refresh();
+    const followerB = svc.refresh();
+    release();
+    await Promise.all([inFlight, followerA, followerB]);
+    expect(reads).toBe(4); // 3 (inFlight) + 1 follow-up shared by followerA & followerB
+
+    // Network failure keeps previous list, sets problem, and notifies once without looping
+    fail = true;
+    const failed = await svc.refresh();
+    expect(reads).toBe(5);
+    expect(failed.problem).toBe('failed');
+    expect(failed.models).toHaveLength(11);
+    expect(updates).toHaveLength(3);
+
+    // Leaving a third-party provider without naming a Google model clears the orphaned provider model
+    const info: { agy_model?: string; agy_provider?: string; agy_effort?: 'high' } = {
+      agy_model: 'deepseek-v4.1-flash:1017',
+      agy_provider: 'fbafe487',
+      agy_effort: 'high',
+    };
+    applyAgyChange(info, { provider: null });
+    expect(info.agy_provider).toBeUndefined();
+    expect(info.agy_model).toBeUndefined();
+    expect(info.agy_effort).toBe('high');
   });
 });

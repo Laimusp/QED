@@ -92,7 +92,7 @@ describe('the turns of a session on Antigravity at the sleep at its limit (T-252
     h.gate.wakeNow();
     expect(h.wait.waiting).toBe(false);
     await h.flush();
-    expect(h.did).toEqual(['drop row', 'deliver p1', 'drop row', 'deliver p2']);
+    expect(h.did).toEqual(['deliver p1', 'drop row', 'deliver p2', 'drop row']);
   });
 
   it('a turn failed on the limit: the numbers are read now, it sleeps on them and goes on with the note', async () => {
@@ -129,7 +129,7 @@ describe('the turns of a session on Antigravity at the sleep at its limit (T-252
     h.wait.holdMessage('ещё', 'p1');
     h.gate.wakeNow();
     await h.flush();
-    expect(h.did).toEqual(['drop row', `deliver p1 + ${AGY_LIMIT_BACK_NOTE}`]);
+    expect(h.did).toEqual([`deliver p1 + ${AGY_LIMIT_BACK_NOTE}`, 'drop row']);
   });
 
   it("a Stop's going on waits with its words", async () => {
@@ -194,6 +194,8 @@ describe('the turns of a session on Antigravity at the sleep at its limit (T-252
   it('a failed send after the wake is a line in the journal, not a throw', async () => {
     const h = harness();
     await h.asleep();
+    const dropped: Array<[string, boolean]> = [];
+    const failed: string[] = [];
     const wait = new AgyLimitWait({
       id: 's2',
       hold: (id, respond) => {
@@ -202,12 +204,13 @@ describe('the turns of a session on Antigravity at the sleep at its limit (T-252
       },
       active: () => false,
       putRow: () => undefined,
-      dropRow: () => undefined,
+      dropRow: (id, back) => void dropped.push([id, back]),
       deliver: async () => Promise.reject(new Error('ACP закрыт')),
       goOn: async () => undefined,
       stopped: async () => undefined,
       resumed: () => undefined,
       run: (fn) => void fn(),
+      onDeliverFailed: (why) => void failed.push(why),
       log: (l) => h.did.push(l),
     });
     wait.park();
@@ -215,6 +218,8 @@ describe('the turns of a session on Antigravity at the sleep at its limit (T-252
     h.gate.wakeNow();
     await new Promise((r) => setTimeout(r, 0));
     expect(h.did.at(-1)).toMatch(/s2: сообщение после сна у лимита не отправлено: ACP закрыт/);
+    expect(dropped).toEqual([[expect.stringMatching(/^agy-wait:/), true]]);
+    expect(failed).toEqual(['ACP закрыт']);
   });
 
   it('T-326 (В15): hasParked stays true while woken user messages drain and Esc cancels queued draining messages', async () => {

@@ -4,18 +4,24 @@ import { splitAgyLevel } from './models.js';
 
 type Obj = Record<string, unknown>;
 
+export type CascadeModelConfigData = {
+  clientModelConfigs?: Array<{ modelId?: string; modelOrAlias?: { model?: string }; disabled?: boolean }>;
+  defaultOverrideModelConfig?: { modelOrAlias?: { model?: string } };
+};
+
 /** Model ids are the CLI names, planModel is an opaque enum supplied by this particular server. */
 export class CascadeModels {
   private readonly models = new Map<string, string>();
   current = '';
   private readonly preferred: string;
 
-  constructor(config: { clientModelConfigs?: Array<{ modelId?: string; modelOrAlias?: { model?: string }; disabled?: boolean }>; defaultOverrideModelConfig?: { modelOrAlias?: { model?: string } } }) {
+  constructor(config: CascadeModelConfigData, keepCurrent?: string) {
     for (const m of config.clientModelConfigs ?? []) {
       if (!m.disabled && m.modelId && m.modelOrAlias?.model) this.models.set(m.modelId, m.modelOrAlias.model);
     }
-    this.current = this.idFor(config.defaultOverrideModelConfig?.modelOrAlias?.model) || this.models.keys().next().value || '';
     this.preferred = this.idFor(config.defaultOverrideModelConfig?.modelOrAlias?.model);
+    const kept = keepCurrent && this.models.has(keepCurrent) ? keepCurrent : '';
+    this.current = kept || this.preferred || this.models.keys().next().value || '';
     if (!this.current) throw new Error('Antigravity не загрузил модели → проверь вход и подключение к сети');
   }
 

@@ -123,6 +123,8 @@ export interface HelperRegistryOptions {
   wantedAgents?: () => Iterable<AgentKind>;
   /** T-251: the output of a good `agy models` run — the board's list of Antigravity's models takes it (no run of its own) */
   onAgyModels?: (stdout: string) => void;
+  /** T-363: called when Antigravity's plan changed in limits and the automatic `agy models` refresh failed */
+  onAgyPlanModelsFailed?: () => void;
   /** Claude's limits (the board's LimitsService): Claude as a model of the second opinion and beside a main Codex */
   claudeLimits?: Pick<LimitsService, 'get' | 'onRead'>;
   /** current effective sleep threshold for each agent while `limit_sleep` is on (T-273) */
@@ -224,6 +226,7 @@ export class HelperRegistry {
   private readonly sleepThresholdFn: ((id: HelperId) => SleepThresholdInfo | null) | null;
   private readonly readClaude: () => ClaudeLogin | null;
   private readonly onAgyModels: (stdout: string) => void;
+  private readonly onAgyPlanModelsFailed: () => void;
   private offClaudeLimits: (() => void) | null = null;
   private readonly slots: Record<HelperId, Slot>;
   readonly codex: CodexServer;
@@ -239,6 +242,9 @@ export class HelperRegistry {
   /** the token whose renewal through `agy models` was tried (once per token: per its lifetime) */
   private agyRenewTried: string | null = null;
   private agyModelsRun: Promise<string[] | null> | null = null;
+  private agyModelsGen = 0;
+  private agyModelsRunGen = 0;
+  private agyPlanRefreshQueued = false;
   private watchers = 0;
   private pollTimer: NodeJS.Timeout | null = null;
   private disposed = false;
@@ -266,6 +272,7 @@ export class HelperRegistry {
     this.sleepThresholdFn = opts.sleepThreshold ?? null;
     this.readClaude = opts.readClaudeLogin ?? (() => readClaudeLogin());
     this.onAgyModels = opts.onAgyModels ?? (() => {});
+    this.onAgyPlanModelsFailed = opts.onAgyPlanModelsFailed ?? (() => {});
     // every read of Anthropic (a board, the sleep at the limit) is Claude's numbers here too: no request of its own
     this.offClaudeLimits = this.claudeLimits?.onRead((r) => this.setClaudeLimits(r)) ?? null;
     // QED's own version for `clientInfo` (Codex names the client in its User-Agent: `qed/<codex> (…) (qed; <version>)`)
@@ -601,30 +608,69 @@ export class HelperRegistry {
 
   /**
    * `agy models` with QED's profile folder → the list (the last good one stays when it fails); null — it failed. One run
-   * at a time: a check and a renewal of the login share it. agy renews a lapsed login when it starts.
+   * at a time: a check, plan-change refresh and a renewal of the login share it. agy renews a lapsed login when it starts.
    */
   private agyModels(): Promise<string[] | null> {
     if (this.agyModelsRun) return this.agyModelsRun;
+    const gen = this.agyModelsGen;
+    this.agyModelsRunGen = gen;
     const p = (async () => {
       const r = await this.run('antigravity', ['models'], AGY_MODELS_TIMEOUT_MS, agyEnv());
       const list = r.code === 0 ? parseAgyModelList(r.stdout) : null;
       const models = list?.ids ?? [];
       if (list && models.length) {
         const slot = this.slots.antigravity;
-        if (JSON.stringify(slot.models) !== JSON.stringify(models)) this.log(`Antigravity: моделей в agy models — ${models.length}`);
+        const changed = JSON.stringify(slot.models) !== JSON.stringify(models);
+        if (changed) this.log(`Antigravity: моделей в agy models — ${models.length}`);
         slot.models = models;
         slot.families = list.models;
         slot.modelsAt = this.now();
         this.onAgyModels(r.stdout);
+        if (changed) this.broadcastHelpers();
         return models;
       }
       this.log(`Antigravity: agy models не сработал (${r.timedOut ? 'не ответил' : r.failed ? r.failed : `код ${r.code}`})${firstLine(r.stderr, r.stdout) ? `: ${firstLine(r.stderr, r.stdout)}` : ''}`);
       return null;
     })().finally(() => {
       this.agyModelsRun = null;
+      if (this.agyPlanRefreshQueued && !this.disposed) {
+        this.agyPlanRefreshQueued = false;
+        if (this.agyModelsRunGen < this.agyModelsGen) void this.refreshAgyModelsForPlan();
+      }
     });
     this.agyModelsRun = p;
     return p;
+  }
+
+  /** Refreshes `agy models` once after a plan change in limits, deduplicating parallel triggers (T-363). */
+  private refreshAgyModelsForPlan(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    if (this.agyModelsRun) {
+      if (this.agyModelsRunGen < this.agyModelsGen) this.agyPlanRefreshQueued = true;
+      return this.agyModelsRun.then(() => undefined);
+    }
+    return this.agyModels()
+      .then((models) => {
+        if (!models && !this.disposed) this.onAgyPlanModelsFailed();
+      })
+      .catch(() => {
+        if (!this.disposed) this.onAgyPlanModelsFailed();
+      });
+  }
+
+  /** Syncs a fresh model list obtained outside HelperRegistry (e.g. AgyModelsService refresh, T-363) without looping back. */
+  noteAgyModels(ids: readonly string[], families: readonly AgyModel[]): void {
+    if (this.disposed || !ids.length || !families.length) return;
+    const slot = this.slots.antigravity;
+    const nextIds = [...ids];
+    const changed = JSON.stringify(slot.models) !== JSON.stringify(nextIds);
+    slot.models = nextIds;
+    slot.families = [...families];
+    slot.modelsAt = this.now();
+    if (changed) {
+      this.log(`Antigravity: список моделей обновлён (${nextIds.length})`);
+      this.broadcastHelpers();
+    }
   }
 
   /**
@@ -1041,8 +1087,15 @@ export class HelperRegistry {
     if ('windows' in q) {
       const check = this.slots.antigravity.check;
       if (check && q.plan && check.plan !== q.plan) {
+        const prevPlan = check.plan;
         check.plan = q.plan;
         this.broadcastHelpers();
+        // Plan changed from a known plan to another: refresh the model list automatically without manual recheck (T-363).
+        if (prevPlan) {
+          this.log(`Antigravity: тариф сменился (${prevPlan} → ${q.plan}) — обновляю список моделей`);
+          this.agyModelsGen++;
+          void this.refreshAgyModelsForPlan();
+        }
       }
       return { windows: q.windows };
     }

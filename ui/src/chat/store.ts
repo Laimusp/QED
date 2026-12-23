@@ -684,8 +684,8 @@ export class ChatHub {
   }
 
   /** The request failed: the message stays with the reason. false — it is gone (the chat closed, discarded). */
-  failLocal(session: string, id: string, why: string): boolean {
-    return this.updateLocal(session, id, (m) => ({ ...m, failed: why }));
+  failLocal(session: string, id: string, why: string, code?: string): boolean {
+    return this.updateLocal(session, id, (m) => ({ ...m, failed: why, ...(code ? { failedCode: code } : { failedCode: undefined }) }));
   }
 
   /** Sent again: the message moves to the end, as just sent, without its old reason. null — it is gone. */

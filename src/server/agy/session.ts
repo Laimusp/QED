@@ -25,7 +25,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AgyEffort, AgyModel, HookEvent, SessionAgyRequest, SessionInfo } from '../../shared/api.js';
 import { agyMainData } from '../../shared/agypaths.js';
-import { oneLine, shorten } from '../../shared/labels.js';
+import { AGY_EFFORT_LABEL, oneLine, shorten } from '../../shared/labels.js';
 import { LIMITS, awaitedWork, nowIso, stopAsk } from '../../shared/schema.js';
 import type { AgentHost } from '../agent/driver.js';
 import { hookPayload, type HookOutput } from '../agent/hooks.js';
@@ -44,7 +44,7 @@ import { quotaOrCountry } from './limits.js';
 import { AgyLimitWait } from './limitwait.js';
 import { isObj, str } from './items.js';
 import { CONVERSATION_BUSY, qedContextPart, type AgyEntry } from './journal.js';
-import { agyModelCommand, agyTurnConfig, applyAgyChange, parseAgyModelList } from './models.js';
+import { agyModelCommand, agyModelOf, agyTurnConfig, applyAgyChange, parseAgyModelList, splitAgyLevel } from './models.js';
 
 /** The host answers its WebSocket within this after the pty started (agy itself starts in ~1 s; a loaded PC — more). */
 export const READY_WAIT_MS = 60_000;
@@ -97,6 +97,10 @@ export interface AgyApp extends AgentHost {
   onTurnEnded?(id: string, outcome: AgyTurnOutcome): void;
   /** T-303: QED provider models reachable by Antigravity (for `/model` in chat) */
   providerModels?(): AgyModel[];
+  /** T-363: human-readable name of an Antigravity model family/id from the global list, when known */
+  agyModelName?(id: string): string | undefined;
+  /** T-363: called when a session learns or refreshes its `availableModels` (lets global list catch up without plan change) */
+  onAgySessionModels?(ids: readonly string[]): void;
 }
 
 /** A picture of the person's message → an ACP image part (`data` base64); null — not a picture agy takes. */
@@ -244,6 +248,8 @@ export class AgySession {
   readonly bridgeToken: string;
   /** T-303: last ACP auth mode sent to `agy` (`unknown` = agy's startup default Google OAuth) */
   private authState: 'unknown' | 'oauth' | 'provider' = 'unknown';
+  /** T-363: single-flight in-session model refresh (`qed/refresh_models`) */
+  private modelRefreshInflight: Promise<{ ok: true } | { ok: false; error: string }> | null = null;
   private readonly readOnly: boolean;
 
   constructor(
@@ -310,6 +316,10 @@ export class AgySession {
           if (this.closed || duringRewind || this.rewinding || this.rewindGen !== gen || this.sessionId !== conv) return;
           await fn();
         });
+      },
+      onDeliverFailed: (why) => {
+        void this.noteError(why);
+        void this.hook('stop', { last_assistant_message: '', stop_hook_active: true, background_tasks: [] });
       },
       log: (line) => this.app.log(line),
     });
@@ -575,13 +585,26 @@ export class AgySession {
         this.setSession(sid);
       }
       if (this.readOnly || params.readOnly) await this.syncPlanMode();
-      await this.syncModel();
+      this.notifySessionModels();
+      // Best-effort at startup without a redundant refresh right after initialize/session/new (T-363).
+      await this.syncModel({ strict: false, skipRefresh: true });
       if (this.serverPort) this.maybeOpenTerminal();
       const prompt = opts.prompt ?? (!resumed && opts.conversation ? this.lostPrompt() : undefined);
       if (!prompt && !this.hasPendingInput() && !this.isWorking()) this.app.markIdle(this.id);
       const h = await this.hook('session-start', { source: resumed ? 'resume' : 'startup', idle: !prompt });
       await this.restyle(h.context, 'start');
-      if (prompt) await this.sendNow(prompt, []);
+      if (prompt) {
+        try {
+          await this.sendNow(prompt, []);
+        } catch (e) {
+          if (e instanceof ChatRefusal && e.code === 'agy-model-unavailable' && !this.app.info(this.id)?.parent_session) {
+            this.app.markIdle(this.id);
+            await this.noteError(`${e.message} Стартовое сообщение «${shorten(oneLine(prompt), 120)}» не отправлено.`);
+          } else {
+            throw e;
+          }
+        }
+      }
       this.markReady();
       this.maybeOpenTerminal();
     } catch (e) {
@@ -731,6 +754,9 @@ export class AgySession {
       if (part) parts.push(part);
     }
     if (!parts.length) return;
+    // Verify and select the chosen Antigravity model BEFORE parking at limit or running user-prompt-submit (T-363).
+    // Never alter an already-running turn (steering keeps the running turn's model).
+    if (!this.isWorking()) await this.syncModel({ strict: true });
     // asleep at Antigravity's limit with no turn to take it in (T-252): its prompt hook runs now, as Claude Code's does
     // next to the gate (the state, the context), and the message waits as a queued row until they wake
     const asleep = !this.isWorking() && this.wait.park();
@@ -751,10 +777,13 @@ export class AgySession {
     mark?: Record<string, unknown>,
     extraContext: ReadonlyArray<string> = [],
   ): Promise<void> {
-    const ctx = [...(note ? [note] : []), ...this.context.splice(0), ...extraContext];
+    const pendingCtx = [...this.context];
+    const ctx = [...(note ? [note] : []), ...pendingCtx, ...extraContext];
     const prompt = [...ctx.filter((t) => t.trim()).map((t) => qedContextPart(t)), ...parts];
     if (!prompt.length) return;
-    await this.prompt(prompt, mark);
+    await this.prompt(prompt, mark, () => {
+      if (pendingCtx.length) this.context.splice(0, pendingCtx.length);
+    });
   }
 
   /** A turn without the person's words (a Stop's block, a sleep's end): only QED's words. */
@@ -762,11 +791,12 @@ export class AgySession {
     await this.deliver([], note ?? GO_ON_NOTE, { hidden: true, goOn: true });
   }
 
-  private async prompt(prompt: ReadonlyArray<Record<string, unknown>>, mark?: Record<string, unknown>): Promise<void> {
+  private async prompt(prompt: ReadonlyArray<Record<string, unknown>>, mark?: Record<string, unknown>, onBeforeSend?: () => void): Promise<void> {
     const c = this.need();
     const sid = this.sessionId;
     if (!sid) return;
-    await this.syncModel();
+    if (!this.isWorking()) await this.syncModel({ strict: true });
+    onBeforeSend?.();
     const id = c.nextId();
     if (mark) c.mark({ ...mark, prompt: id });
     if (mark?.goOn) this.goingOn.add(id);
@@ -844,13 +874,20 @@ export class AgySession {
         await this.fresh();
         return true;
       case 'model': {
-        // T-251, T-303: «/model <модель> [глубина]» — agy's own models or QED provider models
+        // T-251, T-303, T-363: «/model <модель> [глубина]» — agy's own models or QED provider models; refresh session list once on miss
+        const parse = () => agyModelCommand(arg, [...this.offered(), ...(this.app.providerModels?.() ?? [])]);
         let change: SessionAgyRequest;
         try {
-          const list = [...this.offered(), ...(this.app.providerModels?.() ?? [])];
-          change = agyModelCommand(arg, list);
+          change = parse();
         } catch (e) {
-          throw new ChatRefusal(400, (e as Error).message);
+          if (!this.serverPort || !this.sessionId || !arg.trim()) throw new ChatRefusal(400, (e as Error).message);
+          const refreshed = await this.refreshSessionModels(this.need(), this.sessionId);
+          if (!refreshed.ok) throw new ChatRefusal(400, (e as Error).message);
+          try {
+            change = parse();
+          } catch (e2) {
+            throw new ChatRefusal(400, (e2 as Error).message);
+          }
         }
         const info = this.app.info(this.id);
         if (info) {
@@ -885,7 +922,8 @@ export class AgySession {
     this.bg.clear();
     this.stopSelfTurn();
     if (this.readOnly) await this.syncPlanMode();
-    await this.syncModel();
+    this.notifySessionModels();
+    await this.syncModel({ strict: false, skipRefresh: true });
     await this.chatRef?.readNow();
     this.askChanged();
     this.app.markIdle(this.id);
@@ -932,7 +970,8 @@ export class AgySession {
       throw new ChatRefusal(409, (e as Error).message);
     }
     applyAgyChange(info, change);
-    await this.syncModel();
+    // Do not alter a running turn's model; when idle, try switching immediately (with 1-time refresh if needed) while preserving choice.
+    if (!this.isWorking()) await this.syncModel({ strict: false });
   }
 
   setModel(model: string | null | undefined, effort: AgyEffort | null | undefined, provider?: string | null): SessionInfo | undefined {
@@ -970,12 +1009,160 @@ export class AgySession {
     return parseAgyModelList(this.models.available().join('\n')).models;
   }
 
+  /** Public view of the families currently offered by this live session (T-363). */
+  offeredModels(): AgyModel[] {
+    return this.offered();
+  }
+
+  private notifySessionModels(): void {
+    const ids = this.models.available();
+    if (ids.length) this.app.onAgySessionModels?.(ids);
+  }
+
+  /** Target family/level derived from `info.agy_model` / `info.agy_effort` against what this session currently offers. */
+  private selectionTarget(info: Pick<SessionInfo, 'agy_model' | 'agy_effort'>): {
+    family: string;
+    level: string;
+    whole: string;
+    listed: boolean;
+  } {
+    const model = info.agy_model!;
+    const rawAvailable = this.models.available();
+    const offered = this.offered();
+    const m = offered.length ? agyModelOf(model, offered, null) : undefined;
+    if (m) {
+      const want = agyTurnConfig(model, info.agy_effort ?? null, offered);
+      const family = want.model || m.id;
+      const level = want.effort || '';
+      const whole = level ? `${family}-${level}` : family;
+      return { family, level, whole, listed: true };
+    }
+    const familyIds = rawAvailable.filter((id) => id === model || splitAgyLevel(id)?.base === model);
+    if (familyIds.length === 1) {
+      const only = familyIds[0];
+      const split = splitAgyLevel(only);
+      const family = split ? split.base : only;
+      const level = split ? split.level : '';
+      return { family, level, whole: only, listed: true };
+    }
+    const split = splitAgyLevel(model);
+    const family = split ? split.base : model;
+    const level = info.agy_effort ?? split?.level ?? '';
+    const whole = level ? `${family}-${level}` : family;
+    return { family, level, whole, listed: !rawAvailable.length || familyIds.length > 0 };
+  }
+
+  /** True when `this.models` currently runs the requested family and effective level. */
+  private matchesActive(target: { family: string; level: string }): boolean {
+    const now = this.models.parts();
+    const curId = this.models.id();
+    const curFamily = now.family || splitAgyLevel(curId)?.base || curId;
+    if (curFamily !== target.family) return false;
+    if (!target.level) return true;
+    const curLevel = now.level || splitAgyLevel(curId)?.level || '';
+    return curLevel === target.level;
+  }
+
+  /** One attempt to apply the selected Antigravity model and level to the live session. */
+  private async applySelectedModel(
+    c: AgyClient,
+    sid: string,
+    info: Pick<SessionInfo, 'agy_model' | 'agy_effort'>,
+  ): Promise<{ ok: true } | { ok: false; error?: string }> {
+    const target = this.selectionTarget(info);
+    const now = this.models.parts();
+    let lastErr = '';
+    const listedId = this.models.has(target.whole) ? target.whole : !target.level && this.models.has(target.family) ? target.family : '';
+    if (listedId) {
+      try {
+        await c.request('session/set_model', { sessionId: sid, modelId: listedId }, 60_000);
+        this.models.chosen(target.family, target.level, listedId);
+        if (this.matchesActive(target)) return { ok: true };
+      } catch (e) {
+        lastErr = (e as Error).message;
+        this.app.log(`сессия ${this.id}: Antigravity не взял модель ${listedId}: ${lastErr}`);
+      }
+    }
+    const set = async (configId: string, value: string): Promise<boolean> => {
+      try {
+        const r = await c.request<Record<string, unknown>>('session/set_config_option', { sessionId: sid, configId, value }, 60_000);
+        this.models.fromOptions(isObj(r) ? r.configOptions : undefined);
+        return true;
+      } catch (e) {
+        lastErr = (e as Error).message;
+        this.app.log(`сессия ${this.id}: Antigravity не взял ${configId} = ${value}: ${lastErr}`);
+        return false;
+      }
+    };
+    const curFamily = now.family || splitAgyLevel(this.models.id())?.base || this.models.id();
+    let familyOk = curFamily === target.family;
+    if (!familyOk) familyOk = await set('model', target.family);
+    // Never mutate thought_level on a different (substituted) model if switching the family failed.
+    const afterFamily = this.models.parts();
+    const activeFamily = afterFamily.family || splitAgyLevel(this.models.id())?.base || this.models.id();
+    if (familyOk && activeFamily === target.family && target.level && target.level !== afterFamily.level) {
+      await set('thought_level', target.level);
+    }
+    if (this.matchesActive(target)) return { ok: true };
+    return { ok: false, ...(lastErr ? { error: lastErr } : {}) };
+  }
+
+  /** Re-reads available models directly in this session's server (`GetCascadeModelConfigData`), single-flight (T-363). */
+  private refreshSessionModels(c: AgyClient, sid: string): Promise<{ ok: true } | { ok: false; error: string }> {
+    if (!this.serverPort) return Promise.resolve({ ok: false, error: '' });
+    if (this.modelRefreshInflight) return this.modelRefreshInflight;
+    const run = (async (): Promise<{ ok: true } | { ok: false; error: string }> => {
+      try {
+        const r = await c.request<Record<string, unknown>>('qed/refresh_models', { sessionId: sid }, 30_000);
+        if (isObj(r)) {
+          this.models.fromSession(r);
+          this.notifySessionModels();
+        }
+        return { ok: true };
+      } catch (e) {
+        const msg = (e as Error).message || 'ошибка проверки списка моделей';
+        this.app.log(`сессия ${this.id}: не удалось перепроверить доступ к моделям в сессии: ${msg}`);
+        return { ok: false, error: msg };
+      }
+    })().finally(() => {
+      if (this.modelRefreshInflight === run) this.modelRefreshInflight = null;
+    });
+    this.modelRefreshInflight = run;
+    return run;
+  }
+
+  /** Plain Russian warning when the chosen Antigravity model cannot be used without silently substituting another. */
+  private modelUnavailableMessage(
+    info: Pick<SessionInfo, 'agy_model' | 'agy_effort'>,
+    detail: string,
+    refreshError: string,
+  ): string {
+    const raw = info.agy_model ?? '';
+    const knownName = this.app.agyModelName?.(raw);
+    const name = knownName || raw;
+    if (refreshError) {
+      const reason = shorten(oneLine(refreshError), 160);
+      return `не удалось проверить доступ к модели ${name} в Antigravity (${reason}) — запрос не отправлен, чтобы не подменить модель → повтори отправку или выбери другую модель`;
+    }
+    const target = this.selectionTarget(info);
+    if (target.listed && info.agy_effort) {
+      return `Antigravity не принял модель ${name} (${AGY_EFFORT_LABEL[info.agy_effort]}) — запрос не отправлен, чтобы не подменить модель → повтори отправку или выбери другую модель`;
+    }
+    if (detail && target.listed) {
+      const reason = shorten(oneLine(detail), 160);
+      return `Antigravity не принял модель ${name} (${reason}) — запрос не отправлен, чтобы не подменить модель → повтори отправку или выбери другую модель`;
+    }
+    return `модель ${name} сейчас недоступна в этой сессии Antigravity — запрос не отправлен, чтобы не подменить модель → повтори отправку или выбери другую модель`;
+  }
+
   /**
    * agy's model and level to the session's (`agy_model`, `agy_effort`, `agy_provider`), where they differ; none set —
    * agy's own. On a QED provider (T-303), switches ACP auth to `gemini-api-key` and runs agy on `AGY_BRIDGE_FAMILY`
    * (`gemini-4-neon`, 1M window + thoughts) while the QED bridge routes to the real provider model and effort.
+   * For an explicit Antigravity model (T-363), refreshes access once in this session on mismatch/refusal and throws
+   * `ChatRefusal(409, ..., 'agy-model-unavailable')` in strict mode instead of silently sending on another model.
    */
-  async syncModel(): Promise<void> {
+  async syncModel(opts?: { strict?: boolean; skipRefresh?: boolean }): Promise<void> {
     const c = this.client;
     const sid = this.sessionId;
     const info = this.app.info(this.id);
@@ -1000,35 +1187,72 @@ export class AgySession {
       return;
     }
     if (!info.agy_model && !info.agy_effort) return;
-    const now = this.models.parts();
-    // T-251: the family's id (a whole id of agy — its family and level) and the level it takes: one the family lacks —
-    // the deepest below it (Flash has no xhigh), a family without levels — none (agy's own on a change of family)
-    const offered = this.offered();
-    const want = agyTurnConfig(info.agy_model || now.family || null, info.agy_effort ?? null, offered.length ? offered : null);
-    const family = want.model || now.family;
-    const level = want.effort || (info.agy_model && family !== now.family ? '' : now.level);
-    if (!family || (family === now.family && (!level || level === now.level))) return;
-    const whole = level ? `${family}-${level}` : family;
-    const listed = this.models.has(whole) ? whole : !level && this.models.has(family) ? family : '';
-    if (listed) {
-      try {
-        await c.request('session/set_model', { sessionId: sid, modelId: listed }, 60_000);
-        this.models.chosen(family, level, listed);
-        return;
-      } catch (e) {
-        this.app.log(`сессия ${this.id}: Antigravity не взял модель ${listed}: ${(e as Error).message}`);
+    // Standard auto-selection («Как решит Antigravity») with only effort chosen: keep existing best-effort behavior.
+    if (!info.agy_model) {
+      const now = this.models.parts();
+      const offered = this.offered();
+      const want = agyTurnConfig(now.family || null, info.agy_effort ?? null, offered.length ? offered : null);
+      const family = want.model || now.family;
+      const level = want.effort || now.level;
+      if (!family || !level || level === now.level) return;
+      const whole = `${family}-${level}`;
+      if (this.models.has(whole)) {
+        try {
+          await c.request('session/set_model', { sessionId: sid, modelId: whole }, 60_000);
+          this.models.chosen(family, level, whole);
+          return;
+        } catch (e) {
+          this.app.log(`сессия ${this.id}: Antigravity не взял модель ${whole}: ${(e as Error).message}`);
+        }
       }
-    }
-    const set = async (configId: string, value: string) => {
       try {
-        const r = await c.request<Record<string, unknown>>('session/set_config_option', { sessionId: sid, configId, value }, 60_000);
+        const r = await c.request<Record<string, unknown>>('session/set_config_option', { sessionId: sid, configId: 'thought_level', value: level }, 60_000);
         this.models.fromOptions(isObj(r) ? r.configOptions : undefined);
       } catch (e) {
-        this.app.log(`сессия ${this.id}: Antigravity не взял ${configId} = ${value}: ${(e as Error).message}`);
+        this.app.log(`сессия ${this.id}: Antigravity не взял thought_level = ${level}: ${(e as Error).message}`);
       }
-    };
-    if (family !== now.family) await set('model', family);
-    if (level && level !== this.models.parts().level) await set('thought_level', level);
+      return;
+    }
+
+    const strict = opts?.strict !== false;
+    let target = this.selectionTarget(info);
+    // Already running on the requested model and level (and listed when shared server reports availableModels).
+    if (this.matchesActive(target) && (!this.serverPort || target.listed)) return;
+
+    let detail = '';
+    let refreshError = '';
+    let attemptedApply = false;
+    if (target.listed) {
+      attemptedApply = true;
+      const first = await this.applySelectedModel(c, sid, info);
+      if (first.ok) return;
+      detail = first.error ?? '';
+    }
+
+    if (!opts?.skipRefresh) {
+      if (this.serverPort) {
+        const refreshed = await this.refreshSessionModels(c, sid);
+        if (refreshed.ok) {
+          target = this.selectionTarget(info);
+          if (this.matchesActive(target) && target.listed) return;
+          if (target.listed) {
+            const second = await this.applySelectedModel(c, sid, info);
+            if (second.ok) return;
+            detail = second.error ?? detail;
+          }
+        } else {
+          refreshError = refreshed.error;
+        }
+      } else if (!attemptedApply) {
+        // Legacy ACP has no separate refresh RPC: try applying directly once instead of trusting stale availableModels.
+        const direct = await this.applySelectedModel(c, sid, info);
+        if (direct.ok) return;
+        detail = direct.error ?? detail;
+      }
+    }
+
+    if (!strict) return;
+    throw new ChatRefusal(409, this.modelUnavailableMessage(info, detail, refreshError), 'agy-model-unavailable');
   }
 
   /** Another style of answers in the conversation going on: the next prompt carries the new rules. */
@@ -1104,7 +1328,8 @@ export class AgySession {
       const r = await c.request<Record<string, unknown>>('session/load', sessionRequest(this.app.sessionParams(info, this.readOnly), sid));
       this.models.fromSession(isObj(r) ? r : {});
       if (this.readOnly) await this.syncPlanMode();
-      await this.syncModel();
+      this.notifySessionModels();
+      await this.syncModel({ strict: false, skipRefresh: true });
       await this.chatRef?.readNow();
       const chatDesynced =
         this.chatRef !== null &&
@@ -1155,6 +1380,17 @@ export class AgySession {
 
   log(line: string): void {
     this.app.log(`сессия ${this.id}: ${line}`);
+  }
+
+  /** An error line of the chat that stays in the journal (falls back to in-memory note on disk error). */
+  private async noteError(text: string): Promise<void> {
+    const res = this.client?.isOpen() ? await this.client.writeNote(text, { level: 'error', keep: true }) : { ok: false, error: 'соединение с Antigravity закрыто' };
+    if (res.ok) {
+      await this.chatRef?.readNow();
+    } else {
+      this.log(`предупреждение не записано в журнал (${res.error || 'ошибка'}) — показано в памяти чата`);
+      this.chatRef?.putNote(text, 'error', true);
+    }
   }
 
   /** A line of the chat that stays (written to journal with ack and read into the chat; falls back to in-memory note on disk error, В8). */
@@ -1222,7 +1458,8 @@ export class AgySession {
           const r = await c.request<Record<string, unknown>>('session/load', sessionRequest(this.app.sessionParams(info, this.readOnly), sid));
           this.models.fromSession(isObj(r) ? r : {});
           if (this.readOnly) await this.syncPlanMode();
-          await this.syncModel();
+          this.notifySessionModels();
+          await this.syncModel({ strict: false, skipRefresh: true });
           this.needReload = false;
           loadErr = null;
           break;
@@ -1554,7 +1791,7 @@ export class AgySession {
         if (str(result.sessionId)) this.sessionId = str(result.sessionId);
       }
       if (was === 'session/load' && !m.error) this.needReload = false;
-      if ((was === 'session/new' || was === 'session/load' || was === 'session/resume') && !m.error) this.models.fromSession(result);
+      if ((was === 'session/new' || was === 'session/load' || was === 'session/resume' || was === 'qed/refresh_models') && !m.error) this.models.fromSession(result);
       if (was === 'session/load' && !m.error && live && this.pending.size === 0 && !this.rewinding) {
         const info = this.app.info(this.id);
         if (

@@ -10,10 +10,11 @@ import type { ChatActions, ChatModel } from './chat/types';
 import { AgyRows } from './components/AgySettings';
 import { HelperRows } from './components/Helpers';
 import { AgyMenu, AgyModelPage, agyChipName } from './components/chat/AgyMenu';
+import { LocalBubble } from './components/chat/Messages';
 import { ChatEnvContext, type ChatEnv } from './components/chat/env';
 import { agyChoice, agyEffortShown, agyFamiliesOfIds, agyLevels, agyModelGone, agyModelGroups, agyModelName, agyModelOf, agyModelsProblem } from './lib/agy';
 import { AGY_OLD_SERVER } from './settings';
-import { resetStore, setState } from './store';
+import { applyServer, getState, resetStore, setState } from './store';
 
 const fam = (id: string, name: string, efforts: AgyModel['efforts'], default_effort?: AgyModel['default_effort'], group = 'Gemini'): AgyModel => ({ id, name, efforts, ...(default_effort ? { default_effort } : {}), group });
 /** agy 1.5.14 of 22.11.2026 as the server gives it (`parseAgyModelList`), cut. */
@@ -326,5 +327,47 @@ describe('QED providers in Antigravity UI (T-303)', () => {
     const helperHtml = html(createElement(HelperRows, { helpers: [helperInfo], limits: null, now: 0, onAction: noop, onModel: noop, onEffort: noop, agyModels: WITH_PROV.models, agyDefault: LIST.default }));
     expect(helperHtml).not.toContain('Ollama');
     expect(helperHtml).not.toContain('DeepSeek V4.1 Flash');
+  });
+});
+
+describe('T-363: live WS agy-models updates and unavailable-model refusal UI', () => {
+  beforeEach(() => resetStore());
+
+  it('applyServer updates agyModels and clears agyModelsError on WS agy-models push', () => {
+    setState({ agyModelsError: 'не удалось загрузить' });
+    applyServer({ type: 'agy-models', agy_models: LIST });
+    expect(getState().agyModels).toEqual(LIST);
+    expect(getState().agyModelsError).toBeNull();
+  });
+
+  it('LocalBubble shows «Выбрать другую модель» only for agy-model-unavailable on Antigravity; AgyMenu opens on model page', () => {
+    const failedMsg = {
+      id: 'local-1',
+      text: 'проверь билд',
+      at: '2026-12-23T13:30:00Z',
+      failed: 'модель Gemini 4 Neon сейчас недоступна в этой сессии Antigravity — запрос не отправлен',
+      failedCode: 'agy-model-unavailable',
+    };
+    const agyEnv = (el: ReactElement) =>
+      createElement(ChatEnvContext.Provider, { value: { actions: {} as ChatActions, refs: () => null, phone: false, touch: false, openAgent: noop, openModelPicker: noop, agent: 'antigravity' } satisfies ChatEnv }, el);
+    const unavailableHtml = html(agyEnv(createElement(LocalBubble, { msg: failedMsg })));
+    expect(unavailableHtml).toContain('проверь билд');
+    expect(unavailableHtml).toContain('Повторить');
+    expect(unavailableHtml).toContain('Выбрать другую модель');
+    expect(unavailableHtml).toContain('Убрать');
+
+    const genericHtml = html(agyEnv(createElement(LocalBubble, { msg: { ...failedMsg, failedCode: undefined } })));
+    expect(genericHtml).toContain('Повторить');
+    expect(genericHtml).not.toContain('Выбрать другую модель');
+
+    const claudeEnv = (el: ReactElement) =>
+      createElement(ChatEnvContext.Provider, { value: { actions: {} as ChatActions, refs: () => null, phone: false, touch: false, openAgent: noop, openModelPicker: noop, agent: 'claude' } satisfies ChatEnv }, el);
+    const claudeHtml = html(claudeEnv(createElement(LocalBubble, { msg: failedMsg })));
+    expect(claudeHtml).not.toContain('Выбрать другую модель');
+
+    setState({ agyModels: LIST });
+    const modelPageHtml = html(agyEnv(createElement(AgyMenu, { model: chat({ agy_model: 'gemini-4-neon' }), initialPage: 'model', onClose: noop, onRewind: null })));
+    expect(modelPageHtml).toContain('Как решит Antigravity');
+    expect(modelPageHtml).toContain('Gemini 4 Neon');
   });
 });

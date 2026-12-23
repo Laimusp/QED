@@ -15,6 +15,7 @@ import {
   END_REASON_TASK_CLOSED,
   LAUNCH_AGENT_SETTINGS,
   LINK_WAIT_MAX_SEC,
+  MODELS_RETRY_MS,
   SESSION_ORDER_LOOSE,
   SUBAGENT_PROMPT_MAX,
   TASK_IMAGE_NAME_RE,
@@ -217,7 +218,7 @@ import { DraftStore } from './drafts.js';
 import { CodexLimits } from './codex/limits.js';
 import { AgyLimits } from './agy/limits.js';
 import { CodexModelsService } from './codex/models.js';
-import { AgyModelsService, agyChoiceProblem, agySessionChange, agySplitChoice, applyAgyChange } from './agy/models.js';
+import { AgyModelsService, agyChoiceProblem, agyModelOf, agySessionChange, agySplitChoice, applyAgyChange } from './agy/models.js';
 import { agyCommand } from './agy/bin.js';
 import { cloudCodeUrl, geoProblem } from './agy/env.js';
 import { CodexSessions } from './codex/registry.js';
@@ -880,6 +881,8 @@ export class App extends EventEmitter {
         sleepThreshold: (id) => this.sleepOf(id)?.thresholdInfo() ?? null,
         // T-251: its `agy models` is the board's list of Antigravity's models too — one run serves both
         onAgyModels: (out) => this.agyModels?.offer(out),
+        // T-363: plan changed in limits and automatic refresh failed — invalidate 30-min cache so next read retries sooner
+        onAgyPlanModelsFailed: () => this.agyModels?.invalidate(),
       });
     // the numbers the sessions on Codex read for their sleep are the main gauge's too (T-241): no second request
     this.codexLimits.onRead((r) => this.helpers.noteCodexLimits(r));
@@ -948,6 +951,8 @@ export class App extends EventEmitter {
         profilePrompt: (info: SessionInfo) => this.profilePromptOf(info),
         rolesPrompt: (info: SessionInfo) => this.rolesPromptOf(info),
         providerModels: () => providerAgyModels(readProviders(this.settingsFile)),
+        agyModelName: (id: string) => agyModelOf(id, this.agyModels.known() ?? [], null)?.name,
+        onAgySessionModels: (ids: readonly string[]) => this.noteAgySessionModels(ids),
       }),
     );
     this.agents.register(agyDriver);
@@ -960,6 +965,11 @@ export class App extends EventEmitter {
     });
     this.codexModels = opts.codexModels ?? new CodexModelsService({ log: this.log, version: packageVersion() });
     this.agyModels = opts.agyModels ?? new AgyModelsService({ log: this.log });
+    // T-363: push updated Antigravity model lists to every open board and keep HelperRegistry in sync
+    this.agyModels.onUpdate((own, list) => {
+      if (list.ids.length && list.models.length) this.helpers.noteAgyModels(list.ids, list.models);
+      this.broadcastAgyModels(own);
+    });
     this.originals = new MessageOriginals(path.dirname(this.settingsFile), this.log);
     this.messageFiles = new ChatMessageFiles(undefined, this.log);
     this.attachments = new AttachmentStore(this.settingsFile, this.log);
@@ -4745,7 +4755,7 @@ export class App extends EventEmitter {
         if (!this.drivenQueue.has(owner)) this.chatWritten.delete(owner);
       }
     } catch (e) {
-      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
+      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) }) : e;
     }
   }
 
@@ -4884,6 +4894,26 @@ export class App extends EventEmitter {
     return { ...own, models: [...own.models, ...providerAgyModels(readProviders(this.settingsFile))] };
   }
 
+  private broadcastAgyModels(own: AgyModelsResponse = this.agyModels.snapshot()): void {
+    const agy_models: AgyModelsResponse = { ...own, models: [...own.models, ...providerAgyModels(readProviders(this.settingsFile))] };
+    this.broadcast({ type: 'agy-models', agy_models });
+  }
+
+  /**
+   * When a live Antigravity session reports `availableModels` that differ from the cached global list (e.g. Neon access
+   * recovered without a plan-name change, T-363), refresh the global list in the background (single-flight + throttled).
+   */
+  private noteAgySessionModels(ids: readonly string[]): void {
+    if (!ids.length) return;
+    const known = this.agyModels.knownIds();
+    if (!known) return;
+    const knownSet = new Set(known);
+    const sessionSet = new Set(ids);
+    const differs = ids.some((id) => !knownSet.has(id)) || known.some((id) => !sessionSet.has(id));
+    if (!differs) return;
+    void this.agyModels.refresh({ minIntervalMs: MODELS_RETRY_MS }).catch(() => undefined);
+  }
+
   /**
    * Why model `model` of provider `provider` (null — Antigravity's own list) and `effort` cannot be chosen for
    * Antigravity, in words; null — it can.
@@ -4913,7 +4943,16 @@ export class App extends EventEmitter {
     if (!info) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
     if (info.agent !== 'antigravity') throw new HttpError(409, { error: 'это сессия не на Antigravity → модель меняется в её меню моделей' });
     this.cancelChatClose(owner);
-    const known = this.agyModels.known();
+    const agySess = (this.agents.get('antigravity') as AgyDriver | undefined)?.sessions.get(owner);
+    const globalKnown = this.agyModels.known();
+    const sessionKnown = agySess?.offeredModels() ?? [];
+    const known = globalKnown?.length
+      ? [...globalKnown, ...sessionKnown.filter((m) => !globalKnown.some((k) => k.id === m.id))]
+      : sessionKnown.length
+        ? sessionKnown
+        : null;
+    const choiceProblem = (model: string, provider: string | null, effort?: AgyEffort | null) =>
+      provider ? this.agyChoiceProblem(model, provider, effort) : agyChoiceProblem({ model, effort: effort ?? null }, known);
     let change: SessionAgyRequest;
     try {
       change = agySessionChange(body, known);
@@ -4937,11 +4976,11 @@ export class App extends EventEmitter {
           ? change.effort
           : isAgyEffort(found.level)
             ? found.level
-            : boardEffort && !this.agyChoiceProblem(found.model, foundProvider, boardEffort)
+            : boardEffort && !choiceProblem(found.model, foundProvider, boardEffort)
               ? boardEffort
               : null;
       const split = !foundProvider && known?.length ? agySplitChoice(found.model, chosenEffort, known) : { model: found.model, effort: chosenEffort };
-      const why = split.model ? this.agyChoiceProblem(split.model, foundProvider, split.effort) : null;
+      const why = split.model ? choiceProblem(split.model, foundProvider, split.effort) : null;
       if (why) throw new HttpError(400, { error: `модель Antigravity: ${why}` });
       nextProf = found;
       nextProfileId = found.id;
@@ -4949,13 +4988,13 @@ export class App extends EventEmitter {
     } else if (change.profile === null || change.model !== undefined) {
       nextProfileId = undefined;
       if (typeof change.model === 'string') {
-        const why = this.agyChoiceProblem(change.model, change.provider ?? null, change.effort ?? null);
+        const why = choiceProblem(change.model, change.provider ?? null, change.effort ?? null);
         if (why) throw new HttpError(400, { error: `модель Antigravity: ${why}` });
       }
     } else {
       nextProf = prevProf;
       if (change.effort && info.agy_model) {
-        const why = this.agyChoiceProblem(info.agy_model, info.agy_provider ?? null, change.effort);
+        const why = choiceProblem(info.agy_model, info.agy_provider ?? null, change.effort);
         if (why) throw new HttpError(400, { error: `модель Antigravity: ${why}` });
       }
     }
@@ -4965,13 +5004,14 @@ export class App extends EventEmitter {
       const geo = await geoProblem(cloudCodeUrl());
       if (geo) throw new HttpError(409, { error: `модель Antigravity: ${geo}` });
     }
-    const agySess = (this.agents.get('antigravity') as AgyDriver | undefined)?.sessions.get(owner);
     if (agySess) {
       try {
         const note = nextProfileId !== prevProfileId ? agyProfileText(nextProf, profileUsesBackgroundPrompt(prevProf)) : null;
         await agySess.changeSelection(info, change, note ? { id: nextProfileId, note } : undefined);
       } catch (e) {
-        throw new HttpError(409, { error: (e as Error).message });
+        throw e instanceof ChatRefusal
+          ? new HttpError(e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) })
+          : new HttpError(409, { error: (e as Error).message });
       }
     } else applyAgyChange(info, change);
     if (nextProfileId) info.profile = nextProfileId;

@@ -6,7 +6,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ROUTES, type AgyModelsResponse, type CreateSessionResponse, type ProfilesResponse, type Provider, type SettingsResponse } from '../../shared/api.js';
+import WebSocket from 'ws';
+import { ROUTES, type AgyModelsResponse, type CreateSessionResponse, type ProfilesResponse, type Provider, type ServerMessage, type SettingsResponse } from '../../shared/api.js';
 import { fileKeyStore } from '../providers/keys.js';
 import { ProvidersService } from '../providers/service.js';
 import { writeProviders } from '../providers/store.js';
@@ -207,5 +208,40 @@ describe('Antigravity models through the server (T-251)', () => {
     });
     expect(bad.status).toBe(400);
     expect(bad.json.error).toMatch(/режим инструкций/);
+  });
+
+  it('T-363: pushes updated agy-models (with QED providers merged) over WS to open boards on offer/refresh', async () => {
+    const ws = new WebSocket(srv.url.replace(/^http/, 'ws') + '/ws');
+    const seen: ServerMessage[] = [];
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    ws.on('message', (raw) => {
+      seen.push(JSON.parse(String(raw)) as ServerMessage);
+    });
+    try {
+      srv.app.agyModels.offer('gemini-4-helium-high\tGemini 4 Helium (High)\ngemini-4-helium-low\tGemini 4 Helium (Low)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n');
+      const deadline = Date.now() + 5_000;
+      while (!seen.some((m) => m.type === 'agy-models') && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const msg = seen.find((m) => m.type === 'agy-models');
+      expect(msg).toBeDefined();
+      if (msg && msg.type === 'agy-models') {
+        expect(msg.agy_models.models.map((m) => m.id)).toEqual(['gemini-4-helium', 'gemini-4-hydrogen-low', 'deepseek-v4.1-flash:1017']);
+      }
+      // Restore full LIST via refresh() and confirm another WS push arrives
+      seen.length = 0;
+      await srv.app.agyModels.refresh();
+      const deadline2 = Date.now() + 5_000;
+      while (!seen.some((m) => m.type === 'agy-models') && Date.now() < deadline2) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const restored = seen.find((m) => m.type === 'agy-models');
+      expect(restored && restored.type === 'agy-models' ? restored.agy_models.models.map((m) => m.id) : []).toContain('gemini-4-neon');
+    } finally {
+      ws.close();
+    }
   });
 });

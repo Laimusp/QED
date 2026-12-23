@@ -267,9 +267,12 @@ export function agySessionChange(body: unknown, list: readonly AgyModel[] | null
 
 /** The change on the session's fields (`agy_model`, `agy_effort`, `agy_provider`): absent — kept, null — agy's own. */
 export function applyAgyChange(info: { agy_model?: string; agy_effort?: AgyEffort; agy_provider?: string }, req: SessionAgyRequest): void {
+  const leavingProvider = req.provider === null && !!info.agy_provider && req.model === undefined;
   if (req.model !== undefined) {
     if (req.model) info.agy_model = req.model;
     else delete info.agy_model;
+  } else if (leavingProvider) {
+    delete info.agy_model;
   }
   if (req.provider !== undefined) {
     if (req.provider) info.agy_provider = req.provider;
@@ -315,6 +318,8 @@ export interface AgyModelsOptions {
   ttlMs?: number;
   retryMs?: number;
   log?: (line: string) => void;
+  /** Called whenever the snapshot changes after a read or `offer` (T-363). */
+  onChange?: (res: AgyModelsResponse, list: AgyModelList) => void;
 }
 
 export class AgyModelsService {
@@ -323,14 +328,19 @@ export class AgyModelsService {
   private readonly ttlMs: number;
   private readonly retryMs: number;
   private readonly log: (line: string) => void;
+  private readonly listeners = new Set<(res: AgyModelsResponse, list: AgyModelList) => void>();
   private list: AgyModelList = { ids: [], models: [] };
   private fetchedAt: number | null = null;
   private problem: AgyModelsProblem | undefined;
   private triedAt: number | null = null;
   private inflight: Promise<AgyModelsResponse> | null = null;
+  private version = 0;
+  private inflightVersion = 0;
+  private lastJson = '';
 
   constructor(opts: AgyModelsOptions = {}) {
     this.log = opts.log ?? (() => {});
+    if (opts.onChange) this.listeners.add(opts.onChange);
     this.read =
       opts.read ??
       (async () => {
@@ -341,6 +351,12 @@ export class AgyModelsService {
     this.now = opts.now ?? Date.now;
     this.ttlMs = opts.ttlMs ?? MODELS_TTL_MS;
     this.retryMs = opts.retryMs ?? MODELS_RETRY_MS;
+  }
+
+  /** Subscribes to changes of the list or problem state; returns the unsubscribe callback (T-363). */
+  onUpdate(fn: (res: AgyModelsResponse, list: AgyModelList) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
   }
 
   /** The families read last; null — none yet. */
@@ -361,6 +377,32 @@ export class AgyModelsService {
     return Promise.resolve(this.snapshot());
   }
 
+  /** Marks the cached copy stale so the next read fetches fresh models (T-363: plan change / failed refresh). */
+  invalidate(): void {
+    this.version++;
+    this.triedAt = null;
+  }
+
+  /**
+   * Forces a fresh read past the TTL (T-363). Concurrent callers share a single flight; if `invalidate()` bumped the
+   * version while an older read was running, waits for it and performs at most one follow-up read for the latest version.
+   */
+  async refresh(opts?: { minIntervalMs?: number }): Promise<AgyModelsResponse> {
+    if (this.inflight) {
+      const seenVersion = this.inflightVersion;
+      const first = await this.inflight;
+      if (seenVersion >= this.version) return first;
+      // Another caller may already have started the follow-up read for the latest version.
+      if (this.inflight) return this.inflight;
+      return this.start();
+    }
+    if (opts?.minIntervalMs && this.triedAt != null) {
+      const age = this.now() - this.triedAt;
+      if (age >= 0 && age < opts.minIntervalMs) return this.snapshot();
+    }
+    return this.start();
+  }
+
   /** The output of an `agy models` run elsewhere (the helper registry): taken when it holds a list — no run of its own. */
   offer(stdout: string): void {
     const list = parseAgyModelList(stdout);
@@ -369,21 +411,25 @@ export class AgyModelsService {
     this.apply({ list });
   }
 
-  private start(): void {
-    this.triedAt = this.now();
-    this.inflight = this.read()
-      .catch((e: unknown): AgyModelsOutcome => ({ problem: 'failed', detail: (e as Error)?.message ?? String(e) }))
-      .then((o) => this.apply(o))
-      .finally(() => {
-        this.inflight = null;
-      });
-  }
-
-  private snapshot(): AgyModelsResponse {
+  snapshot(): AgyModelsResponse {
     const r: AgyModelsResponse = { models: this.list.models, fetched_at: this.fetchedAt == null ? null : new Date(this.fetchedAt).toISOString() };
     if (this.list.default) r.default = this.list.default;
     if (this.problem) r.problem = this.problem;
     return r;
+  }
+
+  private start(): Promise<AgyModelsResponse> {
+    this.triedAt = this.now();
+    const ver = this.version;
+    this.inflightVersion = ver;
+    const p = this.read()
+      .catch((e: unknown): AgyModelsOutcome => ({ problem: 'failed', detail: (e as Error)?.message ?? String(e) }))
+      .then((o) => this.apply(o))
+      .finally(() => {
+        if (this.inflight === p) this.inflight = null;
+      });
+    this.inflight = p;
+    return p;
   }
 
   private apply(o: AgyModelsOutcome): AgyModelsResponse {
@@ -396,6 +442,18 @@ export class AgyModelsService {
       if (this.problem !== o.problem) this.log(`модели Antigravity: список не получен (${o.problem}${o.detail ? `: ${o.detail}` : ''})`);
       this.problem = o.problem;
     }
-    return this.snapshot();
+    const snap = this.snapshot();
+    const json = JSON.stringify({ models: snap.models, default: snap.default, problem: snap.problem, fetched: this.fetchedAt !== null });
+    if (json !== this.lastJson) {
+      this.lastJson = json;
+      for (const fn of this.listeners) {
+        try {
+          fn(snap, this.list);
+        } catch (e) {
+          this.log(`модели Antigravity: обработчик обновления: ${(e as Error).message}`);
+        }
+      }
+    }
+    return snap;
   }
 }

@@ -60,6 +60,7 @@ const STATE_DELTA_TYPES = new Set<ServerMessage['type']>([
   'task-images',
   'helpers',
   'helper-limits',
+  'agy-models',
   'limit-sleep',
   'codex-limit-sleep',
   'agy-limit-sleep',

@@ -10,6 +10,7 @@ import { formatCodexQuestionReply, formatQuickRepliesDisplay } from '@shared/qui
 import { closeTabAsking, exclusive, openSession, resumeBusy, resumeChat, wakeSession } from '../actions';
 import { agentProgram, agentWho } from '../lib/agent';
 import { ApiError, rest } from '../api';
+import { loadAgyModels } from '../settings';
 import { addToast, clearAttention, getState, isLive, sessionById, setTabView, tasksById, upsertSession, type UiState } from '../store';
 import { LOCAL_ECHO_MS, chatHub, type PendingMessage } from './store';
 import type { ChatActions, ChatDbAsk, ChatSaveOutcome } from './types';
@@ -93,13 +94,22 @@ export function picturesRefusal(count: number, bytes: number): string | null {
   return null;
 }
 
+/** Machine-readable code returned in ErrorResponse (`code`), if any. */
+function errorCode(e: unknown): string | undefined {
+  if (!(e instanceof ApiError) || !e.body || typeof e.body !== 'object') return undefined;
+  const code = (e.body as { code?: unknown }).code;
+  return typeof code === 'string' && code ? code : undefined;
+}
+
 async function post(sessionId: string, local: PendingMessage): Promise<void> {
   try {
     await rest.chat(sessionId, sendBody(local.sendText ?? local.text, local.pictures));
     awaitEcho(sessionId, local.id);
   } catch (e) {
+    const code = errorCode(e);
+    if (code === 'agy-model-unavailable') void loadAgyModels();
     // the chat closed meanwhile (its tab): only a notice is left to tell it
-    if (!chatHub.failLocal(sessionId, local.id, reason(e))) addToast('error', `${who(sessionId)}: сообщение не отправлено: ${reason(e)}`);
+    if (!chatHub.failLocal(sessionId, local.id, reason(e), code)) addToast('error', `${who(sessionId)}: сообщение не отправлено: ${reason(e)}`);
   }
 }
 
@@ -151,6 +161,7 @@ export async function sendMessage(
     if (local) awaitEcho(sessionId, local.id);
     return true;
   } catch (e) {
+    if (errorCode(e) === 'agy-model-unavailable') void loadAgyModels();
     if (local) chatHub.dropLocal(sessionId, local.id);
     addToast('error', `${label()}: сообщение не отправлено: ${reason(e)}`);
     return false;

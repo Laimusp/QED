@@ -1034,6 +1034,9 @@ export function applyServer(msg: ServerMessage): void {
     case 'helper-limits':
       setHelperLimits(msg.limits);
       return;
+    case 'agy-models':
+      setState({ agyModels: msg.agy_models, agyModelsError: null });
+      return;
     case 'limit-sleep':
       setState({ limitSleep: msg.sleep });
       return;

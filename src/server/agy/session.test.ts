@@ -1890,4 +1890,33 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(outcomes[0]).toEqual({ status: 'completed', answer: 'Финальный вывод субагента.' });
     expect(t.info.state).toBe('waiting');
   });
+
+  it('T-363: legacy ACP refuses send without silent substitution when agy rejects chosen model, preserving choice and SessionStart context', async () => {
+    vi.stubEnv('FAKE_AGY_MODELS', 'gemini-4-helium-high,gemini-4-helium-low');
+    try {
+      const t = await setup({ 'session-start': [{ context: 'важный контекст старта', block: null }] });
+      t.info.agy_model = 'gemini-4-neon';
+      t.info.agy_effort = 'high';
+      await t.s.begin({ cwd: t.dir }, {});
+
+      await expect(t.s.send('не подменяй модель', [])).rejects.toMatchObject({
+        status: 409,
+        code: 'agy-model-unavailable',
+      });
+      expect(t.prompts()).toHaveLength(0);
+      expect(t.hooks.filter((h) => h.event === 'user-prompt-submit')).toHaveLength(0);
+      expect(t.info.agy_model).toBe('gemini-4-neon');
+      expect(t.info.agy_effort).toBe('high');
+
+      // Explicit choice of an available model succeeds and still delivers preserved SessionStart context
+      t.s.setModel('gemini-4-helium', 'low');
+      await t.s.send('отправь на гелии', []);
+      await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
+      expect(t.prompts()).toHaveLength(1);
+      expect(t.prompts()[0][0].text).toContain('важный контекст старта');
+      expect(t.prompts()[0][1]).toEqual({ type: 'text', text: 'отправь на гелии' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

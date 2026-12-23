@@ -77,14 +77,33 @@ function acp() {
     sessions.set(id, s);
     return s;
   };
+  const allowedIds = process.env.FAKE_AGY_MODELS ? process.env.FAKE_AGY_MODELS.split(',').map((x) => x.trim()).filter(Boolean) : null;
+  const splitId = (id) => {
+    const m2 = /^(.*)-(low|medium|high|xhigh)$/.exec(id);
+    return m2 ? { model: m2[1], level: m2[2] } : { model: id, level: 'high' };
+  };
   const config = (s) => [
-    { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: s.model, options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }, { value: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }] },
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: s.model,
+      options: allowedIds
+        ? [...new Set(allowedIds.map((id) => splitId(id).model))].map((value) => ({ value, name: value }))
+        : [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }, { value: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }],
+    },
     { id: 'thought_level', name: 'Thinking Level', category: 'thought_level', type: 'select', currentValue: s.level, options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] },
     { id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: s.mode ?? 'default', options: [{ value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' }] },
   ];
   const sessionResult = (id, s) => ({
     sessionId: id,
-    models: { availableModels: [{ modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }, { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' }, { modelId: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash (Low)' }, { modelId: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash (High)' }], currentModelId: `${s.model}-${s.level}` },
+    models: {
+      availableModels: allowedIds
+        ? allowedIds.map((modelId) => ({ modelId, name: modelId }))
+        : [{ modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }, { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' }, { modelId: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash (Low)' }, { modelId: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash (High)' }],
+      currentModelId: `${s.model}-${s.level}`,
+    },
     configOptions: config(s),
   });
   const usage = { inputTokens: 100, outputTokens: 20, cachedReadTokens: 50, cachedWriteTokens: 0, thoughtTokens: 5, totalTokens: 170 };
@@ -383,7 +402,8 @@ function acp() {
         return send({ id: m.id, result: {} });
       case 'session/new': {
         const id = randomUUID();
-        const s = { history: [], cwd: p.cwd, model: 'gemini-4-neon', level: 'high', system: p._meta?.antigravity?.systemPrompt?.append ?? '' };
+        const def = allowedIds?.[0] ? splitId(allowedIds[0]) : { model: 'gemini-4-neon', level: 'high' };
+        const s = { history: [], cwd: p.cwd, model: def.model, level: def.level, system: p._meta?.antigravity?.systemPrompt?.append ?? '' };
         sessions.set(id, s);
         save(id);
         send({ id: m.id, result: sessionResult(id, s) });
@@ -410,7 +430,7 @@ function acp() {
         // a whole id of the list: the family and the level at once (agy 1.5.14 answers `{}` and tells the options)
         const s = load(p.sessionId);
         const m2 = /^(.*)-(low|medium|high|xhigh)$/.exec(String(p.modelId ?? ''));
-        if (!s || !m2) return send({ id: m.id, error: { code: -32602, message: `unknown model ${p.modelId}` } });
+        if (!s || !m2 || (allowedIds && !allowedIds.includes(String(p.modelId)))) return send({ id: m.id, error: { code: -32602, message: `unknown model ${p.modelId}` } });
         s.model = m2[1];
         s.level = m2[2];
         save(p.sessionId);
@@ -421,8 +441,18 @@ function acp() {
       case 'session/set_config_option': {
         const s = load(p.sessionId);
         if (!s) return send({ id: m.id, error: { code: -32602, message: 'not found' } });
-        if (p.configId === 'model') s.model = p.value;
-        if (p.configId === 'thought_level') s.level = p.value;
+        if (p.configId === 'model') {
+          if (allowedIds && !allowedIds.some((id) => id === p.value || id.startsWith(`${p.value}-`))) {
+            return send({ id: m.id, error: { code: -32602, message: `model unavailable: ${p.value}` } });
+          }
+          s.model = p.value;
+        }
+        if (p.configId === 'thought_level') {
+          if (allowedIds && !allowedIds.includes(`${s.model}-${p.value}`)) {
+            return send({ id: m.id, error: { code: -32602, message: `level unavailable: ${s.model}-${p.value}` } });
+          }
+          s.level = p.value;
+        }
         if (p.configId === 'mode') s.mode = p.value;
         save(p.sessionId);
         send({ id: m.id, result: { configOptions: config(s) } });
