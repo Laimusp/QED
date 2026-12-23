@@ -20,6 +20,15 @@
  * call: anything unexpected → exit 0 without a word.
  */
 import fs from 'node:fs';
+import {
+  CHAT_SESSION_HEADER,
+  DEFAULT_HOST,
+  ROUTES,
+  type SubagentCallDeliveryRequest,
+  type SubagentCallDeliveryResponse,
+} from '../shared/api.js';
+
+export type SubagentCallDeliver = (req: SubagentCallDeliveryRequest) => Promise<SubagentCallDeliveryResponse>;
 
 /** The fields that make the agent a teammate. */
 const NAME_FIELDS = ['name', 'team_name'] as const;
@@ -98,6 +107,94 @@ export function agentCallOutput(stdinText: string, env: NodeJS.ProcessEnv): stri
   return `${JSON.stringify({ hookSpecificOutput: out })}\n`;
 }
 
+async function deliverViaBoard(env: NodeJS.ProcessEnv, req: SubagentCallDeliveryRequest): Promise<SubagentCallDeliveryResponse> {
+  const session = env.QED_SESSION?.trim();
+  const port = Number(env.QED_PORT);
+  if (!session || !Number.isInteger(port) || port <= 0 || port > 65535) {
+    return { transformed: false, text: req.text };
+  }
+  try {
+    const res = await fetch(`http://${DEFAULT_HOST}:${port}${ROUTES.hookSubagentCall}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [CHAT_SESSION_HEADER]: session,
+      },
+      body: JSON.stringify(req),
+      signal: AbortSignal.timeout(2_500),
+    });
+    if (!res.ok) return { transformed: false, text: req.text };
+    const data = (await res.json()) as Partial<SubagentCallDeliveryResponse>;
+    if (data && data.transformed === true && typeof data.text === 'string') {
+      return { transformed: true, text: data.text, ...(typeof data.file === 'string' ? { file: data.file } : {}) };
+    }
+  } catch {
+    // fail-open: never block built-in subagents when the board server is unreachable
+  }
+  return { transformed: false, text: req.text };
+}
+
+/**
+ * Async version of `agentCallOutput` used by `qed hook agent-call` (T-367):
+ * handles `Agent`, `Task` and `SendMessage`, appending `agentReportRule` before asking the running board server
+ * (`/hook/subagent-call`) to apply active profile `layout_switch` and/or `send_mode=file` delivery.
+ */
+export async function agentCallOutputAsync(
+  stdinText: string,
+  env: NodeJS.ProcessEnv,
+  deliver?: SubagentCallDeliver,
+): Promise<string> {
+  if (env.QED_HOOK_SKIP === '1') return '';
+  let payload: unknown;
+  try {
+    payload = JSON.parse(stdinText.replace(/^\u{FEFF}/u, ''));
+  } catch {
+    return '';
+  }
+  if (!isObj(payload)) return '';
+  const tool = payload.tool_name;
+  const input = payload.tool_input;
+  if (!isObj(input)) return '';
+  const cwd = (typeof payload.cwd === 'string' && payload.cwd.trim()) || env.QED_CWD?.trim() || undefined;
+  const runDeliver: SubagentCallDeliver = deliver ?? ((req) => deliverViaBoard(env, req));
+
+  if (tool === 'SendMessage') {
+    const message = typeof input.message === 'string' ? input.message : null;
+    if (message === null || !message.trim()) return '';
+    const res = await runDeliver({ text: message, original: message, ...(cwd ? { cwd } : {}), engine: 'claude' });
+    if (!res.transformed || res.text === message) return '';
+    return `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: { ...input, message: res.text } } })}\n`;
+  }
+
+  if (tool !== 'Agent' && tool !== 'Task') return '';
+  const named = NAME_FIELDS.some((k) => k in input);
+  const prompt = typeof input.prompt === 'string' ? input.prompt : null;
+  const addRule = prompt !== null && !prompt.includes(REPORT_RULE_MARK);
+  const files = addRule ? reportFiles(prompt) : [];
+  const combined = addRule ? `${prompt.replace(/\s+$/u, '')}\n\n${agentReportRule(files)}` : prompt;
+
+  let deliveredText = combined;
+  let transformed = false;
+  if (combined !== null && combined.trim()) {
+    const res = await runDeliver({ text: combined, original: prompt!, ...(cwd ? { cwd } : {}), engine: 'claude' });
+    if (res.transformed && res.text !== combined) {
+      deliveredText = res.text;
+      transformed = true;
+    }
+  }
+  if (!named && !addRule && !transformed) return '';
+
+  const rest: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(input)) if (!(NAME_FIELDS as readonly string[]).includes(k)) rest[k] = v;
+  const notes: string[] = [];
+  if (named) notes.push(agentNameNote(typeof input.name === 'string' ? input.name.trim() : ''));
+  if (addRule && files.length) notes.push(agentReportNote(files));
+  if ((addRule || transformed) && deliveredText !== null) rest.prompt = deliveredText;
+  const out: Record<string, unknown> = { hookEventName: 'PreToolUse', updatedInput: rest };
+  if (notes.length) out.additionalContext = notes.join('\n');
+  return `${JSON.stringify({ hookSpecificOutput: out })}\n`;
+}
+
 export async function agentCallCommand(): Promise<void> {
   let text = '';
   try {
@@ -107,7 +204,7 @@ export async function agentCallCommand(): Promise<void> {
   }
   let out = '';
   try {
-    out = agentCallOutput(text, process.env);
+    out = await agentCallOutputAsync(text, process.env);
   } catch {
     return;
   }

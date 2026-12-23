@@ -17,6 +17,7 @@ import {
   LINK_WAIT_MAX_SEC,
   MODELS_RETRY_MS,
   SESSION_ORDER_LOOSE,
+  SUBAGENT_DEPTH_MAX,
   SUBAGENT_PROMPT_MAX,
   TASK_IMAGE_NAME_RE,
   TASK_TEXT_MAX,
@@ -83,6 +84,8 @@ import {
   type SessionInfo,
   type SessionOrder,
   type SessionOrderUpdate,
+  type SubagentCallDeliveryRequest,
+  type SubagentCallDeliveryResponse,
   type TrustRequest,
   type TrustResponse,
 } from '../shared/api.js';
@@ -956,6 +959,7 @@ export class App extends EventEmitter {
         providerModels: () => providerAgyModels(readProviders(this.settingsFile)),
         agyModelName: (id: string) => agyModelOf(id, this.agyModels.known() ?? [], null)?.name,
         onAgySessionModels: (ids: readonly string[]) => this.noteAgySessionModels(ids),
+        resolveOriginalText: (id: string, raw: string, atIso?: string) => this.resolveOriginalText(id, raw, atIso),
       }),
     );
     this.agents.register(agyDriver);
@@ -983,6 +987,7 @@ export class App extends EventEmitter {
       log: this.log,
       onLiveAgentBind: (parent, childId, toolUse) => this.subagents.onAgentBound(parent, childId, toolUse),
       resolveUserItems: (session, items) => this.originals.resolveItems(session, items),
+      resolveOriginalText: (session, raw, atIso) => this.resolveOriginalText(session, raw, atIso),
       resolveToolFiles: (session, item) => this.attachments.resolveForToolItem(session, item),
     });
     this.subagents = new SubagentManager(this);
@@ -4022,12 +4027,23 @@ export class App extends EventEmitter {
     return profileUsesBackgroundPrompt(p) ? p!.prompt : undefined;
   }
 
+  /** Whether `info`'s active profile uses custom delivery (`layout_switch` or `send_mode=file`). */
+  profileUsesCustomDelivery(info: SessionInfo | undefined): boolean {
+    const p = this.activeProfileOf(info);
+    return !!p && (profileLayoutSwitch(p) || profileSendMode(p) === 'file');
+  }
+
+  /** Resolves a raw sent/journal text back to its recorded readable original for `session` (T-328, T-367). */
+  resolveOriginalText(session: string, raw: string, atIso?: string): string {
+    return this.originals.resolveRawText(session, raw, atIso);
+  }
+
   /**
    * Applies the active profile's outgoing message transforms (T-328: layout switch and/or file delivery) and records
    * the original text in `this.originals` before handing the message to the agent. Plain profiles, empty texts and
    * chat commands (`/…`, `!…`) pass through unchanged.
    */
-  private async prepareOutgoing(
+  async prepareOutgoing(
     owner: string,
     info: SessionInfo | undefined,
     originalText: string,
@@ -4052,13 +4068,56 @@ export class App extends EventEmitter {
     }
     if (sent === originalText) return noop;
     const rec = this.originals.record(owner, sent, originalText, new Date().toISOString(), filePath);
+    let rolledBack = false;
     return {
       text: sent,
       rollback: async () => {
+        if (rolledBack) return;
+        rolledBack = true;
         this.originals.drop(owner, rec.id);
         if (filePath) await this.messageFiles.remove(filePath);
       },
     };
+  }
+
+  /**
+   * Applies the active profile's outgoing message transforms (`layout_switch` and/or `send_mode=file`) to a built-in
+   * engine subagent prompt (`POST /hook/subagent-call`, T-367): Antigravity (`invoke_subagent`/`send_message`/`swarm`)
+   * and Claude Code (`Agent`/`Task`/`SendMessage`). Records readable originals in `this.originals` (RAM + disk).
+   */
+  async prepareSubagentCall(header: string | undefined, raw: unknown): Promise<SubagentCallDeliveryResponse> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { transformed: false, text: '' };
+    const body = raw as Partial<SubagentCallDeliveryRequest>;
+    const text = typeof body.text === 'string' ? body.text : '';
+    const original = typeof body.original === 'string' && body.original ? body.original : text;
+    if (!text.trim() || isChatCommand(original) || !header) return { transformed: false, text };
+    const owner = this.sessions.resolve(header);
+    const info = this.sessions.get(owner);
+    if (!info) return { transformed: false, text };
+    // Read-only children are denied subagent tools by readonly hooks; never write orphan temp files or originals.
+    if (this.subagents.isReadOnly(owner)) return { transformed: false, text };
+    const prof = this.activeProfileOf(info);
+    if (!prof) return { transformed: false, text };
+    const layout = profileLayoutSwitch(prof);
+    const viaFile = profileSendMode(prof) === 'file';
+    if (!layout && !viaFile) return { transformed: false, text };
+
+    const layoutBody = layout ? ruToEnLayout(text) : text;
+    const nonSelfNote =
+      'Note: Cyrillic text below is typed on an English QWERTY keyboard layout (Russian JCUKEN keys mapped to Latin QWERTY). Decode it mentally and follow the task.';
+    const hasBgPrompt = profileUsesBackgroundPrompt(prof) && !this.subagents.isNoPrompt(owner);
+    const needLayoutNote = layout && layoutBody !== text && (body.external_system_prompt === true || !hasBgPrompt);
+    const effectiveBody = needLayoutNote ? `${nonSelfNote}\n\n${layoutBody}` : layoutBody;
+    let filePath: string | undefined;
+    let sent = effectiveBody;
+    if (viaFile) {
+      const cwd = info.cwd || (typeof body.cwd === 'string' ? body.cwd.trim() : '');
+      filePath = await this.messageFiles.save(cwd, owner, effectiveBody);
+      sent = fileReferencePrompt(filePath);
+    }
+    if (sent === text) return { transformed: false, text };
+    this.originals.record(owner, sent, original, new Date().toISOString(), filePath);
+    return { transformed: true, text: sent, ...(filePath ? { file: filePath } : {}) };
   }
 
   /** Per-session `model_catalog_json` for a Codex thread on a QED provider (T-323); undefined for built-in OpenAI models. */
@@ -4097,7 +4156,16 @@ export class App extends EventEmitter {
         const readOnly = !!info.parent_session && this.subagents.isReadOnly(info.session_id);
         const settings = readSettings(this.settingsFile);
         const sandbox = allowedCodexSandbox(settings, readOnly);
-        return threadParams(info, undefined, sandbox, this.profilePromptOf(info), this.rolesPromptOf(info), this.codexProviderCatalog(info), settings.disabled_skills);
+        return threadParams(
+          info,
+          undefined,
+          sandbox,
+          this.profilePromptOf(info),
+          this.rolesPromptOf(info),
+          this.codexProviderCatalog(info),
+          settings.disabled_skills,
+          this.profileUsesCustomDelivery(info),
+        );
       },
       skillRoots: () => {
         const disabled = readSettings(this.settingsFile).disabled_skills ?? [];
@@ -4273,7 +4341,9 @@ export class App extends EventEmitter {
     const type = subagentStartType(body);
     if (type === null) return LET_GO;
     const named = header ?? claudeSessionOf(body);
-    const profile = named ? this.sessions.get(this.sessions.resolve(named))?.profile : undefined;
+    const owner = named ? this.sessions.resolve(named) : undefined;
+    if (owner && this.subagents.isNoPrompt(owner)) return LET_GO;
+    const profile = owner ? this.sessions.get(owner)?.profile : undefined;
     const p = profile ? this.providers.findProfile(profile) : null;
     return subagentAnswer(type, p, p ? profileFile(profilesDir(this.settingsFile), p.id) : '');
   }
@@ -4939,7 +5009,9 @@ export class App extends EventEmitter {
     setProfileField(nextProfileId);
     const next = s ? s.setModel(m, e, p) : undefined;
     if (s && nextProfileId !== prevProfileId) {
-      const note = codexProfileText(nextProf, profileUsesBackgroundPrompt(prevProf));
+      const allowSubagents = !this.subagents.isReadOnly(owner) && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
+      const hadCustomDelivery = !!prevProf && (profileLayoutSwitch(prevProf) || profileSendMode(prevProf) === 'file');
+      const note = codexProfileText(nextProf, profileUsesBackgroundPrompt(prevProf), { hadCustomDelivery, allowSubagents });
       if (note) await s.restyle(note).catch((err: unknown) => this.log(`сессия ${owner}: инструкции профиля Codex не переданы: ${(err as Error).message}`));
     }
     if (next) return next;

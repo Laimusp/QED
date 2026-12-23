@@ -53,14 +53,18 @@ export class CodexSessions {
    * thread, runs SessionStart, sends the first message. A failure is told to the host (it shows it on the terminal and
    * exits) and rejects.
    */
-  async start(id: string, params: ThreadParams, opts: { thread?: string; prompt?: string }): Promise<void> {
+  async start(id: string, params: ThreadParams, opts: { thread?: string; prompt?: string; onPromptFailed?: () => Promise<void> }): Promise<void> {
     const s = this.map.get(id);
-    if (!s) throw new Error('сессия Codex не создана');
+    if (!s) {
+      await opts.onPromptFailed?.().catch(() => undefined);
+      throw new Error('сессия Codex не создана');
+    }
     try {
       if (!(await s.waitReady())) throw new Error('сервер Codex не ответил вовремя');
       await s.connect();
       await s.begin(params, opts);
     } catch (e) {
+      await opts.onPromptFailed?.().catch(() => undefined);
       const why = (e as Error).message;
       s.failHost(why);
       throw e;

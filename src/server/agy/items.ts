@@ -138,6 +138,8 @@ export interface ItemContext {
   cwd: string;
   /** ISO time of the row */
   at: string;
+  /** resolves transformed subagent prompt/message texts back to readable originals (T-367) */
+  resolveText?: (raw: string, atIso?: string) => string;
 }
 
 /** An agy call → its rows (an `ask_question` is the chat's own card: none here). */
@@ -205,14 +207,15 @@ export function mapCall(c: AgyCall, ctx: ItemContext): ChatItem[] {
     return [withMs(resultOf({ kind: 'tool', id: c.id, at, name: 'WebFetch', title: toolTitle('WebFetch', { url }, ctx.cwd), status, ...(url ? { detail: clip(url) } : {}) }, c))];
   }
   if (AGENTS.has(name)) {
-    const a: ChatAgentItem = { kind: 'agent', id: c.id, at, description: agentDescription(c), type: name === 'browser_subagent' ? 'browser' : pick(c.args, 'Name', 'AgentName', 'SubagentName', 'name'), background: false, status, agent: c.id };
+    const a: ChatAgentItem = { kind: 'agent', id: c.id, at, description: agentDescription(c, ctx.resolveText, at), type: name === 'browser_subagent' ? 'browser' : pick(c.args, 'Name', 'AgentName', 'SubagentName', 'name'), background: false, status, agent: c.id };
     return [a];
   }
   if (name === 'send_message' || name === 'manage_inbox') {
     // a subagent's word to its parent names it by its conversation (a UUID, live 23.11): the message says enough
     const who = pick(c.args, 'Recipient', 'To', 'AgentName', 'Name');
     const to = isAgyConversationId(who) ? '' : who;
-    const said = pick(c.args, 'Message', 'Content', 'message');
+    const rawSaid = pick(c.args, 'Message', 'Content', 'message');
+    const said = rawSaid && ctx.resolveText ? ctx.resolveText(rawSaid, at) : rawSaid;
     return [withMs(resultOf({ kind: 'tool', id: c.id, at, name: 'SendMessage', title: shorten([to, said.split('\n')[0]].filter(Boolean).join(': '), TITLE_MAX), status, ...(said ? { detail: clip(said) } : {}) }, c))];
   }
   if (name === 'define_subagent' || name === 'manage_subagents') {
@@ -227,7 +230,17 @@ export function mapCall(c: AgyCall, ctx: ItemContext): ChatItem[] {
   }
   const mcp = mcpName(c);
   const rawInput = isObj(c.args.Arguments) ? c.args.Arguments : isObj(c.args.arguments) ? c.args.arguments : c.args;
-  const input = lowerKeys(rawInput);
+  const resolvedInput =
+    name === 'swarm' && ctx.resolveText
+      ? {
+          ...rawInput,
+          ...(typeof rawInput.brief === 'string' && rawInput.brief ? { brief: ctx.resolveText(rawInput.brief, at) } : {}),
+          ...(Array.isArray(rawInput.tasks)
+            ? { tasks: rawInput.tasks.map((x) => (typeof x === 'string' && x ? ctx.resolveText!(x, at) : x)) }
+            : {}),
+        }
+      : rawInput;
+  const input = lowerKeys(resolvedInput);
   const shown = mcp ?? (name || 'tool');
   const t: ChatToolItem = { kind: 'tool', id: c.id, at, name: shown, title: toolTitle(shown, input, ctx.cwd) || shorten(c.title, TITLE_MAX), status, ...toolDetail(shown, input, ctx.cwd) };
   return [withMs(resultOf(t, c))];
@@ -302,8 +315,9 @@ function editItems(c: AgyCall, ctx: ItemContext, status: ChatToolStatus): ChatTo
 }
 
 /** What an agent row and the list say of a subagent: the first line of its task. */
-export function agentDescription(c: AgyCall): string {
-  const task = pick(c.args, 'Task', 'Prompt', 'Message', 'Instructions', 'Description', 'task', 'prompt') || c.title;
+export function agentDescription(c: AgyCall, resolveText?: (raw: string, atIso?: string) => string, at?: string): string {
+  const raw = pick(c.args, 'Task', 'Prompt', 'Message', 'Instructions', 'Description', 'task', 'prompt') || c.title;
+  const task = raw && resolveText ? resolveText(raw, at) : raw;
   return shorten(task.split('\n').find((l) => l.trim()) ?? '', 120);
 }
 

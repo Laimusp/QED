@@ -316,6 +316,7 @@ export class AgyConversation {
   private store = new Store();
   private readonly cwd: string;
   private readonly findText: (text: string, cwd: string) => ChatFile[];
+  private readonly resolveText?: (raw: string, atIso?: string) => string;
   main: string | null = null;
   /** ACP streams history before it acknowledges load. An interrupted or refused load publishes none of it. */
   private load: { id: string; session: string; updates: Array<{ entry: AgyEntry; loc?: AgyEntryLoc }> } | null = null;
@@ -380,10 +381,11 @@ export class AgyConversation {
    */
   readonly diskAgents: boolean;
 
-  constructor(o: { cwd: string; files?: (text: string, cwd: string) => ChatFile[]; diskAgents?: boolean }) {
+  constructor(o: { cwd: string; files?: (text: string, cwd: string) => ChatFile[]; diskAgents?: boolean; resolveText?: (raw: string, atIso?: string) => string }) {
     this.cwd = o.cwd;
     this.findText = o.files ?? findFiles;
     this.diskAgents = o.diskAgents === true;
+    this.resolveText = o.resolveText;
   }
 
   items(): readonly ChatItem[] {
@@ -943,7 +945,7 @@ export class AgyConversation {
       this.callRows.set(call.id, [call.id]);
       return;
     }
-    const rows = mapCall(call, { cwd: this.cwd, at });
+    const rows = mapCall(call, { cwd: this.cwd, at, resolveText: this.resolveText });
     const old = this.callRows.get(call.id) ?? [];
     for (const r of old) if (!rows.some((x) => x.id === r)) this.store.del(r, ops);
     const sub = call.name === 'invoke_subagent' || call.name === 'browser_subagent';
@@ -1028,7 +1030,7 @@ export class AgyConversation {
       const call = mergeCall(a.calls.get(cid), u, e.t);
       const isNew = !a.calls.has(cid);
       a.calls.set(cid, call);
-      const rows = mapCall(call, { cwd: this.cwd, at: iso(call.startMs || e.t) });
+      const rows = mapCall(call, { cwd: this.cwd, at: iso(call.startMs || e.t), resolveText: this.resolveText });
       for (const r of rows) a.store.put(r, null);
       const last = rows[0];
       this.setAgent(a, { steps: a.agent.steps + (isNew ? 1 : 0), ...(last?.kind === 'tool' ? { last: last.title ? `${toolLabel(last.name)} · ${last.title}` : toolLabel(last.name) } : {}) });
@@ -1423,6 +1425,8 @@ export interface AgyChatOptions extends JournalChatOptions {
   data?: string;
   /** how often agy's files of the subagents are looked at while one works, ms (default 1000) */
   agentPollMs?: number;
+  /** resolves transformed subagent prompt/message texts back to readable originals (T-367) */
+  resolveText?: (raw: string, atIso?: string) => string;
 }
 
 /** agy's files of the subagents are looked at this often while one works. */
@@ -1451,12 +1455,12 @@ export class AgyChat implements JournalChat {
 
   constructor(o: AgyChatOptions) {
     this.o = o;
-    this.subs = o.data ? new AgySubagentReader({ data: o.data, cwd: o.cwd }) : null;
+    this.subs = o.data ? new AgySubagentReader({ data: o.data, cwd: o.cwd, resolveText: o.resolveText }) : null;
     this.conv = this.newConversation();
   }
 
   private newConversation(): AgyConversation {
-    return new AgyConversation({ cwd: this.o.cwd, files: this.o.files, diskAgents: !!this.subs });
+    return new AgyConversation({ cwd: this.o.cwd, files: this.o.files, diskAgents: !!this.subs, resolveText: this.o.resolveText });
   }
 
   async start(): Promise<void> {

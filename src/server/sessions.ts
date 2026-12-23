@@ -309,8 +309,6 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
   // gone on with: no `/qed-task` again — the conversation has the task, and SessionStart (source resume) brings the card
   // anew; a message asked for (`/qed-done`, `/qed-review`) is sent in it at once
   const fresh = claudeArgsFor(task.id, task.title, id, prompt, settings);
-  // the first message stays the last argument: the profile's flags go before it
-  const args = past ? [...claudeResumeArgs(past, settings), ...look.args, ...(prompt ? [prompt] : [])] : [...fresh.slice(0, -1), ...look.args, ...fresh.slice(-1)];
 
   // T-213: the board's session answers at once and is made in the background — unless its start is refused anyway
   const background = req.background === true && !startRefused(task, atOnce || byTimer, base, cardOf);
@@ -387,8 +385,18 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
       if (!made) return endGone();
       if (past) app.log(`сессия ${task.id}: продолжен прошлый разговор ${AGENT_LABEL[driver.agent]} ${conversation ?? id}`);
     } else {
+      const firstPrompt = past ? prompt : (prompt ?? `/${SKILL_TASK} ${task.id}`);
+      const out = firstPrompt ? await app.prepareOutgoing(id, info, firstPrompt) : null;
+      const spawnArgs = past
+        ? [...claudeResumeArgs(past, settings), ...look.args, ...(out ? [out.text] : [])]
+        : [...fresh.slice(0, -1), ...look.args, out ? out.text : fresh[fresh.length - 1]];
       spawning = true;
-      await spawnPty(app, root, info, args, who, look.env, !background);
+      try {
+        await spawnPty(app, root, info, spawnArgs, who, look.env, !background);
+      } catch (e) {
+        await out?.rollback().catch(() => undefined);
+        throw e;
+      }
       if (past) {
         // an exit before its SessionStart: Claude Code could not go on with it — the next open starts a new one
         app.noteResuming(id);
@@ -550,7 +558,13 @@ async function openChat(app: App, root: string, req: CreateSessionRequest): Prom
   // the board's default model profile (T-211) and style of answers (T-223); the first message stays the last argument
   const look = defaultLaunch(app, info, who);
   info.answer_style = newStyle(app);
-  await spawnPty(app, root, info, [...claudeChatArgs(id, undefined, boardSessionSettings(app.port, info.answer_style, process.env, app.settingsFile)), ...look.args, ...(prompt ? [prompt] : [])], who, look.env);
+  const out = prompt ? await app.prepareOutgoing(id, info, prompt) : null;
+  try {
+    await spawnPty(app, root, info, [...claudeChatArgs(id, undefined, boardSessionSettings(app.port, info.answer_style, process.env, app.settingsFile)), ...look.args, ...(out ? [out.text] : [])], who, look.env);
+  } catch (e) {
+    await out?.rollback().catch(() => undefined);
+    throw e;
+  }
   if (!prompt) app.markIdleChat(id); // its hooks reach the server only after this request: the same event loop
   app.publish(info);
   return { status: 201, session: info };

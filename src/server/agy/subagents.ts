@@ -233,7 +233,12 @@ const SENDER_RE = /\[Message\][^\n]*?\bsender=(\S+)/;
 const CONTENT_RE = /\bcontent=([\s\S]*?)\n?<\/SYSTEM_MESSAGE>/;
 
 /** A child's steps → its chat rows, its count of calls, its open background tasks and its last word. */
-export function childRows(conversation: string, steps: readonly Step[], cwd: string): { items: ChatItem[]; steps: number; open: number; last: string; lastText: string; spawned: number } {
+export function childRows(
+  conversation: string,
+  steps: readonly Step[],
+  cwd: string,
+  resolveText?: (raw: string, atIso?: string) => string,
+): { items: ChatItem[]; steps: number; open: number; last: string; lastText: string; spawned: number } {
   const items: ChatItem[] = [];
   /** calls waiting for their `GENERIC` result, in order */
   const waiting: AgyCall[] = [];
@@ -245,7 +250,7 @@ export function childRows(conversation: string, steps: readonly Step[], cwd: str
   let spawned = 0;
   const put = (call: AgyCall) => {
     // an agent row of a nested subagent: a plain row here (its own steps are its own)
-    const shown = mapCall(call, { cwd, at: new Date(call.startMs || Date.now()).toISOString() }).map((x): ChatItem =>
+    const shown = mapCall(call, { cwd, at: new Date(call.startMs || Date.now()).toISOString(), resolveText }).map((x): ChatItem =>
       x.kind === 'agent' ? ({ kind: 'tool', id: x.id, at: x.at, name: 'Agent', title: shorten(x.description, TITLE_MAX), status: x.status } satisfies ChatToolItem) : x,
     );
     const find = (id: string) => {
@@ -281,7 +286,8 @@ export function childRows(conversation: string, steps: readonly Step[], cwd: str
       }
       // the task of the parent (the first message): the person's message of this chat
       if (!items.length && sender && !sender.includes('/')) {
-        const text = (CONTENT_RE.exec(s.content)?.[1] ?? '').trim();
+        const rawText = (CONTENT_RE.exec(s.content)?.[1] ?? '').trim();
+        const text = rawText && resolveText ? resolveText(rawText, at) : rawText;
         if (text) items.push({ kind: 'user', id: `${conversation}:u:${s.index}`, at, text: clip(text, CHAT_MESSAGE_MAX) });
       }
       continue;
@@ -355,15 +361,17 @@ export class AgySubagentReader {
   private readonly cwd: string;
   private readonly idleMs: number;
   private readonly now: () => number;
+  private readonly resolveText?: (raw: string, atIso?: string) => string;
   private parent = '';
   private parentInbox: Inbox | null = null;
   private readonly children = new Map<string, ChildFiles>();
 
-  constructor(o: { data: string; cwd: string; idleMs?: number; now?: () => number }) {
+  constructor(o: { data: string; cwd: string; idleMs?: number; now?: () => number; resolveText?: (raw: string, atIso?: string) => string }) {
     this.data = o.data;
     this.cwd = o.cwd;
     this.idleMs = o.idleMs ?? CHILD_IDLE_MS;
     this.now = o.now ?? Date.now;
+    this.resolveText = o.resolveText;
   }
 
   private sys(conversation: string): string {
@@ -413,7 +421,7 @@ export class AgySubagentReader {
     const task = inbox.find((m) => m.sender === this.parent);
     const mine = reports.filter((m) => m.sender === c.conversation);
     const steps = c.transcript.steps;
-    const rows = childRows(c.conversation, steps, this.cwd);
+    const rows = childRows(c.conversation, steps, this.cwd, this.resolveText);
     const report = mine.at(-1);
     const lastStep = steps.at(-1);
     let state: AgyChildState = 'running';
@@ -441,7 +449,9 @@ export class AgySubagentReader {
     const errText = state === 'failed' ? (lastStep?.error || lastStep?.content || '') : '';
     const result = report && !resumed ? report.content : state === 'done' ? rows.lastText : errText;
     const last = errText ? shorten(errText.split('\n').find((l) => l.trim()) ?? '', 120) : rows.last;
-    const first = (task?.content ?? '').split('\n').find((l) => l.trim()) ?? '';
+    const rawTask = task?.content ?? '';
+    const resolvedTask = rawTask && this.resolveText ? this.resolveText(rawTask, task?.at ? new Date(task.at).toISOString() : undefined) : rawTask;
+    const first = resolvedTask.split('\n').find((l) => l.trim()) ?? '';
     return {
       conversation: c.conversation,
       call: task?.callId ?? '',

@@ -78,6 +78,8 @@ export type AgyDriverHost = AgentHost & {
   agyModelName?: (id: string) => string | undefined;
   /** T-363: called when a session learns or refreshes its `availableModels` */
   onAgySessionModels?: (ids: readonly string[]) => void;
+  /** T-367: resolves transformed subagent/user texts back to their recorded readable original */
+  resolveOriginalText?: (id: string, raw: string, atIso?: string) => string;
 };
 
 export class AgyDriver implements AgentDriver {
@@ -198,7 +200,18 @@ export class AgyDriver implements AgentDriver {
     await this.waitStartSlot();
     if (opts.gone?.()) {
       dropHostFiles(id);
+      if (serverHome) dropServerProfile(serverHome);
       return false;
+    }
+    let out: { text: string; rollback: () => Promise<void> } | null = null;
+    if (opts.prompt) {
+      try {
+        out = await app.prepareOutgoing(id, info, opts.prompt);
+      } catch (e) {
+        dropHostFiles(id);
+        if (serverHome) dropServerProfile(serverHome);
+        throw new HttpError(500, { error: `${who}: Antigravity не запустился — ${(e as Error).message}` });
+      }
     }
     app.sessions.register(info, root);
     const session = this.sessions.create(id, port, { token, bridgeToken: agyBridgeToken(token), ...(readOnly ? { readOnly: true } : {}), ...(agyData ? { agyData } : {}) });
@@ -207,6 +220,7 @@ export class AgyDriver implements AgentDriver {
       const { pid } = app.pty.spawn({ id, file: launch.file, args: launch.args, cwd: info.cwd, env, cols: info.cols, rows: info.rows, meta: app.ptyMeta(id) });
       if (pid > 0) info.pid = pid;
     } catch (e) {
+      await out?.rollback().catch(() => undefined);
       const reason = e instanceof PtySpawnError ? e.message : String((e as Error)?.message ?? e);
       this.sessions.close(id);
       app.sessions.markSpawnError(id, `Antigravity не запустился: ${reason}`);
@@ -224,7 +238,12 @@ export class AgyDriver implements AgentDriver {
       mcpServers: agyMcpServersFor(info, app.port, readOnly),
       disabledSkills: chosen.disabled_skills,
     });
-    const opening = this.sessions.start(id, params, { conversation: opts.conversation, prompt: opts.prompt }).catch((e: unknown) => {
+    const opening = this.sessions.start(id, params, {
+      conversation: opts.conversation,
+      prompt: out?.text,
+      displayPrompt: opts.prompt,
+      onPromptFailed: out?.rollback,
+    }).catch((e: unknown) => {
       // The same QED id may already belong to a replacement. Only stop our own empty holder.
       if (this.sessions.get(id) !== session) return;
       const why = (e as Error).message;

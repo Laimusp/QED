@@ -426,15 +426,20 @@ function mcpConfig(owner: string, opts: AccessOptions): string {
   return filterMcpConfig(fs.readFileSync(src, 'utf8'), opts.blockedMcps);
 }
 
-/** agy invokes the command via cmd /c or sh -c. Never resolve node or the policy from the project. */
-function readOnlyHooks(): string {
+/** agy invokes the command via cmd /c or sh -c. Never resolve node or the hook script from the project. */
+function agyHookArgs(base: 'readonly-hook' | 'delivery-hook', missingError: string): string[] {
   const here = fileURLToPath(import.meta.url);
   const dev = here.endsWith('.ts');
-  const entry = path.join(path.dirname(here), dev ? 'readonly-hook.ts' : 'readonly-hook.js');
+  const entry = path.join(path.dirname(here), dev ? `${base}.ts` : `${base}.js`);
   const args = dev ? [path.join(PACKAGE_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs'), entry] : [entry];
   for (const file of args) {
-    if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error('Не найдена проверка команд Antigravity → переустанови QED');
+    if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error(missingError);
   }
+  return args;
+}
+
+function readOnlyHooks(): string {
+  const args = agyHookArgs('readonly-hook', 'Не найдена проверка команд Antigravity → переустанови QED');
   // @ keeps cmd /c from stripping the first and last quotes around paths with spaces.
   // Even a missing executable after an update must produce a valid denial with exit 0.
   // Keep the shell fallback ASCII even on a Russian Windows console.
@@ -445,6 +450,16 @@ function readOnlyHooks(): string {
     : `${[process.execPath, ...args].map(shellToken).join(' ')} || printf '%s\\n' '${fallback}'`;
   const hooks = [{ type: 'command', command, timeout: 30 }];
   return JSON.stringify({ 'qed-readonly': { PreToolUse: [{ matcher: '*', hooks }] } }, null, 2) + '\n';
+}
+
+/** Fail-open PreToolUse hook for built-in subagent prompt delivery (layout_switch / send_mode=file, T-367). */
+export function subagentDeliveryHooks(): string {
+  const args = agyHookArgs('delivery-hook', 'Не найден обработчик субагентов Antigravity → переустанови QED');
+  const command = process.platform === 'win32'
+    ? `@${cmdSafeLine(process.execPath, args)} || (echo {} & exit /b 0)`
+    : `${[process.execPath, ...args].map(shellToken).join(' ')} || printf '{}\\n'`;
+  const hooks = [{ type: 'command', command, timeout: 10 }];
+  return JSON.stringify({ 'qed-subagent-delivery': { PreToolUse: [{ matcher: 'invoke_subagent|send_message|swarm', hooks }] } }, null, 2) + '\n';
 }
 
 /** Verify the complete QED gate in the isolated read-only profile. */
@@ -477,6 +492,9 @@ function prepareProfileFiles(opts: AccessOptions & {
   const config = path.join(opts.config, 'config.json');
   writeIfChanged(config, JSON.stringify(mainConfig(readJson(config), opts), null, 2) + '\n');
   writeIfChanged(path.join(opts.config, 'mcp_config.json'), mcpConfig(opts.owner, opts));
+  if (!opts.readOnly) {
+    step('hooks.json', () => writeIfChanged(path.join(opts.config, 'hooks.json'), subagentDeliveryHooks()));
+  }
   if (opts.cachedSkills) return [...opts.cachedSkills];
   step('onboarding.json', () => {
     const file = path.join(opts.data, 'cache', 'onboarding.json');
@@ -591,6 +609,7 @@ export async function prepareServerProfile(id: string, port: number, o: ProfileO
     const servers = restoreMcpHomeEnv(rawServers, mcpOwnerHomeEnv(env));
     if (port > 0) servers[QED_MCP_SERVER_NAME] = { serverUrl: qedMcpUrl(port, id), timeoutSeconds: AGY_QED_MCP_TIMEOUT_SEC };
     save(path.join(config, 'mcp_config.json'), { ...mcp, mcpServers: servers });
+    writeFileAtomic(path.join(config, 'hooks.json'), subagentDeliveryHooks(), { mode: 0o600 });
     return home;
   } catch (e) {
     dropServerProfile(home, env);
@@ -604,7 +623,7 @@ export function prepareTerminalHome(home: string, descriptor: Record<string, unk
   const root = path.join(terminal, '.gemini');
   const data = path.join(root, AGY_APP_DATA_DIR);
   fs.mkdirSync(path.join(data, 'daemon'), { recursive: true, mode: 0o700 });
-  for (const file of ['config/config.json', 'config/mcp_config.json', ...['settings.json', 'cache/onboarding.json'].map(n => path.join(AGY_APP_DATA_DIR, n))]) {
+  for (const file of ['config/config.json', 'config/mcp_config.json', 'config/hooks.json', ...['settings.json', 'cache/onboarding.json'].map(n => path.join(AGY_APP_DATA_DIR, n))]) {
     const source = path.join(home, '.gemini', file);
     if (!fs.existsSync(source)) continue;
     writeFileAtomic(path.join(root, file), fs.readFileSync(source, 'utf8'), { mode: 0o600 });
@@ -673,8 +692,7 @@ export function prepareSubagentProfile(
     const configDir = path.join(geminiDir, 'config');
     // Mandatory, outside the best-effort profile steps. A cold resume may reuse the same id.
     const hooks = path.join(configDir, 'hooks.json');
-    if (o.readOnly) writeIfChanged(hooks, readOnlyHooks());
-    else fs.rmSync(hooks, { force: true });
+    writeIfChanged(hooks, o.readOnly ? readOnlyHooks() : subagentDeliveryHooks());
     const owner = o.ownerGemini ?? path.join(os.homedir(), '.gemini');
     const qedSkills = o.qedSkills ?? path.join(PACKAGE_ROOT, 'skills');
     const skills = prepareProfileFiles({

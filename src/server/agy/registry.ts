@@ -54,9 +54,12 @@ export class AgySessions {
    * Starts the conversation of a session just spawned: waits for its host, connects, starts or takes up the conversation,
    * runs SessionStart, sends the first message. Rejects on a failure (the pty shows the host's own words).
    */
-  start(id: string, params: AgySessionParams, opts: { conversation?: string; prompt?: string }): Promise<void> {
+  start(id: string, params: AgySessionParams, opts: { conversation?: string; prompt?: string; displayPrompt?: string; onPromptFailed?: () => Promise<void> }): Promise<void> {
     const s = this.map.get(id);
-    if (!s) return Promise.reject(new Error('сессия Antigravity не создана'));
+    if (!s) {
+      void opts.onPromptFailed?.().catch(() => undefined);
+      return Promise.reject(new Error('сессия Antigravity не создана'));
+    }
     return s.launch(params, opts);
   }
 
@@ -91,8 +94,11 @@ export class AgySessions {
     if (!o.file.startsWith(AGY_CHAT_PREFIX)) return null;
     const id = o.file.slice(AGY_CHAT_PREFIX.length);
     const data = info(id)?.parent_session ? agySubagentData(id) : agyMainData();
+    const resolveText = this.app.resolveOriginalText
+      ? (raw: string, at?: string) => this.app.resolveOriginalText!(id, raw, at)
+      : undefined;
     // its subagents: from agy's own files of them (T-271)
-    const chat = new AgyChat({ ...o, journal: journalPath(id), data });
+    const chat = new AgyChat({ ...o, journal: journalPath(id), data, ...(resolveText ? { resolveText } : {}) });
     const was = this.chats.get(id);
     if (was && was !== chat) was.stop();
     this.chats.set(id, chat);

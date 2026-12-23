@@ -491,6 +491,29 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     sendJson(res, 200, app.chatSubagent(chatSessionHeader(req), body));
     return;
   }
+  // built-in subagent prompt transform for active profile layout_switch / send_mode=file (T-367)
+  if (p === ROUTES.hookSubagentCall) {
+    if (device) throw pcOnly();
+    if (method !== 'POST') throw new HttpError(405, { error: 'только POST' });
+    let body: unknown;
+    try {
+      body = await readJson(req, ASK_BODY_BYTES);
+    } catch (e) {
+      opts.log(`субагент: данные преобразования промпта не приняты: ${(e as Error).message}`);
+      sendJson(res, 200, { transformed: false, text: '' });
+      return;
+    }
+    try {
+      sendJson(res, 200, await app.prepareSubagentCall(chatSessionHeader(req), body));
+    } catch (e) {
+      opts.log(`субагент: преобразование промпта не удалось: ${(e as Error).message}`);
+      const fallback = body && typeof body === 'object' && !Array.isArray(body) && typeof (body as { text?: unknown }).text === 'string'
+        ? (body as { text: string }).text
+        : '';
+      sendJson(res, 200, { transformed: false, text: fallback });
+    }
+    return;
+  }
   // the sleep at the limit (T-101): every tool call and turn of a board session passes here
   if (p === ROUTES.hookGate) {
     if (device) throw pcOnly();

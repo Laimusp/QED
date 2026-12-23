@@ -8,7 +8,7 @@ import { settingsFromRaw } from '../../shared/settings.js';
 import { codexCommands, CODEX_CHAT_COMMANDS } from './commands.js';
 import { hookPayload, parseHookOutput } from './hooks.js';
 import { readSpec, readThreadFile } from './host.js';
-import { freePort, hostEnv, hostLaunch, styleInstructions, threadParams, TUI_ARGS, writeHostSpec } from './launch.js';
+import { CODEX_PROFILE_SUBAGENT_RULE, freePort, hostEnv, hostLaunch, styleInstructions, threadParams, TUI_ARGS, writeHostSpec } from './launch.js';
 import { parseCodexModels, readCodexModels } from './models.js';
 import { shimScript } from './bin.js';
 
@@ -214,6 +214,25 @@ describe('the style of answers as instructions of Codex', () => {
   it('T-231: a model of a QED provider — the thread names Codex own id of that provider; a provider without a model — none', () => {
     expect(threadParams({ cwd: 'C:/r', codex_model: 'deepseek/x', codex_provider: 'f7a238d9', answer_style: 'default' })).toMatchObject({ model: 'deepseek/x', modelProvider: 'qed-f7a238d9' });
     expect(threadParams({ cwd: 'C:/r', codex_provider: 'f7a238d9', answer_style: 'default' }).modelProvider).toBeUndefined();
+  });
+
+  it('T-367: includes CODEX_PROFILE_SUBAGENT_RULE only when profile uses custom delivery and subagents are allowed', () => {
+    const plain = threadParams({ cwd: 'C:/r', answer_style: 'default' }, home, undefined, undefined, undefined, undefined, undefined, false);
+    expect(plain.developerInstructions).toBe(QED_SUBAGENT_RULE);
+    expect(plain.developerInstructions).not.toContain(CODEX_PROFILE_SUBAGENT_RULE);
+
+    const customMain = threadParams({ cwd: 'C:/r', answer_style: 'default' }, home, undefined, undefined, undefined, undefined, undefined, true);
+    expect(customMain.developerInstructions).toContain(QED_SUBAGENT_RULE);
+    expect(customMain.developerInstructions).toContain(CODEX_PROFILE_SUBAGENT_RULE);
+
+    const customChildDepth1 = threadParams({ cwd: 'C:/r', answer_style: 'default', parent_session: 'p1', subagent_depth: 1 }, home, 'workspace-write', undefined, undefined, undefined, undefined, true);
+    expect(customChildDepth1.developerInstructions).toBe(CODEX_PROFILE_SUBAGENT_RULE);
+
+    const customReadOnly = threadParams({ cwd: 'C:/r', answer_style: 'default', parent_session: 'p1', subagent_depth: 1 }, home, 'read-only', undefined, undefined, undefined, undefined, true);
+    expect(customReadOnly.developerInstructions).toBeUndefined();
+
+    const customMaxDepth = threadParams({ cwd: 'C:/r', answer_style: 'default', parent_session: 'p1', subagent_depth: 2 }, home, 'workspace-write', undefined, undefined, undefined, undefined, true);
+    expect(customMaxDepth.developerInstructions).toBeUndefined();
   });
 });
 

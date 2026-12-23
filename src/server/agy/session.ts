@@ -101,6 +101,8 @@ export interface AgyApp extends AgentHost {
   agyModelName?(id: string): string | undefined;
   /** T-363: called when a session learns or refreshes its `availableModels` (lets global list catch up without plan change) */
   onAgySessionModels?(ids: readonly string[]): void;
+  /** T-367: resolves transformed subagent/user texts back to their recorded readable original */
+  resolveOriginalText?(id: string, raw: string, atIso?: string): string;
 }
 
 /** A picture of the person's message → an ACP image part (`data` base64); null — not a picture agy takes. */
@@ -517,11 +519,12 @@ export class AgySession {
   }
 
   /** Starts the host connection and the conversation: early messages wait on `readyPromise` behind it. */
-  async launch(params: AgySessionParams, opts: { conversation?: string; prompt?: string }): Promise<void> {
+  async launch(params: AgySessionParams, opts: { conversation?: string; prompt?: string; displayPrompt?: string; onPromptFailed?: () => Promise<void> }): Promise<void> {
     try {
       if (!(await this.waitReady())) throw new Error('держатель Antigravity не ответил вовремя');
       await this.connect();
     } catch (e) {
+      await opts.onPromptFailed?.().catch(() => undefined);
       this.close((e as Error).message || 'разговор Antigravity не начат');
       throw e;
     }
@@ -544,7 +547,8 @@ export class AgySession {
    * A new conversation or the one to go on with: started / taken up, its hooks run (SessionStart: the card, the rules —
    * as context for the first prompt), then the first message, if any.
    */
-  async begin(params: AgySessionParams, opts: { conversation?: string; prompt?: string }): Promise<void> {
+  async begin(params: AgySessionParams, opts: { conversation?: string; prompt?: string; displayPrompt?: string; onPromptFailed?: () => Promise<void> }): Promise<void> {
+    let promptSent = false;
     try {
       await this.initialize();
       await this.syncAuth();
@@ -596,10 +600,13 @@ export class AgySession {
       if (prompt) {
         try {
           await this.sendNow(prompt, []);
+          promptSent = true;
         } catch (e) {
+          if (opts.prompt && prompt === opts.prompt) await opts.onPromptFailed?.().catch(() => undefined);
           if (e instanceof ChatRefusal && e.code === 'agy-model-unavailable' && !this.app.info(this.id)?.parent_session) {
             this.app.markIdle(this.id);
-            await this.noteError(`${e.message} Стартовое сообщение «${shorten(oneLine(prompt), 120)}» не отправлено.`);
+            const shown = opts.displayPrompt ?? prompt;
+            await this.noteError(`${e.message} Стартовое сообщение «${shorten(oneLine(shown), 120)}» не отправлено.`);
           } else {
             throw e;
           }
@@ -608,6 +615,7 @@ export class AgySession {
       this.markReady();
       this.maybeOpenTerminal();
     } catch (e) {
+      if (!promptSent && opts.prompt) await opts.onPromptFailed?.().catch(() => undefined);
       const why = (e as Error).message || 'разговор Antigravity не начат';
       this.failStart(why);
       if (!this.closed && !this.sessionId) {

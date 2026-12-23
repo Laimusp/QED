@@ -969,53 +969,62 @@ export class CodexSession {
    * A new conversation or the one to go on with: started / taken up on the app-server, named to the host, its hooks
    * run (SessionStart: the card, the rules — as context), then the first message, if any.
    */
-  async begin(params: ThreadParams, opts: { thread?: string; prompt?: string }): Promise<void> {
-    const rpc = this.rpc;
-    if (!rpc) throw new Error('Codex не подключён');
-    const info = this.app.info(this.id);
-    const requested: CodexSandbox = params.sandbox ?? this.sandbox;
-    const ceiling: CodexSandbox = this.app.policyCeiling && info ? this.app.policyCeiling(info) : requested;
-    const initial = narrowSandbox(requested, ceiling);
-    if (initial !== this.sandbox) {
-      this.sandbox = initial;
-      this.app.onPolicyChanged?.(this.id, this.sandbox);
-    }
-    const effectiveParams: ThreadParams = { ...params, sandbox: this.sandbox };
-    const catalog = info?.codex_provider && !effectiveParams.config?.model_catalog_json ? this.app.providerCatalog?.(info) : undefined;
-    const common = threadStartParams(withCatalog(effectiveParams, catalog));
-    this.creating++;
-    let r: { thread?: { id?: unknown }; model?: unknown; modelProvider?: unknown };
-    let resumed = !!opts.thread;
+  async begin(params: ThreadParams, opts: { thread?: string; prompt?: string; onPromptFailed?: () => Promise<void> }): Promise<void> {
+    let promptSent = false;
     try {
-      try {
-        r = opts.thread ? await this.openThread(rpc, 'thread/resume', { threadId: opts.thread, excludeTurns: true, ...common }) : await this.openThread(rpc, 'thread/start', common);
-      } catch (e) {
-        if (!opts.thread) throw e;
-        // the conversation cannot be gone on with (a thread with no message never reaches the disk): a new one, as
-        // Claude Code's session that could not resume (review T-229)
-        this.app.log(`сессия ${this.id}: разговор Codex ${opts.thread} не продолжить (${(e as Error).message}) — начат новый`);
-        resumed = false;
-        r = await this.openThread(rpc, 'thread/start', common);
+      const rpc = this.rpc;
+      if (!rpc) throw new Error('Codex не подключён');
+      const info = this.app.info(this.id);
+      const requested: CodexSandbox = params.sandbox ?? this.sandbox;
+      const ceiling: CodexSandbox = this.app.policyCeiling && info ? this.app.policyCeiling(info) : requested;
+      const initial = narrowSandbox(requested, ceiling);
+      if (initial !== this.sandbox) {
+        this.sandbox = initial;
+        this.app.onPolicyChanged?.(this.id, this.sandbox);
       }
-    } finally {
-      this.creating--;
+      const effectiveParams: ThreadParams = { ...params, sandbox: this.sandbox };
+      const catalog = info?.codex_provider && !effectiveParams.config?.model_catalog_json ? this.app.providerCatalog?.(info) : undefined;
+      const common = threadStartParams(withCatalog(effectiveParams, catalog));
+      this.creating++;
+      let r: { thread?: { id?: unknown }; model?: unknown; modelProvider?: unknown };
+      let resumed = !!opts.thread;
+      try {
+        try {
+          r = opts.thread ? await this.openThread(rpc, 'thread/resume', { threadId: opts.thread, excludeTurns: true, ...common }) : await this.openThread(rpc, 'thread/start', common);
+        } catch (e) {
+          if (!opts.thread) throw e;
+          // the conversation cannot be gone on with (a thread with no message never reaches the disk): a new one, as
+          // Claude Code's session that could not resume (review T-229)
+          this.app.log(`сессия ${this.id}: разговор Codex ${opts.thread} не продолжить (${(e as Error).message}) — начат новый`);
+          resumed = false;
+          r = await this.openThread(rpc, 'thread/start', common);
+        }
+      } finally {
+        this.creating--;
+      }
+      const thread = typeof r.thread?.id === 'string' ? r.thread.id : null;
+      if (!thread) throw new Error('Codex не назвал разговор');
+      this.threadLoaded = true;
+      this.setThread(thread, typeof r.model === 'string' ? r.model : undefined);
+      this.syncProvider(r.modelProvider, r.model);
+      const prompt = opts.prompt ?? (!resumed && opts.thread ? this.lostPrompt() : undefined);
+      if (!prompt) this.app.markIdle(this.id);
+      const subagent = this.isSubagent();
+      const h = await this.hook('session-start', { source: resumed ? 'resume' : 'startup', idle: !prompt });
+      // the host opens the terminal on the thread only now: a new one is on Codex's disk from its first item
+      if (!subagent || h.context) await this.inject(h.context || (resumed ? '' : OPENED_NOTE));
+      for (const note of this.pendingRestyles.splice(0)) await this.inject(note);
+      if (!resumed && !subagent) await this.reserveChatName(thread);
+      writeFileAtomic(hostFiles(this.id).thread, JSON.stringify({ thread }));
+      this.markStarted();
+      if (prompt) {
+        await this.send(prompt, []);
+        promptSent = true;
+      }
+    } catch (e) {
+      if (!promptSent && opts.prompt) await opts.onPromptFailed?.().catch(() => undefined);
+      throw e;
     }
-    const thread = typeof r.thread?.id === 'string' ? r.thread.id : null;
-    if (!thread) throw new Error('Codex не назвал разговор');
-    this.threadLoaded = true;
-    this.setThread(thread, typeof r.model === 'string' ? r.model : undefined);
-    this.syncProvider(r.modelProvider, r.model);
-    const prompt = opts.prompt ?? (!resumed && opts.thread ? this.lostPrompt() : undefined);
-    if (!prompt) this.app.markIdle(this.id);
-    const subagent = this.isSubagent();
-    const h = await this.hook('session-start', { source: resumed ? 'resume' : 'startup', idle: !prompt });
-    // the host opens the terminal on the thread only now: a new one is on Codex's disk from its first item
-    if (!subagent || h.context) await this.inject(h.context || (resumed ? '' : OPENED_NOTE));
-    for (const note of this.pendingRestyles.splice(0)) await this.inject(note);
-    if (!resumed && !subagent) await this.reserveChatName(thread);
-    writeFileAtomic(hostFiles(this.id).thread, JSON.stringify({ thread }));
-    this.markStarted();
-    if (prompt) await this.send(prompt, []);
   }
 
   /** The server restarted while the pty ran on (T-173): connect again and take up the thread the session shows. */

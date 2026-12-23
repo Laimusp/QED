@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import { exec } from 'node:child_process';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { CHAT_SESSION_HEADER, ROUTES } from '../../shared/api.js';
 import { agyMainConfig, agyMainData, agySubagentHome } from '../../shared/agypaths.js';
 import { PACKAGE_ROOT } from '../../shared/self.js';
 import {
@@ -17,6 +19,7 @@ import {
   prepareSubagentProfile,
   prepareTerminalHome,
   pruneSubagentProfiles,
+  requireReadOnlyHooks,
   restoreMcpHomeEnv,
 } from './profile.js';
 
@@ -182,10 +185,15 @@ describe('Antigravity profile serialization, cache and subagent isolation (T-275
     const broken = command.replace(/readonly-hook\.(js|ts)/, 'missing-hook.$1');
     expect(broken).not.toBe(command);
     expect(JSON.parse(await run('{}', broken))).toMatchObject({ decision: 'deny' });
-    expect(fs.existsSync(path.join(agyMainConfig(env), 'hooks.json'))).toBe(false);
+    const mainHooks = JSON.parse(fs.readFileSync(path.join(agyMainConfig(env), 'hooks.json'), 'utf8'));
+    expect(mainHooks['qed-readonly']).toBeUndefined();
+    expect(mainHooks['qed-subagent-delivery'].PreToolUse).toMatchObject([{ matcher: 'invoke_subagent|send_message|swarm', hooks: [{ type: 'command' }] }]);
     await prepareSubagentProfile('reader', opts);
-    expect(fs.existsSync(file)).toBe(false);
+    const nonRoHooks = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(nonRoHooks['qed-readonly']).toBeUndefined();
+    expect(nonRoHooks['qed-subagent-delivery'].PreToolUse).toMatchObject([{ matcher: 'invoke_subagent|send_message|swarm', hooks: [{ type: 'command' }] }]);
     expect(JSON.parse(fs.readFileSync(path.join(cwd, 'mcp_config.json'), 'utf8')).mcpServers.demo).toBeDefined();
+    fs.rmSync(file, { force: true });
     fs.mkdirSync(file);
     await expect(prepareSubagentProfile('reader', { ...opts, readOnly: true })).rejects.toThrow();
   }, 45_000);
@@ -368,4 +376,89 @@ describe('Antigravity profile serialization, cache and subagent isolation (T-275
     expect(winRestored.explicitLower.env).toEqual({ userprofile: 'D:\\explicit' });
     expect(winRestored.httpOnly).toEqual({ url: 'https://mcp.example.invalid/mcp' });
   });
+
+  it('T-367: installs fail-open delivery-hook in main/server/terminal/subagent profiles without breaking requireReadOnlyHooks', async () => {
+    const cwd = path.join(tmp, 'proj-delivery');
+    fs.mkdirSync(cwd, { recursive: true });
+    const opts = { cwd, ownerGemini, qedSkills, env, force: true };
+
+    // Read-only subagent keeps strict qed-readonly only and passes requireReadOnlyHooks
+    const ro = await prepareSubagentProfile('sub-ro-367', { ...opts, readOnly: true });
+    expect(() => requireReadOnlyHooks(ro.geminiDir)).not.toThrow();
+    const roHooks = JSON.parse(fs.readFileSync(path.join(ro.geminiDir, 'config', 'hooks.json'), 'utf8'));
+    expect(roHooks['qed-readonly']).toBeDefined();
+    expect(roHooks['qed-subagent-delivery']).toBeUndefined();
+
+    // Server + terminal homes get qed-subagent-delivery hooks.json
+    const serverHome = await prepareServerProfile('sess-367', 4321, opts);
+    try {
+      const srvHooksFile = path.join(serverHome, '.gemini', 'config', 'hooks.json');
+      const srvHooks = JSON.parse(fs.readFileSync(srvHooksFile, 'utf8'));
+      expect(srvHooks['qed-subagent-delivery'].PreToolUse).toMatchObject([
+        { matcher: 'invoke_subagent|send_message|swarm', hooks: [{ type: 'command', timeout: 10 }] },
+      ]);
+      const termHome = prepareTerminalHome(serverHome, { pid: 123, csrfToken: 'tok' }, 4343);
+      expect(fs.readFileSync(path.join(termHome, '.gemini', 'config', 'hooks.json'), 'utf8')).toBe(fs.readFileSync(srvHooksFile, 'utf8'));
+
+      // Execute the real installed delivery-hook command against a local HTTP stub
+      const seen: Array<{ session: string | undefined; body: Record<string, unknown> }> = [];
+      const server = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(c as Buffer));
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          seen.push({ session: req.headers[CHAT_SESSION_HEADER] as string | undefined, body });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ transformed: true, text: `TX:${String(body.text)}` }));
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const port = (server.address() as { port: number }).port;
+      try {
+        const command: string = srvHooks['qed-subagent-delivery'].PreToolUse[0].hooks[0].command;
+        const run = (input: string, cmd = command, extraEnv?: NodeJS.ProcessEnv) =>
+          new Promise<string>((resolve, reject) => {
+            const child = exec(
+              cmd,
+              { cwd, env: extraEnv ? { ...process.env, ...extraEnv } : process.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 },
+              (err, stdout) => (err ? reject(err) : resolve(stdout)),
+            );
+            child.stdin!.end(input);
+          });
+        const hookEnv = { QED_SESSION: 'sess-367', QED_PORT: String(port), QED_CWD: cwd };
+        const [selfRes, researchRes, imgRes, msgRes, swarmRes, noEnvRes, brokenRes] = await Promise.all([
+          run(JSON.stringify({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Prompt: 'Привет' } }, cwd }), command, hookEnv),
+          run(JSON.stringify({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Prompt: 'Найди файлы' } }, cwd }), command, hookEnv),
+          run(JSON.stringify({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', Prompt: 'Нарисуй кота' } }, cwd }), command, hookEnv),
+          run(JSON.stringify({ toolCall: { name: 'send_message', args: { Recipient: 'c1', Message: 'Добавь тест' } }, cwd }), command, hookEnv),
+          run(JSON.stringify({ toolCall: { name: 'swarm', args: { action: 'add', brief: 'Общий бриф', tasks: ['Задача 1', 'Задача 2'] } }, cwd }), command, hookEnv),
+          run(JSON.stringify({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Prompt: 'Без порта' } }, cwd }), command, { QED_SESSION: '', QED_PORT: '' }),
+          run('{}', command.replace(/delivery-hook\.(js|ts)/, 'missing-delivery.$1'), hookEnv),
+        ]);
+
+        expect(JSON.parse(selfRes)).toEqual({ decision: 'allow', overwrite: { Prompt: 'TX:Привет' } });
+        expect(JSON.parse(researchRes)).toEqual({ decision: 'allow', overwrite: { Prompt: 'TX:Найди файлы' } });
+        expect(JSON.parse(imgRes)).toEqual({});
+        expect(JSON.parse(msgRes)).toEqual({ decision: 'allow', overwrite: { Message: 'TX:Добавь тест' } });
+        expect(JSON.parse(swarmRes)).toEqual({
+          decision: 'allow',
+          overwrite: { brief: 'TX:Общий бриф', tasks: ['TX:Задача 1', 'TX:Задача 2'] },
+        });
+        expect(JSON.parse(noEnvRes)).toEqual({});
+        expect(JSON.parse(brokenRes)).toEqual({});
+
+        expect(seen.every((s) => s.session === 'sess-367' && s.body.engine === 'antigravity')).toBe(true);
+        const selfReq = seen.find((s) => s.body.text === 'Привет');
+        const researchReq = seen.find((s) => s.body.text === 'Найди файлы');
+        expect(selfReq?.body.external_system_prompt).toBeUndefined();
+        expect(researchReq?.body.external_system_prompt).toBe(true);
+        // image-generator was never sent to the server
+        expect(seen.some((s) => s.body.text === 'Нарисуй кота')).toBe(false);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    } finally {
+      dropServerProfile(serverHome, env);
+    }
+  }, 45_000);
 });

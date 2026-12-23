@@ -88,6 +88,7 @@ export const ROUTES = {
   hookAsk: '/hook/ask', // POST PreToolUse input of AskUserQuestion / ExitPlanMode → held until the board answers (`ChatAnswerRequest`); PermissionRequest of ExitPlanMode → the board's decision at once; PermissionRequest of any other tool (T-095) → held until the board answers or the terminal's window does
   hookGate: '/hook/gate', // POST PreToolUse (every tool) / UserPromptSubmit input → `{}` at once; while the agents sleep at the limit — held until they wake (T-101)
   hookSubagent: '/hook/subagent', // POST SubagentStart input → the instructions of the session's profile as the subagent's `additionalContext` at once; no profile, no instructions, a fork — `{}` (T-153)
+  hookSubagentCall: '/hook/subagent-call', // POST SubagentCallDeliveryRequest → SubagentCallDeliveryResponse: applies active profile layout_switch / send_mode=file to built-in subagent prompts and records originals (T-367)
   // /api/sessions/:id/chat POST ChatSendRequest → 204: a message pasted into Claude Code's input + Enter, or Esc
   // /api/sessions/:id/wake POST → CreateSessionResponse: wakes an idle-asleep session in place via resume (T-312)
   // /api/sessions/:id/answer POST ChatAnswerRequest → 204: the answer to a question, the plan or a permission the hook holds
@@ -3901,6 +3902,34 @@ export const SUBAGENT_HOOK_TIMEOUT_S = 5;
  * longer one it saves to a file and gives the model the path and a 2 000-character preview, without asking it to read.
  */
 export const HOOK_CONTEXT_MAX = 10_000;
+
+/**
+ * POST /hook/subagent-call (T-367, PC only): applies the session's active profile outgoing transform
+ * (`layout_switch` and/or `send_mode=file`) to a built-in engine subagent prompt (Antigravity `invoke_subagent`/
+ * `send_message`/`swarm` or Claude Code `Agent`/`Task`/`SendMessage`), saving temporary files and recording
+ * readable originals in `MessageOriginals`.
+ */
+export interface SubagentCallDeliveryRequest {
+  /** text to send to the subagent (after any engine-specific rules like `agentReportRule`) */
+  text: string;
+  /** readable original text to store in `MessageOriginals` when transformed (defaults to `text`) */
+  original?: string;
+  /** fallback working directory when session info lacks cwd */
+  cwd?: string;
+  /** engine invoking the hook */
+  engine?: 'claude' | 'antigravity';
+  /** true when target subagent does not inherit parent's system prompt (Antigravity non-`self` subagents) */
+  external_system_prompt?: boolean;
+}
+
+export interface SubagentCallDeliveryResponse {
+  /** true when `text` was transformed by `layout_switch` and/or `send_mode=file` */
+  transformed: boolean;
+  /** text to hand to the built-in subagent */
+  text: string;
+  /** temporary file path created when `send_mode=file`, if any */
+  file?: string;
+}
 
 // ---------- hooks → server --------------------------------------------------
 

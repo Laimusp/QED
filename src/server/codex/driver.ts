@@ -3,7 +3,7 @@
  * (`qed codex-host` in the pty, the thread once the app-server answers) and what the App asks of a live one — the
  * code app.ts and sessions.ts ran for `agent === 'codex'` before, with no change of behaviour.
  */
-import { SUBAGENT_DEPTH_MAX, isCodexEffort, profileAgent, profileCodexEffort, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
+import { SUBAGENT_DEPTH_MAX, isCodexEffort, profileAgent, profileCodexEffort, profileLayoutSwitch, profileSendMode, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
 import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
 import type { SessionFile } from '../../shared/schema.js';
 import { selfCommand } from '../../shared/self.js';
@@ -21,7 +21,7 @@ import { readProviders } from '../providers/store.js';
 import { PtySpawnError } from '../pty.js';
 import { readSettings } from '../settings.js';
 import { codexCommands } from './commands.js';
-import { disabledMcpArgs, readOnlyMcpArgs, freePort, hostEnv, hostLaunch, qedCodexMcpArgs, styleInstructions, threadParams, writeHostSpec } from './launch.js';
+import { CODEX_PROFILE_SUBAGENT_RULE, disabledMcpArgs, readOnlyMcpArgs, freePort, hostEnv, hostLaunch, qedCodexMcpArgs, styleInstructions, threadParams, writeHostSpec } from './launch.js';
 import { allowedCodexSandbox, type CodexSandbox } from './policy.js';
 import { CodexSessions, codexChatFile } from './registry.js';
 
@@ -51,12 +51,22 @@ export function restyleText(style: AnswerStyle, disabledSkills: readonly Optiona
     : 'QED: с этого сообщения пиши человеку как обычно — прежние правила стиля ответов больше не действуют.';
 }
 
-/** The developer note Codex gets when a profile changes mid-conversation (T-283, T-321: no restart); null — no instruction change. */
-export function codexProfileText(next: ModelProfile | null, hadPrompt: boolean): string | null {
-  const text = profileUsesBackgroundPrompt(next) ? next!.prompt.trim() : '';
-  if (text) return `QED: с этого сообщения действуют инструкции профиля «${next!.name}» — они заменяют прежние инструкции профиля.\n${text}`;
-  if (hadPrompt) return 'QED: прежние инструкции профиля больше не действуют — работай без них.';
-  return null;
+/** The developer note Codex gets when a profile changes mid-conversation (T-283, T-321, T-367: no restart); null — no instruction change. */
+export function codexProfileText(
+  next: ModelProfile | null,
+  hadPrompt: boolean,
+  opts: { hadCustomDelivery?: boolean; noPrompt?: boolean; allowSubagents?: boolean } = {},
+): string | null {
+  const parts: string[] = [];
+  const text = !opts.noPrompt && profileUsesBackgroundPrompt(next) ? next!.prompt.trim() : '';
+  if (text) parts.push(`QED: с этого сообщения действуют инструкции профиля «${next!.name}» — они заменяют прежние инструкции профиля.\n${text}`);
+  else if (hadPrompt) parts.push('QED: прежние инструкции профиля больше не действуют — работай без них.');
+  const nextCustom = opts.allowSubagents !== false && !!next && (profileLayoutSwitch(next) || profileSendMode(next) === 'file');
+  if (nextCustom) parts.push(CODEX_PROFILE_SUBAGENT_RULE);
+  else if (opts.hadCustomDelivery) {
+    parts.push('QED: ограничение на встроенных субагентов Codex снято — прежний режим раскладки/файловой отправки профиля больше не действует.');
+  }
+  return parts.length ? parts.join('\n\n') : null;
 }
 
 export class CodexDriver implements AgentDriver {
@@ -142,6 +152,14 @@ export class CodexDriver implements AgentDriver {
       throw new HttpError(500, { error: `${who}: Codex не запустился — ${(e as Error).message}` });
     }
     if (opts.gone?.()) return false;
+    let out: { text: string; rollback: () => Promise<void> } | null = null;
+    if (opts.prompt) {
+      try {
+        out = await app.prepareOutgoing(id, info, opts.prompt);
+      } catch (e) {
+        throw new HttpError(500, { error: `${who}: Codex не запустился — ${(e as Error).message}` });
+      }
+    }
     app.sessions.register(info, root);
     this.sessions.create(id, port, { sandbox });
     try {
@@ -149,6 +167,7 @@ export class CodexDriver implements AgentDriver {
       const { pid } = app.pty.spawn({ id, file: launch.file, args: launch.args, cwd: info.cwd, env, cols: info.cols, rows: info.rows, meta: app.ptyMeta(id) });
       if (pid > 0) info.pid = pid;
     } catch (e) {
+      await out?.rollback().catch(() => undefined);
       const reason = e instanceof PtySpawnError ? e.message : String((e as Error)?.message ?? e);
       this.sessions.close(id);
       app.sessions.markSpawnError(id, `Codex не запустился: ${reason}`);
@@ -160,7 +179,12 @@ export class CodexDriver implements AgentDriver {
     app.persistSession(info);
     app.startChat(info);
     const profilePrompt = opts.noPrompt || !profileUsesBackgroundPrompt(prof) ? undefined : prof?.prompt;
-    const opening = this.sessions.start(id, threadParams(info, undefined, sandbox, profilePrompt, app.rolesPromptOf(info), undefined, chosen.disabled_skills), { thread, prompt: opts.prompt }).catch((e: unknown) => {
+    const customDelivery = !!prof && (profileLayoutSwitch(prof) || profileSendMode(prof) === 'file');
+    const opening = this.sessions.start(
+      id,
+      threadParams(info, undefined, sandbox, profilePrompt, app.rolesPromptOf(info), undefined, chosen.disabled_skills, customDelivery),
+      { thread, prompt: out?.text, onPromptFailed: out?.rollback },
+    ).catch((e: unknown) => {
       const why = (e as Error).message;
       app.log(`${who}: разговор Codex не начат — ${why}`);
       if (info.parent_session) app.onSubagentStartFailed(id, why);

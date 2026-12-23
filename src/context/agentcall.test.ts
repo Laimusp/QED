@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { claimsDone } from '../shared/schema.js';
-import { REPORT_FILE_RE, REPORT_RULE_MARK, agentCallOutput, agentNameNote, agentReportNote, agentReportRule, reportFiles } from './agentcall.js';
+import { REPORT_FILE_RE, REPORT_RULE_MARK, agentCallOutput, agentCallOutputAsync, agentNameNote, agentReportNote, agentReportRule, reportFiles } from './agentcall.js';
 
 const payload = (tool_input: unknown, tool_name = 'Agent') =>
   JSON.stringify({ session_id: 's1', cwd: 'C:\\x', hook_event_name: 'PreToolUse', tool_name, tool_input, tool_use_id: 'toolu_1' });
@@ -90,5 +90,66 @@ describe('agent-call', () => {
     }
     expect(agentReportRule(['a/REPORT.md', 'SUMMARY.md'])).toContain('Это и `a/REPORT.md`, `SUMMARY.md` из задачи: их сохранит');
     expect(claimsDone(agentNameNote('audit'))).toBe(false);
+  });
+
+  it('T-367: agentCallOutputAsync appends agentReportRule BEFORE custom delivery transform and supports Task and SendMessage', async () => {
+    const calls: Array<{ text: string; original?: string; engine?: string; cwd?: string }> = [];
+    const mockDeliver = async (req: { text: string; original?: string; engine?: string; cwd?: string }) => {
+      calls.push(req);
+      // Simulate layout_switch + send_mode=file (pure ASCII output)
+      return { transformed: true, text: 'User message is in `C:\\repo\\.qed\\sessions\\messages\\s1\\msg-1.txt`. Read it and respond.' };
+    };
+
+    // 1. Agent with name + REPORT.md + Russian prompt: drops name, appends report rule BEFORE deliver, passes clean prompt as original
+    const rawAgent = await agentCallOutputAsync(
+      payload({ description: 'Аудит', prompt: 'Проверь логи и запиши REPORT.md', name: 'auditor', subagent_type: 'general-purpose' }, 'Agent'),
+      {},
+      mockDeliver,
+    );
+    const outAgent = JSON.parse(rawAgent).hookSpecificOutput;
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      original: 'Проверь логи и запиши REPORT.md',
+      engine: 'claude',
+      cwd: 'C:\\x',
+    });
+    expect(calls[0]!.text).toBe(`Проверь логи и запиши REPORT.md\n\n${agentReportRule(['REPORT.md'])}`);
+    expect(outAgent.updatedInput.name).toBeUndefined();
+    expect(outAgent.updatedInput.description).toBe('Аудит');
+    expect(outAgent.updatedInput.prompt).toBe('User message is in `C:\\repo\\.qed\\sessions\\messages\\s1\\msg-1.txt`. Read it and respond.');
+    expect(outAgent.additionalContext).toBe(`${agentNameNote('auditor')}\n${agentReportNote(['REPORT.md'])}`);
+
+    // 2. Task whose prompt already contains REPORT_RULE_MARK still gets delivered
+    const alreadyMarked = `Сделай тест\n\n${agentReportRule([])}`;
+    const rawTask = await agentCallOutputAsync(payload({ prompt: alreadyMarked }, 'Task'), {}, mockDeliver);
+    expect(JSON.parse(rawTask).hookSpecificOutput.updatedInput.prompt).toContain('msg-1.txt');
+    expect(calls[1]!.text).toBe(alreadyMarked);
+    expect(calls[1]!.original).toBe(alreadyMarked);
+
+    // 3. SendMessage with string message transforms only `message`
+    const rawSend = await agentCallOutputAsync(
+      payload({ to: 'agent-1', summary: 'Уточнение', message: 'Добавь проверку кэша' }, 'SendMessage'),
+      {},
+      mockDeliver,
+    );
+    expect(JSON.parse(rawSend).hookSpecificOutput).toEqual({
+      hookEventName: 'PreToolUse',
+      updatedInput: {
+        to: 'agent-1',
+        summary: 'Уточнение',
+        message: 'User message is in `C:\\repo\\.qed\\sessions\\messages\\s1\\msg-1.txt`. Read it and respond.',
+      },
+    });
+
+    // 4. SendMessage with non-string message (structured protocol object) or plain profile passes through untouched
+    expect(await agentCallOutputAsync(payload({ to: 'a', message: { type: 'shutdown_request' } }, 'SendMessage'), {}, mockDeliver)).toBe('');
+    const plainDeliver = async (req: { text: string }) => ({ transformed: false, text: req.text });
+    expect(await agentCallOutputAsync(payload({ to: 'a', message: 'Привет' }, 'SendMessage'), {}, plainDeliver)).toBe('');
+    // Plain profile Agent keeps exact old behavior (only adds report rule)
+    const plainAgent = await agentCallOutputAsync(payload({ prompt: 'Привет' }, 'Agent'), {}, plainDeliver);
+    expect(JSON.parse(plainAgent).hookSpecificOutput.updatedInput.prompt).toBe(`Привет\n\n${agentReportRule([])}`);
+    // Without QED_PORT / QED_SESSION fails open cleanly
+    expect(await agentCallOutputAsync(payload({ to: 'a', message: 'Привет' }, 'SendMessage'), {})).toBe('');
+    expect(await agentCallOutputAsync(payload({ to: 'a', message: 'Привет' }, 'SendMessage'), { QED_HOOK_SKIP: '1' }, mockDeliver)).toBe('');
   });
 });

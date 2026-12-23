@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { QED_MCP_SERVER_NAME, QED_MCP_TOOLS, QED_SUBAGENT_RULE, qedMcpUrl, sessionEnvFor, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
+import { QED_MCP_SERVER_NAME, QED_MCP_TOOLS, QED_SUBAGENT_RULE, SUBAGENT_DEPTH_MAX, qedMcpUrl, sessionEnvFor, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
 import { selfCommand } from '../../shared/self.js';
 import { writeFileAtomic } from '../../shared/store.js';
 import { agentNetworkEnv, type AgentNetwork } from '../providers/agent-network.js';
@@ -204,21 +204,33 @@ export function hostEnv(
 }
 
 /**
+ * When a Codex session runs on a profile with `layout_switch` or `send_mode=file`, native `spawnAgent` cannot
+ * intercept or transform subagent prompts via PreToolUse (codex-cli skips PreToolUse for collab tools).
+ * Route delegation to QED live subagents so children inherit the profile and receive transformed prompts (T-367).
+ */
+export const CODEX_PROFILE_SUBAGENT_RULE =
+  'QED: текущий профиль использует смену раскладки и/или отправку сообщений через файл. Не запускай встроенных субагентов Codex (`spawnAgent`) — для делегирования задач используй только живых субагентов QED через MCP `qed` (`call_agent`, `start_agent`, `wait_agent`) или команду `qed agent`, чтобы субагент унаследовал профиль и получил задание в нужном формате.';
+
+/**
  * The thread of a session: its folder, model (of a QED provider — with that provider, T-231), the style's
  * instructions, profile instructions (T-283), CLAUDE.md read as AGENTS.md where there is none.
  */
 export function threadParams(
-  info: Pick<SessionInfo, 'cwd' | 'codex_model' | 'codex_provider' | 'answer_style' | 'parent_session'>,
+  info: Pick<SessionInfo, 'cwd' | 'codex_model' | 'codex_provider' | 'answer_style' | 'parent_session' | 'subagent_depth'>,
   home?: string,
   sandbox?: ThreadParams['sandbox'],
   profilePrompt?: string,
   rolesPrompt?: string,
   catalogFile?: string,
   disabledSkills?: readonly OptionalSkillName[],
+  customDelivery = false,
 ): ThreadParams {
   // live child subagents return detailed technical answers to their parent rather than owner-facing answer styles
   const parts = [
     info.parent_session ? undefined : QED_SUBAGENT_RULE,
+    customDelivery && sandbox !== 'read-only' && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX
+      ? CODEX_PROFILE_SUBAGENT_RULE
+      : undefined,
     info.parent_session ? undefined : stylePrompt(info.answer_style, home, disabledSkills),
     profilePrompt?.trim() ? `Дополнительные инструкции профиля (QED):\n${profilePrompt.trim()}` : undefined,
     // the agent roles (T-293): in the thread's instructions they live through Codex's compaction

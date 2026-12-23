@@ -481,4 +481,29 @@ describe('profile outgoing message settings: layout_switch & send_mode (T-328)',
     const broken = settingsFile({ profiles: [{ id: 'hand2', name: 'Ручной', model: 'opus', layout_switch: 'true', send_mode: 'ftp' }] });
     expect(readProfiles(broken)).toEqual([{ id: 'hand2', name: 'Ручной', model: 'opus', prompt: '' }]);
   });
+
+  it('T-367: codexProfileText emits subagent routing rule when switching to/from custom-delivery profiles', () => {
+    const file = settingsFile();
+    const customNoPrompt = createProfile({ name: 'Codex файл', agent: 'codex', model: 'gpt-5.3-codex', prompt: '', send_mode: 'file' }, file);
+    const customWithPrompt = createProfile({ name: 'Codex оба', agent: 'codex', model: 'gpt-5.3-codex', prompt: 'Пиши строго.', layout_switch: true, send_mode: 'file' }, file);
+    const plain = createProfile({ name: 'Codex обычный', agent: 'codex', model: 'gpt-5.3-codex', prompt: '' }, file);
+
+    // Switching to custom delivery even without a background prompt sends the spawnAgent routing rule
+    const toFile = codexProfileText(customNoPrompt, false);
+    expect(toFile).toContain('spawnAgent');
+    expect(toFile).toContain('call_agent');
+
+    // Switching to custom delivery with prompt sends both prompt and routing rule; noPrompt keeps only routing rule
+    const toBoth = codexProfileText(customWithPrompt, false);
+    expect(toBoth).toContain('Пиши строго.');
+    expect(toBoth).toContain('spawnAgent');
+    const toBothNoPrompt = codexProfileText(customWithPrompt, false, { noPrompt: true });
+    expect(toBothNoPrompt).not.toContain('Пиши строго.');
+    expect(toBothNoPrompt).toContain('spawnAgent');
+
+    // Switching away from custom delivery lifts the restriction
+    const backToPlain = codexProfileText(plain, false, { hadCustomDelivery: true });
+    expect(backToPlain).toContain('ограничение на встроенных субагентов Codex снято');
+    expect(codexProfileText(plain, false)).toBeNull();
+  });
 });

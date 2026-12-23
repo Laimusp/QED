@@ -51,6 +51,7 @@ import {
   type ServerMessage,
   type SessionPermission,
 } from '../../shared/api.js';
+import { shorten } from '../../shared/labels.js';
 import { promptKey } from '../../shared/prompt.js';
 import {
   AskBook,
@@ -68,7 +69,7 @@ import {
 } from './asks.js';
 import { isCompaction } from '../hooks.js';
 import { imagePayload } from './images.js';
-import { clip, toolDetail, toolTitle } from './parse.js';
+import { TITLE_MAX, clip, toolDetail, toolTitle } from './parse.js';
 import { samePath } from './paths.js';
 import type { CreateJournalChat, CutPoint, JournalChat, UserImageBytes } from './types.js';
 
@@ -109,6 +110,8 @@ export interface ChatHubOptions {
   onLiveAgentBind?: (parent: string, childId: string, toolUse: string) => void;
   /** resolves transformed user messages (`ChatUserItem.id → originalText`) so the feed always shows the person's text (T-328) */
   resolveUserItems?: (session: string, items: readonly ChatItem[]) => ReadonlyMap<string, string>;
+  /** resolves a single transformed prompt/message text back to its recorded readable original (T-367) */
+  resolveOriginalText?: (session: string, raw: string, atIso?: string) => string;
   /** resolves server-verified files attached by `mcp__qed__attach_file` for a confirmed tool item (T-350) */
   resolveToolFiles?: (session: string, item: ChatToolItem) => ChatFile[] | undefined;
 }
@@ -683,8 +686,17 @@ export class ChatHub extends EventEmitter {
     if (!ch) return null;
     const all = await ch.journal.agentItems(agent);
     if (!all) return null;
-    const items = all.slice(-CHAT_PAGE);
-    return { items, more: all.length > items.length };
+    const userMap = this.o.resolveUserItems ? this.o.resolveUserItems(session, all) : null;
+    const projected = all.map((it) => {
+      if (it.kind === 'user') {
+        const orig = userMap?.get(it.id);
+        return orig !== undefined && orig !== it.text ? { ...it, text: orig } : it;
+      }
+      if (it.kind === 'tool') return this.hydrateToolItem(session, it);
+      return it;
+    });
+    const items = projected.slice(-CHAT_PAGE);
+    return { items, more: projected.length > items.length };
   }
 
   // ---------- hooks ----------------------------------------------------------------------------------
@@ -1543,8 +1555,25 @@ export class ChatHub extends EventEmitter {
     }
   }
 
-  /** Hydrates `mcp__qed__attach_file` tool rows ONLY with server-verified attachment grants for this exact session and item (T-350). */
+  /** Hydrates `SendMessage` with readable originals (T-367) and `mcp__qed__attach_file` with server-verified attachment grants (T-350). */
   private hydrateToolItem(session: string, item: ChatToolItem): ChatToolItem {
+    if (item.name === 'SendMessage' && this.o.resolveOriginalText && item.detail) {
+      const nl = item.detail.indexOf('\n');
+      const hasPrefix = item.detail.startsWith('кому: ') && nl > 0;
+      const prefix = hasPrefix ? item.detail.slice(0, nl) : '';
+      const to = hasPrefix ? prefix.slice('кому: '.length) : '';
+      const rawBody = hasPrefix ? item.detail.slice(nl + 1) : item.detail;
+      const orig = this.o.resolveOriginalText(session, rawBody, item.at);
+      if (orig !== rawBody) {
+        const detail = clip(hasPrefix ? `${prefix}\n${orig}` : orig);
+        const rawFirst = rawBody.split('\n').find((l) => l.trim()) ?? '';
+        const origFirst = orig.split('\n').find((l) => l.trim()) ?? '';
+        const rawTitle = shorten([to, rawFirst].filter(Boolean).join(': '), TITLE_MAX);
+        const nextTitle = item.title === rawTitle ? shorten([to, origFirst].filter(Boolean).join(': '), TITLE_MAX) : item.title;
+        return { ...item, detail, title: nextTitle };
+      }
+      return item;
+    }
     if (item.name !== 'mcp__qed__attach_file') return item;
     const verified = item.status === 'ok' ? this.o.resolveToolFiles?.(session, item) : undefined;
     if (verified?.length) return { ...item, files: verified };

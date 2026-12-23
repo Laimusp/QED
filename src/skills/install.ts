@@ -16,8 +16,9 @@
  * - Notification matcher narrows to the types `qed hook notification` reacts to (SPEC §«Сессии, обработчики, живое состояние»): the exact-match list
  *   `permission_prompt|idle_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input`.
  * - SessionEnd hooks share a 1.5 s budget → timeout 1.
- * - PreToolUse matcher `Agent` (a tool name, exact match): `qed hook agent-call` drops `name` from the call (T-058) and
- *   appends the rule «the answer as text, no REPORT*.md» to the agent's task (T-175).
+ * - PreToolUse matcher `Agent|Task|SendMessage`: `qed hook agent-call` drops `name` from the call (T-058), appends
+ *   the rule «the answer as text, no REPORT*.md» (T-175), and applies active profile `layout_switch` / `send_mode=file`
+ *   delivery to built-in subagent prompts and `SendMessage` payloads (T-367).
  *
  * Ours are recognised by `command` ending the CLI path with `dist/cli.js` or `src/cli.ts` followed by `hook <event>`
  * (path-independent, so a moved package updates its entries instead of duplicating them; both `/` and `\` accepted).
@@ -83,8 +84,8 @@ export const HOOK_SPECS: readonly HookSpec[] = [
     matcher: 'permission_prompt|idle_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input',
   },
   { event: 'SessionEnd', arg: 'session-end', timeout: 1, matcher: '' },
-  // an agent started with a name gets its answer to the session cut to 4000 characters: the hook drops the name (T-058)
-  { event: 'PreToolUse', arg: 'agent-call', timeout: 5, matcher: 'Agent' },
+  // drops `name` (T-058), adds report-as-text rule (T-175), and applies active profile layout_switch / send_mode=file (T-367)
+  { event: 'PreToolUse', arg: 'agent-call', timeout: 5, matcher: 'Agent|Task|SendMessage' },
 ];
 
 export const SETTINGS_FILE = 'settings.json';

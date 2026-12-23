@@ -199,8 +199,8 @@ describe('install: planHooks (pure)', () => {
     expect(Object.keys(next)).toEqual(['model', 'hooks']);
     expect(Object.keys(next.hooks as object)).toEqual(HOOK_SPECS.map((s) => s.event));
     expect(hooks.map((h: HookChange) => h.action)).toEqual(['added', 'added', 'added', 'added', 'added', 'added', 'added']);
-    // the Agent call: its own matcher, the name dropped before the agent starts (T-058)
-    expect((next.hooks as Json).PreToolUse).toEqual([{ matcher: 'Agent', hooks: [{ type: 'command', command: cmd('agent-call'), timeout: 5 }] }]);
+    // Agent/Task/SendMessage calls: drops `name` (T-058), adds report rule (T-175), applies profile delivery (T-367)
+    expect((next.hooks as Json).PreToolUse).toEqual([{ matcher: 'Agent|Task|SendMessage', hooks: [{ type: 'command', command: cmd('agent-call'), timeout: 5 }] }]);
     const n = (next.hooks as Json).Notification[0];
     expect(n).toEqual({
       matcher: 'permission_prompt|idle_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input',
@@ -266,7 +266,7 @@ describe('install: filesystem', () => {
     expect(handlers(s, 'Stop').map(h => h.command)).toContain(EXTRA_CMD);
     expect(handlers(s, 'Stop').map((h) => h.command)).toContain(FOREIGN_STOP_CMD);
     // a foreign PreToolUse handler stays, ours comes after it with its own matcher; other events untouched
-    expect(s.hooks.PreToolUse).toEqual([...foreignSettings().hooks.PreToolUse, { matcher: 'Agent', hooks: [{ type: 'command', command: hookCommandLine('agent-call'), timeout: 5 }] }]);
+    expect(s.hooks.PreToolUse).toEqual([...foreignSettings().hooks.PreToolUse, { matcher: 'Agent|Task|SendMessage', hooks: [{ type: 'command', command: hookCommandLine('agent-call'), timeout: 5 }] }]);
     expect(s.hooks.SubagentStop).toEqual(foreignSettings().hooks.SubagentStop);
     expect(s.model).toBe('opus');
     expect(s.permissions).toEqual({ allow: ['Bash(git *)'] });
