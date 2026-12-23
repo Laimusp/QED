@@ -18,7 +18,7 @@ import { bridgeBase } from '../providers/launch.js';
 import { scrubEnv } from '../sessionenv.js';
 import { agyCommand } from './bin.js';
 import { agyRunEnv } from './env.js';
-import { readSpec, type AgyHostSpec } from './host.js';
+import { hostTokenHash, readSpec, type AgyHostSpec } from './host.js';
 import { QED_CTX_CLOSE, QED_CTX_OPEN, journalDir, journalPath } from './journal.js';
 import { AGY_LS_TOKEN_ENV, agyLsToken } from './ls.js';
 import { dropServerProfile, requireReadOnlyHooks } from './profile.js';
@@ -31,6 +31,22 @@ export function agyHostDir(env: NodeJS.ProcessEnv = process.env): string {
 
 export function specFile(id: string, env: NodeJS.ProcessEnv = process.env): string {
   return path.join(agyHostDir(env), `${id}.spec.json`);
+}
+
+export function portFile(id: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(agyHostDir(env), `${id}.port.json`);
+}
+
+/** Reads the host's dynamically bound WebSocket port once published; verifies token digest when provided. */
+export function readHostPort(id: string, expectedToken?: string, env: NodeJS.ProcessEnv = process.env): number | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(portFile(id, env), 'utf8')) as { port?: unknown; tokenHash?: unknown };
+    if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port <= 0 || raw.port > 65535) return null;
+    if (expectedToken && raw.tokenHash !== hostTokenHash(expectedToken)) return null;
+    return raw.port;
+  } catch {
+    return null;
+  }
 }
 
 /** Reads an existing host spec (used on server restart adoption to recover its auth token); null if missing/corrupt. */
@@ -94,6 +110,7 @@ export function writeHostSpec(id: string, port: number, cwd: string, env: NodeJS
   const spec: AgyHostSpec = {
     fullAccess,
     port,
+    ...(port === 0 ? { portFile: portFile(id, env) } : {}),
     token: randomBytes(32).toString('hex'),
     journal: journalPath(id, env),
     conversation,
@@ -114,6 +131,12 @@ export function writeHostSpec(id: string, port: number, cwd: string, env: NodeJS
       /* best effort */
     }
   }
+  // Drop any stale port file from a previous launch of the same session id (e.g. cold resume).
+  try {
+    fs.rmSync(portFile(id, env), { force: true });
+  } catch {
+    /* none yet */
+  }
   const file = specFile(id, env);
   writeFileAtomic(file, JSON.stringify(spec, null, 2), { mode: 0o600 });
   return file;
@@ -122,10 +145,12 @@ export function writeHostSpec(id: string, port: number, cwd: string, env: NodeJS
 export function dropHostFiles(id: string, env: NodeJS.ProcessEnv = process.env): void {
   const server = readHostSpec(id, env)?.server;
   if (server) dropServerProfile(server.home, env);
-  try {
-    fs.rmSync(specFile(id, env), { force: true });
-  } catch {
-    /* gone already */
+  for (const file of [specFile(id, env), portFile(id, env)]) {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      /* gone already */
+    }
   }
 }
 

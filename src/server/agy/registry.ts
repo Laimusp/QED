@@ -34,8 +34,19 @@ export class AgySessions {
     return this.map.has(id);
   }
 
-  /** The pty of `id` is spawned with the host listening on `port`: its session, not connected yet. */
-  create(id: string, port: number, opts: { token: string; bridgeToken?: string; readOnly?: boolean; agyData?: string | null }): AgySession {
+  /** The pty of `id` is spawned with the host listening on `port` (or 0 when published via `resolvePort`): its session, not connected yet. */
+  create(
+    id: string,
+    port: number,
+    opts: {
+      token: string;
+      bridgeToken?: string;
+      readOnly?: boolean;
+      agyData?: string | null;
+      resolvePort?: () => number | null;
+      onPort?: (port: number) => void;
+    },
+  ): AgySession {
     const prev = this.map.get(id);
     prev?.close();
     const s = new AgySession(this.app, id, port, {
@@ -43,6 +54,8 @@ export class AgySessions {
       ...(opts.bridgeToken ? { bridgeToken: opts.bridgeToken } : {}),
       ...(opts.readOnly ? { readOnly: true } : {}),
       ...(opts.agyData !== undefined ? { agyData: opts.agyData } : {}),
+      ...(opts.resolvePort ? { resolvePort: opts.resolvePort } : {}),
+      ...(opts.onPort ? { onPort: opts.onPort } : {}),
     });
     this.map.set(id, s);
     const chat = this.chats.get(id);
@@ -64,7 +77,18 @@ export class AgySessions {
   }
 
   /** A pty the holder kept over a restart of the server: connect to its host again, the state from the journal. */
-  rejoin(id: string, port: number, opts: { token: string; bridgeToken?: string; readOnly?: boolean; agyData?: string | null }): Promise<void> {
+  rejoin(
+    id: string,
+    port: number,
+    opts: {
+      token: string;
+      bridgeToken?: string;
+      readOnly?: boolean;
+      agyData?: string | null;
+      resolvePort?: () => number | null;
+      onPort?: (port: number) => void;
+    },
+  ): Promise<void> {
     const s = this.map.get(id) ?? this.create(id, port, opts);
     return s.attach();
   }

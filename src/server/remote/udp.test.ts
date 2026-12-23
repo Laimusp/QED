@@ -3,35 +3,42 @@
  * hysteria.exe would; QED_HOME is a temp folder, ports are free ones — nothing touches the owner's ~/.qed or the VPS.
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { killChild, killProcesses, type ProcessMark } from '../proc.js';
 import { UdpChannel, udpForwards } from './udp.js';
 
 const FAKE = `
+const fs = require('node:fs');
 const net = require('node:net');
 const port = Number(process.argv[2]);
-if (process.argv[3] === 'fail') { console.log('FATAL failed to initialize client {"error":"bad", "auth":"s3cret"}'); process.exit(1); }
-net.createServer((c) => c.end()).listen(port, '127.0.0.1', () => console.log('fake client on ' + port));
-setInterval(() => {}, 1 << 30);
+const stopFile = process.argv[3];
+if (process.argv[4] === 'fail') { console.log('FATAL failed to initialize client {"error":"bad", "auth":"s3cret"}'); process.exit(1); }
+const srv = net.createServer((c) => c.end()).listen(port, '127.0.0.1', () => console.log('fake client on ' + port));
+setInterval(() => {
+  if (stopFile && fs.existsSync(stopFile)) { srv.close(); process.exit(0); }
+}, 25);
 `;
 
 const homes: string[] = [];
-const pids: number[] = [];
+const stopFiles: string[] = [];
+const marks: ProcessMark[] = [];
+const kids: ChildProcess[] = [];
 
 afterEach(async () => {
-  const left = pids.splice(0);
-  for (const pid of left) {
+  for (const child of kids.splice(0)) killChild(child);
+  for (const file of stopFiles.splice(0)) {
     try {
-      process.kill(pid);
+      fs.writeFileSync(file, '1', 'utf8');
     } catch {
-      /* gone already */
+      /* dir already gone */
     }
   }
-  // a client holds its folder (cwd) and udp.log until it is really gone: the folder goes after that
-  await until(() => left.every((p) => !alive(p))).catch(() => undefined);
+  const left = marks.splice(0);
+  if (left.length) await killProcesses(left, { tree: false });
   for (const h of homes.splice(0)) fs.rmSync(h, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 });
 
@@ -93,6 +100,8 @@ function yaml(sshPort: number, httpsPort: number | null): string {
 function setup(o: { mode?: 'fail'; disabled?: boolean } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-udp-'));
   homes.push(home);
+  const stopFile = path.join(home, 'stop-client');
+  stopFiles.push(stopFile);
   const dir = path.join(home, 'remote');
   fs.mkdirSync(dir, { recursive: true });
   const script = path.join(home, 'fake-client.cjs');
@@ -107,7 +116,7 @@ function setup(o: { mode?: 'fail'; disabled?: boolean } = {}) {
     everyMs: 60_000,
     command: (s) => {
       const port = udpForwards(fs.readFileSync(s.config, 'utf8'))[0]!.listen;
-      const args = [script, String(port), ...(o.mode ? [o.mode] : [])];
+      const args = [script, String(port), stopFile, ...(o.mode ? [o.mode] : [])];
       launches.push(args);
       return { cmd: process.execPath, args };
     },
@@ -117,7 +126,7 @@ function setup(o: { mode?: 'fail'; disabled?: boolean } = {}) {
     try {
       const pid = (JSON.parse(fs.readFileSync(path.join(dir, 'udp.pid'), 'utf8')) as { pid: number }).pid;
       ours.add(pid);
-      pids.push(pid);
+      marks.push({ pid, at: Date.now() });
       return pid;
     } catch {
       return null;
@@ -180,6 +189,7 @@ describe('T-236: the client of the channel over UDP', () => {
     fs.appendFileSync(path.join(t.dir, 'udp.yaml'), '# другой\n', 'utf8');
     await t.ch.tick();
     await until(() => !alive(first));
+    t.ours.delete(first);
     expect(t.launches).toHaveLength(2);
     await clientListening(ssh, t.dir);
     const second = t.pidOf()!;
@@ -188,6 +198,7 @@ describe('T-236: the client of the channel over UDP', () => {
     fs.rmSync(path.join(t.dir, 'udp.yaml'));
     await t.ch.tick();
     await until(() => !alive(second));
+    t.ours.delete(second);
     expect(fs.existsSync(path.join(t.dir, 'udp.pid'))).toBe(false);
     expect(t.ch.selfCheckPort()).toBeNull();
     expect(t.logs).toContain('канал по UDP выключен: нет udp.yaml или hysteria.exe в ~/.qed/remote');
@@ -208,6 +219,7 @@ describe('T-236: the client of the channel over UDP', () => {
     t.ch.stop();
     // `t.ch` stopping takes the client down even though `next` took it over: one udp.pid, one client
     await until(() => !alive(pid));
+    t.ours.delete(pid);
     expect(fs.existsSync(path.join(t.dir, 'udp.pid'))).toBe(false);
     expect(t.logs).toContain('канал по UDP: клиент остановлен — сервер QED остановлен');
     next.stop();
@@ -217,9 +229,9 @@ describe('T-236: the client of the channel over UDP', () => {
     const t = setup();
     // The saved pid now belongs to an unrelated process. No client or forward needs to start for this case.
     const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true, stdio: 'ignore' });
+    kids.push(other);
     const pid = other.pid!;
     expect(pid).toBeGreaterThan(0);
-    pids.push(pid);
     fs.writeFileSync(path.join(t.dir, 'udp.pid'), JSON.stringify({ pid, size: 1, mtimeMs: 1 }), 'utf8');
     await t.ch.tick();
     expect(alive(pid)).toBe(true);

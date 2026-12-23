@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { takeChildHook } from '../shared/subagent-hook.js';
 import {
   AGY_EFFORTS,
@@ -281,6 +282,20 @@ export function inspectStopTranscript(file: string, scanFrom: number): 'blocked'
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Extracts the last host error line (`QED: …`) from a crashed child pty before its buffer is released (T-360). */
+export function childExitDetail(scrollback: Buffer): string {
+  if (!scrollback.length) return '';
+  const text = stripVTControlCharacters(scrollback.toString('utf8'));
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line.startsWith('QED:')) continue;
+    if (/^QED:\s*Codex запускается/.test(line)) continue;
+    return shorten(oneLine(line), 240);
+  }
+  return '';
 }
 
 export { subagentClaudeSettings } from './sessions.js';
@@ -1342,7 +1357,11 @@ export class SubagentManager {
     if (isActiveSubagentStatus(run.status)) {
       const info = this.app.sessions.get(id);
       if (killed) this.finishRun(run, 'stopped', '', 'субагент остановлен');
-      else this.finishRun(run, 'failed', '', info?.end_reason || `процесс субагента вышел (код ${code})`);
+      else {
+        const base = info?.end_reason || `процесс субагента вышел (код ${code})`;
+        const detail = code !== 0 ? childExitDetail(this.app.pty.scrollback(id)) : '';
+        this.finishRun(run, 'failed', '', detail ? `${detail} (${base})` : base);
+      }
     }
   }
 

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { takeSessionLock, takeSessionLockAsync } from './session-lock.js';
 
 it('a dead or recycled owner is reclaimable; a delayed release cannot remove the next owner', () => {
@@ -51,6 +51,43 @@ it('takeSessionLockAsync reclaims a recycled foreign pid asynchronously without 
     } catch {
       /* gone */
     }
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+it('T-360: retries transient Windows EPERM/EBUSY on renameSync when lock dir does not exist', async () => {
+  if (process.platform !== 'win32') return;
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-session-lock-win-'));
+  const dirSync = path.join(parent, 'sync-lock');
+  const dirAsync = path.join(parent, 'async-lock');
+  const origRename = fs.renameSync.bind(fs);
+  let failSync = 4;
+  let failAsync = 4;
+  const spy = vi.spyOn(fs, 'renameSync').mockImplementation((src, dst) => {
+    if (String(dst) === dirSync && failSync > 0) {
+      failSync--;
+      throw Object.assign(new Error('transient lock'), { code: failSync % 2 === 0 ? 'EBUSY' : 'EPERM' });
+    }
+    if (String(dst) === dirAsync && failAsync > 0) {
+      failAsync--;
+      throw Object.assign(new Error('transient lock'), { code: failAsync % 2 === 0 ? 'EACCES' : 'EBUSY' });
+    }
+    return origRename(src, dst);
+  });
+  try {
+    const r1 = takeSessionLock(dirSync);
+    expect(r1).toBeTypeOf('function');
+    expect(failSync).toBe(0);
+    r1!();
+
+    const r2 = await takeSessionLockAsync(dirAsync);
+    expect(r2).toBeTypeOf('function');
+    expect(failAsync).toBe(0);
+    r2!();
+
+    expect(fs.readdirSync(parent)).toEqual([]);
+  } finally {
+    spy.mockRestore();
     fs.rmSync(parent, { recursive: true, force: true });
   }
 });

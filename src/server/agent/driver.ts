@@ -109,6 +109,8 @@ export interface AgentDriver {
   terminalDetached?(id: string): void;
   /** The port of its host (the next server connects there after a restart: `PtyMeta.agent_port`); null — none. */
   port(id: string): number | null;
+  /** Port published on disk by a dynamically bound host when `PtyMeta.agent_port` was not written yet (0 = still starting); null — no spec. */
+  savedPort?(id: string): number | null;
   /** The trusted sandbox policy of a live Codex session (kept in `PtyMeta.agent_sandbox` across restarts, T-348). */
   sandbox?(id: string): CodexSandbox | null;
   /** A turn runs, or a message waits to go (the restart of the server waits for it: `restartBusy`). */
@@ -148,7 +150,7 @@ export interface AgentDriver {
    * its chat, which binds to it), then connect to its host on `port` and follow its conversation; a failure — a line of
    * `log` (the App puts who in front).
    */
-  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void; sandbox?: CodexSandbox }): void;
+  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void; sandbox?: CodexSandbox; onPort?: () => void }): void;
   /** Its pty exited: SessionEnd (the server's to run), the connection closes. */
   ended(id: string): void;
   /** Disconnect intentionally before stopping the host; the exit still runs the normal SessionEnd. */

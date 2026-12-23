@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { QED_RULES, SUBAGENT_READONLY_RULE, SUBAGENT_RULES, agyMcpServersFor, hostEnv, qedAgyMcpServers, sessionParams, systemPrompt, writeHostSpec } from './launch.js';
-import { readSpec } from './host.js';
+import { QED_RULES, SUBAGENT_READONLY_RULE, SUBAGENT_RULES, agyMcpServersFor, dropHostFiles, hostEnv, portFile, qedAgyMcpServers, readHostPort, sessionParams, systemPrompt, writeHostSpec } from './launch.js';
+import { hostTokenHash, readSpec } from './host.js';
 import { prepareSubagentProfile } from './profile.js';
 
 describe('Antigravity launch systemPrompt and style priority (T-276)', () => {
@@ -131,5 +131,33 @@ describe('Antigravity launch systemPrompt and style priority (T-276)', () => {
     expect(deepServers).toEqual([]);
     const deepChild = sessionParams({ cwd, answer_style: 'default', parent_session: 'p1' }, home, { mcpServers: deepServers });
     expect(deepChild.mcpServers).toBeUndefined();
+  });
+
+  it('T-360: writeHostSpec(port=0) configures portFile, clears stale portFile on reuse, verifies tokenHash, and cleans up on dropHostFiles', () => {
+    const qedEnv = { ...process.env, QED_HOME: dir };
+    const id = 'test-dyn-port';
+    const spec1Path = writeHostSpec(id, 0, cwd, qedEnv, undefined, { headless: true });
+    const spec1 = readSpec(spec1Path);
+    expect(spec1.port).toBe(0);
+    expect(spec1.portFile).toBe(portFile(id, qedEnv));
+    expect(readHostPort(id, spec1.token, qedEnv)).toBeNull();
+
+    // Simulate host publishing its bound port for launch #1
+    fs.writeFileSync(spec1.portFile!, JSON.stringify({ port: 41234, tokenHash: hostTokenHash(spec1.token) }));
+    expect(readHostPort(id, spec1.token, qedEnv)).toBe(41234);
+    expect(readHostPort(id, '0'.repeat(64), qedEnv)).toBeNull();
+
+    // Cold resume reuses the same session id: stale portFile is cleared and old token digest is rejected
+    const spec2Path = writeHostSpec(id, 0, cwd, qedEnv, undefined, { headless: true });
+    const spec2 = readSpec(spec2Path);
+    expect(spec2.token).not.toBe(spec1.token);
+    expect(fs.existsSync(spec1.portFile!)).toBe(false);
+    fs.writeFileSync(spec2.portFile!, JSON.stringify({ port: 41234, tokenHash: hostTokenHash(spec1.token) }));
+    expect(readHostPort(id, spec2.token, qedEnv)).toBeNull();
+
+    // dropHostFiles cleans both spec and port files
+    dropHostFiles(id, qedEnv);
+    expect(fs.existsSync(spec2Path)).toBe(false);
+    expect(fs.existsSync(spec2.portFile!)).toBe(false);
   });
 });

@@ -91,10 +91,22 @@ function ownerAliveSync(pid: number, at: number): boolean {
 }
 
 /** Only the marker actually observed can be removed. rmdir cannot remove a successor's non-empty lock. */
+const WIN_TRANSIENT_RENAME = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const WIN_RENAME_RETRIES = 10;
+const LOCK_WAIT = new Int32Array(new SharedArrayBuffer(4));
+
 function drop(dir: string, marker: string): void {
   try { fs.unlinkSync(path.join(dir, marker)); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
   try { fs.rmdirSync(dir); } catch (e) {
     if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+  }
+}
+
+function dropStageBestEffort(stage: string, marker: string): void {
+  try {
+    drop(stage, marker);
+  } catch (e) {
+    if (process.platform !== 'win32' || !WIN_TRANSIENT_RENAME.has((e as NodeJS.ErrnoException).code ?? '')) throw e;
   }
 }
 
@@ -106,19 +118,31 @@ export function takeSessionLock(dir: string): (() => void) | null {
   fs.writeFileSync(path.join(stage, marker), '');
   let acquired = false;
   try {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    let transient = 0;
+    for (let attempt = 0; attempt < 3; ) {
+      let renameCode = '';
       try {
         fs.renameSync(stage, dir);
         acquired = true;
         return () => drop(dir, marker);
       } catch (e) {
-        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+        renameCode = (e as NodeJS.ErrnoException).code ?? '';
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES', 'EBUSY'].includes(renameCode)) throw e;
       }
       let entries: string[];
       try { entries = fs.readdirSync(dir); } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+          if (process.platform === 'win32' && WIN_TRANSIENT_RENAME.has(renameCode) && transient < WIN_RENAME_RETRIES) {
+            transient++;
+            Atomics.wait(LOCK_WAIT, 0, 0, transient * 15);
+            continue;
+          }
+          attempt++;
+          continue;
+        }
         throw e;
       }
+      attempt++;
       const owner = entries[0];
       if (!owner) {
         // The previous owner has removed its marker and may still be removing the directory.
@@ -131,7 +155,7 @@ export function takeSessionLock(dir: string): (() => void) | null {
     }
     return null;
   } finally {
-    if (!acquired) drop(stage, marker);
+    if (!acquired) dropStageBestEffort(stage, marker);
   }
 }
 
@@ -146,19 +170,31 @@ export async function takeSessionLockAsync(dir: string): Promise<(() => void) | 
   fs.writeFileSync(path.join(stage, marker), '');
   let acquired = false;
   try {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    let transient = 0;
+    for (let attempt = 0; attempt < 3; ) {
+      let renameCode = '';
       try {
         fs.renameSync(stage, dir);
         acquired = true;
         return () => drop(dir, marker);
       } catch (e) {
-        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+        renameCode = (e as NodeJS.ErrnoException).code ?? '';
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES', 'EBUSY'].includes(renameCode)) throw e;
       }
       let entries: string[];
       try { entries = fs.readdirSync(dir); } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+          if (process.platform === 'win32' && WIN_TRANSIENT_RENAME.has(renameCode) && transient < WIN_RENAME_RETRIES) {
+            transient++;
+            await new Promise((r) => setTimeout(r, transient * 15));
+            continue;
+          }
+          attempt++;
+          continue;
+        }
         throw e;
       }
+      attempt++;
       const owner = entries[0];
       if (!owner) {
         drop(dir, marker);
@@ -170,6 +206,6 @@ export async function takeSessionLockAsync(dir: string): Promise<(() => void) | 
     }
     return null;
   } finally {
-    if (!acquired) drop(stage, marker);
+    if (!acquired) dropStageBestEffort(stage, marker);
   }
 }

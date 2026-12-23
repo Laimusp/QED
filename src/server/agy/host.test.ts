@@ -7,7 +7,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { AgyClient } from './client.js';
-import { AgyHost, journalCopy, readSpec, tuiModelArgs, type AgyHostOptions, type AgyHostSpec } from './host.js';
+import { AgyHost, hostTokenHash, journalCopy, readSpec, tuiModelArgs, type AgyHostOptions, type AgyHostSpec } from './host.js';
 import { CONVERSATION_BUSY, parseEntries, type AgyEntry } from './journal.js';
 
 const FAKE = path.resolve(__dirname, '../../../fixtures/helpers/fake-agy-acp.mjs');
@@ -461,5 +461,41 @@ describe('qed agy-host', () => {
     const okAck = await c.writeNote('заметка после восстановления', { keep: true });
     expect(okAck).toEqual({ ok: true });
     expect(fs.readFileSync(spec.journal, 'utf8')).toContain('заметка после восстановления');
+  });
+
+  it('T-360: binds port 0 directly on 127.0.0.1 across parallel hosts and publishes token-bound portFile', async () => {
+    const launched = await Promise.all(
+      [1, 2, 3].map(async (n) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), `qed-agyhost-dyn-${n}-`));
+        dirs.push(dir);
+        const token = String(n).repeat(64);
+        const portFile = path.join(dir, 'host.port.json');
+        const spec: AgyHostSpec = {
+          port: 0,
+          portFile,
+          token,
+          journal: path.join(dir, 'j.jsonl'),
+          log: path.join(dir, 'agy.log'),
+          cwd: dir,
+          acp: { file: process.execPath, args: [FAKE, 'acp'] },
+          tui: null,
+        };
+        const host = new AgyHost(spec);
+        hosts.push(host);
+        void host.run();
+        await until(() => fs.existsSync(portFile));
+        const published = JSON.parse(fs.readFileSync(portFile, 'utf8')) as { port: number; tokenHash: string };
+        expect(published.port).toBeGreaterThan(0);
+        expect(published.port).toBe(host.port);
+        expect(published.tokenHash).toBe(hostTokenHash(token));
+        const { c } = await connect({ ...spec, port: published.port });
+        await c.request('initialize', { protocolVersion: 1 });
+        const s = await c.request<{ sessionId: string }>('session/new', { cwd: dir, mcpServers: [] });
+        const r = await c.request<{ stopReason: string }>('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: `dyn ${n}` }] });
+        expect(r.stopReason).toBe('end_turn');
+        return published.port;
+      }),
+    );
+    expect(new Set(launched).size).toBe(3);
   });
 });

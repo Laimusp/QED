@@ -3450,8 +3450,8 @@ export class App extends EventEmitter {
         delete info.end_reason;
       }
       const driver = this.agents.of(info);
-      const port = m.agent_port ?? m.codex_port;
-      if (driver && port) {
+      const port = m.agent_port ?? m.codex_port ?? driver?.savedPort?.(a.id) ?? null;
+      if (driver && port !== null) {
         // a session of a driven agent (T-229, T-249, T-348): its host runs on in the pty — connect again, then the chat follows its conversation.
         // Restore sandbox strictly from trusted ptyhost metadata intersected with current owner & read-only caps.
         const readOnly = !!info.parent_session && (m.child?.readOnly === true || this.subagents.isReadOnly(info.session_id));
@@ -3464,9 +3464,12 @@ export class App extends EventEmitter {
         driver.adopt(a.id, port, info, {
           log: (line) => this.log(`${who2}: ${line}`),
           openChat: () => this.withChat('подхват после перезапуска', () => this.chat.open(a.id, { cwd: info.cwd, file: driver.chatFile(a.id), follow: true, pty: true })),
+          onPort: () => {
+            if (this.pty.isLive(a.id)) this.pty.setMeta?.(a.id, this.ptyMeta(a.id));
+          },
           ...(sandbox ? { sandbox } : {}),
         });
-        if (sandbox && sandbox !== m.agent_sandbox) this.pty.setMeta?.(a.id, this.ptyMeta(a.id));
+        if ((sandbox && sandbox !== m.agent_sandbox) || (port > 0 && !m.agent_port && !m.codex_port)) this.pty.setMeta?.(a.id, this.ptyMeta(a.id));
       } else
         this.withChat('подхват после перезапуска', () =>
           this.chat.open(a.id, { cwd: info.cwd, file: m.transcript || journalFile(info.cwd, a.id), follow: true, pty: true }),

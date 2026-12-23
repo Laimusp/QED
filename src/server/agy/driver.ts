@@ -13,7 +13,7 @@ import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
 import type { SessionFile } from '../../shared/schema.js';
 import { readProfiles } from '../../shared/settings.js';
 import type { AgentDriver, AgentHost, DrivenLaunch, DrivenRewind } from '../agent/driver.js';
-import { freePort, styleInstructions } from '../agent/launch.js';
+import { styleInstructions } from '../agent/launch.js';
 import { HttpError, type App } from '../app.js';
 import { ChatRefusal } from '../chat/asks.js';
 import { SEND_NOT_LIVE } from '../chat/input.js';
@@ -26,7 +26,7 @@ import { readSettings } from '../settings.js';
 import { agyCommand, supportsSharedServer } from './bin.js';
 import { agyCommands } from './commands.js';
 import { cloudCodeUrl, geoProblem } from './env.js';
-import { agyMcpServersFor, dropHostFiles, hostEnv, hostLaunch, readHostSpec, sessionParams, writeHostSpec } from './launch.js';
+import { agyMcpServersFor, dropHostFiles, hostEnv, hostLaunch, readHostPort, readHostSpec, sessionParams, writeHostSpec } from './launch.js';
 import { readSpec } from './host.js';
 import { dropServerProfile, prepareMainProfileSerialized, prepareServerProfile, prepareSubagentProfile } from './profile.js';
 import { AgySessions, agyChatFile } from './registry.js';
@@ -158,7 +158,7 @@ export class AgyDriver implements AgentDriver {
     const fullAccess = !readOnly && chosen.agent_permissions === 'full';
     const readAutoExec = readOnly && chosen.agent_permissions === 'full';
     const policy = { fullAccess, blockedMcps: chosen.blocked_mcps, disabledSkills: chosen.disabled_skills };
-    let port: number;
+    const port = 0;
     let spec: string;
     let token: string;
     let agyData: string | undefined;
@@ -174,7 +174,6 @@ export class AgyDriver implements AgentDriver {
       if (isSubagent) {
         const prof = await prepareSubagentProfile(id, { ...policy, cwd: info.cwd, readOnly, log: (l) => app.log(`${who}: ${l}`) });
         agyData = prof.dataDir;
-        port = await freePort('Antigravity');
         spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, {
           fullAccess,
           geminiDir: prof.geminiDir,
@@ -185,11 +184,9 @@ export class AgyDriver implements AgentDriver {
         });
       } else if (!opts.headless && !readOnly && await supportsSharedServer(agyCommand(), line => app.log(`${who}: ${line}`))) {
         serverHome = await prepareServerProfile(id, app.port, { ...policy, cwd: info.cwd, log: (l) => app.log(`${who}: ${l}`) });
-        port = await freePort('Antigravity');
         spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, { fullAccess, serverHome, provider: !!info.agy_provider });
       } else {
         await prepareMainProfileSerialized({ ...policy, cwd: info.cwd, log: (l) => app.log(`${who}: ${l}`) });
-        port = await freePort('Antigravity');
         spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, { fullAccess, headless: opts.headless, readOnly, readAutoExec });
       }
       token = readSpec(spec).token;
@@ -214,7 +211,16 @@ export class AgyDriver implements AgentDriver {
       }
     }
     app.sessions.register(info, root);
-    const session = this.sessions.create(id, port, { token, bridgeToken: agyBridgeToken(token), ...(readOnly ? { readOnly: true } : {}), ...(agyData ? { agyData } : {}) });
+    const session = this.sessions.create(id, port, {
+      token,
+      bridgeToken: agyBridgeToken(token),
+      resolvePort: () => readHostPort(id, token),
+      onPort: () => {
+        if (app.pty.isLive(id)) app.pty.setMeta?.(id, app.ptyMeta(id));
+      },
+      ...(readOnly ? { readOnly: true } : {}),
+      ...(agyData ? { agyData } : {}),
+    });
     try {
       const launch = hostLaunch(spec);
       const { pid } = app.pty.spawn({ id, file: launch.file, args: launch.args, cwd: info.cwd, env, cols: info.cols, rows: info.rows, meta: app.ptyMeta(id) });
@@ -291,7 +297,15 @@ export class AgyDriver implements AgentDriver {
   }
 
   port(id: string): number | null {
-    return this.sessions.get(id)?.port ?? null;
+    const p = this.sessions.get(id)?.port ?? 0;
+    return p > 0 ? p : null;
+  }
+
+  savedPort(id: string): number | null {
+    const spec = readHostSpec(id);
+    if (!spec) return null;
+    if (spec.port > 0) return spec.port;
+    return readHostPort(id, spec.token) ?? 0;
   }
 
   busy(id: string): boolean {
@@ -359,17 +373,26 @@ export class AgyDriver implements AgentDriver {
     this.live(id).openTerminal();
   }
 
-  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void }): void {
+  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void; onPort?: () => void }): void {
     const spec = readHostSpec(id);
     if (!spec) {
       o.log('Antigravity не подхвачен — не найден файл параметров держателя с токеном');
       return;
     }
     const agyData = info.parent_session ? agySubagentData(id) : undefined;
-    const opts = { token: spec.token, bridgeToken: agyBridgeToken(spec.token), ...(spec.readOnly ? { readOnly: true } : {}), ...(agyData ? { agyData } : {}) };
-    this.sessions.create(id, port, opts);
+    const resolvePort = () => (spec.port > 0 ? spec.port : readHostPort(id, spec.token));
+    const initialPort = port > 0 ? port : (resolvePort() ?? 0);
+    const opts = {
+      token: spec.token,
+      bridgeToken: agyBridgeToken(spec.token),
+      resolvePort,
+      ...(o.onPort ? { onPort: () => o.onPort!() } : {}),
+      ...(spec.readOnly ? { readOnly: true } : {}),
+      ...(agyData ? { agyData } : {}),
+    };
+    this.sessions.create(id, initialPort, opts);
     o.openChat();
-    void this.sessions.rejoin(id, port, opts).catch((e: unknown) => o.log(`Antigravity не подхвачен — ${(e as Error).message}`));
+    void this.sessions.rejoin(id, initialPort, opts).catch((e: unknown) => o.log(`Antigravity не подхвачен — ${(e as Error).message}`));
   }
 
   prepareClose(id: string): void {

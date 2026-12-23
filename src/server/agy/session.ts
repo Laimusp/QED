@@ -146,7 +146,9 @@ interface TuiWaiter {
 
 export class AgySession {
   readonly id: string;
-  readonly port: number;
+  private _port: number;
+  private readonly resolvePort?: () => number | null;
+  private readonly onPort?: (port: number) => void;
   client: AgyClient | null = null;
   /** agy's conversation (= `SessionInfo.agy_session`) */
   sessionId: string | null = null;
@@ -258,10 +260,22 @@ export class AgySession {
     private readonly app: AgyApp,
     id: string,
     port: number,
-    opts: { token: string; bridgeToken?: string; readOnly?: boolean; selfTurnSettleMs?: number; selfTurnIdleMs?: number; agyData?: string | null; agentPollMs?: number },
+    opts: {
+      token: string;
+      bridgeToken?: string;
+      readOnly?: boolean;
+      selfTurnSettleMs?: number;
+      selfTurnIdleMs?: number;
+      agyData?: string | null;
+      agentPollMs?: number;
+      resolvePort?: () => number | null;
+      onPort?: (port: number) => void;
+    },
   ) {
     this.id = id;
-    this.port = port;
+    this._port = port;
+    this.resolvePort = opts.resolvePort;
+    this.onPort = opts.onPort;
     this.token = opts.token;
     this.bridgeToken = opts.bridgeToken ?? '';
     this.readOnly = opts.readOnly === true;
@@ -327,8 +341,22 @@ export class AgySession {
     });
   }
 
+  get port(): number {
+    return this._port;
+  }
+
   get url(): string {
-    return `ws://127.0.0.1:${this.port}`;
+    return `ws://127.0.0.1:${this._port}`;
+  }
+
+  private refreshPort(): number {
+    if (this._port > 0) return this._port;
+    const resolved = this.resolvePort?.() ?? null;
+    if (resolved && resolved > 0) {
+      this._port = resolved;
+      this.onPort?.(resolved);
+    }
+    return this._port;
   }
 
   bindChat(chat: AgyChat | null): void {
@@ -412,20 +440,25 @@ export class AgySession {
     const until = Date.now() + timeoutMs;
     while (Date.now() < until) {
       if (this.closed || !this.app.live(this.id)) return false;
-      try {
-        const c = await AgyClient.connect(this.url, this.token, 2_000);
-        c.close();
-        return true;
-      } catch {
-        /* not up yet */
+      if (this.refreshPort() > 0) {
+        try {
+          const c = await AgyClient.connect(this.url, this.token, 2_000);
+          c.close();
+          return true;
+        } catch {
+          /* not up yet */
+        }
+        await new Promise((r) => setTimeout(r, READY_POLL_MS));
+      } else {
+        await new Promise((r) => setTimeout(r, 50));
       }
-      await new Promise((r) => setTimeout(r, READY_POLL_MS));
     }
     return false;
   }
 
   /** Connects to the host and reads the journal after what was seen: the past rebuilds the state, then live. */
   async connect(): Promise<Attached> {
+    if (!(this.refreshPort() > 0)) throw new Error('держатель Antigravity не сообщил порт');
     const client = await AgyClient.connect(this.url, this.token);
     if (this.closed) {
       client.close();

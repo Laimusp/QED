@@ -41,6 +41,7 @@ import {
   CLAUDE_START_TIMEOUT_MS,
   STOP_SETTLE_MAX_MS,
   ABORT_CANCEL_GRACE_MS,
+  childExitDetail,
   claudeConfigFile,
   claudeProjectKey,
   ensureClaudeTrust,
@@ -430,6 +431,11 @@ describe('live inter-environment subagents (T-274, T-275)', () => {
           session_id: ids[i], agent: 'antigravity', status: 'done', result: `ok: параллель ${i + 1}`,
         });
       }
+      // Every child bound its own dynamic port directly inside agy-host (no pre-closed freePort race)
+      const agyDriver = srv.app.agents.get('antigravity')!;
+      const boundPorts = ids.map((cid) => agyDriver.port(cid));
+      for (const p of boundPorts) expect(p).toBeGreaterThan(0);
+      expect(new Set(boundPorts).size).toBe(3);
 
       // Live resume on child #1 with a follow-up prompt (HTTP 200)
       const resumed = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, {
@@ -482,6 +488,11 @@ describe('live inter-environment subagents (T-274, T-275)', () => {
         expect(srv.app.pty.isLive(cid)).toBe(false);
         expect(srv.app.sessions.get(cid)).toBeUndefined();
       }
+      // Host crash diagnostics extraction keeps QED error lines and skips benign startup banners
+      expect(childExitDetail(Buffer.from('Терминал Antigravity откроется...\r\nQED: Antigravity не запущен — журнал занят\r\n'))).toBe(
+        'QED: Antigravity не запущен — журнал занят',
+      );
+      expect(childExitDetail(Buffer.from('QED: Codex запускается…\r\n'))).toBe('');
     } finally {
       srv.app.pty.off('data', capture);
       if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);

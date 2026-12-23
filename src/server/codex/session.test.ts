@@ -2174,6 +2174,8 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
     expect(RELOAD_SERVER_HOLD_MS).toBeGreaterThanOrEqual(READY_WAIT_MS + 30_000);
 
     const traceFile = path.join(dir, 'host-trace.log');
+    const stopTuiFile = path.join(dir, 'host-stop-tui');
+    const stopAllFile = path.join(dir, 'host-stop-all');
     const fakeBin = path.join(dir, 'fake-codex.mjs');
     fs.writeFileSync(
       fakeBin,
@@ -2181,13 +2183,11 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
         `import fs from 'node:fs';`,
         `const args = process.argv.slice(2);`,
         `const trace = ${JSON.stringify(traceFile)};`,
-        `if (args[0] === 'app-server') {`,
-        `  fs.appendFileSync(trace, 'server:start:' + process.pid + '\\n');`,
-        `  setInterval(() => {}, 1000);`,
-        `} else {`,
-        `  fs.appendFileSync(trace, 'tui:start:' + process.pid + '\\n');`,
-        `  setInterval(() => {}, 1000);`,
-        `}`,
+        `const stopTui = ${JSON.stringify(stopTuiFile)};`,
+        `const stopAll = ${JSON.stringify(stopAllFile)};`,
+        `const isServer = args[0] === 'app-server';`,
+        `fs.appendFileSync(trace, (isServer ? 'server:start:' : 'tui:start:') + process.pid + '\\n');`,
+        `setInterval(() => { if (fs.existsSync(stopAll) || (!isServer && fs.existsSync(stopTui))) process.exit(0); }, 20);`,
       ].join('\n'),
       'utf8',
     );
@@ -2252,12 +2252,12 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
       fs.writeFileSync(tf, JSON.stringify({ thread: TID, reloadDone: 'ok-n2' }), 'utf8');
       expect(await waitFor(() => readTrace().filter((l) => l.startsWith('tui:start:')).length >= 3, 5_000)).toBe(true);
 
-      // Clean shutdown: terminate the latest TUI without reload/switch so runCodexHost exits cleanly
-      const lastTuiPid = Number(readTrace().filter((l) => l.startsWith('tui:start:')).at(-1)!.split(':')[2]);
-      process.kill(lastTuiPid);
+      // Clean shutdown: ask the latest fake TUI to exit cleanly (never process.kill by raw PID — Windows PID reuse!)
+      fs.writeFileSync(stopTuiFile, '1', 'utf8');
       await hostDone;
       process.exitCode = undefined;
     } finally {
+      fs.writeFileSync(stopAllFile, '1', 'utf8');
       if (prevBin === undefined) delete process.env.QED_CODEX_BIN;
       else process.env.QED_CODEX_BIN = prevBin;
     }
@@ -2625,6 +2625,8 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
     // exact strict order `cutRename -> server #2 -> resume -> TUI #2` without premature timer takeover!
     {
       const traceFile = path.join(dir, 'hb-trace.log');
+      const stopTuiFile = path.join(dir, 'hb-stop-tui');
+      const stopAllFile = path.join(dir, 'hb-stop-all');
       const fakeBin = path.join(dir, 'fake-codex-hb.mjs');
       fs.writeFileSync(
         fakeBin,
@@ -2632,13 +2634,11 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
           `import fs from 'node:fs';`,
           `const args = process.argv.slice(2);`,
           `const trace = ${JSON.stringify(traceFile)};`,
-          `if (args[0] === 'app-server') {`,
-          `  fs.appendFileSync(trace, 'server:start:' + process.pid + '\\n');`,
-          `  setInterval(() => {}, 1000);`,
-          `} else {`,
-          `  fs.appendFileSync(trace, 'tui:start:' + process.pid + '\\n');`,
-          `  setInterval(() => {}, 1000);`,
-          `}`,
+          `const stopTui = ${JSON.stringify(stopTuiFile)};`,
+          `const stopAll = ${JSON.stringify(stopAllFile)};`,
+          `const isServer = args[0] === 'app-server';`,
+          `fs.appendFileSync(trace, (isServer ? 'server:start:' : 'tui:start:') + process.pid + '\\n');`,
+          `setInterval(() => { if (fs.existsSync(stopAll) || (!isServer && fs.existsSync(stopTui))) process.exit(0); }, 20);`,
         ].join('\n'),
         'utf8',
       );
@@ -2707,11 +2707,11 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
         expect(idxRes).toBeGreaterThan(idxSrv2);
         expect(idxTui2).toBeGreaterThan(idxRes);
 
-        const lastTuiPid = Number(readTrace().filter((l) => l.startsWith('tui:start:')).at(-1)!.split(':')[2]);
-        process.kill(lastTuiPid);
+        fs.writeFileSync(stopTuiFile, '1', 'utf8');
         await hostDone;
         process.exitCode = undefined;
       } finally {
+        fs.writeFileSync(stopAllFile, '1', 'utf8');
         if (hbStop) clearInterval(hbStop);
         if (hbSrv) clearInterval(hbSrv);
         if (prevBin === undefined) delete process.env.QED_CODEX_BIN;
@@ -2966,6 +2966,8 @@ describe('CodexDriver.spawn serverArgs vs tuiArgs separation (T-339)', () => {
 
   it('runCodexHost passes serverArgs only to app-server and tuiArgs only to resume --remote across start, thread switch and reload', async () => {
     const logFile = path.join(dir, 'argv.jsonl');
+    const stopTuiFile = path.join(dir, 'argv-stop-tui');
+    const stopAllFile = path.join(dir, 'argv-stop-all');
     const fakeBin = path.join(dir, 'fake-codex-argv.mjs');
     fs.writeFileSync(
       fakeBin,
@@ -2973,8 +2975,10 @@ describe('CodexDriver.spawn serverArgs vs tuiArgs separation (T-339)', () => {
         `import fs from 'node:fs';`,
         `const args = process.argv.slice(2);`,
         `const kind = args[0] === 'app-server' ? 'server' : 'tui';`,
+        `const stopTui = ${JSON.stringify(stopTuiFile)};`,
+        `const stopAll = ${JSON.stringify(stopAllFile)};`,
         `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ kind, pid: process.pid, args }) + '\\n');`,
-        `setInterval(() => {}, 1000);`,
+        `setInterval(() => { if (fs.existsSync(stopAll) || (kind === 'tui' && fs.existsSync(stopTui))) process.exit(0); }, 20);`,
       ].join('\n'),
       'utf8',
     );
@@ -3039,13 +3043,12 @@ describe('CodexDriver.spawn serverArgs vs tuiArgs separation (T-339)', () => {
         expect(t.args.join(' ')).not.toMatch(/sandbox_mode|approval_policy|mcp_servers/);
       }
 
-      process.kill(tuis[2].pid);
+      // Signal TUI #3 via its own stop file (never process.kill already-exited PIDs — Windows PID reuse kills unrelated tests!)
+      fs.writeFileSync(stopTuiFile, '1', 'utf8');
       await hostDone;
       process.exitCode = undefined;
     } finally {
-      for (const e of readEvents()) {
-        try { process.kill(e.pid); } catch { /* exited */ }
-      }
+      fs.writeFileSync(stopAllFile, '1', 'utf8');
     }
   });
 });

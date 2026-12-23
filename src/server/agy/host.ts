@@ -42,12 +42,16 @@ import { CascadeEngine, serverReady } from './cascade.js';
 import { CascadeRoute } from './cascade-route.js';
 import { agyBridgeToken } from '../providers/agy.js';
 import { qedHome } from '../../shared/settings.js';
+import { writeFileAtomic } from '../../shared/store.js';
 import { dropServerProfile, prepareTerminalHome } from './profile.js';
 
 export interface AgyHostSpec {
   /** Present only for interactive, writable sessions on 1.6+. */
   server?: { home: string; args: string[]; provider: boolean };
+  /** 0 lets the host bind an ephemeral port directly on 127.0.0.1 (no freePort TOCTOU race). */
   port: number;
+  /** Optional path where the host atomically publishes `{ port, tokenHash }` once listening. */
+  portFile?: string;
   /** per-session 32-byte auth token required in `Authorization: Bearer <token>` (T-279 K2) */
   token: string;
   /** the session's journal */
@@ -76,6 +80,11 @@ const HOST_REQUEST_MS = 60_000;
 /** The biggest frame of the server. */
 const MAX_FRAME = 64 * 1024 * 1024;
 
+/** SHA-256 hex digest of a host session token (published next to the bound port so stale files never match). */
+export function hostTokenHash(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
 function tokenMatches(expected: string, actual: string): boolean {
   if (!expected || !actual) return false;
   const a = createHash('sha256').update(expected, 'utf8').digest();
@@ -85,7 +94,7 @@ function tokenMatches(expected: string, actual: string): boolean {
 
 export function readSpec(file: string): AgyHostSpec {
   const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<AgyHostSpec>;
-  if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port <= 0 || raw.port > 65535) throw new Error('нет порта');
+  if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 0 || raw.port > 65535) throw new Error('нет порта');
   if (typeof raw.token !== 'string' || !raw.token.trim()) throw new Error('нет токена');
   if (typeof raw.journal !== 'string' || !raw.journal) throw new Error('нет журнала');
   if (!raw.acp || typeof raw.acp.file !== 'string' || !Array.isArray(raw.acp.args)) throw new Error('нет команды agy');
@@ -94,6 +103,7 @@ export function readSpec(file: string): AgyHostSpec {
     throw new Error('неверные настройки локального сервера Antigravity');
   return {
     port: raw.port,
+    ...(typeof raw.portFile === 'string' && raw.portFile ? { portFile: raw.portFile } : {}),
     token: raw.token.trim(),
     journal: raw.journal,
     ...(typeof raw.conversation === 'string' && raw.conversation ? { conversation: raw.conversation } : {}),
@@ -192,6 +202,7 @@ export class AgyHost {
   private readonly pending = new Set<WebSocket>();
   private live = false;
   private wss: WebSocketServer | null = null;
+  private boundPort: number;
   private buf = '';
   /** the conversation agy holds now (its `sessionId`) and how the server opened it */
   sessionId: string | null = null;
@@ -231,9 +242,15 @@ export class AgyHost {
 
   constructor(spec: AgyHostSpec, opts: AgyHostOptions = {}) {
     this.spec = spec;
+    this.boundPort = spec.port;
     this.interactive = opts.interactive === true;
     this.isTuiBusy = opts.isTuiBusy ?? ((pid, sid) => cascadeBusy(pid, process.env[AGY_LS_TOKEN_ENV] ?? '', sid));
     this.tuiPollMs = opts.tuiPollMs ?? TUI_BUSY_POLL_MS;
+  }
+
+  /** Actual bound local WebSocket port (0 until listening when `spec.port === 0`). */
+  get port(): number {
+    return this.boundPort;
   }
 
   /** A line of the journal, then to the server if it listens. */
@@ -566,6 +583,20 @@ export class AgyHost {
       },
     });
     this.wss = wss;
+    wss.on('listening', () => {
+      if (this.exiting) return;
+      const addr = wss.address();
+      const actual = addr && typeof addr === 'object' ? addr.port : 0;
+      if (actual > 0) this.boundPort = actual;
+      if (this.spec.portFile && actual > 0) {
+        try {
+          writeFileAtomic(this.spec.portFile, JSON.stringify({ port: actual, tokenHash: hostTokenHash(this.spec.token) }), { mode: 0o600 });
+        } catch (e) {
+          say(`QED: порт Antigravity не записан: ${(e as Error).message}`);
+          this.stop(1);
+        }
+      }
+    });
     wss.on('error', (e) => {
       say(`QED: порт ${this.spec.port} для сервера QED не открыт: ${e.message}`);
       this.stop(1);
