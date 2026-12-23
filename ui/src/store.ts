@@ -53,7 +53,7 @@ import { share, shareMap, shareSet } from './lib/share';
 import { crossingsOf, fixingOf } from './lib/plans';
 import type { OverlapAlert, TaskPlan } from '@shared/api';
 import { keepBodies } from './lib/taskbody';
-import { callsPerson, reviewOf } from './lib/sessionstate';
+import { callsPerson, reviewOf, taskHoldOf, type BoardHolds, type TaskHold } from './lib/sessionstate';
 import { isChat } from './lib/text';
 
 /** «Сессии» (T-108): the sessions over the whole screen under the header — the list, the chat or terminal, the task. */
@@ -724,6 +724,7 @@ export function markServerStopped(): void {
  * changes one card redraws that card, not the board.
  */
 export function applyState(app: AppState): void {
+  const afterApply: { waiting?: Set<string>; follow: Array<{ id: string; before: CallKind; after: CallKind }> } = { follow: [] };
   setState((s) => {
     // a server older than T-030 sends no `away`
     const away = share(s.away, Array.isArray(app.away) ? app.away : []);
@@ -749,6 +750,16 @@ export function applyState(app: AppState): void {
     const childSessions = shareMap(s.childSessions, nextChildren);
     // a server older than T-072 sends neither: no second opinion, no other models
     const reviews = shareMap(s.reviews, new Map((Array.isArray(app.reviews) ? app.reviews : []).map((r) => [r.task, r])));
+    // a card the board has whole keeps its body when the state cut it (T-227): equal, it is not drawn again
+    const tasks = share(s.tasks, keepBodies(sameRepo ? s.tasks : [], [...app.tasks].sort(byId)));
+    // a server older than T-067 sends none
+    const releases = shareMap(s.releases, new Map((Array.isArray(app.releases) ? app.releases : []).map((r) => [r.task, r])));
+    // a server older than T-193 sends neither: no reason on the cards, no card «Перезапусти сервер»
+    const mergeWaits = shareMap(
+      s.mergeWaits,
+      new Map((Array.isArray(app.merge_waits) ? app.merge_waits : []).filter((w) => !!w && typeof w.task === 'string').map((w) => [w.task, w])),
+    );
+    const nextHolds: BoardHolds = { tasks: tasksById(tasks), mergeWaits, releases };
     // a session QED ended with its task closed, killed manually, or ended on the phone loses its tab here too (T-277)
     const sessionOrder = s.sessionOrderHold ? s.sessionOrder : share(s.sessionOrder, sessionOrderOf(app.session_order));
     const byNext = sessionsById(sessions);
@@ -770,8 +781,31 @@ export function applyState(app: AppState): void {
     const dockOpen = tabs.length === 0 && phone ? false : s.dock.open;
     // a call for attention lasts while its session waits — as with a single session message: after a restart the
     // sessions it called for are over, and «(N) QED» must not come back for them; another project's waits count too;
-    // one that waits only for its second opinion calls nobody (T-180)
-    const waiting = new Set([...sessions, ...away].filter((x) => callsPerson(x, reviewOf(x, reviews))).map((x) => x.session_id));
+    // one that waits only for review (T-180), automatic merge queue or active release (T-365) calls nobody
+    const waiting = new Set(
+      [...sessions, ...away].filter((x) => callsPerson(x, reviewOf(x, reviews), taskHoldOf(x, nextHolds))).map((x) => x.session_id),
+    );
+    afterApply.waiting = waiting;
+    // If an obstacle (merge_waits) arrived in `state` for an already-open silent waiting session in the same repo, start its call
+    if (sameRepo) {
+      const prevHolds = holdsOf(s);
+      const prevById = sessionsById(s.sessions);
+      for (const x of sessions) {
+        const prev = prevById.get(x.session_id);
+        if (!prev || prev.state !== 'waiting' || x.state !== 'waiting') continue;
+        const before = callKind(prev, reviewOf(prev, s.reviews), taskHoldOf(prev, prevHolds));
+        const after = callKind(x, reviewOf(x, reviews), taskHoldOf(x, nextHolds));
+        if (before === null && after !== null) afterApply.follow.push({ id: x.session_id, before, after });
+      }
+      const prevAway = new Map(s.away.map((a) => [a.session_id, a]));
+      for (const a of away) {
+        const prev = prevAway.get(a.session_id);
+        if (!prev || prev.state !== 'waiting' || a.state !== 'waiting') continue;
+        const before = callKind(prev, prev.review, taskHoldOf(prev));
+        const after = callKind(a, a.review, taskHoldOf(a));
+        if (before === null && after !== null) afterApply.follow.push({ id: a.session_id, before, after });
+      }
+    }
     const attention = new Set<string>();
     for (const id of s.attention) if (waiting.has(id)) attention.add(id);
     const keep = (id: string | null) => sameRepo && !!id && app.tasks.some((t) => t.id === id);
@@ -784,8 +818,7 @@ export function applyState(app: AppState): void {
       editing: keep(s.editing) ? s.editing : null,
       cardMenu: s.cardMenu && keep(s.cardMenu.task) ? s.cardMenu : null,
       recent: share(s.recent, app.recent),
-      // a card the board has whole keeps its body when the state cut it (T-227): equal, it is not drawn again
-      tasks: share(s.tasks, keepBodies(sameRepo ? s.tasks : [], [...app.tasks].sort(byId))),
+      tasks,
       records: share(s.records, app.records),
       sessions,
       childSessions,
@@ -796,10 +829,8 @@ export function applyState(app: AppState): void {
       projectDocks,
       graph: share(s.graph, app.graph),
       linking: shareSet(s.linking, new Set(app.linking)),
-      // a server older than T-067 sends none
-      releases: shareMap(s.releases, new Map((Array.isArray(app.releases) ? app.releases : []).map((r) => [r.task, r]))),
-      // a server older than T-193 sends neither: no reason on the cards, no card «Перезапусти сервер»
-      mergeWaits: shareMap(s.mergeWaits, new Map((Array.isArray(app.merge_waits) ? app.merge_waits : []).filter((w) => !!w && typeof w.task === 'string').map((w) => [w.task, w]))),
+      releases,
+      mergeWaits,
       build: share(s.build, app.build ?? null),
       // a server older than T-239 sends none: no plans, no crossings on the cards
       plans: shareMap(s.plans, new Map((Array.isArray(app.plans) ? app.plans : []).filter((p) => !!p && typeof p.task === 'string' && typeof p.text === 'string').map((p) => [p.task, p]))),
@@ -828,6 +859,10 @@ export function applyState(app: AppState): void {
         : {}),
     };
   });
+  if (afterApply.waiting) {
+    for (const id of [...attentionTimers.keys()]) if (!afterApply.waiting.has(id)) cancelAttentionTimer(id);
+  }
+  for (const x of afterApply.follow) followAttention(x.id, x.before, x.after);
 }
 
 /**
@@ -891,9 +926,22 @@ export function applyServer(msg: ServerMessage): void {
     case 'state':
       applyState(msg.state);
       return;
-    case 'task':
-      setState((s) => ({ tasks: upsert(s.tasks, msg.task) }));
+    case 'task': {
+      // merge=waiting / conflict / failed / none changes whether its task's sessions call the person (T-365)
+      const prevHolds = holdsOf(state);
+      const mine = state.sessions.filter((x) => x.task === msg.task.id);
+      const before = new Map(mine.map((x) => [x.session_id, callKind(x, reviewOf(x, state.reviews), taskHoldOf(x, prevHolds))]));
+      setState((s) => {
+        const tasks = upsert(s.tasks, msg.task);
+        const nextHolds: BoardHolds = { tasks: tasksById(tasks), mergeWaits: s.mergeWaits, releases: s.releases };
+        let attention = s.attention;
+        for (const x of s.sessions) if (x.task === msg.task.id) attention = settledAttention(attention, x, reviewOf(x, s.reviews), taskHoldOf(x, nextHolds));
+        return { tasks, attention };
+      });
+      const nextHolds = holdsOf(state);
+      for (const x of mine) followAttention(x.session_id, before.get(x.session_id), callKind(x, reviewOf(x, state.reviews), taskHoldOf(x, nextHolds)));
       return;
+    }
     case 'task-removed':
       setState((s) => ({
         tasks: s.tasks.filter((t) => t.id !== msg.id),
@@ -920,7 +968,8 @@ export function applyServer(msg: ServerMessage): void {
       const prev = sessionsById(state.sessions).get(next.session_id);
       // the WebSocket has it: a state after this message knows it (`upsertSession` marks its own answer again)
       fresh.delete(next.session_id);
-      const before = prev ? callKind(prev, reviewOf(prev, state.reviews)) : undefined;
+      const curHolds = holdsOf(state);
+      const before = prev ? callKind(prev, reviewOf(prev, state.reviews), taskHoldOf(prev, curHolds)) : undefined;
       setState((s) => {
         const sessions = upsertSessionIn(s.sessions, next);
         const tabs =
@@ -929,7 +978,7 @@ export function applyServer(msg: ServerMessage): void {
             : s.dock.tabs;
         return {
           sessions,
-          attention: settledAttention(s.attention, next, reviewOf(next, s.reviews)),
+          attention: settledAttention(s.attention, next, reviewOf(next, s.reviews), taskHoldOf(next, holdsOf(s))),
           projectOrder: orderProjects(s.projectOrder, s.repo, sessions, s.away),
           ...(tabs !== s.dock.tabs ? { dock: { ...s.dock, tabs } } : {}),
         };
@@ -937,7 +986,7 @@ export function applyServer(msg: ServerMessage): void {
       // its tab goes (boot.ts): the board says why — once, on the end itself, not on a repeat of it
       if (isLive(prev) && closedWithTask(next)) addToast('success', `Задача закрыта: ${taskRef(next.task, tasksById(state.tasks).get(next.task)?.title)}`);
       else if (isLive(prev) && closedByChat(next)) addToast('info', next.chat_title ? `Чат закрыт: «${next.chat_title}»` : 'Чат закрыт');
-      followAttention(next.session_id, before, callKind(next, reviewOf(next, state.reviews)));
+      followAttention(next.session_id, before, callKind(next, reviewOf(next, state.reviews), taskHoldOf(next, holdsOf(state))));
       return;
     }
     case 'away': {
@@ -948,11 +997,15 @@ export function applyServer(msg: ServerMessage): void {
       setState((s) => {
         const rest = s.away.filter((x) => x.session_id !== next.session_id);
         const away = isLive(next) ? [...rest, next].sort((a, b) => (Date.parse(a.started) || 0) - (Date.parse(b.started) || 0)) : rest;
-        return { away, attention: settledAttention(s.attention, next, next.review), projectOrder: orderProjects(s.projectOrder, s.repo, s.sessions, away) };
+        return {
+          away,
+          attention: settledAttention(s.attention, next, next.review, taskHoldOf(next)),
+          projectOrder: orderProjects(s.projectOrder, s.repo, s.sessions, away),
+        };
       });
       if (isLive(prev) && closedWithTask(next)) addToast('success', `Задача закрыта: ${next.repo_name} · ${taskRef(next.task, next.title || undefined)}`);
       else if (isLive(prev) && closedByChat(next)) addToast('info', next.chat_title ? `Чат закрыт: ${next.repo_name} · «${next.chat_title}»` : `Чат закрыт: ${next.repo_name}`);
-      followAttention(next.session_id, prev ? callKind(prev, prev.review) : undefined, callKind(next, next.review));
+      followAttention(next.session_id, prev ? callKind(prev, prev.review, taskHoldOf(prev)) : undefined, callKind(next, next.review, taskHoldOf(next)));
       return;
     }
     case 'session-order':
@@ -1001,28 +1054,40 @@ export function applyServer(msg: ServerMessage): void {
         return { linking, linkErrors };
       });
       return;
-    case 'release':
+    case 'release': {
+      // active release silences calls («идёт выкладка»), failed/finished resumes normal calling rules (T-365)
+      const prevHolds = holdsOf(state);
+      const mine = state.sessions.filter((x) => x.task === msg.task);
+      const before = new Map(mine.map((x) => [x.session_id, callKind(x, reviewOf(x, state.reviews), taskHoldOf(x, prevHolds))]));
       setState((s) => {
         const releases = new Map(s.releases);
         if (msg.release) releases.set(msg.task, msg.release);
         else releases.delete(msg.task);
-        return { releases };
+        const nextHolds: BoardHolds = { tasks: tasksById(s.tasks), mergeWaits: s.mergeWaits, releases };
+        let attention = s.attention;
+        for (const x of s.sessions) if (x.task === msg.task) attention = settledAttention(attention, x, reviewOf(x, s.reviews), taskHoldOf(x, nextHolds));
+        return { releases, attention };
       });
+      const nextHolds = holdsOf(state);
+      for (const x of mine) followAttention(x.session_id, before.get(x.session_id), callKind(x, reviewOf(x, state.reviews), taskHoldOf(x, nextHolds)));
       return;
+    }
     case 'review': {
       // the sessions of the task stop or start calling with it (T-180): «ждёт второе мнение» calls nobody
       const was = state.reviews.get(msg.task);
       const now = msg.review ?? undefined;
+      const curHolds = holdsOf(state);
       const mine = state.sessions.filter((x) => x.task === msg.task);
       setState((s) => {
         const reviews = new Map(s.reviews);
         if (msg.review) reviews.set(msg.task, msg.review);
         else reviews.delete(msg.task);
+        const holds = holdsOf(s);
         let attention = s.attention;
-        for (const x of mine) attention = settledAttention(attention, x, now);
+        for (const x of mine) attention = settledAttention(attention, x, now, taskHoldOf(x, holds));
         return { reviews, attention };
       });
-      for (const x of mine) followAttention(x.session_id, callKind(x, was), callKind(x, now));
+      for (const x of mine) followAttention(x.session_id, callKind(x, was, taskHoldOf(x, curHolds)), callKind(x, now, taskHoldOf(x, holdsOf(state))));
       return;
     }
     case 'task-images':
@@ -1069,9 +1134,14 @@ export function applyServer(msg: ServerMessage): void {
 export const ATTENTION_DELAY_MS = 2000;
 const attentionTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+function holdsOf(s: Pick<UiState, 'tasks' | 'mergeWaits' | 'releases'>): BoardHolds {
+  return { tasks: tasksById(s.tasks), mergeWaits: s.mergeWaits, releases: s.releases };
+}
+
 /** How a session calls for the person (`callsPerson`): a question at once, a wait after ATTENTION_DELAY_MS; null — it does not. */
 type CallKind = 'waiting' | 'needs_input' | null;
-const callKind = (x: SessionInfo, run: ReviewRun | null | undefined): CallKind => (callsPerson(x, run) ? (x.state as 'waiting' | 'needs_input') : null);
+const callKind = (x: SessionInfo | AwaySession, run: ReviewRun | null | undefined, hold?: TaskHold | null): CallKind =>
+  callsPerson(x, run, hold) ? (x.state as 'waiting' | 'needs_input') : null;
 
 function cancelAttentionTimer(id: string): void {
   const t = attentionTimers.get(id);
@@ -1080,16 +1150,21 @@ function cancelAttentionTimer(id: string): void {
   attentionTimers.delete(id);
 }
 
-/** A session no longer waiting for the user — or waiting only for its second opinion (T-180) — ends its call for attention. */
-function settledAttention(attention: ReadonlySet<string>, next: SessionInfo, run: ReviewRun | null | undefined): ReadonlySet<string> {
-  if (callsPerson(next, run) || !attention.has(next.session_id)) return attention;
+/** A session no longer waiting for the user — or waiting only for review/merge/release (T-180, T-365) — ends its call. */
+function settledAttention(
+  attention: ReadonlySet<string>,
+  next: SessionInfo | AwaySession,
+  run: ReviewRun | null | undefined,
+  hold?: TaskHold | null,
+): ReadonlySet<string> {
+  if (callsPerson(next, run, hold) || !attention.has(next.session_id)) return attention;
   const cleared = new Set(attention);
   cleared.delete(next.session_id);
   return cleared;
 }
 
 /**
- * How a session calls changed (its own project's or another's; its state, or the second opinion of its task — T-180):
+ * How a session calls changed (its own project's or another's; its state, or its task's review/merge/release — T-180, T-365):
  * any change ends a pending call; `needs_input` calls at once, `waiting` — if it still waits ATTENTION_DELAY_MS later.
  * `before` undefined — a session seen for the first time.
  */
@@ -1114,7 +1189,7 @@ function followAttention(id: string, before: CallKind | undefined, after: CallKi
 function callAttention(id: string): void {
   setState((s) => {
     const cur = sessionsById(s.sessions).get(id) ?? s.away.find((x) => x.session_id === id);
-    if (!cur || !callsPerson(cur, reviewOf(cur, s.reviews)) || s.attention.has(id)) return {};
+    if (!cur || !callsPerson(cur, reviewOf(cur, s.reviews), taskHoldOf(cur, holdsOf(s))) || s.attention.has(id)) return {};
     const here = sessionsById(s.sessions).has(id);
     const visible = here && shownSession(s) === id && typeof document !== 'undefined' && document.hasFocus();
     return visible ? {} : { attention: new Set(s.attention).add(id) };

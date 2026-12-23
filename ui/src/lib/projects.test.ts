@@ -84,11 +84,45 @@ describe('orderProjects: «Открытые» never jump', () => {
     expect(openProjects(orderProjects([], QED, [], list), QED, [], list).map((p) => p.name)).toEqual(['shop-api', 'photo-sorter']);
   });
 
-  it('the dot: Claude waits in another project — `waiting` or `needs_input`, not «ждёт субагентов»', () => {
+  it('the dot: Claude waits in another project — `waiting` or `needs_input`, not «ждёт субагентов», merge queue or active release', () => {
     expect(waitsElsewhere([away('b', SCI, 'background'), away('d', FB2, 'running')])).toBe(false);
+    expect(waitsElsewhere([away('b', SCI, 'waiting', undefined, { task_status: 'done', merge: 'waiting' })])).toBe(false);
+    expect(waitsElsewhere([away('b', SCI, 'waiting', undefined, { task_status: 'done', release: { task: 'T-004', status: 'running', started: '', base: 'a', head: 'b' } })])).toBe(false);
+    expect(
+      waitsElsewhere([
+        away('b', SCI, 'waiting', undefined, {
+          task_status: 'done',
+          merge: 'waiting',
+          merge_wait: { task: 'T-004', reason: 'dirty', message: 'незакоммиченные правки' },
+        }),
+      ]),
+    ).toBe(true);
+    expect(waitsElsewhere([away('b', SCI, 'waiting', undefined, { task_status: 'done', merge: 'waiting', last_ask: 'Тебе: проверить?' })])).toBe(true);
     expect(waitsElsewhere([away('b', SCI, 'waiting')])).toBe(true);
     expect(waitsElsewhere([away('b', SCI, 'needs_input', undefined, { task: null, chat: true })])).toBe(true);
     expect(waitsElsewhere([])).toBe(false);
+  });
+
+  it('T-365: openProjects и projectMenu не считают ожиданием слияние и выкладку ни в открытом, ни в другом проекте', () => {
+    const sessions = [session('a', 'waiting'), session('b', 'waiting', undefined, { task: 'T-003' })];
+    const holds = {
+      tasks: new Map([
+        ['T-002', { status: 'done' as const, merge: 'waiting' as const }],
+        ['T-003', { status: 'done' as const, merge: 'none' as const }],
+      ]),
+      releases: new Map([['T-003', { task: 'T-003', status: 'running' as const, started: '', base: 'a', head: 'b' }]]),
+    };
+    const list = [away('c', SCI, 'waiting', undefined, { task_status: 'done', merge: 'waiting' })];
+    const order = orderProjects([], QED, sessions, list);
+    expect(openProjects(order, QED, sessions, list, undefined, holds)).toEqual([
+      { root: QED.root, name: 'qed', live: 2, waiting: 0, current: true },
+      { root: SCI, name: 'shop-api', live: 1, waiting: 0, current: false },
+    ]);
+    const menu = projectMenu(NO_PREFS, order, QED, sessions, list, [], undefined, holds);
+    expect(menu.opened.map((p) => [p.name, p.live, p.waiting])).toEqual([
+      ['qed', 2, 0],
+      ['shop-api', 1, 0],
+    ]);
   });
 });
 

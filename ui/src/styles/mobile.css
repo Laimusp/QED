@@ -850,6 +850,10 @@
   .ps-dots i.accent {
     background: var(--accent);
   }
+  /* waits in automatic merge queue (T-365): static lilac of its glyph — it calls nobody */
+  .ps-dots i.merge {
+    background: var(--merge);
+  }
   .ps-dots i.on {
     width: 8px;
     height: 8px;
@@ -1109,9 +1113,11 @@
     color: var(--fg-2);
     font-size: var(--fs-13);
   }
-  /* Claude waits for the person: its question, after a yellow mark */
-  .ps-l2.ask {
-    color: var(--fg-1);
+  /* Second lines stay dark grey across all states, keeping the amber dot mark for real asks (T-365) */
+  .ps-l2.ask,
+  .ps-row.on .ps-l2,
+  .ps-row:active .ps-l2 {
+    color: var(--fg-2);
   }
   .ps-l2.ask::before {
     content: '';

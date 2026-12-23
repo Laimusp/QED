@@ -38,6 +38,15 @@ describe('dotTone / sessionDots: a dot per tab in the colour of its glyph', () =
     expect(dotTone(session('a', 'starting'))).toBe('dim');
     expect(dotTone(session('a', 'ended'))).toBe('dim');
     expect(dotTone(undefined)).toBe('dim');
+    // T-365: merge queue → lilac ('merge'), active release → accent, obstacle/question → warn
+    expect(dotTone(session('a', 'waiting'), undefined, { task: { status: 'done', merge: 'waiting' } })).toBe('merge');
+    expect(dotTone(session('a', 'waiting'), undefined, { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'running', started: '', base: 'a', head: 'b' } })).toBe('accent');
+    expect(
+      dotTone(session('a', 'waiting'), undefined, {
+        task: { status: 'done', merge: 'waiting' },
+        mergeWait: { task: 'T-002', reason: 'trust', message: 'подтверди' },
+      }),
+    ).toBe('warn');
   });
 
   it('the order of the tabs (the swipe follows it), the one on screen marked; a tab the board does not know yet — grey', () => {
@@ -139,6 +148,39 @@ describe('waitingBesides / nextWaiting: the yellow number and where it leads', (
   it('nobody waits, or only the one on screen — nowhere to go', () => {
     expect(nextWaiting([session('a', 'running')], [], null)).toBeNull();
     expect(nextWaiting([session('a', 'waiting')], [], 'a')).toBeNull();
+  });
+
+  it('T-365: ожидание слияния и выкладка не попадают в жёлтый счётчик, nextWaiting и группу «Ждут тебя» на телефоне', () => {
+    const holds = {
+      tasks: new Map([
+        ['T-002', { status: 'done' as const, merge: 'waiting' as const }],
+        ['T-003', { status: 'done' as const, merge: 'none' as const }],
+      ]),
+      releases: new Map([['T-003', { task: 'T-003', status: 'running' as const, started: '', base: 'a', head: 'b' }]]),
+    };
+    const sessions = [session('a', 'waiting', undefined, { task: 'T-002' }), session('b', 'waiting', undefined, { task: 'T-003' })];
+    const others = [
+      away('m1', WB, 'waiting', undefined, { task_status: 'done', merge: 'waiting' }),
+      away('r1', SCI, 'waiting', undefined, { task_status: 'done', release: { task: 'T-004', status: 'running', started: '', base: 'a', head: 'b' } }),
+    ];
+    expect(waitingBesides(sessions, others, null, undefined, holds)).toBe(0);
+    expect(nextWaiting(sessions, others, null, undefined, holds)).toBeNull();
+    expect(pickGroups(false, [], others, QED, 'qed')).toEqual([{ kind: 'here', name: null }]);
+    // dot strip renders lilac for merge wait and accent for active release
+    const byId = new Map(sessions.map((x) => [x.session_id, x]));
+    expect(sessionDots(['a', 'b'], byId, 'a', undefined, holds)).toEqual([
+      { session: 'a', tone: 'merge', on: true },
+      { session: 'b', tone: 'accent', on: false },
+    ]);
+    // obstacle in another project brings it back into the waiting group and nextWaiting
+    const blocked = away('m2', WB, 'waiting', undefined, {
+      task_status: 'done',
+      merge: 'waiting',
+      merge_wait: { task: 'T-004', reason: 'deps', message: 'зависит от T-001' },
+    });
+    expect(waitingBesides(sessions, [...others, blocked], null, undefined, holds)).toBe(1);
+    expect(nextWaiting(sessions, [...others, blocked], null, undefined, holds)).toBe('m2');
+    expect(pickGroups(false, [], [...others, blocked], QED, 'qed')[1]).toEqual({ kind: 'waiting', sessions: [blocked] });
   });
 });
 

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SessionInfo, SessionState } from '@shared/api';
+import type { SessionInfo, SessionState, Task } from '@shared/api';
 import { appBadge, startNotifications, windowTitle } from './notify';
-import { applyServer, markServerStopped, resetStore } from './store';
+import { applyServer, applyState, ATTENTION_DELAY_MS, markServerStopped, resetStore } from './store';
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const api = () => ({ setAppBadge: vi.fn(async (_n?: number) => {}), clearAppBadge: vi.fn(async () => {}) });
@@ -113,5 +113,49 @@ describe('startNotifications: the badge follows «Ждут тебя · N»', () 
     markServerStopped();
     expect(badge.clearAppBadge).toHaveBeenCalledTimes(2);
     expect(document.title).toBe('QED');
+  });
+
+  it('T-365: ожидание слияния и активная выкладка (и в других проектах) не ставят счётчик на кнопке и в заголовке окна', () => {
+    const task: Task = {
+      id: 'T-001',
+      title: 'Очередь',
+      status: 'done',
+      created: '',
+      updated: '',
+      parent: null,
+      depends_on: [],
+      related: [],
+      tags: [],
+      files: [],
+      decisions: [],
+      sessions: [],
+      linked: true,
+      merge: 'waiting',
+      body: '',
+      path: '',
+    };
+    applyState({
+      repo: null,
+      tasks: [task],
+      records: [],
+      sessions: [session('a', 'waiting', 'T-001')],
+      graph: { nodes: [], edges: [] },
+      recent: [],
+      linking: [],
+      away: [{ ...session('b', 'waiting', 'T-002'), repo: 'C:\\other', repo_name: 'other', title: 'Другая', task_status: 'done', merge: 'waiting' }],
+    });
+    expect(badge.setAppBadge).not.toHaveBeenCalled();
+    expect(document.title).toBe('QED');
+
+    // active release stays silent (release before task avoids a flicker); failed release raises count to 1
+    applyServer({ type: 'release', task: 'T-001', release: { task: 'T-001', status: 'running', started: '', base: 'a', head: 'b' } });
+    applyServer({ type: 'task', task: { ...task, merge: 'none' } });
+    expect(badge.setAppBadge).not.toHaveBeenCalled();
+    expect(document.title).toBe('QED');
+
+    applyServer({ type: 'release', task: 'T-001', release: { task: 'T-001', status: 'failed', started: '', base: 'a', head: 'b', reason: 'сбой' } });
+    expect(badge.setAppBadge).toHaveBeenLastCalledWith(1);
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
+    expect(document.title).toBe('(1) QED');
   });
 });

@@ -90,6 +90,8 @@ describe('tooltips', () => {
     expect(nodeTitle({ id: 'T-001', kind: 'task', label: 'Хранилище задач', status: 'backlog', live: null })).toBe('T-001 «Хранилище задач» — в очереди');
     expect(nodeTitle({ id: 'D-1', kind: 'record', label: 'Кэш в памяти', status: 'accepted' })).toBe('D-1 «Кэш в памяти» — действует');
     expect(nodeTitle({ id: 'T-009', kind: 'task', label: '', status: 'done' })).toBe('T-009 — готова');
+    expect(nodeTitle({ id: 'T-010', kind: 'task', label: 'Слияние', status: 'done', live: 'merge' })).toBe('T-010 «Слияние» — готова, ждёт слияния');
+    expect(nodeTitle({ id: 'T-011', kind: 'task', label: 'Выкладка', status: 'done', live: 'release' })).toBe('T-011 «Выкладка» — готова, идёт выкладка');
   });
 });
 

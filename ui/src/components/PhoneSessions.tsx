@@ -8,7 +8,7 @@ import { DRAG_THRESHOLD, autoScrollDelta, groupDragBounds, measureRows, neighbor
 import { motionMs } from '../lib/motion';
 import { nextWaiting, pickGroups, rowEnd, rowWho, sessionDots, sessionsText, stopNote, stopQuestion, waitingBesides, waitingText, type RowEnd } from '../lib/phonesessions';
 import { moveItem, withPins } from '../lib/projects';
-import { reviewOf, reviewWho, shownLabel, shownState } from '../lib/sessionstate';
+import { reviewOf, reviewWho, shownLabel, shownState, taskHoldOf, type TaskHold } from '../lib/sessionstate';
 import { askText, chatTitle, waitingCount } from '../lib/text';
 import { isLive, openTabTask, sessionsById, setDockOpen, setPickerOpen, setSessionsAll, tasksById, useStore } from '../store';
 import { agentWho, glyphTitle } from '../lib/agent';
@@ -20,17 +20,17 @@ import { PhoneNewChatButton } from './PhoneNewChatButton';
  * The glyph's state of a tab's session: a live one's own (asleep at the limit — the limit; waiting only for its second
  * opinion — that, T-180), an ended one's end.
  */
-function stateOf(s: SessionInfo | undefined, run: ReviewRun | undefined) {
+function stateOf(s: SessionInfo | undefined, run: ReviewRun | undefined, hold?: TaskHold) {
   if (!s) return null;
-  return isLive(s) ? shownState(s, run) : s.state === 'crashed' ? 'crashed' : 'ended';
+  return isLive(s) ? shownState(s, run, hold) : s.state === 'crashed' ? 'crashed' : 'ended';
 }
 
 /** What a row says under its name: Claude's question while it waits for the person, who looks at its second opinion, else the state. */
-function whatOf(s: SessionInfo, run: ReviewRun | undefined): { text: string; ask: boolean } {
-  const shown = stateOf(s, run);
+function whatOf(s: SessionInfo, run: ReviewRun | undefined, hold?: TaskHold): { text: string; ask: boolean } {
+  const shown = stateOf(s, run, hold);
   if (shown === 'review' && run) return { text: reviewWho(run, Date.now(), agentWho(agentOf(s))), ask: false };
   if (shown === 'waiting' || shown === 'needs_input') return { text: askText(s.last_ask) || SESSION_STATE_LABEL[s.state], ask: true };
-  if (isLive(s)) return { text: shownLabel(s, run), ask: false };
+  if (isLive(s)) return { text: shownLabel(s, run, hold), ask: false };
   return { text: s.state === 'crashed' ? SESSION_STATE_LABEL.crashed : SESSION_STATE_LABEL.ended, ask: false };
 }
 
@@ -55,13 +55,20 @@ export function PhoneSessionBar({ sessionId, viewSwitch }: { sessionId: string |
   const away = useStore((s) => s.away);
   const tasks = useStore((s) => s.tasks);
   const reviews = useStore((s) => s.reviews);
+  const mergeWaits = useStore((s) => s.mergeWaits);
+  const releases = useStore((s) => s.releases);
   const open = useStore((s) => s.pickerOpen);
   const byId = useMemo(() => sessionsById(sessions), [sessions]);
+  const tById = tasksById(tasks);
+  const holds = useMemo(() => ({ tasks: tById, mergeWaits, releases }), [tById, mergeWaits, releases]);
   const s = sessionId ? byId.get(sessionId) : undefined;
-  const t = s?.task ? tasksById(tasks).get(s.task) : undefined;
-  const dots = sessionDots(dock.tabs, byId, sessionId, reviews);
-  // a session that waits only for its second opinion is not one that waits for you (T-180)
-  const waiting = waitingBesides(sessions, away, sessionId, reviews);
+  const t = s?.task ? tById.get(s.task) : undefined;
+  const dots = sessionDots(dock.tabs, byId, sessionId, reviews, holds);
+  // a session that waits only for review, automatic merge queue or active release is not one that waits for you (T-180, T-365)
+  const waiting = waitingBesides(sessions, away, sessionId, reviews, holds);
+  const sHold = s ? taskHoldOf(s, holds) : undefined;
+  const sRun = s ? reviewOf(s, reviews) : undefined;
+  const sState = stateOf(s, sRun, sHold);
   // a chat by the name Claude Code gave it, else «Чат 21:40»; a task by its title (a card gone — its number)
   const name = !s ? '' : s.task ? (t?.title ?? s.task) : s.chat_title || chatTitle(s);
   return (
@@ -101,7 +108,7 @@ export function PhoneSessionBar({ sessionId, viewSwitch }: { sessionId: string |
         title="Все сессии"
       >
         <span className="ps-line">
-          <IcState state={stateOf(s, s ? reviewOf(s, reviews) : undefined)} title={glyphTitle(s, stateOf(s, s ? reviewOf(s, reviews) : undefined))} />
+          <IcState state={sState} title={glyphTitle(s, sState)} />
           <span className="ps-name">{name}</span>
           {open ? <IcChevronUp size={16} /> : <IcChevronDown size={16} />}
         </span>
@@ -117,7 +124,7 @@ export function PhoneSessionBar({ sessionId, viewSwitch }: { sessionId: string |
         <button
           className="ps-wait"
           onClick={() => {
-            const id = nextWaiting(sessions, away, sessionId, reviews);
+            const id = nextWaiting(sessions, away, sessionId, reviews, holds);
             if (id) go(id);
           }}
           aria-label={`К сессии, что ждёт тебя (${waitingText(waiting)})`}
@@ -138,7 +145,7 @@ export function PhoneSessionBar({ sessionId, viewSwitch }: { sessionId: string |
  */
 export function PhoneSummaryBar() {
   const tabs = useStore((s) => s.dock.tabs.length);
-  const waiting = useStore((s) => waitingCount(s.sessions, s.away, s.reviews));
+  const waiting = useStore((s) => waitingCount(s.sessions, s.away, s.reviews, { tasks: tasksById(s.tasks), mergeWaits: s.mergeWaits, releases: s.releases }));
   const open = useStore((s) => s.pickerOpen);
   const chatOpening = useStore((s) => s.busy.has(CHAT_BUSY));
   return (
@@ -177,6 +184,8 @@ export function SessionPicker({ top }: { top: boolean }) {
   const sessions = useStore((s) => s.sessions);
   const tasks = useStore((s) => s.tasks);
   const reviews = useStore((s) => s.reviews);
+  const mergeWaits = useStore((s) => s.mergeWaits);
+  const releases = useStore((s) => s.releases);
   const away = useStore((s) => s.away);
   const all = useStore((s) => s.sessionsAll);
   const repo = useStore((s) => s.repo);
@@ -194,6 +203,7 @@ export function SessionPicker({ top }: { top: boolean }) {
   const groups = useMemo(() => pickGroups(all, order, away, repo?.root ?? null, repo?.name ?? null, sessionOrder), [all, order, away, repo, sessionOrder]);
   const byId = sessionsById(sessions);
   const tById = tasksById(tasks);
+  const holds = useMemo(() => ({ tasks: tById, mergeWaits, releases }), [tById, mergeWaits, releases]);
 
   // another session on screen, the session folded or opened (a row, «+ Чат», a past chat, a notice): the list has done its job
   const shown = useRef({ active: dock.active, open: dock.open });
@@ -242,6 +252,7 @@ export function SessionPicker({ top }: { top: boolean }) {
         title={s.task ? (t?.title ?? '') : null}
         analysis={t?.kind === 'analysis'}
         run={reviewOf(s, reviews)}
+        hold={taskHoldOf(s, holds)}
         on={id === dock.active}
         end={busy.has(stopBusy(id)) ? null : kind}
         asking={asking === id && kind === 'stop'}
@@ -304,6 +315,7 @@ export function SessionPicker({ top }: { top: boolean }) {
                     title={a.task ? a.title : null}
                     analysis={a.kind === 'analysis'}
                     run={a.review}
+                    hold={taskHoldOf(a)}
                     on={false}
                     project={g.kind === 'waiting' ? a.repo_name : undefined}
                     onGrab={awayRoot !== undefined && awayIds && awayIds.length > 1 ? (e) => drag.down(e, awayRoot, awayIds, idx) : undefined}
@@ -361,6 +373,7 @@ function PickRow({
   title,
   analysis,
   run,
+  hold,
   on,
   project,
   end,
@@ -370,8 +383,9 @@ function PickRow({
   onKeep,
   onGrab,
   swallowed,
-}: { s: SessionInfo | AwaySession; title: string | null; analysis?: boolean; run?: ReviewRun; on: boolean; project?: string } & RowEndProps) {
-  const what = whatOf(s, run);
+}: { s: SessionInfo | AwaySession; title: string | null; analysis?: boolean; run?: ReviewRun; hold?: TaskHold; on: boolean; project?: string } & RowEndProps) {
+  const what = whatOf(s, run, hold);
+  const st = stateOf(s, run, hold);
   const name = title === null ? chatTitle(s) : title;
   // the question in view once, when it opens: the list re-renders with every change of the sessions, the person may scroll
   const askRef = useRef<HTMLDivElement>(null);
@@ -409,7 +423,7 @@ function PickRow({
       }}
     >
       <span className="ps-g">
-        <IcState state={stateOf(s, run)} title={glyphTitle(s, stateOf(s, run))} />
+        <IcState state={st} title={glyphTitle(s, st)} />
       </span>
       <span className="ps-l1">
         {s.task && <span className="ps-id">{s.task}</span>}

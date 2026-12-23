@@ -8,7 +8,7 @@ import { IcChevronDown, IcChevronUp, IcClose, IcPlus, IcRetry, IcState } from '.
 import { agentOf, isIdleAsleep } from '@shared/api';
 import { agentWho, chatAgentChoices, glyphTitle } from '../lib/agent';
 import { clampDockWidth, newChatHint, type DockLayout } from '../lib/dockplace';
-import { reviewOf, shownLabel, shownState } from '../lib/sessionstate';
+import { reviewOf, shownLabel, shownState, taskHoldOf } from '../lib/sessionstate';
 import { PHONE_QUERY, TOUCH_QUERY, matches } from '../lib/mobile';
 import { tabPairs } from '../lib/tabclick';
 import { truncate } from '../lib/text';
@@ -109,8 +109,10 @@ function AskBar({ sessionId }: { sessionId: string }) {
 export function TerminalDock({ layout }: { layout: DockLayout }) {
   const dock = useStore((s) => s.dock);
   const sessions = useStore((s) => s.sessions);
-  // a tab that waits only for its second opinion shows it (T-180)
+  // a tab that waits only for its second opinion, merge queue or active release shows it (T-180, T-365)
   const reviews = useStore((s) => s.reviews);
+  const mergeWaits = useStore((s) => s.mergeWaits);
+  const releases = useStore((s) => s.releases);
   const tasks = useStore((s) => s.tasks);
   const selected = useStore((s) => s.selected);
   const chatOpening = useStore((s) => s.busy.has(CHAT_BUSY));
@@ -293,7 +295,8 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
                 // `chat-tab`: a chat known by its time only — the time must not shrink; a named one shrinks as a task's does
                 const cls = ['tab', chatAt !== null && !chatName ? 'chat-tab' : '', id === dock.active ? 'on' : '', live ? '' : 'dead', id === flash ? 'flash' : ''].filter(Boolean).join(' ');
                 const run = s ? reviewOf(s, reviews) : undefined;
-                const st = live ? shownState(s!, run) : s?.state === 'crashed' ? 'crashed' : s?.state === 'ended' ? 'ended' : null;
+                const hold = s ? taskHoldOf(s, { tasks: tById, mergeWaits, releases }) : undefined;
+                const st = live ? shownState(s!, run, hold) : s?.state === 'crashed' ? 'crashed' : s?.state === 'ended' ? 'ended' : null;
                 const who =
                   chatAt !== null ? `${CHAT_LABEL} без задачи${chatName ? ` «${chatName}»` : ''}, начат ${chatAt}` : `${s?.task ?? id}${t ? ' ' + t.title : ''}`;
                 return (
@@ -308,7 +311,7 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
                       // chosen by the person: the pty takes this board's size (another board may have it)
                       terminals.claimFor(id);
                     }}
-                    title={`${who} · ${s ? (live ? shownLabel(s, run) : sessionStateLabel(s)) : '?'} · Ctrl+${i + 1}${t ? ' · двойной щелчок — раздел задачи' : ''}`}
+                    title={`${who} · ${s ? (live ? shownLabel(s, run, hold) : sessionStateLabel(s)) : '?'} · Ctrl+${i + 1}${t ? ' · двойной щелчок — раздел задачи' : ''}`}
                   >
                     {attention.has(id) && <span className="dot8 warn" />}
                     <IcState state={st} title={glyphTitle(s, st)} />

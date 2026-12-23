@@ -23,7 +23,7 @@ import {
   startSessPanelWidth,
   type SessionListInput,
 } from './sessionlist';
-import { ageText, callsPerson, reviewOf, reviewWho, shownLabel, shownSince, shownState } from './sessionstate';
+import { ageText, callsPerson, reviewOf, reviewWho, shownLabel, shownSince, shownState, taskHoldOf } from './sessionstate';
 
 const LIVE: readonly SessionState[] = ['starting', 'running', 'waiting', 'background', 'limit', 'needs_input'];
 const s = (id: string, state: SessionState, extra: Partial<SessionInfo> = {}): SessionInfo => ({
@@ -139,11 +139,60 @@ describe('sessionBlocks', () => {
     expect(r).toMatchObject({ analysis: true, shown: 'review' });
   });
 
-  it('группа по показанному состоянию: спит у лимита и кончился лимит — «Стоят»', () => {
+  it('группа по показанному состоянию: спит у лимита и кончился лимит — «Стоят»; слияние и выкладка — «Работают»', () => {
     expect(groupOf('limit')).toBe('still');
     expect(groupOf('starting')).toBe('work');
+    expect(groupOf('merge')).toBe('work');
+    expect(groupOf('release')).toBe('work');
     expect(groupOf('needs_input')).toBe('calls');
     expect(groupOf(null)).toBe('still');
+  });
+
+  it('T-365: ожидание слияния и выкладка идут в «Работают» (и для чужих проектов), препятствия и вопросы — в «Ждут тебя»', () => {
+    const list = [
+      s('s1', 'waiting'),
+      s('s2', 'waiting'),
+      s('s3', 'waiting', { last_ask: 'Тебе: оставить флаг?' }),
+      s('s4', 'waiting'),
+    ];
+    const awayMerge = away('s9', 'waiting', 'C:\\b', { task_status: 'done', merge: 'waiting' });
+    const awayRel = away('s8', 'waiting', 'C:\\b', { task_status: 'done', release: { task: 'T-008', status: 'running', started: '2026-12-23T14:05:00Z', base: 'a', head: 'b' } });
+    const l = sessionBlocks(
+      input({
+        order: 'state',
+        all: true,
+        list,
+        reviews: new Map(),
+        tasks: new Map([
+          ['T-001', { title: 'Очередь слияния', status: 'done', merge: 'waiting' }],
+          ['T-002', { title: 'Выкладка', status: 'done', merge: 'none' }],
+          ['T-003', { title: 'Вопрос в очереди', status: 'done', merge: 'waiting' }],
+          ['T-004', { title: 'Грязное дерево', status: 'done', merge: 'waiting' }],
+        ]),
+        mergeWaits: new Map([['T-004', { task: 'T-004', reason: 'dirty', message: 'незакоммиченные изменения' }]]),
+        releases: new Map([['T-002', { task: 'T-002', status: 'running', started: '2026-12-23T14:04:00Z', base: 'a', head: 'b' }]]),
+        away: [awayMerge, awayRel],
+        projects: ['c:\\qed', 'c:\\b'],
+      }),
+    );
+    expect(l.blocks.map((b) => [b.head, b.rows.map((r) => [r.id, r.shown])])).toEqual([
+      [
+        'Ждут тебя',
+        [
+          ['s3', 'waiting'],
+          ['s4', 'waiting'],
+        ],
+      ],
+      [
+        'Работают',
+        [
+          ['s1', 'merge'],
+          ['s2', 'release'],
+          ['s9', 'merge'],
+          ['s8', 'release'],
+        ],
+      ],
+    ]);
   });
 });
 
@@ -305,6 +354,32 @@ describe('«ждёт второе мнение» (sessionstate)', () => {
     expect(shownSince(s('s4', 'waiting'), 'review', run('T-004'))).toBe(at('2026-11-03T20:05:00.000Z'));
     expect(shownSince(s('s3', 'ended', { ended: '2026-11-03T21:00:00.000Z' }), 'ended', undefined)).toBe(at('2026-11-03T21:00:00.000Z'));
     expect([ageText(30_000), ageText(3 * 60_000), ageText(2 * 3600_000 + 59 * 60_000), ageText(50 * 3600_000)]).toEqual(['сейчас', '3 мин', '2 ч', '2 дн']);
+  });
+  it('«ждёт слияния» и «идёт выкладка» (T-365): подпись, время, приоритет выкладки и возврат зова при вопросе/препятствии', () => {
+    const mergeHold = { task: { status: 'done' as const, merge: 'waiting' as const } };
+    const relHold = { task: { status: 'done' as const, merge: 'none' as const }, release: { task: 'T-001', status: 'running' as const, started: '2026-11-03T20:07:00.000Z', base: 'a', head: 'b' } };
+    const blockedHold = { ...mergeHold, mergeWait: { task: 'T-001', reason: 'dirty', message: 'есть правки' } };
+    const w = s('s1', 'waiting', { state_since: '2026-11-03T20:02:00.000Z' });
+
+    expect(shownState(w, undefined, mergeHold)).toBe('merge');
+    expect(callsPerson(w, undefined, mergeHold)).toBe(false);
+    expect(shownLabel(w, undefined, mergeHold)).toBe('ждёт слияния');
+
+    expect(shownState(w, undefined, relHold)).toBe('release');
+    expect(callsPerson(w, undefined, relHold)).toBe(false);
+    expect(shownLabel(w, undefined, relHold)).toBe('идёт выкладка');
+    expect(shownSince(w, 'release', undefined, relHold)).toBe(Date.parse('2026-11-03T20:07:00.000Z'));
+
+    // release takes precedence when both arrive out of order
+    expect(shownState(w, undefined, { ...mergeHold, release: relHold.release })).toBe('release');
+    // obstacle or real ask restores waiting & call
+    expect(shownState(w, undefined, blockedHold)).toBe('waiting');
+    expect(callsPerson(w, undefined, blockedHold)).toBe(true);
+    expect(shownState(s('s1', 'waiting', { last_ask: 'Тебе: откатить?' }), undefined, mergeHold)).toBe('waiting');
+    expect(callsPerson(s('s1', 'needs_input'), undefined, mergeHold)).toBe(true);
+    // away session constructs its own hold without open-project maps
+    const a = away('s9', 'waiting', 'C:\\b', { task_status: 'done', merge: 'waiting' });
+    expect(taskHoldOf(a)).toEqual({ task: { status: 'done', merge: 'waiting' }, mergeWait: undefined, release: undefined });
   });
 });
 

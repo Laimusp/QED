@@ -1,6 +1,6 @@
 import type { AgentKind } from '@shared/api';
 import type { EdgeKind } from './layout';
-import { GRAPH_EDGE_LABEL, RELATION_LABEL, RECORD_STATUS_LABEL, REVIEW_WAIT_LABEL, SESSION_STATE_LABEL, TASK_STATUS_LABEL, oneLine, sessionStateLabel, taskRef } from '@shared/labels';
+import { GRAPH_EDGE_LABEL, MERGE_WAIT_SESSION_LABEL, RELATION_LABEL, RECORD_STATUS_LABEL, RELEASE_WAIT_SESSION_LABEL, REVIEW_WAIT_LABEL, SESSION_STATE_LABEL, TASK_STATUS_LABEL, oneLine, sessionStateLabel, taskRef } from '@shared/labels';
 
 export interface GraphLink {
   from: string;
@@ -83,7 +83,16 @@ const label = (map: Readonly<Record<string, string>>, key: string | null | undef
 export function nodeTitle(n: { id: string; kind: 'task' | 'record'; label: string; status: string; live?: string | null; agent?: AgentKind }): string {
   const head = taskRef(n.id, n.label, 60);
   if (n.kind === 'record') return `${head} — ${label(RECORD_STATUS_LABEL, n.status)}`;
-  const live = n.live === 'review' ? REVIEW_WAIT_LABEL : n.live === 'running' ? sessionStateLabel({ state: 'running', agent: n.agent }) : label(SESSION_STATE_LABEL, n.live);
+  const live =
+    n.live === 'review'
+      ? REVIEW_WAIT_LABEL
+      : n.live === 'merge'
+        ? MERGE_WAIT_SESSION_LABEL
+        : n.live === 'release'
+          ? RELEASE_WAIT_SESSION_LABEL
+          : n.live === 'running'
+            ? sessionStateLabel({ state: 'running', agent: n.agent })
+            : label(SESSION_STATE_LABEL, n.live);
   return `${head} — ${label(TASK_STATUS_LABEL, n.status)}${live ? `, ${live}` : ''}`;
 }
 

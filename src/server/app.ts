@@ -63,6 +63,7 @@ import {
   type LimitSleep,
   type LiveLimitsIngest,
   type LinkWaitResponse,
+  type MergeWait,
   type NotifyRequest,
   type NotifyResponse,
   type PastChat,
@@ -108,12 +109,14 @@ import {
   reviewHolds,
   withNotesOf,
   type DecisionRecord,
+  type MergeState,
   type ReleaseRun,
   type ReviewRun,
   type QedConfig,
   type SessionFile,
   type Task,
   type TaskKind,
+  type TaskStatus,
 } from '../shared/schema.js';
 import { PACKAGE_ROOT } from '../shared/self.js';
 import {
@@ -613,7 +616,7 @@ export class App extends EventEmitter {
    * opened the session. Written where a card is read anyway — a person's message, a Stop (`sessionTask`), the switch to
    * another project (the project left behind, once)
    */
-  private readonly titles = new Map<string, { title: string; kind: TaskKind; sig: string | null }>();
+  private readonly titles = new Map<string, { title: string; kind: TaskKind; status?: TaskStatus; merge?: MergeState; sig: string | null }>();
   /** tab session id → status of its task when the person's last message arrived: tells «closed in this turn» */
   private readonly turnStartStatus = new Map<string, string>();
   /**
@@ -1036,12 +1039,15 @@ export class App extends EventEmitter {
         release: (root, id, from, also) => this.releaseInBackground(root, id, from, also),
         broadcastTask: (root, t) => {
           if (sameRoot(root, this.root)) this.broadcastTask(t);
+          else this.awayTaskChanged(root, t.id);
         },
         trustChanged: (root) => {
           if (sameRoot(root, this.root)) this.scheduleState();
+          else this.awayProjectChanged(root);
         },
         waitsChanged: (root) => {
           if (sameRoot(root, this.root)) this.scheduleState();
+          else this.awayProjectChanged(root);
         },
         notice: (n) => this.emit('notice', n),
         // the QED home, as the chats without a project: a test's settings file keeps its calls next to it
@@ -1541,15 +1547,24 @@ export class App extends EventEmitter {
   }
 
   /**
-   * A copy of `info` with its project, its task's title and kind and the second opinion that holds it (T-180): the App
-   * keeps mutating `info` in place. The board knows the second opinions of the open project only (`AppState.reviews`).
+   * A copy of `info` with its project, its task's title, kind, status/merge, queue obstacle, active release and the
+   * second opinion that holds it (T-180, T-365): the App keeps mutating `info` in place. The board knows the tasks,
+   * reviews, merge waits and releases of the open project only (`AppState`).
    */
   private awayOf(info: SessionInfo, root: string): AwaySession {
     const card = info.task ? this.cardIn(root, info.task) : null;
     const out: AwaySession = { ...info, repo: root, repo_name: this.projects.name(root), title: card?.title ?? '' };
     if (card?.kind === 'analysis') out.kind = 'analysis';
-    const review = info.task && isLiveState(info.state) ? this.holdingReview(root, info.task) : null;
-    if (review) out.review = review;
+    if (card?.status) out.task_status = card.status;
+    if (card?.merge && card.merge !== 'none') out.merge = card.merge;
+    if (info.task && isLiveState(info.state)) {
+      const review = this.holdingReview(root, info.task);
+      if (review) out.review = review;
+      const mergeWait = this.merges.waitsOf(root).find((w) => w.task === info.task);
+      if (mergeWait) out.merge_wait = mergeWait;
+      const release = this.holdingRelease(root, info.task);
+      if (release) out.release = release;
+    }
     return out;
   }
 
@@ -1559,13 +1574,24 @@ export class App extends EventEmitter {
     return reviewHolds(run) ? run : null;
   }
 
+  /** The active post-merge release of a task in `root` (`status === 'running'`, T-365); null — none. */
+  private holdingRelease(root: string, task: string): ReleaseRun | null {
+    const run = TASK_ID_RE.test(task) ? readRelease(root, task) : null;
+    return run?.status === 'running' ? run : null;
+  }
+
   /**
-   * A task of another project changed — its second opinion (T-180) or its card (the link search's title and kind, T-196);
+   * A task of another project changed — its second opinion (T-180), card (T-196), merge state or release (T-365);
    * the watcher follows the open project's files only: its live sessions go out again as `away` — the board and the phone
-   * stop or start calling with it, its row gets its title and «А» without waiting for the session's next message.
+   * stop or start calling with it, its row gets its title, «А» and merge/release state without waiting for the next event.
    */
   private awayTaskChanged(root: string, task: string): void {
     for (const { info, root: r } of this.sessions.away()) if (info.task === task && sameRoot(r, root) && isLiveState(info.state)) this.publish(info);
+  }
+
+  /** Merge queue obstacles or trust changed for another project (T-365): re-publish its live away sessions. */
+  private awayProjectChanged(root: string): void {
+    for (const { info, root: r } of this.sessions.away()) if (sameRoot(r, root) && isLiveState(info.state)) this.publish(info);
   }
 
   /** «shop-api · T-004 «…»» for a project the board does not show; the open project's — as it is. */
@@ -1588,20 +1614,35 @@ export class App extends EventEmitter {
   }
 
   /**
-   * The title and kind a session's task has in `root`: what is kept (`titles`) while its card is as it was, else read
-   * again. Title '' — no such card.
+   * The title, kind, status and merge state a session's task has in `root`: what is kept (`titles`) while its card is as
+   * it was (unless transiently `pending` while `copyLanded` checks git), else read again. Title '' — no such card.
    */
-  private cardIn(root: string, task: string): { title: string; kind: TaskKind } {
+  private cardIn(root: string, task: string): { title: string; kind: TaskKind; status?: TaskStatus; merge?: MergeState } {
     // looked at before the read: a card written between the two is read again at the next look, never kept as read
     const sig = this.cardSig(root, task);
     const kept = this.titles.get(this.linkKey(root, task));
-    if (kept && sig !== null && kept.sig === sig) return kept;
-    return this.keepCard(root, task, TASK_ID_RE.test(task) ? loadTask(root, task) : null, sig);
+    if (kept && sig !== null && kept.sig === sig && kept.merge !== 'pending') return kept;
+    const onLanded = () => {
+      if (this.stopping) return;
+      this.titles.delete(this.linkKey(root, task));
+      this.awayTaskChanged(root, task);
+    };
+    return this.keepCard(root, task, TASK_ID_RE.test(task) ? loadTask(root, task, worktreeRoots(root), undefined, onLanded) : null, sig);
   }
 
   /** What `titles` keeps of a card read with `sig` (`cardSig` from before the read). */
-  private keepCard(root: string, task: string, card: Pick<Task, 'title' | 'kind'> | null, sig: string | null): { title: string; kind: TaskKind } {
-    const got = { title: card?.title ?? '', kind: card?.kind === 'analysis' ? ('analysis' as const) : ('task' as const), sig };
+  private keepCard(
+    root: string,
+    task: string,
+    card: Pick<Task, 'title' | 'kind' | 'status' | 'merge'> | null,
+    sig: string | null,
+  ): { title: string; kind: TaskKind; status?: TaskStatus; merge?: MergeState } {
+    const got = {
+      title: card?.title ?? '',
+      kind: card?.kind === 'analysis' ? ('analysis' as const) : ('task' as const),
+      ...(card ? { status: card.status, merge: card.merge } : {}),
+      sig,
+    };
     this.titles.set(this.linkKey(root, task), got);
     return got;
   }
@@ -2041,9 +2082,23 @@ export class App extends EventEmitter {
     if (!info.task || !root || !TASK_ID_RE.test(info.task)) return null;
     const sig = this.cardSig(root, info.task);
     const task = loadTask(root, info.task);
-    // read anyway: the title `away` names the session by (and its kind) stays the card's
+    // read anyway: the title `away` names the session by (and its kind/status/merge) stays the card's
     this.keepCard(root, info.task, task, sig);
     return task;
+  }
+
+  /** Obstacle in the merge queue for the session's task in its own project (T-365); null — none. */
+  sessionMergeWait(info: Pick<SessionInfo, 'session_id' | 'task'>): MergeWait | null {
+    const root = this.sessions.rootOf(info.session_id);
+    if (!info.task || !root || !TASK_ID_RE.test(info.task)) return null;
+    return this.merges.waitsOf(root).find((w) => w.task === info.task) ?? null;
+  }
+
+  /** Latest release for the session's task in its own project (T-365); null — none. */
+  sessionRelease(info: Pick<SessionInfo, 'session_id' | 'task'>): ReleaseRun | null {
+    const root = this.sessions.rootOf(info.session_id);
+    if (!info.task || !root || !TASK_ID_RE.test(info.task)) return null;
+    return readRelease(root, info.task);
   }
 
   /** The record's copies only (`loadRecord`): a record event of a burst no longer reads every record (T-208). */
@@ -2639,6 +2694,21 @@ export class App extends EventEmitter {
       ...(from.lock ? ['--lock', from.lock] : []),
       ...(from.recover ? ['--recover-close', from.recover] : []),
     ];
+    const watchedIds = [id, ...also];
+    const awayStatuses = new Map<string, string | undefined>();
+    for (const tid of watchedIds) awayStatuses.set(tid, readRelease(root, tid)?.status);
+    // For projects not open on the board (no chokidar watcher), notice `.qed/release/<id>.json` entering `running` so
+    // `AwaySession.release` reflects active release right away without holding a directory watch handle on Windows (T-365).
+    const awayPoll = setInterval(() => {
+      if (this.stopping || sameRoot(root, this.root)) return;
+      for (const tid of watchedIds) {
+        const st = readRelease(root, tid)?.status;
+        if (st === awayStatuses.get(tid)) continue;
+        awayStatuses.set(tid, st);
+        this.awayTaskChanged(root, tid);
+      }
+    }, 300);
+    awayPoll.unref?.();
     return this.runner
       .run(args, { cwd: from.root, timeoutMs: (RELEASE_TIMEOUT_SEC.max + 120) * 1000 })
       .then((r) => {
@@ -2649,7 +2719,13 @@ export class App extends EventEmitter {
       })
       .catch((e) => this.log(`выкладка ${id}: ${(e as Error).message}`))
       // a release of QED itself may have swapped this server's build: the board says so now, not a minute later (T-193)
-      .finally(() => this.build.check());
+      .finally(() => {
+        clearInterval(awayPoll);
+        if (!this.stopping && !sameRoot(root, this.root)) {
+          for (const tid of watchedIds) this.awayTaskChanged(root, tid);
+        }
+        this.build.check();
+      });
   }
 
   /** A failed release, including one waiting for permission, still needs this session. */
@@ -6012,7 +6088,13 @@ export class App extends EventEmitter {
           // the copies of this card only (T-208): a burst of a worktree being filled read every card per event; a file
           // that is no card (a broken one, a name of its own) tells its problem the same way
           const problems: Problem[] = [];
-          const found = e.event === 'unlink' && !TASK_ID_RE.test(id) ? null : loadTask(this.root, id, worktreeRoots(this.root), problems);
+          const root = this.root;
+          const found =
+            e.event === 'unlink' && !TASK_ID_RE.test(id)
+              ? null
+              : loadTask(root, id, worktreeRoots(root), problems, () => {
+                  if (!this.stopping && sameRoot(root, this.root)) this.scheduleState();
+                });
           const task = found && TASK_ID_RE.test(id) ? found : null;
           if (task) {
             const was = this.lastTaskJson.get(task.id);

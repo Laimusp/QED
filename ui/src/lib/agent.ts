@@ -220,7 +220,7 @@ export function agentProgram(kind: AgentKind): string {
  */
 export function glyphTitle(
   s: (Pick<SessionInfo, 'agent'> & Partial<Pick<SessionInfo, 'end_reason'>>) | null | undefined,
-  shown: SessionState | 'review' | null | undefined,
+  shown: SessionState | 'review' | 'merge' | 'release' | null | undefined,
 ): string | undefined {
   if (shown === 'ended' && s?.end_reason === END_REASON_IDLE) return IDLE_ASLEEP_LABEL;
   const agent = agentOf(s);

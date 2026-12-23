@@ -2,8 +2,8 @@
  * HTTP/WS contract between `qed serve` (src/server) and the UI (ui/). SPEC §«HTTP/WS API».
  * From src/ the UI imports only this file and labels.ts (both at runtime) plus schema types.
  */
-import type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, QedConfig, RecordStatus, ReleaseConfig, ReleaseRun, ReviewRun, SessionState, Task, TaskKind, TaskStatus } from './schema.js';
-export type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, QedConfig, RecordStatus, ReleaseConfig, ReleaseRun, ReviewRun, SessionState, Task, TaskKind, TaskStatus };
+import type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, MergeState, QedConfig, RecordStatus, ReleaseConfig, ReleaseRun, ReviewRun, SessionState, Task, TaskKind, TaskStatus } from './schema.js';
+export type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, MergeState, QedConfig, RecordStatus, ReleaseConfig, ReleaseRun, ReviewRun, SessionState, Task, TaskKind, TaskStatus };
 export {
   DEFAULT_VOICE_HOTKEY,
   VOICE_HOTKEY_OFF,
@@ -388,6 +388,13 @@ export interface AwaySession extends SessionInfo {
   title: string;
   kind?: TaskKind;
   review?: ReviewRun;
+  /** status and merge state of its task's effective card in that project (T-365): tells «ждёт слияния» across projects */
+  task_status?: TaskStatus;
+  merge?: MergeState;
+  /** obstacle in that project's merge queue (`MergeQueue.waitsOf`, T-365): keeps merge obstacles visible */
+  merge_wait?: MergeWait;
+  /** active post-merge release in that project (`status === 'running'`, T-365): tells «идёт выкладка» across projects */
+  release?: ReleaseRun;
 }
 
 /**

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionInfo } from '@shared/api';
-import { REVIEW_WAIT_LABEL, SESSION_STATE_LABEL } from '@shared/labels';
+import { MERGE_WAIT_SESSION_LABEL, RELEASE_WAIT_SESSION_LABEL, REVIEW_WAIT_LABEL, SESSION_STATE_LABEL } from '@shared/labels';
 import { NO_SESSION_LABEL, STATE_GLYPH_LABEL } from '../icons2/state';
 import { PAST_CHATS_OLD_SERVER, askText, chatTitle, filterPastChats, isChat, oneLine, pastChatName, pastChatsError, refParts, refusalText, toastParts, waitingCount, waitingRows } from './text';
 
@@ -262,8 +262,13 @@ describe('chat without a task', () => {
 });
 
 describe('IcState tooltips', () => {
-  it('are SESSION_STATE_LABEL and «ждёт второе мнение» word for word (icons2 keeps a copy to stay dependency-free)', () => {
-    expect(STATE_GLYPH_LABEL).toEqual({ ...SESSION_STATE_LABEL, review: REVIEW_WAIT_LABEL });
+  it('are SESSION_STATE_LABEL plus review, merge and release labels word for word (icons2 keeps a copy to stay dependency-free)', () => {
+    expect(STATE_GLYPH_LABEL).toEqual({
+      ...SESSION_STATE_LABEL,
+      review: REVIEW_WAIT_LABEL,
+      merge: MERGE_WAIT_SESSION_LABEL,
+      release: RELEASE_WAIT_SESSION_LABEL,
+    });
     expect(NO_SESSION_LABEL).toBe('нет сессии');
   });
 });
@@ -284,5 +289,54 @@ describe('«Ждут тебя» без ждущих второе мнение (T
     const awayOne = { ...base, session_id: 'c', task: 'T-004', state: 'waiting' as const, repo: 'C:/b', repo_name: 'b', title: '', review };
     expect(waitingCount([], [awayOne])).toBe(0);
     expect(waitingCount([], [{ ...awayOne, state: 'needs_input' }])).toBe(1);
+  });
+});
+
+describe('«Ждут тебя» без ожидания слияния и выкладки (T-365)', () => {
+  const base = { started: '2026-12-23T14:00:00Z', updated: '2026-12-23T14:00:00Z', cwd: '', cols: 1, rows: 1, worktree: false };
+  const CLOSE = 'Тебе: закрыть задачу — кнопка «Готово» на карточке или фраза «закрой задачу».';
+  it('очередь слияния и активная выкладка не попадают в счёт и строки; вопрос, разрешение, препятствие и сбой — попадают', () => {
+    const sessions: SessionInfo[] = [
+      { ...base, session_id: 'm1', task: 'T-010', state: 'waiting', last_ask: CLOSE },
+      { ...base, session_id: 'r1', task: 'T-011', state: 'waiting' },
+      { ...base, session_id: 'q1', task: 'T-012', state: 'waiting', last_ask: 'Тебе: оставить старое имя?' },
+      { ...base, session_id: 'b1', task: 'T-013', state: 'waiting' },
+      { ...base, session_id: 'f1', task: 'T-014', state: 'waiting' },
+    ];
+    const holds = {
+      tasks: new Map([
+        ['T-010', { status: 'done' as const, merge: 'waiting' as const }],
+        ['T-011', { status: 'done' as const, merge: 'none' as const }],
+        ['T-012', { status: 'done' as const, merge: 'waiting' as const }],
+        ['T-013', { status: 'done' as const, merge: 'waiting' as const }],
+        ['T-014', { status: 'done' as const, merge: 'none' as const }],
+      ]),
+      mergeWaits: new Map([['T-013', { task: 'T-013', reason: 'dirty', message: 'незакоммиченные правки' }]]),
+      releases: new Map([
+        ['T-011', { task: 'T-011', status: 'running' as const, started: '', base: 'a', head: 'b' }],
+        ['T-014', { task: 'T-014', status: 'failed' as const, started: '', base: 'a', head: 'b', reason: 'ошибка выкладки' }],
+      ]),
+    };
+    expect(waitingCount(sessions, [], undefined, holds)).toBe(3);
+    expect(waitingRows(sessions, () => undefined, undefined, [], undefined, holds).map((r) => r.session)).toEqual(['q1', 'b1', 'f1']);
+
+    // away sessions carry their own merge/release state
+    const awayMerge = { ...base, session_id: 'am', task: 'T-020', state: 'waiting' as const, repo: 'C:/b', repo_name: 'b', title: 'Слияние', task_status: 'done' as const, merge: 'waiting' as const };
+    const awayRel = {
+      ...base,
+      session_id: 'ar',
+      task: 'T-021',
+      state: 'waiting' as const,
+      repo: 'C:/b',
+      repo_name: 'b',
+      title: 'Выкладка',
+      task_status: 'done' as const,
+      release: { task: 'T-021', status: 'running' as const, started: '', base: 'a', head: 'b' },
+    };
+    const awayBlocked = { ...awayMerge, session_id: 'ab', merge_wait: { task: 'T-020', reason: 'trust', message: 'нужно подтвердить сборку' } };
+    expect(waitingCount([], [awayMerge, awayRel])).toBe(0);
+    expect(waitingCount([], [awayMerge, awayRel, awayBlocked])).toBe(1);
+    expect(waitingRows([], () => undefined, undefined, [awayMerge, awayRel, awayBlocked]).map((r) => r.session)).toEqual(['ab']);
+    expect(waitingCount([], [{ ...awayMerge, state: 'needs_input' }])).toBe(1);
   });
 });

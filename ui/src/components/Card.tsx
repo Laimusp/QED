@@ -9,7 +9,7 @@ import { IcCheck, IcClock, IcEdit, IcImage, IcKebab, IcMergePending, IcState, Ic
 import { EDIT_LABEL, EDIT_SUB_LINKING, editSub } from '../lib/edit';
 import { reviewLine, reviewMark, reviewPhase } from '../lib/helpers';
 import { taskDescription } from '../lib/markdown';
-import { reviewWaitTitle, shownState } from '../lib/sessionstate';
+import { reviewWaitTitle, shownLabel, shownState } from '../lib/sessionstate';
 import { menuPlace, menuWidth } from '../lib/menu';
 import { RELEASE_CHIP, mergeChip, mergeTitle, mergeWaitLine, releaseFailedLine, releaseLabel, releaseShown, releaseTitle } from '../lib/release';
 import { PHONE_QUERY, TOUCH_QUERY, matches } from '../lib/mobile';
@@ -358,8 +358,9 @@ const REVIEW_CHIP = {
 } as const;
 
 export const Card = memo(function Card({ task, session, decisions, linking, release, mergeWait, plan, planTitle, crossing, crossingTitle, fixingLine, review, images: pictures = 0, linkError, attention, selected, termHidden, now, drag, landed, busy, deps, depsTitle, conflictsTitle, settled, menuOpen }: CardProps) {
-  // asleep at the limit (T-101) — the limit's mark and gauge; waiting only for its second opinion — its own (T-180)
-  const st = session ? shownState(session, review) : null;
+  // asleep at the limit (T-101) — the limit's mark and gauge; waiting only for review/merge/release — its own (T-180, T-365)
+  const hold = { task, mergeWait, release };
+  const st = session ? shownState(session, review, hold) : null;
   const live = isLive(session);
   const who = useStore((s) => agentWho(taskAgent(session, taskLaunchAgent(s.settings, task.kind))));
   const cls = [
@@ -445,7 +446,10 @@ export const Card = memo(function Card({ task, session, decisions, linking, rele
         </span>
         <span className="right">
           <span className="time">{when}</span>
-          <IcState state={live ? st : st === 'crashed' ? 'crashed' : st === 'ended' ? 'ended' : null} title={st === 'review' && review ? reviewWaitTitle(review, at) : sessionTitle(session)} />
+          <IcState
+            state={live ? st : st === 'crashed' ? 'crashed' : st === 'ended' ? 'ended' : null}
+            title={st === 'review' && review ? reviewWaitTitle(review, at) : live && session && (st === 'merge' || st === 'release') ? shownLabel(session, review, hold) : sessionTitle(session)}
+          />
           {(task.status === 'backlog' || task.status === 'doing') && <CardMenu task={task} busy={!!busy} linking={linking} />}
         </span>
       </div>

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { END_REASON_CHAT_CLOSED, END_REASON_IDLE, END_REASON_TASK_CLOSED } from '@shared/api';
-import type { RepoInfo, ReviewRun, SessionInfo, SessionState, Task } from '@shared/api';
+import type { MergeState, MergeWait, ReleaseRun, RepoInfo, ReviewRun, SessionInfo, SessionState, Task, TaskStatus } from '@shared/api';
 import {
   ATTENTION_DELAY_MS,
   TOAST_AFTER_HOLD_MS,
@@ -804,6 +804,165 @@ describe('«ждёт второе мнение» calls nobody (T-180)', () => {
     expect(calls().sort()).toEqual(['s1', 's2']);
     applyState({ repo: null, tasks: [], records: [], sessions: [session('waiting'), session('needs_input', 's2')], graph: { nodes: [], edges: [] }, recent: [], linking: [], away: [], reviews: [run('running')] });
     expect(calls()).toEqual(['s2']);
+  });
+});
+
+describe('«ждёт слияния» и «идёт выкладка» без ложного зова (T-365)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    resetStore();
+  });
+  afterEach(() => {
+    resetStore();
+    vi.useRealTimers();
+  });
+
+  const taskOf = (status: TaskStatus, merge: MergeState, id = 'T-012'): Task => ({
+    id,
+    title: 'Задача очереди',
+    status,
+    created: '2026-12-23T14:00:00+03:00',
+    updated: '2026-12-23T14:00:00+03:00',
+    parent: null,
+    depends_on: [],
+    related: [],
+    tags: [],
+    files: [],
+    decisions: [],
+    sessions: [],
+    linked: true,
+    merge,
+    body: '',
+    path: '',
+  });
+  const relOf = (status: ReleaseRun['status'], task = 'T-012'): ReleaseRun => ({ task, status, started: '2026-12-23T14:01:00+03:00', base: 'a', head: 'b' });
+  const repoOf = (root: string) => ({ root, name: root.split('\\').pop()!, branch: 'main', config: {} }) as unknown as RepoInfo;
+  const baseState = (over: Partial<Parameters<typeof applyState>[0]> = {}) => ({
+    repo: repoOf('C:\\a'),
+    tasks: [],
+    records: [],
+    sessions: [],
+    graph: { nodes: [], edges: [] },
+    recent: [],
+    linking: [],
+    away: [],
+    ...over,
+  });
+
+  it('переход от закрытия через очередь слияния и выкладку до ухода сессии — тишина в обоих порядках обновлений', () => {
+    // order 1: task (done, waiting) arrives BEFORE session (waiting); then release (running) arrives BEFORE task (none)
+    applyState(baseState({ tasks: [taskOf('doing', 'none')], sessions: [session('running')] }));
+    openTab('s1');
+    applyServer({ type: 'task', task: taskOf('done', 'waiting') });
+    applyServer({ type: 'session', session: { ...session('waiting'), last_ask: 'Тебе: закрыть задачу — кнопка «Готово» на карточке или фраза «закрой задачу».' } });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS * 3);
+    expect(calls()).toEqual([]);
+
+    // release=running arrives before task updates merge to none
+    applyServer({ type: 'release', task: 'T-012', release: relOf('running') });
+    applyServer({ type: 'task', task: taskOf('done', 'none') });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS * 3);
+    expect(calls()).toEqual([]);
+
+    // session closes cleanly with the task: green toast once, no call, and next state drops its tab
+    applyServer({ type: 'release', task: 'T-012', release: relOf('ok') });
+    const ended = { ...session('ended'), end_reason: END_REASON_TASK_CLOSED };
+    applyServer({ type: 'session', session: ended });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS * 2);
+    expect(calls()).toEqual([]);
+    expect(getState().toasts.map((t) => [t.level, t.message])).toEqual([['success', 'Задача закрыта: T-012 «Задача очереди»']]);
+    applyState(baseState({ tasks: [taskOf('done', 'none')], sessions: [ended], releases: [relOf('ok')] }));
+    expect(getState().dock.tabs).toEqual([]);
+  });
+
+  it('обратный порядок: session(waiting) пришёл раньше task(done, waiting), а task(none) раньше release(running) — таймер отменяется без зова', () => {
+    applyState(baseState({ tasks: [taskOf('doing', 'none')], sessions: [session('running')] }));
+    push('waiting');
+    vi.advanceTimersByTime(500);
+    applyServer({ type: 'task', task: taskOf('done', 'waiting') });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS * 2);
+    expect(calls()).toEqual([]);
+
+    // task(merge=none) arrives 400 ms before release(running)
+    applyServer({ type: 'task', task: taskOf('done', 'none') });
+    vi.advanceTimersByTime(400);
+    applyServer({ type: 'release', task: 'T-012', release: relOf('running') });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS * 2);
+    expect(calls()).toEqual([]);
+  });
+
+  it('реальный вопрос, разрешение, препятствие в merge_waits, конфликт слияния и сбой выкладки возвращают зов', () => {
+    applyState(baseState({ tasks: [taskOf('done', 'waiting')], sessions: [session('waiting')] }));
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS * 2);
+    expect(calls()).toEqual([]);
+
+    // blocking obstacle arrives in state (merge_waits)
+    const dirty: MergeWait = { task: 'T-012', reason: 'dirty', message: 'незакоммиченные правки' };
+    applyState(baseState({ tasks: [taskOf('done', 'waiting')], sessions: [session('waiting')], merge_waits: [dirty] }));
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
+    expect(calls()).toEqual(['s1']);
+
+    // obstacle clears → silence returns
+    applyState(baseState({ tasks: [taskOf('done', 'waiting')], sessions: [session('waiting')], merge_waits: [] }));
+    expect(calls()).toEqual([]);
+
+    // merge conflict → calls after delay
+    applyServer({ type: 'task', task: taskOf('done', 'conflict') });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
+    expect(calls()).toEqual(['s1']);
+
+    // active release silences, failed release calls again
+    applyServer({ type: 'task', task: taskOf('done', 'none') });
+    applyServer({ type: 'release', task: 'T-012', release: relOf('running') });
+    expect(calls()).toEqual([]);
+    applyServer({ type: 'release', task: 'T-012', release: relOf('failed') });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
+    expect(calls()).toEqual(['s1']);
+
+    // real ask & needs_input always call even with merge=waiting
+    applyServer({ type: 'task', task: taskOf('done', 'waiting') });
+    applyServer({ type: 'release', task: 'T-012', release: null });
+    expect(calls()).toEqual([]);
+    applyServer({ type: 'session', session: { ...session('waiting'), last_ask: 'Тебе: выбрать вариант?' } });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
+    expect(calls()).toEqual(['s1']);
+    applyServer({ type: 'session', session: session('needs_input', 's2') });
+    expect(calls().sort()).toEqual(['s1', 's2']);
+  });
+
+  it('смена проекта и обновление доски: сессия в очереди слияния и как своя, и как away не включает зов', () => {
+    const awayMerge = { ...session('waiting', 's9'), repo: 'C:\\b', repo_name: 'b', title: 'В другом проекте', task_status: 'done' as const, merge: 'waiting' as const };
+    applyState(baseState({ tasks: [taskOf('done', 'waiting')], sessions: [session('waiting')], away: [awayMerge] }));
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS * 2);
+    expect(calls()).toEqual([]);
+
+    // switch to project B: s9 becomes local (with its done+waiting card), s1 becomes away (with task_status/merge)
+    applyState({
+      ...baseState({
+        repo: repoOf('C:\\b'),
+        tasks: [taskOf('done', 'waiting')],
+        sessions: [session('waiting', 's9')],
+        away: [{ ...session('waiting', 's1'), repo: 'C:\\a', repo_name: 'a', title: 'Задача очереди', task_status: 'done', merge: 'waiting' }],
+      }),
+    });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS * 2);
+    expect(calls()).toEqual([]);
+
+    // away obstacle arrives via `away` event → calls
+    applyServer({
+      type: 'away',
+      session: {
+        ...session('waiting', 's1'),
+        repo: 'C:\\a',
+        repo_name: 'a',
+        title: 'Задача очереди',
+        task_status: 'done',
+        merge: 'waiting',
+        merge_wait: { task: 'T-012', reason: 'trust', message: 'подтверди сборку' },
+      },
+    });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
+    expect(calls()).toEqual(['s1']);
   });
 });
 

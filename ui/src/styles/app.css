@@ -99,6 +99,9 @@ code,
 .st-accent {
   color: var(--accent);
 }
+.st-merge {
+  color: var(--merge);
+}
 /* needs_input: the one status that asks for an action — it pulses (off under reduced motion) */
 .ic-pulse {
   animation: pulse 1.6s ease-in-out infinite;
@@ -3995,16 +3998,18 @@ body.card-drag.card-drag-no * {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.sess-what,
+.sess-what.ask,
+.sess-row:hover .sess-what,
+.sess-row.is-hover .sess-what,
+.sess-row.on .sess-what {
+  color: var(--fg-2);
+}
 .sess-what {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--fg-2);
   font-size: var(--fs-13);
-}
-/* Claude waits for you: its question reads, the state words stay quiet */
-.sess-what.ask {
-  color: var(--fg-1);
 }
 .sess-row .x {
   position: absolute;

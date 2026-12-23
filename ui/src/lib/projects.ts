@@ -5,7 +5,7 @@
  */
 import { PINNED_MAX, PROJECT_NAME_MAX, type AwaySession, type ProjectPrefs, type ProjectsUpdate, type RepoInfo, type ReviewRun, type SessionInfo, type SessionOrder, type SessionState } from '@shared/api';
 import { orderListFor, sortByOrder } from './sessionorder';
-import { callsPerson, reviewOf } from './sessionstate';
+import { callsPerson, reviewOf, taskHoldOf, type BoardHolds } from './sessionstate';
 
 /**
  * The key a project root compares by: a Windows path (a drive letter or a backslash) without case and with one kind of
@@ -23,8 +23,9 @@ export function sameRoot(a: string | null | undefined, b: string | null | undefi
 
 const LIVE: readonly SessionState[] = ['starting', 'running', 'waiting', 'background', 'limit', 'needs_input'];
 const live = (s: Pick<SessionInfo, 'state'>): boolean => LIVE.includes(s.state);
-/** Claude waits for the person there — not only for the second opinion of its task (T-180): as «Ждут тебя» counts. */
-const waits = (s: SessionInfo | AwaySession, reviews?: ReadonlyMap<string, ReviewRun>): boolean => (!!s.task || s.chat === true) && callsPerson(s, reviewOf(s, reviews));
+/** Claude waits for the person there — not only for review, merge queue or active release (T-180, T-365): as «Ждут тебя» counts. */
+const waits = (s: SessionInfo | AwaySession, reviews?: ReadonlyMap<string, ReviewRun>, holds?: BoardHolds): boolean =>
+  (!!s.task || s.chat === true) && callsPerson(s, reviewOf(s, reviews), taskHoldOf(s, holds));
 
 /**
  * The order of «Открытые»: the projects with live sessions (the open one too) by key. The ones listed already keep their
@@ -66,13 +67,14 @@ export function openProjects(
   sessions: readonly SessionInfo[],
   away: readonly AwaySession[],
   reviews?: ReadonlyMap<string, ReviewRun>,
+  holds?: BoardHolds,
 ): OpenProject[] {
   const here = repo ? projectKey(repo.root) : null;
   const out: OpenProject[] = [];
   for (const key of order) {
     if (key === here && repo) {
       const mine = sessions.filter(live);
-      if (mine.length) out.push({ root: repo.root, name: repo.name, live: mine.length, waiting: mine.filter((s) => waits(s, reviews)).length, current: true });
+      if (mine.length) out.push({ root: repo.root, name: repo.name, live: mine.length, waiting: mine.filter((s) => waits(s, reviews, holds)).length, current: true });
       continue;
     }
     const theirs = away.filter((a) => live(a) && projectKey(a.repo) === key);
@@ -211,6 +213,7 @@ export function projectMenu(
   away: readonly AwaySession[],
   recent: readonly string[],
   reviews?: ReadonlyMap<string, ReviewRun>,
+  holds?: BoardHolds,
 ): ProjectMenu {
   const here = repo ? projectKey(repo.root) : '';
   const row = (root: string, base: Omit<OpenProject, 'name'>): MenuProject => ({
@@ -222,7 +225,7 @@ export function projectMenu(
     current: projectKey(root) === here,
     pinned: isPinned(prefs, root),
   });
-  const opened = openProjects(order, repo, sessions, away, reviews);
+  const opened = openProjects(order, repo, sessions, away, reviews, holds);
   const live = new Map(opened.map((p) => [projectKey(p.root), p]));
   const pinned = prefs.pinned.map((root) => row(root, live.get(projectKey(root)) ?? { root, live: 0, waiting: 0, current: false }));
   const taken = new Set([...prefs.pinned.map(projectKey), ...live.keys()]);

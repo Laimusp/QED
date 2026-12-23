@@ -385,6 +385,16 @@ export function sessionAsleep(s: { state: SessionState; asleep?: string }): bool
  * спросив, а модели смотрят правки — ход за сервером. Состояние показа, не сессии: не зовёт.
  */
 export const REVIEW_WAIT_LABEL = 'ждёт второе мнение';
+/**
+ * Сессия закрытой задачи ждёт в автоматической очереди слияния без препятствий и вопросов (T-365, `waitsForMerge`):
+ * сиреневый знак сходящихся веток, не зовёт.
+ */
+export const MERGE_WAIT_SESSION_LABEL = 'ждёт слияния';
+/**
+ * Сессия закрытой задачи ждёт окончания активной выкладки после слияния без вопросов (T-365, `waitsForRelease`):
+ * не зовёт.
+ */
+export const RELEASE_WAIT_SESSION_LABEL = 'идёт выкладка';
 
 /** Порядок списка «Сессии» (T-180): переключатель над списком; выбор хранит этот браузер. */
 export const SESSIONS_ORDER_LABEL = { state: 'по состоянию', project: 'по проектам', flat: 'без групп' } as const;

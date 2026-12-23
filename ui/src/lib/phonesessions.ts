@@ -3,19 +3,22 @@
  * the board and the list of sessions show. Pure: the components pass the store's data in.
  */
 import type { AwaySession, ReviewRun, SessionInfo, SessionOrder } from '@shared/api';
-import { waitsForReview } from '@shared/asks';
+import { waitsForMerge, waitsForRelease, waitsForReview } from '@shared/asks';
 import { taskRef } from '@shared/labels';
 import { awayGroups, homeAt, type AwayGroup } from './projects';
+import { taskHoldOf, type BoardHolds, type TaskHold } from './sessionstate';
 import { plural, waitingRows } from './text';
 
 /** A dot of the strip: the colour of the session's state, as its glyph (`IcState`) has it. */
-export type DotTone = 'ok' | 'warn' | 'err' | 'dim' | 'accent';
+export type DotTone = 'ok' | 'warn' | 'err' | 'dim' | 'accent' | 'merge';
 
 /**
  * The colour of a session's dot: the class of its glyph — running and background green, waiting yellow, the limit and a
- * crash red; waiting only for its second opinion — the accent (T-180).
+ * crash red; waiting only for its second opinion or active release — accent (T-180, T-365); automatic merge queue — lilac.
  */
-export function dotTone(s: Pick<SessionInfo, 'state' | 'last_ask'> | undefined, run?: ReviewRun | null): DotTone {
+export function dotTone(s: Pick<SessionInfo, 'state' | 'last_ask'> | undefined, run?: ReviewRun | null, hold?: TaskHold | null): DotTone {
+  if (s && waitsForRelease(s, hold?.task, hold?.release)) return 'accent';
+  if (s && waitsForMerge(s, hold?.task, hold?.mergeWait)) return 'merge';
   if (s && waitsForReview(s, run)) return 'accent';
   switch (s?.state) {
     case 'running':
@@ -83,10 +86,12 @@ export function sessionDots(
   byId: ReadonlyMap<string, Pick<SessionInfo, 'state' | 'last_ask' | 'task' | 'loose'>>,
   active: string | null,
   reviews?: ReadonlyMap<string, ReviewRun>,
+  holds?: BoardHolds,
 ): Dot[] {
   return swipeTabs(tabs, byId, active).map((id) => {
     const s = byId.get(id);
-    return { session: id, tone: dotTone(s, s?.task ? reviews?.get(s.task) : undefined), on: id === active };
+    const hold = s ? taskHoldOf(s as SessionInfo, holds) : undefined;
+    return { session: id, tone: dotTone(s, s?.task ? reviews?.get(s.task) : undefined, hold), on: id === active };
   });
 }
 
@@ -94,16 +99,28 @@ export function sessionDots(
  * How many sessions wait for the person besides the one on screen, every project's (the yellow number of the strip):
  * the one on screen is already looked at.
  */
-export function waitingBesides(sessions: readonly SessionInfo[], away: readonly AwaySession[], active: string | null, reviews?: ReadonlyMap<string, ReviewRun>): number {
-  return waitingRows(sessions, () => undefined, undefined, away, reviews).filter((r) => r.session !== active).length;
+export function waitingBesides(
+  sessions: readonly SessionInfo[],
+  away: readonly AwaySession[],
+  active: string | null,
+  reviews?: ReadonlyMap<string, ReviewRun>,
+  holds?: BoardHolds,
+): number {
+  return waitingRows(sessions, () => undefined, undefined, away, reviews, holds).filter((r) => r.session !== active).length;
 }
 
 /**
  * The session the yellow number leads to: a question first (`needs_input`), then the open project's — no switch of the
  * project when one waits here — then the one waiting longest; never the one on screen. null — none waits.
  */
-export function nextWaiting(sessions: readonly SessionInfo[], away: readonly AwaySession[], active: string | null, reviews?: ReadonlyMap<string, ReviewRun>): string | null {
-  const rows = waitingRows(sessions, () => undefined, undefined, away, reviews).filter((r) => r.session !== active);
+export function nextWaiting(
+  sessions: readonly SessionInfo[],
+  away: readonly AwaySession[],
+  active: string | null,
+  reviews?: ReadonlyMap<string, ReviewRun>,
+  holds?: BoardHolds,
+): string | null {
+  const rows = waitingRows(sessions, () => undefined, undefined, away, reviews, holds).filter((r) => r.session !== active);
   if (!rows.length) return null;
   // `waitingRows` already puts the questions first and the longest waiting first within each; stable sort keeps that
   const ask = rows[0].state;

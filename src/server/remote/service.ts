@@ -108,6 +108,8 @@ export interface NotifierArgs {
     taskRef(id: string): string;
     effectiveTask?(id: string): { status: string; merge: string } | null;
     sessionTask?(info: { session_id: string; task: string | null }): { status: string; merge: string } | null;
+    sessionMergeWait?(info: { session_id: string; task: string | null }): { reason: string } | null;
+    sessionRelease?(info: { session_id: string; task: string | null }): { status: 'running' | 'ok' | 'failed' | 'skipped' } | null;
   };
   targets: {
     pushTargets(): Array<{ id: string; sub: PushSubscriptionJson; name?: string; key?: string }>;

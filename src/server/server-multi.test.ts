@@ -411,6 +411,40 @@ describe('T-030: one server, several projects', () => {
     expect(m.session.kind).toBe('analysis');
   });
 
+  it('T-365: another project’s session carries effective worktree task_status, merge=waiting and active release across project switches', async () => {
+    const a = makeRepo('qed-очередьСлА-');
+    const b = makeRepo('qed-очередьСлБ-');
+    modeOf(a, 'worktree');
+    await show(a);
+    const s = await spawn('T-002');
+    const wt = worktreePath(a, 'T-002');
+    // effective card lives in the worktree (main checkout card is still doing / none)
+    writeTask(wt, { ...readTask(wt, 'T-002'), status: 'done', merge: 'waiting' });
+    await show(b);
+    const st1 = (await api<AppState>(base, 'GET', '/api/state')).body;
+    const away1 = st1.away.find((x) => x.session_id === s.session_id);
+    expect(away1).toMatchObject({ task: 'T-002', task_status: 'done', merge: 'waiting' });
+    expect(away1?.release).toBeUndefined();
+
+    // after merge lands in main's HEAD commit and release is actively running, AwaySession settles merge and carries running release
+    writeTask(wt, { ...readTask(wt, 'T-002'), status: 'done', merge: 'none' });
+    writeTask(a, { ...readTask(a, 'T-002'), status: 'done', merge: 'none' });
+    commit(a, 'merge T-002');
+    writeRelease(a, { task: 'T-002', status: 'running', started: nowIso(), pid: process.pid, base: 'a', head: 'b' });
+    await vi.waitFor(async () => {
+      const st2 = (await api<AppState>(base, 'GET', '/api/state')).body;
+      const away2 = st2.away.find((x) => x.session_id === s.session_id);
+      expect(away2).toMatchObject({ task: 'T-002', task_status: 'done', release: { task: 'T-002', status: 'running' } });
+      expect(away2?.merge).toBeUndefined();
+    });
+
+    // failed release is NOT carried as a silent hold (so UI/push show the problem)
+    writeRelease(a, { task: 'T-002', status: 'failed', started: nowIso(), base: 'a', head: 'b', reason: 'ошибка' });
+    const st3 = (await api<AppState>(base, 'GET', '/api/state')).body;
+    const away3 = st3.away.find((x) => x.session_id === s.session_id);
+    expect(away3?.release).toBeUndefined();
+  });
+
   it('T-196: the card of another project’s task becomes an analysis after the switch — the next state carries «А», no message of the session needed', async () => {
     const a = makeRepo('qed-видА-');
     const b = makeRepo('qed-видБ-');

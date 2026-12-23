@@ -1018,7 +1018,7 @@ export function loadRecords(root: string, wtRoots: string[] = worktreeRoots(root
  * file event, a hook or a message costs a stat per checkout, not one per card of every checkout (T-208). Null — no
  * card; a copy that does not parse is left out as there, its problem goes into `problems`.
  */
-export function loadTask(root: string, id: string, wtRoots: string[] = worktreeRoots(root), problems?: Problem[]): Task | null {
+export function loadTask(root: string, id: string, wtRoots: string[] = worktreeRoots(root), problems?: Problem[], changed?: () => void): Task | null {
   const name = `${id}.md`;
   const main = TASK_FILES.one(tasksDir(root), name, problems);
   let cur = main;
@@ -1033,7 +1033,7 @@ export function loadTask(root: string, id: string, wtRoots: string[] = worktreeR
     } else if (!cur || (!pinned && ts(t.updated) > ts(cur.updated))) cur = t;
   }
   if (!cur) return null;
-  return taskCopy(cur, main, root, pinned);
+  return taskCopy(cur, main, root, pinned, changed);
 }
 
 /**

@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import type { AwaySession, PushPayload, PushSubscriptionJson, ReviewRun, ServerMessage, SessionInfo, SessionState } from '../../shared/api.js';
+import type { AwaySession, MergeState, MergeWait, PushPayload, PushSubscriptionJson, ReleaseRun, ReviewRun, ServerMessage, SessionInfo, SessionState, Task, TaskStatus } from '../../shared/api.js';
 import { PUSH_BODY_MAX, PUSH_TTL_S, PUSH_WAIT_MS, pushText, pushToAll, pushTopic, startPushNotifier, type PushTarget } from './notifier.js';
 import type { PushResult, PushSendOptions } from './push.js';
 
@@ -23,6 +23,8 @@ class FakeApp extends EventEmitter {
   }
   /** App.sessionTask: the card in the session's own project; absent — the notifier asks `effectiveTask` */
   sessionTask?: (info: { session_id: string; task: string | null }) => { status: string; merge: string } | null;
+  sessionMergeWait?: (info: { session_id: string; task: string | null }) => MergeWait | null;
+  sessionRelease?: (info: { session_id: string; task: string | null }) => ReleaseRun | null;
   say(m: ServerMessage): void {
     this.emit('message', m);
   }
@@ -801,6 +803,171 @@ describe('второе мнение (T-180)', () => {
     h.to('s-1', 'waiting');
     await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
     expect(h.sent).toHaveLength(1);
+  });
+});
+
+describe('ожидание слияния и выкладка (T-365)', () => {
+  const CLOSE = 'Тебе: закрыть задачу — кнопка «Готово» на карточке или фраза «закрой задачу».';
+  const taskMsg = (status: TaskStatus, merge: MergeState, id = 'T-034'): Task => ({
+    id,
+    title: 'Доступ к доске с телефона',
+    status,
+    created: '',
+    updated: '',
+    parent: null,
+    depends_on: [],
+    related: [],
+    tags: [],
+    files: [],
+    decisions: [],
+    sessions: [],
+    linked: true,
+    merge,
+    body: '',
+    path: '',
+  });
+  const relMsg = (status: ReleaseRun['status'], task = 'T-034'): ReleaseRun => ({ task, status, started: '2026-12-23T14:00:00Z', base: 'a', head: 'b' });
+  const awayOf = (state: SessionState, extra: Partial<AwaySession> = {}): AwaySession => ({
+    ...session('s-9', state, { task: 'T-004' }),
+    repo: 'C:/shop-api',
+    repo_name: 'shop-api',
+    title: 'Импорт статей',
+    ...extra,
+  });
+
+  it('очередь слияния и активная выкладка не шлют пуш; после успешной выкладки закрывающий ход тоже молчит', async () => {
+    const h = harness({ devices: [{ id: 'phone', sub: subOf('phone') }] });
+    h.app.cards.set('T-034', { status: 'doing', merge: 'none' });
+    h.to('s-1', 'running');
+    h.app.cards.set('T-034', { status: 'done', merge: 'waiting' });
+    h.app.say({ type: 'task', task: taskMsg('done', 'waiting') });
+    h.to('s-1', 'waiting', { last_ask: CLOSE });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.sent).toHaveLength(0);
+
+    // merge lands → release starts running → finishes ok: still silent until QED closes the session
+    h.app.cards.set('T-034', { status: 'done', merge: 'none' });
+    h.app.say({ type: 'task', task: taskMsg('done', 'none') });
+    h.app.say({ type: 'release', task: 'T-034', release: relMsg('running') });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.sent).toHaveLength(0);
+
+    h.app.say({ type: 'release', task: 'T-034', release: relMsg('ok') });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.sent).toHaveLength(0);
+  });
+
+  it('обновления в обратном порядке: session(waiting) пришёл раньше task(done, waiting) — пуш отменяется', async () => {
+    const h = harness({ devices: [{ id: 'phone', sub: subOf('phone') }] });
+    h.app.cards.set('T-034', { status: 'doing', merge: 'none' });
+    h.to('s-1', 'running');
+    h.to('s-1', 'waiting');
+    await vi.advanceTimersByTimeAsync(1000);
+    h.app.cards.set('T-034', { status: 'done', merge: 'waiting' });
+    h.app.say({ type: 'task', task: taskMsg('done', 'waiting') });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.sent).toHaveLength(0);
+  });
+
+  it('препятствие в merge_waits, конфликт слияния, сбой выкладки, вопрос и разрешение звонят', async () => {
+    const h = harness({ devices: [{ id: 'phone', sub: subOf('phone') }] });
+    h.app.cards.set('T-034', { status: 'done', merge: 'waiting' });
+    h.to('s-1', 'waiting');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.sent).toHaveLength(0);
+
+    // obstacle arrives in state (merge_waits)
+    const wait: MergeWait = { task: 'T-034', reason: 'dirty', message: 'незакоммиченные правки' };
+    h.app.say({
+      type: 'state',
+      state: {
+        repo: null,
+        tasks: [taskMsg('done', 'waiting')],
+        records: [],
+        sessions: [session('s-1', 'waiting')],
+        graph: { nodes: [], edges: [] },
+        recent: [],
+        linking: [],
+        away: [],
+        merge_waits: [wait],
+      },
+    });
+    await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
+    expect(h.sent).toHaveLength(1);
+
+    // clear obstacle → silent again; then conflict rings
+    h.app.say({
+      type: 'state',
+      state: {
+        repo: null,
+        tasks: [taskMsg('done', 'waiting')],
+        records: [],
+        sessions: [session('s-1', 'waiting')],
+        graph: { nodes: [], edges: [] },
+        recent: [],
+        linking: [],
+        away: [],
+        merge_waits: [],
+      },
+    });
+    h.app.cards.set('T-034', { status: 'done', merge: 'conflict' });
+    h.app.say({ type: 'task', task: taskMsg('done', 'conflict') });
+    await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
+    expect(h.sent).toHaveLength(2);
+
+    // active release silences; failed release rings
+    h.app.cards.set('T-034', { status: 'done', merge: 'none' });
+    h.app.say({ type: 'task', task: taskMsg('done', 'none') });
+    h.app.say({ type: 'release', task: 'T-034', release: relMsg('running') });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.sent).toHaveLength(2);
+    h.app.say({ type: 'release', task: 'T-034', release: relMsg('failed') });
+    await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
+    expect(h.sent).toHaveLength(3);
+
+    // real ask and needs_input ring immediately/after wait even with merge=waiting
+    h.app.cards.set('T-034', { status: 'done', merge: 'waiting' });
+    h.app.say({ type: 'release', task: 'T-034', release: null });
+    h.to('s-1', 'waiting', { last_ask: 'Тебе: перебазировать ветку?' });
+    await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
+    expect(h.sent).toHaveLength(4);
+    h.to('s-2', 'needs_input');
+    await flush();
+    expect(h.sent).toHaveLength(5);
+  });
+
+  it('другой проект (away): merge=waiting и release=running молчат, препятствие и сбой выкладки звонят', async () => {
+    const h = harness({ devices: [{ id: 'phone', sub: subOf('phone') }] });
+    let awayRel: ReleaseRun | null = null;
+    h.app.sessionRelease = (i) => (i.session_id === 's-9' ? awayRel : null);
+
+    h.app.say({ type: 'away', session: awayOf('running', { task_status: 'doing' }) });
+    h.app.say({ type: 'away', session: awayOf('waiting', { task_status: 'done', merge: 'waiting' }) });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.sent).toHaveLength(0);
+
+    // obstacle on away → rings
+    h.app.say({
+      type: 'away',
+      session: awayOf('waiting', {
+        task_status: 'done',
+        merge: 'waiting',
+        merge_wait: { task: 'T-004', reason: 'trust', message: 'подтвердить сборку' },
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
+    expect(h.sent.map((s) => s.payload.body)).toEqual(['shop-api · T-004 «Импорт статей» ждёт тебя']);
+
+    // release starts running → silences; release fails → rings (closingTurn sees failed via sessionRelease)
+    awayRel = relMsg('running', 'T-004');
+    h.app.say({ type: 'away', session: awayOf('waiting', { task_status: 'done', release: awayRel }) });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.sent).toHaveLength(1);
+
+    awayRel = relMsg('failed', 'T-004');
+    h.app.say({ type: 'away', session: awayOf('waiting', { task_status: 'done' }) });
+    await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
+    expect(h.sent).toHaveLength(2);
   });
 });
 

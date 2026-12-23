@@ -3,7 +3,7 @@
  * session while the models look and until their answers are typed in; a real question and `needs_input` call anyway.
  */
 import { describe, expect, it } from 'vitest';
-import { asksPerson, atWork, endsWork, reviewHolds, waitsForReview } from './asks.js';
+import { asksPerson, atWork, endsWork, mergeWaitBlocked, reviewHolds, waitsForMerge, waitsForRelease, waitsForReview } from './asks.js';
 import { extractAsk } from './schema.js';
 
 const CLOSE = 'Тебе: закрыть задачу — кнопка «Готово» на карточке или фраза «закрой задачу».';
@@ -103,5 +103,61 @@ describe('atWork (T-203): Claude ещё работает — второе мне
     expect(atWork({ state: 'crashed' })).toBe(false);
     // the end of an analysis asks «заводим?» — and ends the work
     expect(atWork({ state: 'waiting', last_ask: 'Тебе: заводим?', last_message: 'Вывод: …\nТебе: заводим? Можно поправить; закрыть анализ — «Готово» или «закрой задачу».' })).toBe(false);
+  });
+});
+
+describe('mergeWaitBlocked / waitsForMerge / waitsForRelease (T-365)', () => {
+  const doneWaiting = { status: 'done', merge: 'waiting' };
+  const doneMerged = { status: 'done', merge: 'none' };
+
+  it('mergeWaitBlocked: автоматические причины (busy/queued/base) не блокируют, препятствия и неизвестные причины — блокируют', () => {
+    expect(mergeWaitBlocked(null)).toBe(false);
+    expect(mergeWaitBlocked(undefined)).toBe(false);
+    for (const reason of ['busy', 'queued', 'base']) expect(mergeWaitBlocked({ reason }), reason).toBe(false);
+    for (const reason of ['trust', 'deps', 'dirty', 'exit', 'close', 'other']) expect(mergeWaitBlocked({ reason }), reason).toBe(true);
+  });
+
+  it('waitsForMerge: закрытая задача в автоматической очереди без вопроса; вопрос, разрешение, препятствие и ошибка не скрываются', () => {
+    expect(waitsForMerge({ state: 'waiting' }, doneWaiting)).toBe(true);
+    expect(waitsForMerge({ state: 'waiting', last_ask: CLOSE }, doneWaiting)).toBe(true);
+    expect(waitsForMerge({ state: 'waiting' }, doneWaiting, { reason: 'base' })).toBe(true);
+    expect(waitsForMerge({ state: 'waiting' }, doneWaiting, { reason: 'busy' })).toBe(true);
+    expect(waitsForMerge({ state: 'waiting' }, doneWaiting, { reason: 'queued' })).toBe(true);
+
+    // real ask and permission restore the call
+    expect(waitsForMerge({ state: 'waiting', last_ask: 'Тебе: оставить старый индекс?' }, doneWaiting)).toBe(false);
+    expect(waitsForMerge({ state: 'needs_input' }, doneWaiting)).toBe(false);
+    // merge obstacles are never hidden
+    for (const reason of ['trust', 'deps', 'dirty', 'exit', 'close']) {
+      expect(waitsForMerge({ state: 'waiting' }, doneWaiting, { reason }), reason).toBe(false);
+    }
+    // non-waiting merge states or non-done tasks do not match
+    for (const merge of ['none', 'pending', 'conflict', 'failed']) {
+      expect(waitsForMerge({ state: 'waiting' }, { status: 'done', merge }), merge).toBe(false);
+    }
+    expect(waitsForMerge({ state: 'waiting' }, { status: 'doing', merge: 'waiting' })).toBe(false);
+    expect(waitsForMerge({ state: 'running' }, doneWaiting)).toBe(false);
+    expect(waitsForMerge({ state: 'waiting' }, null)).toBe(false);
+  });
+
+  it('waitsForRelease: активная выкладка без вопроса (включая опережение карточки); сбой, вопрос и разрешение не скрываются', () => {
+    const running = { status: 'running' };
+    expect(waitsForRelease({ state: 'waiting' }, doneMerged, running)).toBe(true);
+    expect(waitsForRelease({ state: 'waiting', last_ask: CLOSE }, doneMerged, running)).toBe(true);
+    // out-of-order: release=running arrived before task card updated from waiting/pending or before task arrived
+    expect(waitsForRelease({ state: 'waiting' }, doneWaiting, running)).toBe(true);
+    expect(waitsForRelease({ state: 'waiting' }, { status: 'done', merge: 'pending' }, running)).toBe(true);
+    expect(waitsForRelease({ state: 'waiting' }, null, running)).toBe(true);
+
+    // real ask, permission, non-running release, conflict/failed/dropped do not match
+    expect(waitsForRelease({ state: 'waiting', last_ask: 'Тебе: перезапустить сервер?' }, doneMerged, running)).toBe(false);
+    expect(waitsForRelease({ state: 'needs_input' }, doneMerged, running)).toBe(false);
+    expect(waitsForRelease({ state: 'running' }, doneMerged, running)).toBe(false);
+    for (const status of ['ok', 'failed', 'skipped']) {
+      expect(waitsForRelease({ state: 'waiting' }, doneMerged, { status }), status).toBe(false);
+    }
+    expect(waitsForRelease({ state: 'waiting' }, { status: 'done', merge: 'conflict' }, running)).toBe(false);
+    expect(waitsForRelease({ state: 'waiting' }, { status: 'done', merge: 'failed' }, running)).toBe(false);
+    expect(waitsForRelease({ state: 'waiting' }, { status: 'dropped', merge: 'none' }, running)).toBe(false);
   });
 });

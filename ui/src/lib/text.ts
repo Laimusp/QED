@@ -1,7 +1,7 @@
 /** Text helpers: ANSI stripping, one-line preview without markdown, search matching, the «Ждут тебя» rows. */
 import type { AwaySession, PastChat, ReviewRun, SessionInfo } from '@shared/api';
 import { CHAT_LABEL, SESSION_STATE_LABEL, shorten, taskRef } from '@shared/labels';
-import { callsPerson, reviewOf } from './sessionstate';
+import { callsPerson, reviewOf, taskHoldOf, type BoardHolds } from './sessionstate';
 import { clock } from './time';
 
 // CSI (ESC [ … final), OSC (ESC ] … BEL|ST), single-char ESC sequences, C0 controls except \t\n\r
@@ -198,19 +198,24 @@ export interface WaitingRow {
 }
 
 // a session started outside QED without a task has no terminal on the board: a row for it would lead nowhere; one that
-// waits only for its second opinion calls nobody (T-180) — `reviews`: the open project's, another project's session
-// carries its own
-const waits = (s: SessionInfo | AwaySession, reviews?: ReadonlyMap<string, ReviewRun>): s is SessionInfo & { state: WaitingState } =>
-  (!!s.task || isChat(s)) && callsPerson(s, reviewOf(s, reviews));
+// waits only for its second opinion, merge queue or active release calls nobody (T-180, T-365) — `reviews`/`holds`:
+// the open project's, another project's session carries its own
+const waits = (s: SessionInfo | AwaySession, reviews?: ReadonlyMap<string, ReviewRun>, holds?: BoardHolds): s is SessionInfo & { state: WaitingState } =>
+  (!!s.task || isChat(s)) && callsPerson(s, reviewOf(s, reviews), taskHoldOf(s, holds));
 const at = (iso: string) => Date.parse(iso) || 0;
 
 /**
  * How many sessions wait for the user — of the open project and of the others (`away`): the N of «Ждут тебя · N» and of
  * the number on the app's taskbar button.
  */
-export function waitingCount(sessions: readonly SessionInfo[], away: readonly AwaySession[] = [], reviews?: ReadonlyMap<string, ReviewRun>): number {
+export function waitingCount(
+  sessions: readonly SessionInfo[],
+  away: readonly AwaySession[] = [],
+  reviews?: ReadonlyMap<string, ReviewRun>,
+  holds?: BoardHolds,
+): number {
   let n = 0;
-  for (const s of sessions) if (waits(s, reviews)) n++;
+  for (const s of sessions) if (waits(s, reviews, holds)) n++;
   for (const s of away) if (waits(s)) n++;
   return n;
 }
@@ -226,9 +231,10 @@ export function waitingRows(
   now?: number,
   away: readonly AwaySession[] = [],
   reviews?: ReadonlyMap<string, ReviewRun>,
+  holds?: BoardHolds,
 ): WaitingRow[] {
   const rows: Array<{ s: SessionInfo & { state: WaitingState }; ref: string; repo?: string }> = [];
-  for (const s of sessions) if (waits(s, reviews)) rows.push({ s, ref: s.task ? taskRef(s.task, titleOf(s.task)) : chatTitle(s, now) });
+  for (const s of sessions) if (waits(s, reviews, holds)) rows.push({ s, ref: s.task ? taskRef(s.task, titleOf(s.task)) : chatTitle(s, now) });
   for (const a of away) if (waits(a)) rows.push({ s: a, ref: `${a.repo_name} · ${a.task ? taskRef(a.task, a.title || undefined) : chatTitle(a, now)}`, repo: a.repo });
   return rows
     .sort(({ s: a }, { s: b }) => (a.state !== b.state ? (a.state === 'needs_input' ? -1 : 1) : at(a.updated) - at(b.updated)))

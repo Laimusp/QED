@@ -401,6 +401,7 @@ function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskD
   const helpers = useStore((s) => s.helpers);
   const review = useStore((s) => s.reviews.get(task.id) ?? null);
   const mergeWait = useStore((s) => s.mergeWaits.get(task.id) ?? null);
+  const release = useStore((s) => s.releases.get(task.id) ?? null);
   const phone = useMedia(PHONE_QUERY);
   const onScreen = useStore((s) => shownSession(s, phone));
   const [dropping, setDropping] = useState(false);
@@ -541,8 +542,9 @@ function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskD
     );
   };
 
-  // waiting only for its second opinion — its own glyph and words (T-180)
-  const stateIcon = live ? shownState(session!, review) : session?.state === 'crashed' ? 'crashed' : session?.state === 'ended' ? 'ended' : null;
+  // waiting only for its second opinion, merge queue or active release — its own glyph and words (T-180, T-365)
+  const hold = { task, mergeWait, release };
+  const stateIcon = live ? shownState(session!, review, hold) : session?.state === 'crashed' ? 'crashed' : session?.state === 'ended' ? 'ended' : null;
   const open = () => void run('open', () => openSession(task.id));
   const showSessionState = task.status !== 'backlog' || !!session;
   const description = loading || bodyError ? <BodyWait error={bodyError} /> : <Description task={task} onOpen={asking && !busy && !inflight ? open : undefined} />;
@@ -592,7 +594,7 @@ function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskD
         {(showSessionState || (full && task.tags.length > 0)) && (
           <div className="state-line">
             {showSessionState && <IcState state={stateIcon} size={14} title={glyphTitle(session, stateIcon)} />}
-            {showSessionState && <span className="label">{live && session ? shownLabel(session, review) : sessionTitle(session)}</span>}
+            {showSessionState && <span className="label">{live && session ? shownLabel(session, review, hold) : sessionTitle(session)}</span>}
             {session && <span className="dim">· {relTime(session.updated)}</span>}
             {full && session?.worktree && <span className="chip">рабочая копия</span>}
             {full && task.tags.map((t) => (
@@ -613,8 +615,12 @@ function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskD
             </button>
           </div>
         )}
-        {/* a question asked while Claude's background work runs shows too, but calls nobody yet (T-209) */}
-        {session?.last_ask && (session.state === 'waiting' || session.state === 'needs_input' || session.state === 'background') && (
+        {/* a question asked while Claude's background work runs shows too, but calls nobody yet (T-209);
+            a closed task waiting in merge queue or releasing has no real ask (T-365) */}
+        {session?.last_ask &&
+          stateIcon !== 'merge' &&
+          stateIcon !== 'release' &&
+          (session.state === 'waiting' || session.state === 'needs_input' || session.state === 'background') && (
           <div className={session.state === 'background' ? 'hintline ask quiet' : 'hintline ask'}>
             <button onClick={() => showSession(session.session_id)} title="Показать терминал">
               <IcTerminal size={16} />

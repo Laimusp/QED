@@ -1,9 +1,10 @@
 /**
- * What Claude's last line asks of the person, and who holds a session's turn (T-132, T-180): the labels Claude waits
- * with, the offer to close the task (no question), the second opinion that holds a session. No dependencies — the board
- * imports it too (schema.ts would bring YAML into its bundle).
+ * What Claude's last line asks of the person, and who holds a session's turn (T-132, T-180, T-365): the labels Claude
+ * waits with, the offer to close the task (no question), the second opinion, automatic merge queue and active release
+ * that hold a session without calling the user. No dependencies — the board imports it too (schema.ts would bring YAML
+ * into its bundle).
  */
-import type { ReviewRun, SessionState } from './schema.js';
+import type { MergeState, ReleaseRun, ReviewRun, SessionState, TaskStatus } from './schema.js';
 
 /** Line labels Claude uses when it waits for the user (skills ask for them; the «Суть» style uses «Тебе:»). */
 export const ASK_LABEL_RE = /^(?:тебе|нужно от тебя|нужен ответ|вопрос)\s*:/iu;
@@ -110,4 +111,65 @@ export function reviewHolds(run: ReviewHold | null | undefined): boolean {
 export function waitsForReview(s: { state: SessionState; last_ask?: string }, run: ReviewHold | null | undefined): boolean {
   if (s.state !== 'waiting' || asksPerson(s.last_ask)) return false;
   return reviewHolds(run) || (run?.status === 'queued' && endsWork(s.last_ask));
+}
+
+/** What of a task's effective card tells whether it waits in the automatic merge queue or is closed (T-365). */
+export interface MergeHoldTask {
+  status: TaskStatus | string;
+  merge: MergeState | string;
+}
+
+/** What of a `merge_waits` entry tells whether an obstacle blocks automatic merging (T-365). */
+export interface MergeHoldWait {
+  reason: string;
+}
+
+/** What of a release tells whether post-merge release is actively running (T-365). */
+export type ReleaseHold = Pick<ReleaseRun, 'status'>;
+
+/**
+ * Automatic merge queue wait reasons that resolve without the user's intervention:
+ * - `busy` / `queued` (main checkout busy or batching with other waiting branches),
+ * - `base` (waiting for a base task's branch to land first).
+ * Anything else in `merge_waits` (`trust`, `deps`, `dirty`, `exit`, `close`, unknown reason) is an obstacle that must
+ * not be hidden behind a silent wait state.
+ */
+const AUTO_MERGE_WAIT_REASONS: ReadonlySet<string> = new Set(['busy', 'queued', 'base']);
+
+/** true when a `merge_waits` entry reports an obstacle or error that stops automatic merging (T-365). */
+export function mergeWaitBlocked(wait: MergeHoldWait | null | undefined): boolean {
+  if (!wait) return false;
+  const r = (wait.reason ?? '').trim();
+  return !r || !AUTO_MERGE_WAIT_REASONS.has(r);
+}
+
+/**
+ * The session of a closed task waits in the automatic merge queue (`merge === 'waiting'`, no blocking obstacle in
+ * `merge_waits`) and asks the person nothing (T-365, «ждёт слияния»): no stripe, no «Ждут тебя», no sound, no push.
+ * Real questions (`asksPerson`), `needs_input`, merge failures (`conflict`/`failed`/`pending`) and obstacles (`trust`,
+ * `deps`, `dirty`, `exit`) still call as before.
+ */
+export function waitsForMerge(
+  s: { state: SessionState; last_ask?: string },
+  task: MergeHoldTask | null | undefined,
+  wait?: MergeHoldWait | null,
+): boolean {
+  if (s.state !== 'waiting' || asksPerson(s.last_ask)) return false;
+  return task?.status === 'done' && task.merge === 'waiting' && !mergeWaitBlocked(wait);
+}
+
+/**
+ * The session of a closed task waits for an active post-merge release (`release.status === 'running'`) and asks the
+ * person nothing (T-365, «идёт выкладка»): no false call. Failed releases (`failed`), real questions, `needs_input`,
+ * dropped tasks and merge conflicts/failures are never hidden; allows transient `merge: 'waiting'`/`'pending'` or
+ * delayed `task` status when `release` arrives before `task`.
+ */
+export function waitsForRelease(
+  s: { state: SessionState; last_ask?: string },
+  task: MergeHoldTask | null | undefined,
+  release: ReleaseHold | null | undefined,
+): boolean {
+  if (s.state !== 'waiting' || asksPerson(s.last_ask)) return false;
+  if (release?.status !== 'running') return false;
+  return !task || (task.status !== 'dropped' && task.merge !== 'conflict' && task.merge !== 'failed');
 }
