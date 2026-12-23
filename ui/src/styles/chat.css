@@ -351,20 +351,25 @@
   color: var(--fg-2);
   font-size: var(--fs-13);
 }
-/* on the grid of the call rows above it (an icon slot of 16, a gap of 10): the word stands under «Команда» */
+/* on the axis of the call rows above it (an icon slot of 16, a gap of 10): the word stands under «Команда».
+   Flex, not a CSS grid with `auto` tracks (T-362): in WebKit/Safari, swapping the icon and updating `.cw-word` in the
+   same render keeps the grid column stuck at the previous label's width, wrapping longer labels («Ждёт фоновую работу»)
+   onto two lines with an empty gap before the timer (or leaving a wide gap after a shorter label) */
 .cw {
-  display: grid;
-  grid-template-columns: 16px auto auto;
-  column-gap: 10px;
-  justify-content: start;
+  display: flex;
   align-items: center;
+  gap: 10px;
   min-height: 24px;
   margin-top: 16px;
   color: var(--fg-1);
   font-size: var(--fs-13);
 }
-.cw > :first-child {
-  justify-self: center;
+.cw-ic {
+  flex: none;
+  width: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 /* nothing runs: the line keeps its place unseen (WorkingLine) */
 .cw.idle {
@@ -372,10 +377,16 @@
 }
 /* the width of «Claude работает»: the time does not jump 16 px on «работает» ↔ «пишет» */
 .cw-word {
+  flex: 0 1 auto;
   min-width: 7.7em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-weight: var(--fw-chat-label);
 }
 .cw-time {
+  flex: none;
+  white-space: nowrap;
   color: var(--fg-2);
   font-variant-numeric: tabular-nums;
 }

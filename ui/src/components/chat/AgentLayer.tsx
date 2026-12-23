@@ -73,7 +73,9 @@ export function AgentLayer({ id, agent, chat, agents, onBack, focus, nested = fa
           tail={
             running ? (
               <div className="cw">
-                <IcSpinner size={14} className="spin" />
+                <span className="cw-ic">
+                  <IcSpinner size={14} className="spin" />
+                </span>
                 <span className="cw-word">Агент работает</span>
                 <span className="cw-time">{duration(ms)}</span>
               </div>

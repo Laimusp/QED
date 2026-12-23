@@ -364,7 +364,7 @@ export function WorkingLine({ session, writing, quietStart = false }: { session:
           : agentRunningLabel(kind);
   return (
     <div className="cw">
-      {st === 'background' ? <IcStateBackground className="st-ok" /> : <IcSpinner size={14} className="spin" />}
+      <span className="cw-ic">{st === 'background' ? <IcStateBackground className="st-ok" /> : <IcSpinner size={14} className="spin" />}</span>
       <span className="cw-word">{word[0].toUpperCase() + word.slice(1)}</span>
       {st !== 'starting' && <span className="cw-time">{duration(since(session.updated, now))}</span>}
     </div>

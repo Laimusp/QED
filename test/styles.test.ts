@@ -61,4 +61,17 @@ describe('стили доски', () => {
     const chat = rules(fs.readFileSync(path.join(styles, 'chat.css'), 'utf8'));
     expect(chat.find((r) => r.selector === '.pv-stage > .fv-wait')?.body).toMatch(/margin:\s*auto;/);
   });
+
+  it('строка состояния в конце ленты чата не переносится и не держит пустой зазор в WebKit (T-362)', () => {
+    const chat = rules(fs.readFileSync(path.join(styles, 'chat.css'), 'utf8'));
+    const cw = chat.find((r) => r.selector === '.cw')?.body;
+    const icon = chat.find((r) => r.selector === '.cw-ic')?.body;
+    const word = chat.find((r) => r.selector === '.cw-word')?.body;
+    const time = chat.find((r) => r.selector === '.cw-time')?.body;
+    expect(cw).toMatch(/display:\s*flex;/);
+    expect(cw).not.toMatch(/grid-template-columns/);
+    expect(icon).toMatch(/width:\s*16px;/);
+    expect(word).toMatch(/white-space:\s*nowrap;/);
+    expect(time).toMatch(/white-space:\s*nowrap;/);
+  });
 });
