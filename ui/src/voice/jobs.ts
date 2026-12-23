@@ -1,42 +1,82 @@
 /**
- * The recognitions of the voice input by field (T-166, T-343, ui/design/voice.md §«Распознавание в фоне»): a recording
- * stopped by ■ or ↑ — or by its field going away — is a job here, outside the field's component. Switching the session's
- * tab, the chat's view or the project no longer drops it: the words go to the field on screen with the same key
- * (`attach`), or, with none, to `keep(words, then)` (into the chat's draft for ■, or sent in the background for ↑). A
- * field without `keep` (a new task, the provider's form) takes its recognition with it (`forget`): its text goes with it
- * anyway.
+ * The recognitions of the voice input by field (T-166, T-343, T-359, ui/design/voice.md §«Распознавание в фоне»): a
+ * recording stopped by ■ or ↑ — or by its field going away — is a job here, outside the field's component. Switching the
+ * session's tab, the chat's view or the project no longer drops it: the words go to the field on screen with the same
+ * key (`attach`), or, with none, to `keep(words, then)` (into the chat's draft for ■, or sent in the background for ↑).
+ * A field without `keep` (a new task, the provider's form) takes its recognition with it (`forget`): its text goes with
+ * it anyway.
+ *
+ * Optional chunked dictation (T-359, D-2026-12-23-T356): when confirmed by the server for chat/Codex/AudioWorklet,
+ * chunks cut during speech are dispatched up to VOICE_CHUNK_MAX_INFLIGHT (2) at once with stable per-chunk ids and
+ * target fingerprint, assembled strictly in order without deduplication, and delivered once after stop. Failed chunks
+ * retry only missing chunks under their original ids; doubtful empty speech or target changes preserve the full WAV
+ * for an explicit whole-recording retry under a brand new id.
  *
  * A hidden page (another browser tab, another app on a phone) does not stop the request — but a phone freezes the page
  * and drops its connections. So once the page is in sight again, a request that went while it was hidden is asked anew
- * with the same id (the server joins the recognition going or answers from its memory, OpenRouter hears it once), and a
- * connection broken while the page was hidden is tried again, up to REASK_MAX times, instead of «сервер недоступен».
+ * with the same id (the server joins the recognition going or answers from its memory, the service hears it once), and
+ * a connection broken while the page was hidden is tried again, up to REASK_MAX times, instead of «сервер недоступен».
  *
  * No DOM and no fetch here: the board wires them in (chat/Voice.tsx), the tests pass their own.
  */
+import { VOICE_CHUNK_MAX_INFLIGHT, chunkIdOf, type VoiceChunkErrorCode } from '@shared/api';
+import { sliceWavBuffer, wavSampleCount } from './audio';
+import { createVoiceChunker, wavHasPossibleSpeech, type PcmReader } from './chunker';
 
 /** Where the words go: into the field (■), or into the field and sent at once (↑). */
 export type VoiceThen = 'field' | 'send';
 
 export interface VoiceProblem {
   text: string;
-  /** the recording is kept: «Повторить» sends it again */
+  /** the recording (or failed chunks) is kept: «Повторить» sends it again */
   retry: boolean;
+  /** the full original recording is kept: «Распознать целиком» sends it as one non-chunked request under a new id */
+  retryWhole?: boolean;
   /** what to do is in the settings: «Открыть настройки» */
   settings: boolean;
+}
+
+/** Progress snapshot exposed while a chunked dictation is recording or assembling. */
+export interface VoiceChunkProgress {
+  sent: number;
+  inflight: number;
+  done: number;
+  stopped: boolean;
+  stoppedEarly: boolean;
 }
 
 /** What a field shows of its key: the recognition going (where its words go), why the last one gave no words. */
 export interface VoiceSlot {
   busy: VoiceThen | null;
   problem: VoiceProblem | null;
+  /** Present only while a chunked dictation is active. */
+  chunked?: VoiceChunkProgress | null;
 }
 
 /** The field on screen takes the words. */
 export type OnWords = (words: string, then: VoiceThen) => void;
 
+export interface ChunkedSource extends PcmReader {
+  readonly sampleRate: number;
+  sliceWav(startSample: number, endSample: number): ArrayBuffer;
+}
+
+export interface ChunkedConfig {
+  seconds: number;
+  pauseSplit: boolean;
+  target: string;
+  sampleRate?: number;
+}
+
+export interface ChunkedHandle {
+  feed(source: ChunkedSource): void;
+  finish(fullAudio: Promise<Blob> | Blob, then: VoiceThen, keep?: OnWords): void;
+  isActive(): boolean;
+}
+
 export interface VoiceJobsDeps {
   /** the request: a refusal throws an error with the HTTP `status`; a broken connection — status 0 or none */
-  transcribe(audio: Blob, signal: AbortSignal, id: string): Promise<{ text: string }>;
+  transcribe(audio: Blob, signal: AbortSignal, id: string, chunk?: { target: string }): Promise<{ text: string }>;
   /** the recording → WAV (never throws: what it cannot decode goes as it is) */
   toWav(audio: Blob): Promise<Blob>;
   /** the page is hidden now */
@@ -53,8 +93,10 @@ export const REASK_MAX = 3;
 export const REASK_PAUSE_MS = 1000;
 
 export const NOT_HEARD = 'Слов не расслышал → скажи ещё раз, ближе к микрофону';
+export const EMPTY_CHUNK_WORDS = 'Часть записи с возможной речью вернулась пустой — текст не отправлен → распознай запись целиком';
 
-interface Job {
+interface WholeJob {
+  kind: 'whole';
   /** the recording's name for the server: asked again with it, the server does not recognize it twice */
   id: string;
   then: VoiceThen;
@@ -69,11 +111,65 @@ interface Job {
   shown: (() => void) | null;
 }
 
+interface ChunkEntry {
+  index: number;
+  id: string;
+  blob: Blob;
+  maySpeak: boolean;
+  status: 'pending' | 'inflight' | 'done' | 'failed';
+  text: string;
+  tries: number;
+  attempt: AbortController | null;
+  hidden: boolean;
+  shown: (() => void) | null;
+  emptySpeech: boolean;
+}
+
+interface ChunkedJob {
+  kind: 'chunked';
+  /** Attempt generation bumped on halt, abortOthers and retry so stale deferred loops never fire into a new attempt. */
+  gen: number;
+  baseId: string;
+  target: string;
+  sampleRate: number;
+  pauseSplit: boolean;
+  chunker: ReturnType<typeof createVoiceChunker>;
+  cursor: number;
+  finalSamples: number | null;
+  then: VoiceThen;
+  keep: OnWords | undefined;
+  chunks: ChunkEntry[];
+  inflight: Set<number>;
+  stopped: boolean;
+  tailFinalized: boolean;
+  cancelled: boolean;
+  delivered: boolean;
+  away: boolean;
+  wasDeferred: boolean;
+  /** Stop scheduling new early chunks after a transient chunk error while recording continues. */
+  earlyPaused: boolean;
+  /** Stop all further chunk sends permanently (target/engine/setting changed, 429, auth 409, empty speech chunk). */
+  earlyStopped: boolean;
+  stopReason: string;
+  stopRetry: boolean;
+  stopRetryWhole: boolean;
+  stopSettings: boolean;
+  lastFailReason: string;
+  fullWav: Blob | null;
+  lastSource: ChunkedSource | null;
+}
+
+type AnyJob = WholeJob | ChunkedJob;
+
 interface Slot {
   view: VoiceSlot;
-  job: Job | null;
-  /** the last recording that did not go: «Повторить» sends it, with its id */
-  kept: { audio: Blob; then: VoiceThen; id: string } | null;
+  job: AnyJob | null;
+  /** the last whole recording that did not go: «Повторить» sends it, with its id */
+  kept: { audio: Blob; then: VoiceThen; id: string; keep: OnWords | undefined } | null;
+  /** the last chunked recording whose failed/pending chunks can be retried under their original ids */
+  keptChunked: ChunkedJob | null;
+  /** the full WAV preserved from a chunked recording for an explicit «Распознать целиком» under a brand new id */
+  keptWhole: { audio: Blob; then: VoiceThen; keep: OnWords | undefined } | null;
   /** the fields on screen with this key, the newest last: it takes the words */
   fields: OnWords[];
   listeners: Set<() => void>;
@@ -83,35 +179,113 @@ const IDLE: VoiceSlot = { busy: null, problem: null };
 
 const sentence = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 
+function errorCodeOf(e: unknown): VoiceChunkErrorCode | null {
+  const raw = (e as { body?: unknown } | null)?.body;
+  const code = raw && typeof raw === 'object' ? (raw as { code?: unknown }).code : undefined;
+  return typeof code === 'string' ? (code as VoiceChunkErrorCode) : null;
+}
+
+function errorStatusOf(e: unknown): number {
+  const raw = (e as { status?: unknown } | null)?.status;
+  return typeof raw === 'number' ? raw : 0;
+}
+
 export type VoiceJobs = ReturnType<typeof createVoiceJobs>;
 
 export function createVoiceJobs(d: VoiceJobsDeps) {
   const slots = new Map<string, Slot>();
   let watching = false;
 
+  const ensureVisibility = () => {
+    if (!watching) {
+      watching = true;
+      d.onVisibility(onVisibility);
+    }
+  };
+
   const slotOf = (key: string): Slot => {
     let s = slots.get(key);
-    if (!s) slots.set(key, (s = { view: IDLE, job: null, kept: null, fields: [], listeners: new Set() }));
+    if (!s) {
+      s = { view: IDLE, job: null, kept: null, keptChunked: null, keptWhole: null, fields: [], listeners: new Set() };
+      slots.set(key, s);
+    }
     return s;
   };
   /** nothing to show and nobody looking: the slot goes */
   const tidy = (key: string, s: Slot) => {
-    if (!s.job && !s.kept && !s.view.problem && !s.fields.length && !s.listeners.size && slots.get(key) === s) slots.delete(key);
+    if (!s.job && !s.kept && !s.keptChunked && !s.keptWhole && !s.view.problem && !s.fields.length && !s.listeners.size && slots.get(key) === s) {
+      slots.delete(key);
+    }
+  };
+  const chunkProgressOf = (job: AnyJob | null): VoiceChunkProgress | null => {
+    if (!job || job.kind !== 'chunked') return null;
+    let sent = 0;
+    let done = 0;
+    for (const c of job.chunks) {
+      if (c.status === 'done') {
+        done++;
+        sent++;
+      } else if (c.status === 'inflight' || c.status === 'failed') {
+        sent++;
+      }
+    }
+    return { sent, inflight: job.inflight.size, done, stopped: job.stopped, stoppedEarly: job.earlyStopped || job.earlyPaused };
   };
   const show = (key: string, s: Slot, problem: VoiceProblem | null) => {
-    const busy = s.job?.then ?? null;
-    if (busy !== s.view.busy || problem !== s.view.problem) {
-      s.view = busy || problem ? { busy, problem } : IDLE;
+    const busy = s.job ? (s.job.kind === 'whole' ? s.job.then : s.job.stopped ? s.job.then : null) : null;
+    const chunked = chunkProgressOf(s.job);
+    const prev = s.view.chunked ?? null;
+    const sameChunked =
+      prev === chunked ||
+      (!!prev &&
+        !!chunked &&
+        prev.sent === chunked.sent &&
+        prev.inflight === chunked.inflight &&
+        prev.done === chunked.done &&
+        prev.stopped === chunked.stopped &&
+        prev.stoppedEarly === chunked.stoppedEarly);
+    if (busy !== s.view.busy || problem !== s.view.problem || !sameChunked) {
+      s.view = !busy && !problem && !chunked ? IDLE : chunked ? { busy, problem, chunked } : { busy, problem };
       for (const l of [...s.listeners]) l();
     }
     tidy(key, s);
   };
-  const halt = (j: Job) => {
+  const haltWhole = (j: WholeJob) => {
     j.attempt?.abort();
     j.attempt = null;
     const shown = j.shown;
     j.shown = null;
     shown?.();
+  };
+  const haltChunked = (j: ChunkedJob) => {
+    j.gen++;
+    j.cancelled = true;
+    for (const c of j.chunks) {
+      c.attempt?.abort();
+      c.attempt = null;
+      const shown = c.shown;
+      c.shown = null;
+      shown?.();
+    }
+    j.inflight.clear();
+  };
+  const halt = (j: AnyJob) => {
+    if (j.kind === 'whole') haltWhole(j);
+    else haltChunked(j);
+  };
+  const abortChunkInflight = (j: ChunkedJob) => {
+    j.gen++;
+    for (const c of j.chunks) {
+      if (c.status === 'inflight') {
+        c.attempt?.abort();
+        c.attempt = null;
+        const shown = c.shown;
+        c.shown = null;
+        shown?.();
+        c.status = 'failed';
+      }
+    }
+    j.inflight.clear();
   };
 
   const onVisibility = () => {
@@ -119,20 +293,40 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     for (const s of slots.values()) {
       const j = s.job;
       if (!j) continue;
-      if (hidden) {
-        j.hidden = true;
-        j.away = true;
+      if (j.kind === 'whole') {
+        if (hidden) {
+          j.hidden = true;
+          j.away = true;
+          continue;
+        }
+        if (j.shown) {
+          const go = j.shown;
+          j.shown = null;
+          go();
+        } else if (j.attempt && j.hidden) j.attempt.abort();
         continue;
       }
-      if (j.shown) {
-        const go = j.shown;
-        j.shown = null;
-        go();
-      } else if (j.attempt && j.hidden) j.attempt.abort();
+      if (hidden) {
+        j.away = true;
+        for (const c of j.chunks) {
+          if (c.status === 'inflight') c.hidden = true;
+        }
+        continue;
+      }
+      for (const c of j.chunks) {
+        if (c.status !== 'inflight') continue;
+        if (c.shown) {
+          const go = c.shown;
+          c.shown = null;
+          go();
+        } else if (c.attempt && c.hidden) {
+          c.attempt.abort();
+        }
+      }
     }
   };
 
-  const words = (key: string, s: Slot, j: Job, text: string) => {
+  const deliverWords = (key: string, s: Slot, j: AnyJob, text: string) => {
     s.job = null;
     if (!text) {
       show(key, s, { text: NOT_HEARD, retry: false, settings: false });
@@ -144,7 +338,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     else j.keep?.(text, j.then);
   };
 
-  const run = async (key: string, s: Slot, j: Job, audio: Promise<Blob> | Blob) => {
+  const runWhole = async (key: string, s: Slot, j: WholeJob, audio: Promise<Blob> | Blob) => {
     let body: Blob;
     try {
       const raw = await audio;
@@ -157,7 +351,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       return;
     }
     if (s.job !== j) return;
-    s.kept = { audio: body, then: j.then, id: j.id };
+    s.kept = { audio: body, then: j.then, id: j.id, keep: j.keep };
     let tries = 0;
     for (;;) {
       const attempt = new AbortController();
@@ -167,15 +361,14 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         const { text } = await d.transcribe(body, attempt.signal, j.id);
         if (s.job !== j) return;
         s.kept = null;
-        words(key, s, j, text.trim());
+        deliverWords(key, s, j, text.trim());
         return;
       } catch (e) {
         if (s.job !== j) return;
         j.attempt = null;
         // the page came back while the request went: asked anew, the server answers the same id once
         if (attempt.signal.aborted) continue;
-        const raw = (e as { status?: unknown }).status;
-        const status = typeof raw === 'number' ? raw : 0;
+        const status = errorStatusOf(e);
         if (status === 0 && (j.away || d.hidden()) && tries < REASK_MAX) {
           tries++;
           if (d.hidden()) await new Promise<void>((r) => (j.shown = r));
@@ -192,21 +385,247 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     }
   };
 
-  const go = (key: string, s: Slot, audio: Promise<Blob> | Blob, then: VoiceThen, id: string, keep: OnWords | undefined) => {
-    if (s.job) halt(s.job);
-    const j: Job = { id, then, keep, attempt: null, hidden: d.hidden(), away: d.hidden(), shown: null };
-    s.job = j;
-    if (!watching) {
-      watching = true;
-      d.onVisibility(onVisibility);
+  const enqueueChunk = (j: ChunkedJob, wav: ArrayBuffer, maySpeak: boolean) => {
+    const index = j.chunks.length;
+    j.chunks.push({
+      index,
+      id: chunkIdOf(j.baseId, index),
+      blob: new Blob([wav], { type: 'audio/wav' }),
+      maySpeak,
+      status: 'pending',
+      text: '',
+      tries: 0,
+      attempt: null,
+      hidden: false,
+      shown: null,
+      emptySpeech: false,
+    });
+  };
+
+  const stopChunkedEarly = (j: ChunkedJob, reason: string, opts: { retry: boolean; retryWhole: boolean; settings: boolean; abortOthers?: boolean }) => {
+    if (!j.earlyStopped) {
+      j.earlyStopped = true;
+      j.stopReason = reason;
+      j.stopRetry = opts.retry;
+      j.stopRetryWhole = opts.retryWhole;
+      j.stopSettings = opts.settings;
     }
+    // Wake any chunk waiting on visibility so deferred retries never fire after early transmission was stopped.
+    for (const c of j.chunks) {
+      if (c.shown) {
+        const go = c.shown;
+        c.shown = null;
+        go();
+      }
+    }
+    if (opts.abortOthers) abortChunkInflight(j);
+  };
+
+  const maybeSettleChunked = (key: string, s: Slot, j: ChunkedJob) => {
+    if (s.job !== j || j.cancelled || !j.stopped || !j.tailFinalized || j.delivered) return;
+    if (j.inflight.size > 0) {
+      show(key, s, null);
+      return;
+    }
+    if (j.earlyStopped) {
+      // Always keep full WAV for explicit «Распознать целиком» even when a single chunk returned empty speech.
+      s.keptWhole = j.fullWav ? { audio: j.fullWav, then: j.then, keep: j.keep } : null;
+      s.keptChunked = j.stopRetry ? j : null;
+      s.job = null;
+      show(key, s, {
+        text: j.stopReason,
+        retry: j.stopRetry,
+        ...(j.stopRetryWhole && j.fullWav ? { retryWhole: true } : {}),
+        settings: j.stopSettings,
+      });
+      return;
+    }
+    const failed = j.chunks.find((c) => c.status === 'failed');
+    if (failed) {
+      s.keptChunked = j;
+      s.keptWhole = j.fullWav ? { audio: j.fullWav, then: j.then, keep: j.keep } : null;
+      s.job = null;
+      show(key, s, {
+        text: j.lastFailReason || 'Часть записи не распозналась → повтори или распознай целиком',
+        retry: true,
+        ...(j.fullWav ? { retryWhole: true } : {}),
+        settings: false,
+      });
+      return;
+    }
+    if (j.chunks.length === 0) {
+      s.keptChunked = null;
+      s.keptWhole = null;
+      s.job = null;
+      show(key, s, { text: NOT_HEARD, retry: false, settings: false });
+      return;
+    }
+    // Never deliver unless the entire recorded PCM range has been partitioned and completed.
+    if (j.finalSamples === null || j.cursor < j.finalSamples) {
+      s.keptChunked = null;
+      s.keptWhole = j.fullWav ? { audio: j.fullWav, then: j.then, keep: j.keep } : null;
+      s.job = null;
+      show(key, s, {
+        text: 'Часть записи не вошла в распознавание — текст не отправлен → распознай запись целиком',
+        retry: false,
+        ...(j.fullWav ? { retryWhole: true } : {}),
+        settings: false,
+      });
+      return;
+    }
+    if (!j.chunks.every((c) => c.status === 'done')) return;
+    j.delivered = true;
+    const assembled = j.chunks
+      .map((c) => c.text)
+      .filter(Boolean)
+      .join(' ');
+    s.keptChunked = null;
+    s.keptWhole = null;
+    deliverWords(key, s, j, assembled);
+  };
+
+  const scheduleFromSource = (j: ChunkedJob, source: ChunkedSource) => {
+    if (j.cancelled || j.stopped) return;
+    const freeSlots = VOICE_CHUNK_MAX_INFLIGHT - j.inflight.size;
+    // Pause mode waits for a free slot (or stops cutting when early sending paused/stopped) so it can pick the latest pause.
+    // Strict mode always keeps partitioning fixed intervals into pending chunks without triggering extra network sends.
+    if (j.pauseSplit && (j.earlyStopped || j.earlyPaused || freeSlots <= 0)) {
+      j.chunker.analyze(source);
+      j.wasDeferred = true;
+      return;
+    }
+    const cuts = j.chunker.nextCuts(source, j.cursor, freeSlots, j.pauseSplit ? j.wasDeferred : false);
+    if (j.pauseSplit) j.wasDeferred = false;
+    for (const endSample of cuts) {
+      if (endSample <= j.cursor) continue;
+      const wav = source.sliceWav(j.cursor, endSample);
+      j.cursor = endSample;
+      enqueueChunk(j, wav, wavHasPossibleSpeech(wav, j.sampleRate));
+    }
+  };
+
+  const runChunk = async (key: string, s: Slot, j: ChunkedJob, chunk: ChunkEntry, gen: number) => {
+    const stale = () => s.job !== j || j.cancelled || j.gen !== gen;
+    for (;;) {
+      if (stale() || j.earlyStopped || j.earlyPaused) {
+        if (!stale()) {
+          j.inflight.delete(chunk.index);
+          chunk.status = 'failed';
+          maybeSettleChunked(key, s, j);
+        }
+        return;
+      }
+      const attempt = new AbortController();
+      chunk.attempt = attempt;
+      chunk.hidden = d.hidden();
+      try {
+        const { text } = await d.transcribe(chunk.blob, attempt.signal, chunk.id, { target: j.target });
+        if (stale()) return;
+        chunk.attempt = null;
+        j.inflight.delete(chunk.index);
+        const trimmed = text.trim();
+        if (!trimmed && chunk.maySpeak) {
+          chunk.status = 'failed';
+          chunk.emptySpeech = true;
+          stopChunkedEarly(j, EMPTY_CHUNK_WORDS, { retry: false, retryWhole: true, settings: false });
+          show(key, s, null);
+          maybeSettleChunked(key, s, j);
+          return;
+        }
+        chunk.status = 'done';
+        chunk.text = trimmed;
+        if (!j.earlyStopped && !j.earlyPaused) {
+          if (j.lastSource && !j.stopped) scheduleFromSource(j, j.lastSource);
+          dispatchChunked(key, s, j);
+        }
+        show(key, s, null);
+        maybeSettleChunked(key, s, j);
+        return;
+      } catch (e) {
+        if (stale()) return;
+        chunk.attempt = null;
+        // Page came back while request went, or cancelled by stopChunkedEarly: re-ask with same chunk id only if still active.
+        if (attempt.signal.aborted) {
+          if (j.earlyStopped || j.earlyPaused) {
+            j.inflight.delete(chunk.index);
+            chunk.status = 'failed';
+            maybeSettleChunked(key, s, j);
+            return;
+          }
+          continue;
+        }
+        const status = errorStatusOf(e);
+        const code = errorCodeOf(e);
+        if (status === 0 && !j.earlyStopped && !j.earlyPaused && (j.away || d.hidden()) && chunk.tries < REASK_MAX) {
+          chunk.tries++;
+          if (d.hidden()) await new Promise<void>((r) => (chunk.shown = r));
+          if (stale()) return;
+          if (j.earlyStopped || j.earlyPaused) {
+            j.inflight.delete(chunk.index);
+            chunk.status = 'failed';
+            maybeSettleChunked(key, s, j);
+            return;
+          }
+          await d.wait(REASK_PAUSE_MS * chunk.tries);
+          if (stale()) return;
+          if (j.earlyStopped || j.earlyPaused) {
+            j.inflight.delete(chunk.index);
+            chunk.status = 'failed';
+            maybeSettleChunked(key, s, j);
+            return;
+          }
+          continue;
+        }
+        j.inflight.delete(chunk.index);
+        chunk.status = 'failed';
+        const reason = sentence((e as Error).message);
+        if (code === 'chunk_disabled' || code === 'chunk_engine_changed' || code === 'chunk_target_changed' || code === 'chunk_proxy_error') {
+          stopChunkedEarly(j, reason, { retry: false, retryWhole: true, settings: false, abortOthers: true });
+        } else if (status === 429 || code === 'chunk_rate_limited') {
+          stopChunkedEarly(j, reason, { retry: true, retryWhole: true, settings: false });
+        } else if (status === 409) {
+          stopChunkedEarly(j, reason, { retry: true, retryWhole: false, settings: true, abortOthers: true });
+        } else {
+          j.earlyPaused = true;
+          j.lastFailReason = reason;
+        }
+        show(key, s, null);
+        maybeSettleChunked(key, s, j);
+        return;
+      }
+    }
+  };
+
+  const dispatchChunked = (key: string, s: Slot, j: ChunkedJob) => {
+    if (s.job !== j || j.cancelled || j.earlyStopped || j.earlyPaused) return;
+    for (const chunk of j.chunks) {
+      if (j.inflight.size >= VOICE_CHUNK_MAX_INFLIGHT) break;
+      if (chunk.status !== 'pending') continue;
+      chunk.status = 'inflight';
+      j.inflight.add(chunk.index);
+      show(key, s, null);
+      void runChunk(key, s, j, chunk, j.gen);
+    }
+  };
+
+  const goWhole = (key: string, s: Slot, audio: Promise<Blob> | Blob, then: VoiceThen, id: string, keep: OnWords | undefined) => {
+    if (s.job) halt(s.job);
+    const j: WholeJob = { kind: 'whole', id, then, keep, attempt: null, hidden: d.hidden(), away: d.hidden(), shown: null };
+    s.job = j;
+    ensureVisibility();
     show(key, s, null);
-    void run(key, s, j, audio);
+    void runWhole(key, s, j, audio);
   };
 
   return {
     blocksReload(): boolean {
-      return [...slots.values()].some((slot) => slot.job !== null || !!(slot.kept && slot.view.problem?.retry));
+      return [...slots.values()].some(
+        (slot) =>
+          slot.job !== null ||
+          !!(slot.kept && slot.view.problem?.retry) ||
+          !!(slot.keptChunked && slot.view.problem?.retry) ||
+          !!(slot.keptWhole && slot.view.problem?.retryWhole),
+      );
     },
     /** What the field with this key shows; the same object until it changes. */
     slot(key: string): VoiceSlot {
@@ -234,14 +653,160 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     begin(key: string, audio: Promise<Blob> | Blob, then: VoiceThen, keep?: OnWords): void {
       const s = slotOf(key);
       s.kept = null;
-      go(key, s, audio, then, d.newId(), keep);
+      s.keptChunked = null;
+      s.keptWhole = null;
+      goWhole(key, s, audio, then, d.newId(), keep);
     },
-    /** «Повторить»: the kept recording again, under its id (the server may have its words already). */
+    /** Starts a confirmed chunked recording (T-359): early chunks dispatch during speech, capped at 2 in flight. */
+    beginChunked(key: string, config: ChunkedConfig, keep?: OnWords): ChunkedHandle {
+      const s = slotOf(key);
+      if (s.job) halt(s.job);
+      s.kept = null;
+      s.keptChunked = null;
+      s.keptWhole = null;
+      const sampleRate = config.sampleRate ?? 16000;
+      const j: ChunkedJob = {
+        kind: 'chunked',
+        gen: 0,
+        baseId: d.newId(),
+        target: config.target,
+        sampleRate,
+        pauseSplit: config.pauseSplit,
+        chunker: createVoiceChunker({ seconds: config.seconds, pauseSplit: config.pauseSplit, sampleRate }),
+        cursor: 0,
+        finalSamples: null,
+        then: 'field',
+        keep,
+        chunks: [],
+        inflight: new Set(),
+        stopped: false,
+        tailFinalized: false,
+        cancelled: false,
+        delivered: false,
+        away: d.hidden(),
+        wasDeferred: false,
+        earlyPaused: false,
+        earlyStopped: false,
+        stopReason: '',
+        stopRetry: false,
+        stopRetryWhole: false,
+        stopSettings: false,
+        lastFailReason: '',
+        fullWav: null,
+        lastSource: null,
+      };
+      s.job = j;
+      ensureVisibility();
+      show(key, s, null);
+
+      return {
+        feed(source: ChunkedSource) {
+          if (s.job !== j || j.cancelled || j.stopped) return;
+          j.lastSource = source;
+          scheduleFromSource(j, source);
+          dispatchChunked(key, s, j);
+        },
+        finish(fullAudio: Promise<Blob> | Blob, then: VoiceThen, finalKeep?: OnWords) {
+          if (s.job !== j || j.cancelled || j.stopped) return;
+          j.stopped = true;
+          j.then = then;
+          j.keep = finalKeep ?? j.keep;
+          j.lastSource = null;
+          show(key, s, null);
+          void (async () => {
+            let fullBlob: Blob | null = null;
+            try {
+              fullBlob = await fullAudio;
+              if (s.job !== j || j.cancelled) return;
+              j.fullWav = fullBlob;
+              const buf = await fullBlob.arrayBuffer();
+              if (s.job !== j || j.cancelled) return;
+              const finalSamples = wavSampleCount(buf);
+              j.finalSamples = finalSamples;
+              // Always partition and keep the remaining non-empty audio regardless of earlyStopped/earlyPaused,
+              // preserving strict fixed intervals (e.g. 5+5+4 s) so a retry never drops or merges tail audio.
+              if (!j.pauseSplit) {
+                const targetSamples = j.chunker.targetSamples;
+                while (finalSamples - j.cursor >= targetSamples) {
+                  const nextEnd = j.cursor + targetSamples;
+                  const sliceWav = sliceWavBuffer(buf, j.cursor, nextEnd, j.sampleRate);
+                  j.cursor = nextEnd;
+                  enqueueChunk(j, sliceWav, wavHasPossibleSpeech(sliceWav, j.sampleRate));
+                }
+              }
+              if (finalSamples > j.cursor) {
+                const tailWav = sliceWavBuffer(buf, j.cursor, finalSamples, j.sampleRate);
+                const tailMaySpeak = wavHasPossibleSpeech(tailWav, j.sampleRate);
+                j.cursor = finalSamples;
+                if (tailMaySpeak || j.chunks.length > 0) {
+                  enqueueChunk(j, tailWav, tailMaySpeak);
+                }
+              }
+              j.tailFinalized = true;
+              if (!j.earlyStopped && !j.earlyPaused) dispatchChunked(key, s, j);
+              maybeSettleChunked(key, s, j);
+            } catch (e) {
+              if (s.job !== j || j.cancelled) return;
+              haltChunked(j);
+              s.keptChunked = null;
+              s.keptWhole = fullBlob ? { audio: fullBlob, then: j.then, keep: j.keep } : null;
+              s.job = null;
+              show(key, s, {
+                text: sentence((e as Error)?.message || 'Не удалось прочитать запись'),
+                retry: false,
+                ...(fullBlob ? { retryWhole: true } : {}),
+                settings: false,
+              });
+            }
+          })();
+        },
+        isActive: () => s.job === j && !j.cancelled && !j.stopped,
+      };
+    },
+    /** «Повторить»: the kept recording again, or ONLY the failed/pending chunks of a chunked recording under their ids. */
     retry(key: string, keep?: OnWords): void {
       const s = slots.get(key);
-      const k = s?.kept;
-      if (!s || !k || s.job) return;
-      go(key, s, k.audio, k.then, k.id, keep);
+      if (!s || s.job) return;
+      if (s.keptChunked) {
+        const j = s.keptChunked;
+        s.keptChunked = null;
+        // Bump generation so any deferred wait/timer left over from an earlier attempt cannot fire into this retry.
+        j.gen++;
+        j.cancelled = false;
+        j.earlyStopped = false;
+        j.earlyPaused = false;
+        j.stopReason = '';
+        j.lastFailReason = '';
+        // Preserve the original delivery handler captured when ↑ was pressed.
+        j.keep = j.keep ?? keep;
+        j.away = d.hidden();
+        for (const c of j.chunks) {
+          if (c.status === 'failed') {
+            c.status = 'pending';
+            c.tries = 0;
+            c.emptySpeech = false;
+          }
+        }
+        s.job = j;
+        ensureVisibility();
+        show(key, s, null);
+        dispatchChunked(key, s, j);
+        maybeSettleChunked(key, s, j);
+        return;
+      }
+      const k = s.kept;
+      if (!k) return;
+      goWhole(key, s, k.audio, k.then, k.id, k.keep ?? keep);
+    },
+    /** «Распознать целиком»: sends the preserved full WAV of a chunked recording once as a normal request under a new id. */
+    retryWhole(key: string, keep?: OnWords): void {
+      const s = slots.get(key);
+      const whole = s?.keptWhole;
+      if (!s || !whole || s.job) return;
+      s.kept = null;
+      s.keptChunked = null;
+      s.keptWhole = null;
+      goWhole(key, s, whole.audio, whole.then, d.newId(), whole.keep ?? keep);
     },
     /** × or Esc: the recognition is dropped, and its recording with it. */
     cancel(key: string): void {
@@ -250,6 +815,8 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       halt(s.job);
       s.job = null;
       s.kept = null;
+      s.keptChunked = null;
+      s.keptWhole = null;
       show(key, s, s.view.problem);
     },
     /** Why the microphone gave no recording (the field's own trouble). */
@@ -262,6 +829,8 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       const s = slots.get(key);
       if (!s) return;
       s.kept = null;
+      s.keptChunked = null;
+      s.keptWhole = null;
       show(key, s, null);
     },
     /** The field went and takes its recognition with it. */
@@ -271,6 +840,8 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       if (s.job) halt(s.job);
       s.job = null;
       s.kept = null;
+      s.keptChunked = null;
+      s.keptWhole = null;
       show(key, s, null);
     },
   };

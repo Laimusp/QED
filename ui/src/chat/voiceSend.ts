@@ -75,6 +75,20 @@ const lastSent = new Map<string, LastSentEntry>();
 const draftListeners = new Map<string, Set<() => void>>();
 /** Active background voice deliveries (keeps automatic board reloads from interrupting an in-flight send). */
 let inFlightVoiceSends = 0;
+/** Question/plan snapshot captured at the exact moment ↑ was pressed, surviving tab switches and retries (T-359). */
+const voiceSendAsks = new Map<string, VoiceAskContext | null>();
+
+export function setVoiceSendAsk(sessionId: string, ask: VoiceAskContext | null): void {
+  voiceSendAsks.set(sessionId, ask);
+}
+
+export function getVoiceSendAsk(sessionId: string): VoiceAskContext | null | undefined {
+  return voiceSendAsks.get(sessionId);
+}
+
+export function clearVoiceSendAsk(sessionId: string): void {
+  voiceSendAsks.delete(sessionId);
+}
 
 function safeRevokeUrl(url: string): void {
   if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
@@ -124,6 +138,7 @@ export function clearComposerSession(sessionId: string): void {
     shotDrafts.delete(sessionId);
   }
   lastSent.delete(sessionId);
+  voiceSendAsks.delete(sessionId);
   stashes.forget(sessionId);
   profileDrafts.forget(sessionId);
   notifyComposerDraft(sessionId);

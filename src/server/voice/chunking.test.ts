@@ -1,0 +1,339 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import http from 'node:http';
+import type net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { DEFAULT_VOICE_CHUNKING, ROUTES, VOICE_CHUNK_MAX_INFLIGHT } from '../../shared/api.js';
+import { App } from '../app.js';
+import { createRequestHandler } from '../http.js';
+import { codexChunkTarget, codexTranscribe, readCodexAuth, UpstreamLimiter } from './codex.js';
+import { VoiceService } from './service.js';
+import { fakeChatgpt, fakeOpenRouter, type FakeChatgpt, type FakeOpenRouter } from './_fakes.test.js';
+
+function jwt(name: string, expIn: number | null = 3600): string {
+  const payload: Record<string, unknown> = {
+    'https://api.openai.com/auth': { chatgpt_account_id: `acct-${name}`, chatgpt_plan_type: 'plus' },
+    'https://api.openai.com/profile': { email: `${name}@example.com` },
+  };
+  if (expIn !== null) payload.exp = Math.floor(Date.now() / 1000) + expIn;
+  return `eyJhbGciOiJSUzI1NiJ9.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig-${name}`;
+}
+
+const WAV = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(40, 2)]);
+
+describe('chunked voice dictation settings and server guards (T-359)', () => {
+  let dir: string;
+  let file: string;
+  let codexFile: string;
+  let or: FakeOpenRouter;
+  let cg: FakeChatgpt;
+  let voice: VoiceService;
+  let server: http.Server;
+  let base: string;
+  let logs: string[];
+  let renewToken: string | null;
+
+    const writeAuth = (name: string) => {
+    const token = jwt(name);
+    fs.writeFileSync(
+      codexFile,
+      JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: token, account_id: `acct-${name}` } }),
+    );
+    return token;
+  };
+  const saved = () => JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-voice-chunk-'));
+    file = path.join(dir, 'settings.json');
+    codexFile = path.join(dir, 'auth.json');
+    fs.writeFileSync(file, '{}');
+    const initialToken = writeAuth('alice');
+    or = await fakeOpenRouter();
+    cg = await fakeChatgpt();
+    cg.tokens.add(initialToken);
+    logs = [];
+    renewToken = null;
+    voice = new VoiceService({
+      settingsFile: file,
+      log: (l) => void logs.push(l),
+      base: or.base,
+      codexFile,
+      codexUrl: cg.url,
+      codexHedgeMs: 15,
+      codexRenew: async () => {
+        if (!renewToken) return null;
+        const fresh = writeAuth(renewToken);
+        cg.tokens.add(fresh);
+        return fresh;
+      },
+    });
+    const app = new App({
+      port: 0,
+      recentFile: path.join(dir, 'recent.json'),
+      settingsFile: file,
+      mergeRetryMs: 0,
+      log: () => {},
+      watch: false,
+      voice,
+    });
+    server = http.createServer(createRequestHandler(app, { staticDir: null, log: () => {} }));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    base = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+  });
+
+  afterEach(async () => {
+    await new Promise<void>((r) => server.close(() => r()));
+    await cg.close();
+    await or.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('defaults to whole-recording mode and never enables early transmission on old or broken config', () => {
+    const clean = voice.status();
+    expect(clean.chunking).toEqual(DEFAULT_VOICE_CHUNKING);
+    expect(clean.chunk_target).toBeUndefined();
+
+    for (const bad of [
+      { enabled: true },
+      { enabled: true, seconds: 5 },
+      { enabled: true, pause_split: true },
+      { enabled: true, seconds: 3, pause_split: true },
+      { enabled: true, seconds: 61, pause_split: true },
+      { enabled: true, seconds: 5.5, pause_split: true },
+      { enabled: true, seconds: 10, pause_split: 'yes' },
+      'corrupt',
+      [],
+    ]) {
+      fs.writeFileSync(file, JSON.stringify({ voice: { engine: 'codex', chunking: bad } }));
+      const st = voice.status();
+      expect(st.chunking?.enabled).toBe(false);
+      expect(st.chunk_target).toBeUndefined();
+    }
+  });
+
+  it('persists seconds and pause_split across disable/re-enable and rejects invalid patches', () => {
+    const s1 = voice.update({ engine: 'codex', chunking: { enabled: true, seconds: 5, pause_split: false } });
+    expect(s1.chunking).toEqual({ enabled: true, seconds: 5, pause_split: false });
+    expect(s1.chunk_target).toMatch(/^[a-f0-9]{16,64}$/);
+
+    // Disabling keeps seconds and pause_split
+    const s2 = voice.update({ chunking: { enabled: false } });
+    expect(s2.chunking).toEqual({ enabled: false, seconds: 5, pause_split: false });
+    expect(s2.chunk_target).toBeUndefined();
+    expect((saved().voice as { chunking: unknown }).chunking).toEqual({ enabled: false, seconds: 5, pause_split: false });
+
+    // Re-enabling restores both preferences
+    const s3 = voice.update({ chunking: { enabled: true } });
+    expect(s3.chunking).toEqual({ enabled: true, seconds: 5, pause_split: false });
+    expect(s3.chunk_target).toBe(s1.chunk_target);
+
+    // Returning every field to default cleans voice.chunking out of settings.json
+    const s4 = voice.update({ chunking: { enabled: false, seconds: 10, pause_split: true } });
+    expect(s4.chunking).toEqual(DEFAULT_VOICE_CHUNKING);
+    expect((saved().voice as Record<string, unknown>).chunking).toBeUndefined();
+
+    // Invalid seconds or non-boolean flags fail with 400 without touching disk
+    const before = saved();
+    for (const patch of [
+      { seconds: 4 },
+      { seconds: 61 },
+      { seconds: 5.5 },
+      { seconds: '10' as never },
+      { enabled: 'true' as never },
+      { pause_split: 1 as never },
+    ]) {
+      expect(() => voice.update({ chunking: patch })).toThrow();
+    }
+    expect(saved()).toEqual(before);
+  });
+
+  it('exposes chunk_target only for ready Codex login with valid network route', () => {
+    voice.update({ engine: 'openrouter', chunking: { enabled: true } });
+    expect(voice.status().chunk_target).toBeUndefined();
+
+    voice.update({ engine: 'codex' });
+    const tDirect = voice.status().chunk_target;
+    expect(tDirect).toMatch(/^[a-f0-9]{16,64}$/);
+
+    // Switching network route changes chunk_target
+    voice.update({ proxy: 'http://127.0.0.1:8080', network_mode: 'prefer-proxy' });
+    const tProxy = voice.status().chunk_target;
+    expect(tProxy).toMatch(/^[a-f0-9]{16,64}$/);
+    expect(tProxy).not.toBe(tDirect);
+
+    // Broken mandatory proxy hides chunk_target
+    fs.writeFileSync(file, JSON.stringify({ voice: { engine: 'codex', chunking: { enabled: true } }, network: { mode: 'strict-proxy' } }));
+    expect(voice.status().chunk_target).toBeUndefined();
+
+    // Missing Codex login hides chunk_target
+    fs.writeFileSync(file, JSON.stringify({ voice: { engine: 'codex', chunking: { enabled: true } } }));
+    fs.rmSync(codexFile);
+    expect(voice.status().chunk_target).toBeUndefined();
+  });
+
+  it('verifies id, target, engine, enabled state, account and rate limits on every chunk request', async () => {
+    const patch = await fetch(`${base}${ROUTES.voice}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ engine: 'codex', chunking: { enabled: true, seconds: 5, pause_split: false } }),
+    });
+    const st = (await patch.json()) as { chunk_target: string };
+    const postChunk = (id?: string, target?: string) => {
+      const qs = new URLSearchParams({ chunk: '1' });
+      if (id) qs.set('id', id);
+      if (target) qs.set('target', target);
+      return fetch(`${base}${ROUTES.voiceTranscribe}?${qs.toString()}`, {
+        method: 'POST',
+        headers: { 'content-type': 'audio/wav' },
+        body: new Uint8Array(WAV),
+      });
+    };
+
+    // Missing id or target → 400
+    expect((await postChunk(undefined, st.chunk_target)).status).toBe(400);
+    expect((await postChunk('chunkjob_c000', undefined)).status).toBe(400);
+
+    // Valid chunk request → 200; repeat with same id hits ChatGPT only once
+    cg.answer = { status: 200, body: { text: 'первая часть' } };
+    const ok1 = await postChunk('chunkjob_c000', st.chunk_target);
+    const ok2 = await postChunk('chunkjob_c000', st.chunk_target);
+    expect([ok1.status, ok2.status]).toEqual([200, 200]);
+    expect([await ok1.json(), await ok2.json()]).toEqual([{ text: 'первая часть' }, { text: 'первая часть' }]);
+    expect(cg.sent).toHaveLength(1);
+
+    // Account changed → 409 chunk_target_changed, no extra upstream call
+    const bobToken = writeAuth('bob');
+    cg.tokens.add(bobToken);
+    const changed = await postChunk('chunkjob_c001', st.chunk_target);
+    expect(changed.status).toBe(409);
+    expect(await changed.json()).toMatchObject({ code: 'chunk_target_changed' });
+    expect(cg.sent).toHaveLength(1);
+    const aliceAgain = writeAuth('alice');
+    cg.tokens.add(aliceAgain);
+
+    // Disabled chunking → 409 chunk_disabled
+    voice.update({ chunking: { enabled: false } });
+    const disabled = await postChunk('chunkjob_c002', st.chunk_target);
+    expect(disabled.status).toBe(409);
+    expect(await disabled.json()).toMatchObject({ code: 'chunk_disabled' });
+    expect(cg.sent).toHaveLength(1);
+
+    // Engine switched → 409 chunk_engine_changed
+    voice.update({ engine: 'openrouter', chunking: { enabled: true } });
+    const eng = await postChunk('chunkjob_c003', st.chunk_target);
+    expect(eng.status).toBe(409);
+    expect(await eng.json()).toMatchObject({ code: 'chunk_engine_changed' });
+    expect(cg.sent).toHaveLength(1);
+
+    // Upstream 429 → HTTP 429 chunk_rate_limited
+    voice.update({ engine: 'codex', chunking: { enabled: true } });
+    cg.answer = { status: 429, body: { detail: 'rate limit' } };
+    const rl = await postChunk('chunkjob_c004', st.chunk_target);
+    expect(rl.status).toBe(429);
+    expect(await rl.json()).toMatchObject({ code: 'chunk_rate_limited' });
+
+    // Token renewal that switches account stops before re-sending the chunk
+    cg.tokens.delete(aliceAgain);
+    cg.answer = { status: 200, body: { text: 'should not resend' } };
+    renewToken = 'mallory';
+    const switched = await postChunk('chunkjob_c005', st.chunk_target);
+    expect(switched.status).toBe(409);
+    expect(await switched.json()).toMatchObject({ code: 'chunk_target_changed' });
+    expect(cg.sent).toHaveLength(3);
+
+    // Preemptive renewal (token expiring soon) that switches account stops BEFORE the first upstream send
+    const expiringAlice = jwt('alice', 5);
+    fs.writeFileSync(
+      codexFile,
+      JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: expiringAlice, account_id: 'acct-alice' } }),
+    );
+    renewToken = 'eve';
+    const preempt = await postChunk('chunkjob_c006', st.chunk_target);
+    expect(preempt.status).toBe(409);
+    expect(await preempt.json()).toMatchObject({ code: 'chunk_target_changed' });
+    expect(cg.sent).toHaveLength(3);
+  });
+
+  it('re-checks target inside beforeSend when a queued chunk acquires its slot after settings changed', async () => {
+    const login = readCodexAuth(codexFile);
+    if (login.login !== 'ready') throw new Error('expected ready login');
+    const limiter = new UpstreamLimiter(1);
+    let releaseFirst!: () => void;
+    const hold = await limiter.acquire();
+    if (!hold) throw new Error('expected permit');
+    releaseFirst = hold;
+    let called = 0;
+    let allowed = true;
+    const pending = codexTranscribe({
+      auth: login,
+      audio: WAV,
+      format: { type: 'audio/wav', ext: 'wav' },
+      timeoutMs: 2000,
+      url: cg.url,
+      upstreamLimit: limiter,
+      beforeSend: () => {
+        called++;
+        if (!allowed) throw new Error('target revoked');
+      },
+    });
+    allowed = false;
+    releaseFirst();
+    await expect(pending).rejects.toThrow('target revoked');
+    expect(called).toBe(1);
+    expect(limiter.inFlight).toBe(0);
+    expect(cg.sent).toHaveLength(0);
+  });
+
+  it('caps total concurrent upstream Codex chunk requests at VOICE_CHUNK_MAX_INFLIGHT (2) even with hedging enabled', async () => {
+    let active = 0;
+    let peak = 0;
+    const slow = http.createServer((req, res) => {
+      active++;
+      if (active > peak) peak = active;
+      req.resume();
+      req.on('end', () => {
+        setTimeout(() => {
+          active--;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ text: 'ok' }));
+        }, 80);
+      });
+    });
+    await new Promise<void>((r) => slow.listen(0, '127.0.0.1', r));
+    const slowUrl = `http://127.0.0.1:${(slow.address() as net.AddressInfo).port}/transcribe`;
+    try {
+      const login = readCodexAuth(codexFile);
+      if (login.login !== 'ready') throw new Error('expected ready login');
+      const limiter = new UpstreamLimiter(VOICE_CHUNK_MAX_INFLIGHT);
+      // Launch 4 chunk requests simultaneously with an aggressive 15 ms hedge timer
+      const answers = await Promise.all(
+        [0, 1, 2, 3].map(() =>
+          codexTranscribe({
+            auth: login,
+            audio: WAV,
+            format: { type: 'audio/wav', ext: 'wav' },
+            timeoutMs: 5000,
+            url: slowUrl,
+            hedgeMs: 15,
+            upstreamLimit: limiter,
+          }),
+        ),
+      );
+      expect(answers.every((a) => a.status === 200)).toBe(true);
+      expect(peak).toBeLessThanOrEqual(VOICE_CHUNK_MAX_INFLIGHT);
+      expect(limiter.inFlight).toBe(0);
+      // Target fingerprint helper is stable across calls
+      const target = codexChunkTarget(login, {
+        mode: 'direct',
+        scope: 'shared',
+        agents: { claude: 'direct', codex: 'direct', antigravity: 'direct' },
+        proxy: null,
+      });
+      expect(target).toMatch(/^[a-f0-9]{24}$/);
+    } finally {
+      await new Promise<void>((r) => slow.close(() => r()));
+    }
+  });
+});

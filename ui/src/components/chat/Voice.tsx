@@ -26,9 +26,9 @@ import {
   waveSlotValue,
   type WaveState,
 } from '../../voice/audio';
-import { createVoiceJobs, type OnWords, type VoiceProblem, type VoiceThen } from '../../voice/jobs';
+import { createVoiceJobs, type ChunkedHandle, type OnWords, type VoiceChunkProgress, type VoiceProblem, type VoiceThen } from '../../voice/jobs';
 import { startRecording, toWav, type Recording } from '../../voice/recorder';
-import { freshVoiceStatus, notReadyWords, voiceReady, voiceStatus, warmVoice } from '../../voice/settings';
+import { fetchFreshVoiceStatus, freshVoiceStatus, notReadyWords, voiceReady, voiceStatus, warmVoice } from '../../voice/settings';
 import type { VoiceStatus } from '@shared/api';
 
 export type { VoiceProblem, VoiceThen } from '../../voice/jobs';
@@ -40,7 +40,7 @@ const newId = (): string => {
 
 /** The recognitions of every field of the page, by key. */
 const jobs = createVoiceJobs({
-  transcribe: (audio, signal, id) => rest.transcribe(audio, signal, id),
+  transcribe: (audio, signal, id, chunk) => rest.transcribe(audio, signal, id, chunk),
   toWav,
   hidden: () => document.hidden,
   onVisibility: (fn) => document.addEventListener('visibilitychange', fn),
@@ -49,13 +49,17 @@ const jobs = createVoiceJobs({
 });
 blockBoardReload(jobs.blocksReload);
 
-type Local = { kind: 'idle' } | { kind: 'starting' } | { kind: 'recording'; rec: Recording };
+type Local = { kind: 'idle' } | { kind: 'starting' } | { kind: 'recording'; rec: Recording; chunkHandle?: ChunkedHandle; offPcm?: () => void };
 type Phase = Local | { kind: 'busy'; then: VoiceThen };
 
 /** Which field records. */
 export interface VoiceField {
   /** the same key after the field comes back (the chat of a session: `chat:<id>`) finds its recognition going */
   key: string;
+  /** Enables optional server-confirmed chunked Codex dictation (chat composer only; T-359). */
+  chunked?: boolean;
+  /** Called synchronously when stopping (■ or ↑) so callers can snapshot question/plan context at press time. */
+  onStop?: (then: VoiceThen) => void;
   /**
    * Where the words go when the field is away: for the chat — into its draft (■) or sent to its session (↑). None — the
    * field going away drops its recording and its recognition (a new task's title, a form: their text goes with them).
@@ -68,10 +72,12 @@ export interface VoiceInput {
   /** seconds of the recording, ticking while it goes */
   secs: number;
   problem: VoiceProblem | null;
+  chunked: VoiceChunkProgress | null;
   start: () => void;
   stop: (then: VoiceThen) => void;
   cancel: () => void;
   retry: () => void;
+  retryWhole: () => void;
   dismiss: () => void;
 }
 
@@ -94,6 +100,8 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
   words.current = onWords;
   const keep = useRef(field.keep);
   keep.current = field.keep;
+  const onStopRef = useRef(field.onStop);
+  onStopRef.current = field.onStop;
   const go = (p: Local) => {
     now.current = p;
     setLocal(p);
@@ -111,8 +119,13 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
       const p = now.current;
       const k = keep.current;
       if (p.kind === 'recording') {
-        if (k) jobs.begin(key, p.rec.stop(), 'field', k);
-        else p.rec.cancel();
+        p.offPcm?.();
+        if (k) {
+          if (p.chunkHandle?.isActive()) p.chunkHandle.finish(p.rec.stop(), 'field', k);
+          else jobs.begin(key, p.rec.stop(), 'field', k);
+        } else {
+          p.rec.cancel();
+        }
       }
       // Reset local phase so `<Activity mode="hidden">` → `'visible'` never resumes with a stopped recorder handle
       if (p.kind !== 'idle') go({ kind: 'idle' });
@@ -141,30 +154,44 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
     // the recording starts within the press (a phone lets the sound play only then); the key is asked meanwhile
     const rec = startRecording({ signal: ac.signal });
     rec.catch(() => {});
-    // Codex: the server opens its connection to chatgpt.com while the person speaks (T-195)
-    if (known?.engine === 'codex') warmVoice();
+    // Chat composer fetches fresh server status to confirm optional chunked Codex dictation without delaying the mic.
+    const wantChunkConfirm = !!field.chunked;
+    const confirmedPromise = wantChunkConfirm ? fetchFreshVoiceStatus(known?.engine === 'codex') : null;
+    if (!wantChunkConfirm && known?.engine === 'codex') warmVoice();
+
+    let confirmed: VoiceStatus | null = null;
+    const tryAttachChunking = () => {
+      if (run.current !== mine) return;
+      const p = now.current;
+      if (
+        wantChunkConfirm &&
+        p.kind === 'recording' &&
+        !p.chunkHandle &&
+        confirmed?.engine === 'codex' &&
+        confirmed.codex?.login === 'ready' &&
+        confirmed.chunking?.enabled &&
+        confirmed.chunk_target &&
+        p.rec.pcm
+      ) {
+        const chunkHandle = jobs.beginChunked(
+          key,
+          {
+            seconds: confirmed.chunking.seconds,
+            pauseSplit: confirmed.chunking.pause_split,
+            target: confirmed.chunk_target,
+            sampleRate: p.rec.pcm.sampleRate,
+          },
+          keep.current,
+        );
+        const pcm = p.rec.pcm;
+        const offPcm = pcm.onData(() => chunkHandle.feed(pcm));
+        chunkHandle.feed(pcm);
+        go({ kind: 'recording', rec: p.rec, chunkHandle, offPcm });
+      }
+    };
+
+    // Accept the open recorder immediately so Esc/×/unmount/max-duration timer never wait on a hanging status request.
     void (async () => {
-      const status = known && !voiceReady(known) ? await freshVoiceStatus() : await voiceStatus();
-      if (run.current !== mine) {
-        ac.abort();
-        if (opening.current === ac) opening.current = null;
-        void rec.then(
-          (r) => r.cancel(),
-          () => {},
-        );
-        return;
-      }
-      if (status && !voiceReady(status)) {
-        ac.abort();
-        if (opening.current === ac) opening.current = null;
-        void rec.then(
-          (r) => r.cancel(),
-          () => {},
-        );
-        go({ kind: 'idle' });
-        notSet(status);
-        return;
-      }
       let r: Recording;
       try {
         r = await rec;
@@ -182,14 +209,51 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
       }
       setSecs(0);
       go({ kind: 'recording', rec: r });
+      // Attach chunking if the server confirmation resolved before the microphone finished opening.
+      tryAttachChunking();
+    })();
+
+    void (async () => {
+      const confirmedStatus = confirmedPromise ? await confirmedPromise : null;
+      const status = confirmedPromise
+        ? (confirmedStatus ?? getState().voice)
+        : known && !voiceReady(known)
+          ? await freshVoiceStatus()
+          : await voiceStatus();
+      if (run.current !== mine) return;
+      if (status && !voiceReady(status)) {
+        ac.abort();
+        if (opening.current === ac) opening.current = null;
+        const p = now.current;
+        if (p.kind === 'recording') {
+          p.offPcm?.();
+          p.rec.cancel();
+        } else {
+          void rec.then(
+            (r) => r.cancel(),
+            () => {},
+          );
+        }
+        run.current++;
+        go({ kind: 'idle' });
+        notSet(status);
+        return;
+      }
+      confirmed = confirmedStatus;
+      // Attach chunking if the microphone finished opening before the server confirmation resolved.
+      tryAttachChunking();
     })();
   };
 
   const stop = (then: VoiceThen) => {
     const p = now.current;
     if (p.kind !== 'recording') return;
+    run.current++;
+    onStopRef.current?.(then);
+    p.offPcm?.();
     go({ kind: 'idle' });
-    jobs.begin(key, p.rec.stop(), then, keep.current);
+    if (p.chunkHandle?.isActive()) p.chunkHandle.finish(p.rec.stop(), then, keep.current);
+    else jobs.begin(key, p.rec.stop(), then, keep.current);
   };
 
   const cancel = () => {
@@ -197,7 +261,10 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
     opening.current?.abort();
     opening.current = null;
     const p = now.current;
-    if (p.kind === 'recording') p.rec.cancel();
+    if (p.kind === 'recording') {
+      p.offPcm?.();
+      p.rec.cancel();
+    }
     go({ kind: 'idle' });
     jobs.cancel(key);
   };
@@ -205,6 +272,11 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
   const retry = () => {
     if (now.current.kind !== 'idle') return;
     jobs.retry(key, keep.current);
+  };
+
+  const retryWhole = () => {
+    if (now.current.kind !== 'idle') return;
+    jobs.retryWhole(key, keep.current);
   };
 
   const phase = useMemo<Phase>(() => (local.kind === 'idle' && slot.busy ? { kind: 'busy', then: slot.busy } : local), [local, slot.busy]);
@@ -235,7 +307,7 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
     return () => document.removeEventListener('keydown', onKey, true);
   }, [active]);
 
-  return { phase, secs, problem: slot.problem, start, stop, cancel, retry, dismiss: () => jobs.clear(key) };
+  return { phase, secs, problem: slot.problem, chunked: slot.chunked ?? null, start, stop, cancel, retry, retryWhole, dismiss: () => jobs.clear(key) };
 }
 
 /** The bars of the wave: 3 px wide, 3 px apart, scrolling every 70 ms while the rightmost bar tracks the live peak immediately. */
@@ -318,8 +390,30 @@ export function VoiceBar({ v, touch, send = true, hotkey = null, className = '' 
         <IcClose size={16} />
       </button>
       <Wave level={recording ? phase.rec.level : null} live={recording} />
-      <span className="vb-time" aria-live="polite">
-        {busy ? 'Распознаю…' : phase.kind === 'starting' ? 'Включаю микрофон…' : clock(v.secs)}
+      <span
+        className="vb-time"
+        aria-live="polite"
+        title={
+          recording && v.chunked
+            ? v.chunked.stoppedEarly
+              ? 'Ранняя отправка остановлена — остаток сохраняется до остановки записи'
+              : v.chunked.sent > 0
+                ? 'Звук уходит на распознавание во время записи. Отмена не вернёт переданные части'
+                : 'Режим по частям включён: звук начнёт уходить после интервала или паузы. Отмена не вернёт переданные части'
+            : undefined
+        }
+      >
+        {busy
+          ? 'Распознаю…'
+          : phase.kind === 'starting'
+            ? 'Включаю микрофон…'
+            : recording && v.chunked
+              ? v.chunked.stoppedEarly
+                ? `накопление · ${clock(v.secs)}`
+                : v.chunked.sent > 0
+                  ? `передаю · ${clock(v.secs)}`
+                  : `по частям · ${clock(v.secs)}`
+              : clock(v.secs)}
       </span>
       <button
         ref={stopBtn}
@@ -377,6 +471,11 @@ export function VoiceWhy({ v, className = '' }: { v: VoiceInput; className?: str
       {p.retry && (
         <button type="button" className="linklike" onClick={v.retry}>
           Повторить
+        </button>
+      )}
+      {p.retryWhole && (
+        <button type="button" className="linklike" onClick={v.retryWhole}>
+          Распознать целиком
         </button>
       )}
       {p.settings && (

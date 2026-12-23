@@ -5,7 +5,7 @@ import http from 'node:http';
 import type net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_VOICE_HOTKEY, ROUTES, VOICE_KEEP_MS } from '../../shared/api.js';
+import { DEFAULT_VOICE_CHUNKING, DEFAULT_VOICE_HOTKEY, ROUTES, VOICE_KEEP_MS } from '../../shared/api.js';
 import { App } from '../app.js';
 import { createRequestHandler } from '../http.js';
 import { audioFormat, maskKey, refusalWords, VOICE_KEEP_MAX, VoiceService } from './service.js';
@@ -36,7 +36,7 @@ describe('the voice input service', () => {
   const saved = () => JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
 
   it('keeps the key, the model and the proxy beside the other settings; the board sees no secret, the log none either', () => {
-    const none = { engine: 'openrouter', openai: { url: '', model: 'whisper-1', has_key: false }, codex: { login: 'none', plan: '', email: '' }, hotkey: DEFAULT_VOICE_HOTKEY };
+    const none = { engine: 'openrouter', openai: { url: '', model: 'whisper-1', has_key: false }, codex: { login: 'none', plan: '', email: '' }, hotkey: DEFAULT_VOICE_HOTKEY, chunking: DEFAULT_VOICE_CHUNKING };
     expect(voice.status()).toEqual({
       network_mode: 'direct',
       network_scope: 'shared',

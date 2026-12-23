@@ -15,10 +15,11 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { netRequest, type NetRequest } from '../providers/net.js';
 import type { VoiceCodex } from '../../shared/api.js';
-import { socketWords } from './proxy.js';
+import type { Network } from './network.js';
+import { proxyLine, socketWords } from './proxy.js';
 
 export const CODEX_TRANSCRIBE_URL = 'https://chatgpt.com/backend-api/transcribe';
 /** Codex Desktop's version codex-asr sends when it finds no Codex.app (macOS only reads the real one). */
@@ -178,6 +179,78 @@ export function codexHedgeMs(bytes: number): number {
   return CODEX_HEDGE_MS + Math.round((bytes / (1024 * 1024)) * CODEX_HEDGE_PER_MB_MS);
 }
 
+/** Opaque fingerprint of the active Codex dictation destination (engine, account and network route), no secrets leaked. */
+export function codexChunkTarget(auth: CodexAuth, network: Network): string {
+  const account = auth.accountId || auth.email || createHash('sha256').update(auth.token).digest('hex');
+  const route = network.proxy ? proxyLine(network.proxy) : null;
+  return createHash('sha256')
+    .update(JSON.stringify(['codex', account, network.mode, route]))
+    .digest('hex')
+    .slice(0, 24);
+}
+
+/**
+ * Concurrency cap for upstream chunked Codex HTTP sends so hedging never multiplies active requests beyond `max`.
+ * Used only for `?chunk=1`; normal whole-recording dictations do not pass a limiter.
+ */
+export class UpstreamLimiter {
+  private active = 0;
+  private readonly waiters: Array<(release: () => void) => void> = [];
+
+  constructor(readonly max: number) {}
+
+  private makeRelease(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.waiters.shift();
+      if (next) {
+        next(this.makeRelease());
+        return;
+      }
+      this.active = Math.max(0, this.active - 1);
+    };
+  }
+
+  /** Acquires a slot immediately if one is free; otherwise returns null without queuing. */
+  tryAcquire(): (() => void) | null {
+    if (this.active >= this.max) return null;
+    this.active++;
+    return this.makeRelease();
+  }
+
+  /** Waits for a slot up to `signal` abort; returns null if aborted before acquiring. */
+  acquire(signal?: AbortSignal): Promise<(() => void) | null> {
+    const immediate = this.tryAcquire();
+    if (immediate) return Promise.resolve(immediate);
+    if (signal?.aborted) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const waiter = (release: () => void) => {
+        signal?.removeEventListener('abort', onAbort);
+        if (signal?.aborted) {
+          release();
+          resolve(null);
+          return;
+        }
+        resolve(release);
+      };
+      const onAbort = () => {
+        const i = this.waiters.indexOf(waiter);
+        if (i >= 0) this.waiters.splice(i, 1);
+        resolve(null);
+      };
+      this.waiters.push(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  /** Active upstream permits currently held (diagnostics / tests). */
+  get inFlight(): number {
+    return this.active;
+  }
+}
+
 export interface CodexRequest {
   auth: CodexAuth;
   audio: Buffer;
@@ -190,6 +263,10 @@ export interface CodexRequest {
   /** codexHedgeMs of the body; tests pass their own */
   hedgeMs?: number;
   proxy?: NetRequest['proxy'];
+  /** Optional shared concurrency cap for chunked dictation requests (T-359). */
+  upstreamLimit?: UpstreamLimiter;
+  /** Optional guard run right after acquiring a permit and before every upstream send (T-359). */
+  beforeSend?: (auth: CodexAuth) => void;
 }
 
 /** Where the time of the send that answered went, ms from its own start; null — that step did not happen. */
@@ -245,8 +322,10 @@ function sendOnce(url: URL, headers: http.OutgoingHttpHeaders, body: Buffer, sig
     const req = (url.protocol === 'https:' ? https : http).request(url, { method: 'POST', headers, signal, agent: agentOf(url) });
     req.on('socket', (s) => {
       timing.reused = req.reusedSocket;
-      s.once('connect', () => (timing.connect = at()));
-      s.once('secureConnect', () => (timing.tls = at()));
+      if (!req.reusedSocket) {
+        s.once('connect', () => (timing.connect = at()));
+        s.once('secureConnect', () => (timing.tls = at()));
+      }
     });
     req.on('finish', () => (timing.sent = at()));
     req.on('response', (res) => {
@@ -299,23 +378,42 @@ export function codexTranscribe(r: CodexRequest): Promise<CodexAnswer> {
   if (r.proxy) {
     // No direct connection pool, warmup or parallel attempts when routing through a proxy.
     const requestHeaders = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, String(v)]));
-    return netRequest({ url: url.href, method: 'POST', headers: requestHeaders, body, timeoutMs: r.timeoutMs, proxy: r.proxy }).then(
-      ({ status, json, ms }) => ({ status, json, ms, tries: 1, sentAt: 0, timing: { reused: false, connect: null, tls: null, sent: null, answer: ms } }),
-    );
+    const run = () => {
+      r.beforeSend?.(r.auth);
+      return netRequest({ url: url.href, method: 'POST', headers: requestHeaders, body, timeoutMs: r.timeoutMs, proxy: r.proxy }).then(
+        ({ status, json, ms }) => ({ status, json, ms, tries: 1, sentAt: 0, timing: { reused: false, connect: null, tls: null, sent: null, answer: ms } }),
+      );
+    };
+    if (!r.upstreamLimit) return run();
+    const timeoutCtrl = new AbortController();
+    const timer = setTimeout(() => timeoutCtrl.abort(), r.timeoutMs);
+    return r.upstreamLimit.acquire(timeoutCtrl.signal).then(async (release) => {
+      clearTimeout(timer);
+      if (!release) throw new CodexReachError(`ChatGPT не ответил за ${Math.round(r.timeoutMs / 1000)} с`);
+      try {
+        return await run();
+      } finally {
+        release();
+      }
+    });
   }
   const hedgeMs = r.hedgeMs ?? codexHedgeMs(body.length);
   const started = performance.now();
   const since = () => Math.round(performance.now() - started);
+  const limit = r.upstreamLimit;
   return new Promise<CodexAnswer>((resolve, reject) => {
     const stops: AbortController[] = [];
+    const overallStop = new AbortController();
     /** sends going (not answered, not broken) */
     let running = 0;
+    let launched = 0;
     let done = false;
     let hedge: NodeJS.Timeout | undefined;
     const end = () => {
       done = true;
       clearTimeout(hedge);
       clearTimeout(overall);
+      overallStop.abort();
       for (const s of stops) s.abort();
     };
     const overall = setTimeout(() => {
@@ -323,24 +421,48 @@ export function codexTranscribe(r: CodexRequest): Promise<CodexAnswer> {
       end();
       reject(new CodexReachError(`ChatGPT не ответил за ${Math.round(r.timeoutMs / 1000)} с`));
     }, r.timeoutMs);
-    const launch = () => {
+    const startSend = (release: () => void) => {
+      if (done) {
+        release();
+        return;
+      }
+      if (r.beforeSend) {
+        try {
+          r.beforeSend(r.auth);
+        } catch (err) {
+          release();
+          if (done) return;
+          end();
+          reject(err);
+          return;
+        }
+      }
       const stop = new AbortController();
       stops.push(stop);
+      launched++;
       const sentAt = since();
       running++;
       clearTimeout(hedge);
-      if (stops.length < CODEX_TRIES) {
+      if (launched < CODEX_TRIES) {
         hedge = setTimeout(() => {
-          if (!done) launch();
+          if (done) return;
+          if (limit) {
+            const hedgeRelease = limit.tryAcquire();
+            if (hedgeRelease) startSend(hedgeRelease);
+          } else {
+            startSend(() => {});
+          }
         }, hedgeMs);
       }
       sendOnce(url, headers, body, stop.signal).then(
         (a) => {
+          release();
           if (done) return;
           end();
-          resolve({ status: a.status, json: a.json, ms: sentAt + (a.timing.answer ?? 0), tries: stops.length, sentAt, timing: a.timing });
+          resolve({ status: a.status, json: a.json, ms: sentAt + (a.timing.answer ?? 0), tries: launched, sentAt, timing: a.timing });
         },
         (e: Error) => {
+          release();
           if (done) return;
           running--;
           // ChatGPT spoke, but too long: sending again would not change it
@@ -350,13 +472,24 @@ export function codexTranscribe(r: CodexRequest): Promise<CodexAnswer> {
             return;
           }
           // a broken connection: the next send at once, not after the pause; none left — wait for those going
-          if (stops.length < CODEX_TRIES) launch();
+          if (launched < CODEX_TRIES) launch();
           else if (running === 0) {
             end();
             reject(new CodexReachError(socketWords(e as NodeJS.ErrnoException, 'ChatGPT')));
           }
         },
       );
+    };
+    const launch = () => {
+      if (done) return;
+      if (!limit) {
+        startSend(() => {});
+        return;
+      }
+      void limit.acquire(overallStop.signal).then((release) => {
+        if (!release) return;
+        startSend(release);
+      });
     };
     launch();
   });

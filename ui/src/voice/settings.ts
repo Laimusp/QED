@@ -46,6 +46,20 @@ export async function freshVoiceStatus(): Promise<VoiceStatus | null> {
   return getState().voice;
 }
 
+/**
+ * Fetches fresh settings directly from the server (optionally warming Codex) without falling back to stale cache.
+ * Used at recording start to confirm chunked early transmission (T-359).
+ */
+export async function fetchFreshVoiceStatus(warm = false): Promise<VoiceStatus | null> {
+  try {
+    const v = await rest.voice(warm);
+    setState({ voice: v });
+    return v;
+  } catch {
+    return null;
+  }
+}
+
 /** The selected engine alone determines whether the microphone can record. An old server means OpenRouter. */
 export function voiceReady(v: VoiceStatus): boolean {
   if (v.engine === 'openai') {

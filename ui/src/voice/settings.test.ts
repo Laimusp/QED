@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { DEFAULT_VOICE_HOTKEY, type VoiceStatus } from '@shared/api';
-import { HotkeyRow, ProxyRow, VoiceSettings } from '../components/VoiceSettings';
+import { DEFAULT_VOICE_CHUNKING, DEFAULT_VOICE_HOTKEY, parseVoiceChunkSecondsInput, type VoiceStatus } from '@shared/api';
+import { ChunkingRows, HotkeyRow, ProxyRow, VoiceSettings } from '../components/VoiceSettings';
+import { VoiceBar } from '../components/chat/Voice';
 import { resetStore, setState } from '../store';
 import { rest } from '../api';
 import { loadVoiceModels, notReadyWords, voiceReady } from './settings';
@@ -125,5 +126,109 @@ describe('speech settings', () => {
     setState({ voice: oldStatus });
     const oldHtml = renderToStaticMarkup(createElement(HotkeyRow));
     expect(oldHtml).toContain('Сервер старой версии');
+  });
+
+  it('renders chunked dictation controls only for Codex, hides sub-rows while disabled, and validates integer seconds strictly', () => {
+    // Hidden for OpenAI-compatible and OpenRouter engines
+    setState({ voice: { ...status, engine: 'openai', chunking: DEFAULT_VOICE_CHUNKING } });
+    expect(renderToStaticMarkup(createElement(VoiceSettings))).not.toContain('Распознавать по частям');
+    setState({ voice: { ...status, engine: 'openrouter', chunking: DEFAULT_VOICE_CHUNKING } });
+    expect(renderToStaticMarkup(createElement(VoiceSettings))).not.toContain('Распознавать по частям');
+
+    // Shown for Codex, default OFF hides duration and pause controls and warns about early upload
+    setState({ voice: { ...status, engine: 'codex', chunking: DEFAULT_VOICE_CHUNKING } });
+    const offHtml = renderToStaticMarkup(createElement(VoiceSettings));
+    expect(offHtml).toContain('Распознавать по частям');
+    expect(offHtml).toContain('Отмена не вернёт переданные части');
+    expect(offHtml).not.toContain('Длина части, с');
+    expect(offHtml).not.toContain('Разделять на паузах');
+
+    // Enabled shows duration and pause toggle (default ON)
+    setState({ voice: { ...status, engine: 'codex', chunking: { enabled: true, seconds: 10, pause_split: true } } });
+    const onHtml = renderToStaticMarkup(createElement(ChunkingRows));
+    expect(onHtml).toContain('Длина части, с');
+    expect(onHtml).toContain('value="10"');
+    expect(onHtml).toContain('Разделять на паузах');
+    expect(onHtml).toContain('После интервала ждёт паузу');
+
+    // Pause split OFF warns about cutting mid-word
+    setState({ voice: { ...status, engine: 'codex', chunking: { enabled: true, seconds: 5, pause_split: false } } });
+    const strictHtml = renderToStaticMarkup(createElement(ChunkingRows));
+    expect(strictHtml).toContain('value="5"');
+    expect(strictHtml).toContain('может разорвать слово на стыке');
+
+    // Older server without chunking shows warning
+    const { chunking: _c, ...oldStatus } = status;
+    setState({ voice: { ...oldStatus, engine: 'codex' } });
+    expect(renderToStaticMarkup(createElement(ChunkingRows))).toContain('Сервер старой версии');
+
+    // Strict input parsing rejects floats, empty string, out-of-range
+    expect(parseVoiceChunkSecondsInput('5')).toEqual({ ok: true, value: 5 });
+    expect(parseVoiceChunkSecondsInput('10')).toEqual({ ok: true, value: 10 });
+    expect(parseVoiceChunkSecondsInput('60')).toEqual({ ok: true, value: 60 });
+    expect(parseVoiceChunkSecondsInput('').ok).toBe(false);
+    expect(parseVoiceChunkSecondsInput('5.5').ok).toBe(false);
+    expect(parseVoiceChunkSecondsInput('4').ok).toBe(false);
+    expect(parseVoiceChunkSecondsInput('61').ok).toBe(false);
+    expect(parseVoiceChunkSecondsInput('10s').ok).toBe(false);
+
+    // VoiceBar shows chunk mode before first send, active transfer after send, and accumulation after early stop
+    const barIdle = renderToStaticMarkup(
+      createElement(VoiceBar, {
+        touch: false,
+        v: {
+          phase: { kind: 'recording', rec: { level: () => 0, seconds: () => 7, stop: async () => new Blob(), cancel: () => {} } },
+          secs: 7,
+          problem: null,
+          chunked: { sent: 0, inflight: 0, done: 0, stopped: false, stoppedEarly: false },
+          start: () => {},
+          stop: () => {},
+          cancel: () => {},
+          retry: () => {},
+          retryWhole: () => {},
+          dismiss: () => {},
+        },
+      }),
+    );
+    expect(barIdle).toContain('по частям · 0:07');
+    expect(barIdle).not.toContain('передаю');
+
+    const barSending = renderToStaticMarkup(
+      createElement(VoiceBar, {
+        touch: false,
+        v: {
+          phase: { kind: 'recording', rec: { level: () => 0, seconds: () => 7, stop: async () => new Blob(), cancel: () => {} } },
+          secs: 7,
+          problem: null,
+          chunked: { sent: 1, inflight: 1, done: 0, stopped: false, stoppedEarly: false },
+          start: () => {},
+          stop: () => {},
+          cancel: () => {},
+          retry: () => {},
+          retryWhole: () => {},
+          dismiss: () => {},
+        },
+      }),
+    );
+    expect(barSending).toContain('передаю · 0:07');
+
+    const barStopped = renderToStaticMarkup(
+      createElement(VoiceBar, {
+        touch: false,
+        v: {
+          phase: { kind: 'recording', rec: { level: () => 0, seconds: () => 9, stop: async () => new Blob(), cancel: () => {} } },
+          secs: 9,
+          problem: null,
+          chunked: { sent: 1, inflight: 0, done: 0, stopped: false, stoppedEarly: true },
+          start: () => {},
+          stop: () => {},
+          cancel: () => {},
+          retry: () => {},
+          retryWhole: () => {},
+          dismiss: () => {},
+        },
+      }),
+    );
+    expect(barStopped).toContain('накопление · 0:09');
   });
 });

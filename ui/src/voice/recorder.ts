@@ -32,11 +32,22 @@ export class MicError extends Error {
   }
 }
 
+/** Live PCM read handle exposed only by the direct AudioWorklet recorder (undefined for MediaRecorder fallback). */
+export interface PcmCaptureSource {
+  readonly sampleRate: number;
+  samples(): number;
+  readPcm(startSample: number, endSample: number): Int16Array;
+  sliceWav(startSample: number, endSample: number): ArrayBuffer;
+  onData(fn: () => void): () => void;
+}
+
 export interface Recording {
   /** the loudness now, 0…1 */
   level(): number;
   /** seconds since live signal began */
   seconds(): number;
+  /** live 16 kHz mono PCM view while recording via AudioWorklet (absent on MediaRecorder fallback) */
+  readonly pcm?: PcmCaptureSource;
   /** ends the recording: WAV 16 kHz mono (AudioWorklet) or the recorder's own type (MediaRecorder fallback) */
   stop(): Promise<Blob>;
   /** ends it and drops the sound */
@@ -331,10 +342,12 @@ async function tryStartWorklet(ctx: AudioContext, stream: MediaStream, signalTim
   let lastLevelAt = 0;
   let flushDone: (() => void) | null = null;
   let onReady: (() => void) | null = null;
+  const dataListeners = new Set<() => void>();
 
   const release = () => {
     if (ended) return;
     ended = true;
+    dataListeners.clear();
     const done = flushDone;
     flushDone = null;
     done?.();
@@ -350,6 +363,7 @@ async function tryStartWorklet(ctx: AudioContext, stream: MediaStream, signalTim
     peakLevel = hasUnreadPeak ? Math.max(peakLevel, lvl) : lvl;
     hasUnreadPeak = true;
     lastLevelAt = performance.now();
+    for (const fn of [...dataListeners]) fn();
   };
 
   const activate = (firstChunk?: Float32Array) => {
@@ -448,7 +462,23 @@ async function tryStartWorklet(ctx: AudioContext, stream: MediaStream, signalTim
   }
 
   const workletNode = node;
+  const pcmSource: PcmCaptureSource = {
+    get sampleRate() {
+      return pcm.sampleRate;
+    },
+    samples: () => pcm.samples,
+    readPcm: (start, end) => pcm.readPcm(start, end),
+    sliceWav: (start, end) => pcm.sliceWav(start, end),
+    onData: (fn) => {
+      if (ended) return () => {};
+      dataListeners.add(fn);
+      return () => {
+        dataListeners.delete(fn);
+      };
+    },
+  };
   return {
+    pcm: pcmSource,
     level: () => {
       if (ended || !live) return 0;
       if (hasUnreadPeak) {

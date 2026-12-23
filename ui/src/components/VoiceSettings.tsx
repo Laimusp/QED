@@ -2,9 +2,12 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   AGENT_KINDS,
+  DEFAULT_VOICE_CHUNK_SECONDS,
   NETWORK_AGENT_MODES,
   NETWORK_MODES,
   NETWORK_SCOPES,
+  VOICE_CHUNK_MAX_SECONDS,
+  VOICE_CHUNK_MIN_SECONDS,
   VOICE_ENGINES,
   VOICE_HOTKEY_OFF,
   VOICE_HOTKEY_PRESETS,
@@ -12,12 +15,14 @@ import {
   formatVoiceHotkey,
   formatVoiceHotkeyModifiers,
   isVoiceHotkeyPreset,
+  parseVoiceChunkSecondsInput,
   type AgentKind,
   type NetworkAgentMode,
   type NetworkAgents,
   type NetworkMode,
   type NetworkScope,
   type VoiceCheckResponse,
+  type VoiceChunkingUpdate,
   type VoiceEngine,
 } from '@shared/api';
 import {
@@ -780,12 +785,163 @@ export function HotkeyRow() {
   );
 }
 
+/** Optional chunked dictation settings for chat through Codex (T-359, D-2026-12-23-T356). */
+export function ChunkingRows() {
+  const status = useStore((s) => s.voice);
+  const old = !!status && status.chunking === undefined;
+  const chunking = status?.chunking ?? { enabled: false, seconds: DEFAULT_VOICE_CHUNK_SECONDS, pause_split: true };
+  const [secondsText, setSecondsText] = useState(String(chunking.seconds));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [secondsError, setSecondsError] = useState<string | null>(null);
+  const [pauseError, setPauseError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSecondsText(String(chunking.seconds));
+  }, [chunking.seconds]);
+
+  if (!status) return null;
+
+  const commit = async (patch: VoiceChunkingUpdate, setTargetError: (msg: string | null) => void) => {
+    setBusy(true);
+    setTargetError(null);
+    const why = await saveVoice({ chunking: patch });
+    setBusy(false);
+    if (why) setTargetError(why);
+    return !why;
+  };
+
+  const submitSeconds = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || old) return;
+    const checked = parseVoiceChunkSecondsInput(secondsText);
+    if (!checked.ok) {
+      setSecondsError(checked.error);
+      return;
+    }
+    if (checked.value === chunking.seconds) {
+      setSecondsError(null);
+      setSecondsText(String(checked.value));
+      return;
+    }
+    const ok = await commit({ seconds: checked.value }, setSecondsError);
+    if (ok) setSecondsText(String(checked.value));
+  };
+
+  const dirty = secondsText.trim() !== String(chunking.seconds);
+  const mainHint = old ? (
+    <Err text={OLD_SERVER} />
+  ) : error ? (
+    <Err text={error} />
+  ) : (
+    'Только чат, Codex и основной способ записи. Звук уходит на распознавание во время записи. Отмена не вернёт переданные части'
+  );
+  const secondsHint = secondsError ? (
+    <Err text={secondsError} />
+  ) : (
+    `Целое число от ${VOICE_CHUNK_MIN_SECONDS} до ${VOICE_CHUNK_MAX_SECONDS} с. По умолчанию — ${DEFAULT_VOICE_CHUNK_SECONDS} с`
+  );
+  const pauseHint = pauseError ? (
+    <Err text={pauseError} />
+  ) : chunking.pause_split ? (
+    'После интервала ждёт паузу. При слитной речи копит до паузы или остановки'
+  ) : (
+    'Строго по времени — может разорвать слово на стыке'
+  );
+
+  return (
+    <>
+      <SettingRow label="Распознавать по частям" hint={mainHint}>
+        <div className="seg" role="radiogroup" aria-label="Распознавать по частям">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={!chunking.enabled}
+            className={!chunking.enabled ? 'on' : ''}
+            disabled={busy || old}
+            onClick={() => {
+              if (chunking.enabled) void commit({ enabled: false }, setError);
+            }}
+          >
+            Выкл
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={chunking.enabled}
+            className={chunking.enabled ? 'on' : ''}
+            disabled={busy || old}
+            onClick={() => {
+              if (!chunking.enabled) void commit({ enabled: true }, setError);
+            }}
+          >
+            Вкл
+          </button>
+        </div>
+      </SettingRow>
+      {!old && chunking.enabled && (
+        <div className="set-sub">
+          <SettingRow label="Длина части, с" hint={secondsHint}>
+            <form className="voice-chunk-len" onSubmit={(e) => void submitSeconds(e)}>
+              <input
+                className="input voice-chunk-input"
+                type="text"
+                inputMode="numeric"
+                autoComplete="off"
+                spellCheck={false}
+                aria-label="Длина части, с"
+                value={secondsText}
+                disabled={busy}
+                onChange={(e) => {
+                  setSecondsText(e.target.value);
+                  if (secondsError) setSecondsError(null);
+                }}
+              />
+              <button className="btn sm" type="submit" disabled={busy || (!dirty && !secondsError)}>
+                Сохранить
+              </button>
+            </form>
+          </SettingRow>
+          <SettingRow label="Разделять на паузах" hint={pauseHint}>
+            <div className="seg" role="radiogroup" aria-label="Разделять на паузах">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!chunking.pause_split}
+                className={!chunking.pause_split ? 'on' : ''}
+                disabled={busy}
+                onClick={() => {
+                  if (chunking.pause_split) void commit({ pause_split: false }, setPauseError);
+                }}
+              >
+                Выкл
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={chunking.pause_split}
+                className={chunking.pause_split ? 'on' : ''}
+                disabled={busy}
+                onClick={() => {
+                  if (!chunking.pause_split) void commit({ pause_split: true }, setPauseError);
+                }}
+              >
+                Вкл
+              </button>
+            </div>
+          </SettingRow>
+        </div>
+      )}
+    </>
+  );
+}
+
 export function VoiceSettings() {
   const engine = useStore((s) => s.voice?.engine);
   return (
     <>
       <EngineRow />
-      {engine === 'codex' ? <CodexRow /> : engine === 'openai' ? <SpeechRows /> : <><KeyRow /><ModelRow /></>}
+      {engine === 'codex' ? <><CodexRow /><ChunkingRows /></> : engine === 'openai' ? <SpeechRows /> : <><KeyRow /><ModelRow /></>}
       <HotkeyRow />
     </>
   );

@@ -112,10 +112,16 @@ export interface PcmStreamOptions {
 export interface PcmStream {
   /** Resamples a mono Float32 chunk into 16-bit target-rate PCM and stores it (up to maxBytes). */
   push(chunk: Float32Array): void;
+  /** Target output sample rate (Hz). */
+  readonly sampleRate: number;
   /** Output samples stored so far (excluding any uncommitted fractional tail). */
   readonly samples: number;
   /** True once the maxBytes cap has been reached. */
   readonly full: boolean;
+  /** Returns committed Int16 samples in `[startSample, endSample)` without mutating resampler state. */
+  readPcm(startSample: number, endSample: number): Int16Array;
+  /** Encodes committed samples `[startSample, endSample)` into a standalone 16-bit mono WAV without flushing the tail. */
+  sliceWav(startSample: number, endSample: number): ArrayBuffer;
   /** Encodes the accumulated PCM (plus any trailing fractional sample) into a 16-bit mono WAV buffer. */
   toWav(): ArrayBuffer;
 }
@@ -132,7 +138,15 @@ export function createPcmStream(options: PcmStreamOptions): PcmStream {
   const maxSamples = options.maxBytes !== undefined ? Math.max(0, Math.floor((options.maxBytes - WAV_HEADER_BYTES) / 2)) : Infinity;
   const ratio = inputRate / targetRate;
   const chunks: Int16Array[] = [];
+  const chunkStarts: number[] = [];
   let total = 0;
+
+  const appendChunk = (c: Int16Array): void => {
+    if (c.length === 0) return;
+    chunkStarts.push(total);
+    chunks.push(c);
+    total += c.length;
+  };
 
   // Downsampling state (inputRate > targetRate): area accumulator and remaining input width for the current output sample.
   let acc = 0;
@@ -151,8 +165,7 @@ export function createPcmStream(options: PcmStreamOptions): PcmStream {
       const take = Math.min(chunk.length, room);
       const out = new Int16Array(take);
       for (let i = 0; i < take; i++) out[i] = floatToInt16(chunk[i]);
-      chunks.push(out);
-      total += take;
+      appendChunk(out);
       return;
     }
 
@@ -178,8 +191,7 @@ export function createPcmStream(options: PcmStreamOptions): PcmStream {
         }
       }
       if (written > 0) {
-        chunks.push(written === out.length ? out : out.subarray(0, written));
-        total += written;
+        appendChunk(written === out.length ? out : out.subarray(0, written));
       }
       return;
     }
@@ -201,9 +213,50 @@ export function createPcmStream(options: PcmStreamOptions): PcmStream {
     hasPrev = true;
     pos -= chunk.length;
     if (written > 0) {
-      chunks.push(written === out.length ? out : out.subarray(0, written));
-      total += written;
+      appendChunk(written === out.length ? out : out.subarray(0, written));
     }
+  };
+
+  const rangeChunks = (startSample: number, endSample: number): { slices: Int16Array[]; length: number } => {
+    const s = Math.max(0, Math.min(total, Math.floor(startSample)));
+    const e = Math.max(s, Math.min(total, Math.floor(endSample)));
+    if (e <= s || chunks.length === 0) return { slices: [], length: 0 };
+    // Binary search for the chunk holding sample `s`.
+    let lo = 0;
+    let hi = chunkStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (chunkStarts[mid] <= s) lo = mid;
+      else hi = mid - 1;
+    }
+    const slices: Int16Array[] = [];
+    for (let i = lo; i < chunks.length; i++) {
+      const cStart = chunkStarts[i];
+      if (cStart >= e) break;
+      const c = chunks[i];
+      const from = Math.max(0, s - cStart);
+      const to = Math.min(c.length, e - cStart);
+      if (to > from) slices.push(from === 0 && to === c.length ? c : c.subarray(from, to));
+    }
+    return { slices, length: e - s };
+  };
+
+  const readPcm = (startSample: number, endSample: number): Int16Array => {
+    const { slices, length } = rangeChunks(startSample, endSample);
+    if (length === 0) return new Int16Array(0);
+    if (slices.length === 1) return slices[0].slice();
+    const out = new Int16Array(length);
+    let at = 0;
+    for (const part of slices) {
+      out.set(part, at);
+      at += part.length;
+    }
+    return out;
+  };
+
+  const sliceWav = (startSample: number, endSample: number): ArrayBuffer => {
+    const { slices } = rangeChunks(startSample, endSample);
+    return encodeWavPcm16(slices, targetRate);
   };
 
   const toWav = (): ArrayBuffer => {
@@ -230,14 +283,85 @@ export function createPcmStream(options: PcmStreamOptions): PcmStream {
 
   return {
     push,
+    get sampleRate() {
+      return targetRate;
+    },
     get samples() {
       return total;
     },
     get full() {
       return total >= maxSamples;
     },
+    readPcm,
+    sliceWav,
     toWav,
   };
+}
+
+/** Number of 16-bit mono PCM samples stored in a canonical WAV buffer. */
+export function wavSampleCount(wav: ArrayBuffer): number {
+  if (wav.byteLength <= WAV_HEADER_BYTES) return 0;
+  return Math.floor((wav.byteLength - WAV_HEADER_BYTES) / 2);
+}
+
+/** Extracts sample range `[startSample, endSample)` from a canonical 16-bit mono WAV into a new standalone WAV. */
+export function sliceWavBuffer(fullWav: ArrayBuffer, startSample: number, endSample?: number, sampleRate = TARGET_SAMPLE_RATE): ArrayBuffer {
+  const view = new DataView(fullWav);
+  const rate = fullWav.byteLength >= WAV_HEADER_BYTES ? view.getUint32(24, true) || sampleRate : sampleRate;
+  const total = wavSampleCount(fullWav);
+  const s = Math.max(0, Math.min(total, Math.floor(startSample)));
+  const e = endSample === undefined ? total : Math.max(s, Math.min(total, Math.floor(endSample)));
+  const count = e - s;
+  const dataBytes = count * 2;
+  const out = new ArrayBuffer(WAV_HEADER_BYTES + dataBytes);
+  const outView = new DataView(out);
+  writeWavHeader(outView, dataBytes, rate);
+  if (count > 0) {
+    new Uint8Array(out, WAV_HEADER_BYTES, dataBytes).set(new Uint8Array(fullWav, WAV_HEADER_BYTES + s * 2, dataBytes));
+  }
+  return out;
+}
+
+/** Returns Int16 PCM view copied from a canonical 16-bit mono WAV (safe regardless of byte alignment). */
+export function wavPcm16(wav: ArrayBuffer): Int16Array {
+  const count = wavSampleCount(wav);
+  if (count === 0) return new Int16Array(0);
+  if (LITTLE_ENDIAN) {
+    const out = new Int16Array(count);
+    new Uint8Array(out.buffer).set(new Uint8Array(wav, WAV_HEADER_BYTES, count * 2));
+    return out;
+  }
+  const view = new DataView(wav);
+  const out = new Int16Array(count);
+  for (let i = 0; i < count; i++) out[i] = view.getInt16(WAV_HEADER_BYTES + i * 2, true);
+  return out;
+}
+
+/**
+ * Conservative speech-presence check on 16-bit mono PCM: returns `false` only for near-digital silence
+ * (peak < −50 dBFS AND max 10 ms RMS < −58 dBFS) so even quiet syllables stay classified as possible speech.
+ */
+export function pcmHasPossibleSpeech(samples: Int16Array, sampleRate = TARGET_SAMPLE_RATE): boolean {
+  if (samples.length === 0) return false;
+  const peakLimit = 10 ** (-50 / 20) * 32768;
+  const rmsLimitDb = -58;
+  const win = Math.max(1, Math.round(sampleRate * 0.01));
+  let maxAbs = 0;
+  for (let i = 0; i < samples.length; i += win) {
+    const end = Math.min(samples.length, i + win);
+    let sum = 0;
+    for (let j = i; j < end; j++) {
+      const s = samples[j];
+      const a = Math.abs(s);
+      if (a > maxAbs) maxAbs = a;
+      const f = s / 32768;
+      sum += f * f;
+    }
+    if (maxAbs >= peakLimit) return true;
+    const rms = Math.sqrt(sum / (end - i));
+    if (rms > 1e-9 && 20 * Math.log10(rms) >= rmsLimitDb) return true;
+  }
+  return false;
 }
 
 /** Minimum bar height in pixels (silence baseline); live bars span [WAVE_BAR_MIN_PX, canvasHeight]. */

@@ -8,21 +8,27 @@ import {
   DEFAULT_VOICE_HOTKEY,
   MODELS_RETRY_MS,
   MODELS_TTL_MS,
+  VOICE_CHUNK_MAX_INFLIGHT,
   VOICE_HOTKEY_OFF,
   VOICE_KEEP_MS,
   formatVoiceHotkey,
   isAgentKind,
+  isDefaultVoiceChunking,
   isNetworkAgentMode,
   isNetworkMode,
   isNetworkScope,
   isProxyKind,
   isVoiceEngine,
+  normalizeVoiceChunking,
+  validateVoiceChunkingUpdate,
   validateVoiceHotkey,
   type NetworkAgents,
   type ProxyKind,
   type TranscribeResponse,
   type VoiceCheckRequest,
   type VoiceCheckResponse,
+  type VoiceChunkErrorCode,
+  type VoiceChunking,
   type VoiceEngine,
   type VoiceModel,
   type VoiceModelsResponse,
@@ -33,7 +39,24 @@ import { AGENT_LABEL, NETWORK_AGENT_MODE_LABEL, NETWORK_MODE_LABEL, NETWORK_SCOP
 import { activeProxy, defaultNetworkAgents, networkFile, networkFromRaw, type Network } from './network.js';
 import { speechKey, speechModel, speechRequest, speechSettings, speechUrl, type OpenAiSpeech } from './openai.js';
 import { writeFileAtomic } from '../../shared/store.js';
-import { authOfToken, CODEX_AUDIO, codexAuthFile, codexLoginRefused, codexMessage, codexRefusalWords, codexTimingWords, codexTranscribe, codexView, codexWarm, readCodexAuth, silenceWav, type CodexAnswer, type CodexAuth } from './codex.js';
+import {
+  authOfToken,
+  CODEX_AUDIO,
+  codexAuthFile,
+  codexChunkTarget,
+  codexLoginRefused,
+  codexMessage,
+  codexRefusalWords,
+  codexTimingWords,
+  codexTranscribe,
+  codexView,
+  codexWarm,
+  readCodexAuth,
+  silenceWav,
+  UpstreamLimiter,
+  type CodexAnswer,
+  type CodexAuth,
+} from './codex.js';
 import { orMessage, orRequest, ReachError, type OrAnswer } from './openrouter.js';
 import { isKnownKind, parseProxy, proxyLine, proxyView, withKind, type Proxy } from './proxy.js';
 
@@ -67,6 +90,7 @@ export class VoiceRefusal extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly extra?: { code?: VoiceChunkErrorCode },
   ) {
     super(message);
     this.name = 'VoiceRefusal';
@@ -98,9 +122,10 @@ interface Saved extends Network {
   model: string | null;
   engine: VoiceEngine;
   hotkey: string | null;
+  chunking: VoiceChunking;
 }
 
-type Patch = Omit<VoiceUpdate, 'openai'> & { openai?: OpenAiSpeech };
+type Patch = Omit<VoiceUpdate, 'openai' | 'chunking'> & { openai?: OpenAiSpeech; chunking?: VoiceChunking };
 
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? { ...(v as Record<string, unknown>) } : {});
 
@@ -144,6 +169,8 @@ export class VoiceService {
   private readonly asked = new Map<string, { at: number; answer: Promise<TranscribeResponse> }>();
   /** one renewal of Codex's login at a time: two at once would spend the same refresh token twice */
   private renewing: Promise<string | null> | null = null;
+  /** shared concurrency cap for chunked Codex HTTP requests (T-359) */
+  private readonly chunkLimiter = new UpstreamLimiter(VOICE_CHUNK_MAX_INFLIGHT);
 
   constructor(o: VoiceOptions) {
     this.o = o;
@@ -176,7 +203,8 @@ export class VoiceService {
       const checked = validateVoiceHotkey(voice.hotkey);
       hotkey = checked.ok ? checked.value : DEFAULT_VOICE_HOTKEY;
     }
-    return { key, ...networkFromRaw(raw), model, engine, openai, hotkey };
+    const chunking = normalizeVoiceChunking(voice.chunking);
+    return { key, ...networkFromRaw(raw), model, engine, openai, hotkey, chunking };
   }
 
   /** Merge a validated patch without changing unrelated settings or dropping another engine's key. */
@@ -236,6 +264,10 @@ export class VoiceService {
     if (patch.hotkey !== undefined) {
       put(voice, 'hotkey', patch.hotkey === null ? VOICE_HOTKEY_OFF : patch.hotkey === DEFAULT_VOICE_HOTKEY ? null : patch.hotkey);
     }
+    if (patch.chunking !== undefined) {
+      if (isDefaultVoiceChunking(patch.chunking)) delete voice.chunking;
+      else voice.chunking = { ...patch.chunking };
+    }
     if (Object.keys(or).length) raw.openrouter = or;
     else delete raw.openrouter;
     if (Object.keys(voice).length) raw.voice = voice;
@@ -250,6 +282,16 @@ export class VoiceService {
 
   status(): VoiceStatus {
     const s = this.read();
+    const login = readCodexAuth(this.codexFile());
+    let chunkTarget: string | undefined;
+    if (s.chunking.enabled && s.engine === 'codex' && login.login === 'ready') {
+      try {
+        activeProxy(s);
+        chunkTarget = codexChunkTarget(login, s);
+      } catch {
+        chunkTarget = undefined;
+      }
+    }
     return {
       key: s.key ? maskKey(s.key) : null,
       model: s.model,
@@ -260,8 +302,10 @@ export class VoiceService {
       openai: { url: s.openai.url, model: s.openai.model, has_key: !!s.openai.key },
       proxy: s.proxy ? proxyView(s.proxy) : null,
       engine: s.engine,
-      codex: codexView(readCodexAuth(this.codexFile())),
+      codex: codexView(login),
       hotkey: s.hotkey,
+      chunking: { ...s.chunking },
+      ...(chunkTarget ? { chunk_target: chunkTarget } : {}),
     };
   }
 
@@ -350,6 +394,16 @@ export class VoiceService {
       patch.hotkey = checked.value;
       log.push(checked.value ? `голосовой ввод: клавиши записи ${formatVoiceHotkey(checked.value)}` : 'голосовой ввод: клавиши записи выключены');
     }
+    if (u.chunking !== undefined) {
+      const checked = validateVoiceChunkingUpdate(u.chunking, this.read().chunking);
+      if (!checked.ok) throw new VoiceRefusal(400, checked.error);
+      patch.chunking = checked.value;
+      log.push(
+        checked.value.enabled
+          ? `голосовой ввод: по частям вкл (${checked.value.seconds} с, ${checked.value.pause_split ? 'на паузах' : 'строго по времени'})`
+          : `голосовой ввод: по частям выкл (${checked.value.seconds} с, ${checked.value.pause_split ? 'на паузах' : 'строго по времени'})`,
+      );
+    }
     if (Object.keys(patch).length) {
       try {
         this.write(patch);
@@ -431,7 +485,7 @@ export class VoiceService {
         if (r.engine === 'openai') {
           await this.openaiRecognize(saved, silenceWav(), 'audio/wav', CHECK_TIMEOUT_MS);
         } else {
-          const answer = await this.codexSend(silenceWav(), CODEX_AUDIO.wav, saved);
+          const answer = await this.codexSend(silenceWav(), CODEX_AUDIO.wav, false, undefined, saved);
           if (answer.status !== 200) return { proxy: null, ok: false, latency_ms: answer.ms, error: codexRefusalWords(answer.status, codexMessage(answer.json), answer.json) };
           return { proxy: used ? proxyView(used) : null, ok: true, latency_ms: answer.ms };
         }
@@ -515,15 +569,26 @@ export class VoiceService {
   /**
    * POST /api/voice/transcribe: the recording → its words. `id` — the board's name of the recording: the same id again
    * joins the recognition going or gets its words kept; a refusal is not kept, the next ask tries anew.
+   * `chunk` — present for early chunks (`?chunk=1&target=…`, T-359): verifies engine, setting, network and account
+   * match `target` on every chunk before joining or sending, and caps concurrent upstream Codex sends at 2.
    */
-  transcribe(audio: Buffer, type: string | undefined, id?: string | null): Promise<TranscribeResponse> {
-    if (!id) return this.recognize(audio, type);
+  transcribe(audio: Buffer, type: string | undefined, id?: string | null, chunk?: { target?: string | null }): Promise<TranscribeResponse> {
+    let chunkTarget: string | undefined;
+    if (chunk) {
+      try {
+        this.verifyChunkTarget(chunk.target);
+        chunkTarget = chunk.target ?? undefined;
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    }
+    if (!id) return this.recognize(audio, type, !!chunk, chunkTarget);
     const now = this.now();
     for (const [k, v] of this.asked) if (now - v.at >= VOICE_KEEP_MS) this.asked.delete(k);
     const had = this.asked.get(id);
     if (had) return had.answer;
     while (this.asked.size >= VOICE_KEEP_MAX) this.asked.delete(this.asked.keys().next().value as string);
-    const job = { at: now, answer: this.recognize(audio, type) };
+    const job = { at: now, answer: this.recognize(audio, type, !!chunk, chunkTarget) };
     this.asked.set(id, job);
     job.answer.catch(() => {
       if (this.asked.get(id) === job) this.asked.delete(id);
@@ -531,9 +596,42 @@ export class VoiceService {
     return job.answer;
   }
 
-  private async recognize(audio: Buffer, type: string | undefined): Promise<TranscribeResponse> {
+  private verifyChunkTarget(target: string | null | undefined): Saved {
     const saved = this.read();
-    if (saved.engine === 'codex') return this.codexRecognize(audio, type);
+    if (saved.engine !== 'codex') {
+      throw new VoiceRefusal(409, 'служба распознавания изменилась → ранняя отправка остановлена', { code: 'chunk_engine_changed' });
+    }
+    if (!saved.chunking.enabled) {
+      throw new VoiceRefusal(409, 'распознавание по частям выключено → ранняя отправка остановлена', { code: 'chunk_disabled' });
+    }
+    try {
+      activeProxy(saved);
+    } catch (e) {
+      throw new VoiceRefusal(502, (e as Error).message, { code: 'chunk_proxy_error' });
+    }
+    const login = readCodexAuth(this.codexFile());
+    if (login.login !== 'ready') {
+      throw new VoiceRefusal(
+        409,
+        login.login === 'api-key'
+          ? 'Codex вошёл по ключу API, а распознаванию нужен вход ChatGPT → войди в Codex через ChatGPT: Настройки → Второе мнение'
+          : 'Codex не вошёл в ChatGPT → войди в Codex: Настройки → Второе мнение',
+      );
+    }
+    if (!target || codexChunkTarget(login, saved) !== target) {
+      throw new VoiceRefusal(409, 'маршрут или учётная запись изменились → ранняя отправка остановлена', { code: 'chunk_target_changed' });
+    }
+    return saved;
+  }
+
+  private async recognize(audio: Buffer, type: string | undefined, chunk = false, chunkTarget?: string): Promise<TranscribeResponse> {
+    const saved = this.read();
+    if (chunk) {
+      if (saved.engine !== 'codex') throw new VoiceRefusal(409, 'служба распознавания изменилась → ранняя отправка остановлена', { code: 'chunk_engine_changed' });
+      if (!saved.chunking.enabled) throw new VoiceRefusal(409, 'распознавание по частям выключено → ранняя отправка остановлена', { code: 'chunk_disabled' });
+      return this.codexRecognize(audio, type, true, chunkTarget);
+    }
+    if (saved.engine === 'codex') return this.codexRecognize(audio, type, false);
     if (saved.engine === 'openai') return this.openaiRecognize(saved, audio, type, TRANSCRIBE_TIMEOUT_MS);
     if (!saved.key) throw new VoiceRefusal(409, 'голосовой ввод не настроен → вставь ключ OpenRouter: Настройки → Голосовой ввод');
     const format = audioFormat(type);
@@ -653,15 +751,41 @@ export class VoiceService {
    * once more. The network failing — a refusal 502 in words. A slow or re-sent dictation is logged with where its time
    * went (codexTimingWords): the log shows the hung part next time.
    */
-  private async codexSend(audio: Buffer, format: { type: string; ext: string }, network: Network = this.read()): Promise<CodexAnswer> {
+  private async codexSend(audio: Buffer, format: { type: string; ext: string }, chunk = false, chunkTarget?: string, overrideNetwork?: Network): Promise<CodexAnswer> {
+    const assertChunkAllowed = (authForSend?: CodexAuth): Saved => {
+      const freshSaved = this.verifyChunkTarget(chunkTarget);
+      if (authForSend && codexChunkTarget(authForSend, freshSaved) !== chunkTarget) {
+        throw new VoiceRefusal(409, 'учётная запись Codex изменилась → ранняя отправка остановлена', { code: 'chunk_target_changed' });
+      }
+      return freshSaved;
+    };
     const { auth, renewed } = await this.codexAuth();
+    if (chunk) assertChunkAllowed(auth);
     const send = async (a: CodexAuth): Promise<CodexAnswer> => {
       let answer: CodexAnswer;
+      const network = chunk ? assertChunkAllowed(a) : (overrideNetwork ?? this.read());
       try {
         const route = activeProxy(network);
         const proxy = route ? withKind(route, route.kind ?? 'http') : null;
-        answer = await codexTranscribe({ proxy, auth: a, audio, format, timeoutMs: TRANSCRIBE_TIMEOUT_MS, url: this.o.codexUrl, hedgeMs: this.o.codexHedgeMs });
+        answer = await codexTranscribe({
+          proxy,
+          auth: a,
+          audio,
+          format,
+          timeoutMs: TRANSCRIBE_TIMEOUT_MS,
+          url: this.o.codexUrl,
+          hedgeMs: this.o.codexHedgeMs,
+          ...(chunk
+            ? {
+                upstreamLimit: this.chunkLimiter,
+                beforeSend: (curAuth) => {
+                  assertChunkAllowed(curAuth);
+                },
+              }
+            : {}),
+        });
       } catch (e) {
+        if (e instanceof VoiceRefusal) throw e;
         const why = (e as Error).message;
         this.o.log(`голосовой ввод: ChatGPT недоступен — ${why}`);
         throw new VoiceRefusal(502, `${why} → проверь, что Codex работает на этом ПК`);
@@ -673,16 +797,17 @@ export class VoiceService {
     if (!codexLoginRefused(answer) || renewed) return answer;
     const fresh = await this.renew(auth);
     if (!fresh || fresh.token === auth.token) return answer;
+    if (chunk) assertChunkAllowed(fresh);
     this.o.log('голосовой ввод: вход Codex обновлён, запись отправлена ещё раз');
     return send(fresh);
   }
 
-  private async codexRecognize(audio: Buffer, type: string | undefined): Promise<TranscribeResponse> {
+  private async codexRecognize(audio: Buffer, type: string | undefined, chunk = false, chunkTarget?: string): Promise<TranscribeResponse> {
     const fmt = audioFormat(type);
     const format = fmt ? CODEX_AUDIO[fmt] : undefined;
     if (!format) throw new VoiceRefusal(415, `запись ${type ? `вида ${type.split(';')[0]}` : 'без вида'} ChatGPT не примет → нужен звук wav, webm, ogg, mp4 или mp3`);
     if (!audio.length) throw new VoiceRefusal(400, 'запись пустая → скажи что-нибудь');
-    const answer = await this.codexSend(audio, format);
+    const answer = await this.codexSend(audio, format, chunk, chunkTarget);
     if (answer.status === 200) {
       const text = (answer.json as { text?: unknown } | null)?.text;
       if (typeof text !== 'string') throw new VoiceRefusal(502, 'ChatGPT ответил без текста → повтори запись');
@@ -691,6 +816,9 @@ export class VoiceService {
     const said = codexMessage(answer.json);
     const words = codexRefusalWords(answer.status, said, answer.json);
     this.o.log(`голосовой ввод: ChatGPT отказал (${answer.status}) — ${said || words}`);
+    if (chunk && answer.status === 429) {
+      throw new VoiceRefusal(429, words, { code: 'chunk_rate_limited' });
+    }
     // 409 — the settings (log in again); a 403 of the site's guard is the way: «Повторить» may go once it is back
     throw new VoiceRefusal(codexLoginRefused(answer) ? 409 : answer.status >= 500 || answer.status === 403 ? 502 : 400, words);
   }

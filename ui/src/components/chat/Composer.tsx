@@ -23,14 +23,18 @@ import { drafts } from '../../chat/store';
 import type { ChatModel } from '../../chat/types';
 import {
   clearComposerSession,
+  clearVoiceSendAsk,
+  decideVoiceAsk,
   deleteLastSent,
   getLastSent,
   getShotDrafts,
+  getVoiceSendAsk,
   handleChatVoiceKeep,
   mergePutBackText,
   notifyComposerDraft,
   setLastSent,
   setShotDrafts,
+  setVoiceSendAsk,
   subscribeComposerDraft,
   type VoiceAskContext,
 } from '../../chat/voiceSend';
@@ -42,7 +46,8 @@ import { catalogFacts, isProviderModelId, moneyHint, sessionMoney, sessionProfil
 import { loadProfiles } from '../../profiles';
 import { loadProviders } from '../../providers';
 import { loadAgyModels, loadCodexModels, loadModels, noAnswerStyle } from '../../settings';
-import { useStore } from '../../store';
+import { addToast, useStore } from '../../store';
+import { sessionLabel } from '../../chat/actions';
 import { ReviewMenu } from '../Review';
 import { PhotoButton, PhotoInput, PhotoMenuItems, Shots, newShot, pastedPictures, toBase64, usePhotoAttach, usePhotoMenuMode, type Shot } from '../Shots';
 import { AgentsMenu, agentsWords } from './Agents';
@@ -732,20 +737,38 @@ export function Composer({
       ? { kind: 'plan', ask: pending.ask }
       : { kind: 'question', ask: pending.ask, questions: pending.item.questions.map((q) => q.question) }
     : null;
+  const currentAskRef = useRef<VoiceAskContext | null>(startAsk);
+  currentAskRef.current = startAsk;
   // the words of a recording: after what the field holds; ↑ sends them at once, ■ leaves them to be read over. The field
   // away (another session's tab, the other view, another project) — ■ waits in the draft, ↑ sends in the background (T-343)
   const voice = useVoice(
     {
       key: `chat:${sid}`,
+      chunked: true,
+      onStop: (then) => {
+        if (then === 'send') setVoiceSendAsk(sid, currentAskRef.current);
+        else clearVoiceSendAsk(sid);
+      },
       keep: (words, then) => {
-        void handleChatVoiceKeep(sid, words, then, { startAsk, startLabel, toBase64 });
+        const askForSend = then === 'send' ? getVoiceSendAsk(sid) : undefined;
+        if (then === 'send') clearVoiceSendAsk(sid);
+        void handleChatVoiceKeep(sid, words, then, { startAsk: askForSend === undefined ? startAsk : askForSend, startLabel, toBase64 });
       },
     },
     (words, then) => {
     const next = joinWords(textNow.current, words);
     edit(next);
-    if (then === 'send') void submit(next);
-    else if (!touch) {
+    if (then === 'send') {
+      const savedAsk = getVoiceSendAsk(sid);
+      clearVoiceSendAsk(sid);
+      const captured = savedAsk === undefined ? null : savedAsk;
+      const decision = decideVoiceAsk(captured, currentAskRef.current, true);
+      if (decision.mode === 'draft') {
+        addToast('info', `${sessionLabel(sid, startLabel)}: ${decision.reason}`);
+        return;
+      }
+      void submit(next);
+    } else if (!touch) {
       requestAnimationFrame(() => {
         const el = field.current;
         if (!el) return;

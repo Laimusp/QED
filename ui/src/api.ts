@@ -317,11 +317,18 @@ export const rest = {
    * A connection that broke (before the answer or in its middle) — ApiError 0; so is a 502–504 of a proxy on the way
    * (the dev server, the remote access) that lost the server: the server's own refusals are JSON with `error`.
    */
-  transcribe: async (audio: Blob, signal?: AbortSignal, id?: string): Promise<TranscribeResponse> => {
+  transcribe: async (audio: Blob, signal?: AbortSignal, id?: string, chunk?: { target: string }): Promise<TranscribeResponse> => {
     let res: Response;
     let text: string;
     try {
-      const url = id ? `${ROUTES.voiceTranscribe}?id=${encodeURIComponent(id)}` : ROUTES.voiceTranscribe;
+      const params = new URLSearchParams();
+      if (id) params.set('id', id);
+      if (chunk) {
+        params.set('chunk', '1');
+        params.set('target', chunk.target);
+      }
+      const qs = params.toString();
+      const url = qs ? `${ROUTES.voiceTranscribe}?${qs}` : ROUTES.voiceTranscribe;
       res = await fetch(url, { method: 'POST', headers: { 'content-type': audio.type || 'application/octet-stream' }, body: audio, signal });
       text = await res.text();
     } catch (e) {

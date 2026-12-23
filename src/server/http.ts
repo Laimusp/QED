@@ -895,7 +895,16 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     if (isVoiceAction) noteBoard('voice');
     const body =
       p === ROUTES.voiceTranscribe && method === 'POST' ? await readBytes(req, VOICE_AUDIO_BYTES_MAX) : method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
-    const r = await voiceRoute(app.voice, { method, path: p, body, type: req.headers['content-type'], id: url.searchParams.get('id'), warm: url.searchParams.get('warm') === '1' });
+    const r = await voiceRoute(app.voice, {
+      method,
+      path: p,
+      body,
+      type: req.headers['content-type'],
+      id: url.searchParams.get('id'),
+      warm: url.searchParams.get('warm') === '1',
+      chunk: url.searchParams.get('chunk') === '1',
+      target: url.searchParams.get('target'),
+    });
     sendJson(res, r.status, r.body);
     return;
   }

@@ -22,6 +22,25 @@ export {
   type VoiceHotkeyEvent,
   type VoiceHotkeyPreset,
 } from './voice-hotkey.js';
+import type { VoiceChunking, VoiceChunkingUpdate } from './voice-chunking.js';
+export {
+  DEFAULT_VOICE_CHUNKING,
+  DEFAULT_VOICE_CHUNK_SECONDS,
+  VOICE_CHUNK_MAX_INFLIGHT,
+  VOICE_CHUNK_MAX_SECONDS,
+  VOICE_CHUNK_MIN_SECONDS,
+  VOICE_CHUNK_TARGET_RE,
+  chunkIdOf,
+  isDefaultVoiceChunking,
+  isValidVoiceChunkSeconds,
+  normalizeVoiceChunking,
+  parseVoiceChunkSecondsInput,
+  validateVoiceChunkSeconds,
+  validateVoiceChunkingUpdate,
+  type VoiceChunkErrorCode,
+  type VoiceChunking,
+  type VoiceChunkingUpdate,
+} from './voice-chunking.js';
 
 /**
  * Models QED runs for the second opinion through the program's own login (T-072): Codex, Antigravity and, since T-241,
@@ -2417,6 +2436,13 @@ export interface VoiceStatus {
   codex: VoiceCodex;
   /** Chat voice recording shortcut (`Alt+KeyQ`, …); null when disabled; absent on servers older than T-346. */
   hotkey?: string | null;
+  /** Chunked voice dictation settings (T-359); absent on servers older than T-359. */
+  chunking?: VoiceChunking;
+  /**
+   * Opaque destination fingerprint confirming chunked Codex dictation is allowed right now (engine, account, route).
+   * Present only when `chunking.enabled`, `engine === 'codex'`, Codex login is ready and network config is valid.
+   */
+  chunk_target?: string;
 }
 
 /**
@@ -2424,7 +2450,7 @@ export interface VoiceStatus {
  * it first with POST /api/voice/check); `proxy` — the line as pasted from a site (any of the forms `parseProxy` reads),
  * `proxy_kind` — the kind the check found, for a line that does not say it; `model` — an id of GET /api/voice/models;
  * `engine` — who recognizes (the other's settings are kept: switching back needs nothing new); `hotkey` — canonical chat
- * recording shortcut or null / `'off'` to disable (T-346).
+ * recording shortcut or null / `'off'` to disable (T-346); `chunking` — optional chunked dictation settings (T-359).
  */
 export interface VoiceUpdate {
   network_mode?: NetworkMode;
@@ -2438,6 +2464,7 @@ export interface VoiceUpdate {
   proxy_kind?: ProxyKind;
   engine?: VoiceEngine;
   hotkey?: string | null;
+  chunking?: VoiceChunkingUpdate;
 }
 
 /**

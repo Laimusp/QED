@@ -4642,6 +4642,17 @@ body.card-drag.card-drag-no * {
   white-space: nowrap;
   outline: none;
 }
+/* «Голосовой ввод» → «Распознавать по частям» (T-359): integer seconds input beside «Сохранить» */
+.voice-chunk-len {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.voice-chunk-input {
+  width: 72px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
 
 /* ---------- the edit window (EditTask.tsx, ui/design/task-edit.md): the task, its text, what saving does -------------------------- */
 .edit-body {

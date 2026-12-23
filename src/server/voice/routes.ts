@@ -4,7 +4,7 @@
  * (T-195). No project needed: the key and the model belong to the person.
  * Devices may dictate. The HTTP device gate reserves changes and network checks for the PC.
  */
-import { ROUTES, VOICE_ID_RE, type VoiceCheckRequest, type VoiceUpdate } from '../../shared/api.js';
+import { ROUTES, VOICE_CHUNK_TARGET_RE, VOICE_ID_RE, type VoiceCheckRequest, type VoiceUpdate } from '../../shared/api.js';
 import { HttpError } from '../app.js';
 import { VoiceRefusal, type VoiceService } from './service.js';
 
@@ -19,6 +19,10 @@ export interface VoiceRequest {
   id?: string | null;
   /** `GET /api/voice?warm=1`: the microphone is pressed — the way to the recognition is opened meanwhile (T-195) */
   warm?: boolean;
+  /** `?chunk=1`: early chunk of a chunked dictation (T-359) */
+  chunk?: boolean;
+  /** `?target=` fingerprint confirming engine, account and route match the dictation start (T-359) */
+  target?: string | null;
 }
 
 /** true — one of these routes (http.ts reads the body and calls `voiceRoute`). */
@@ -36,12 +40,12 @@ export async function voiceRoute(voice: VoiceService, r: VoiceRequest): Promise<
   try {
     return await route(voice, r);
   } catch (e) {
-    if (e instanceof VoiceRefusal) throw new HttpError(e.status, { error: e.message });
+    if (e instanceof VoiceRefusal) throw new HttpError(e.status, { error: e.message, ...e.extra });
     throw e;
   }
 }
 
-async function route(voice: VoiceService, { method, path: p, body, type, id, warm }: VoiceRequest): Promise<{ status: number; body: unknown }> {
+async function route(voice: VoiceService, { method, path: p, body, type, id, warm, chunk, target }: VoiceRequest): Promise<{ status: number; body: unknown }> {
   if (p === ROUTES.voice) {
     if (method === 'GET') {
       if (warm) void voice.warm();
@@ -62,6 +66,13 @@ async function route(voice: VoiceService, { method, path: p, body, type, id, war
     if (method !== 'POST') throw new HttpError(405, { error: 'только POST' });
     if (!Buffer.isBuffer(body)) throw new HttpError(400, { error: 'тело — сама запись' });
     if (id != null && !VOICE_ID_RE.test(id)) throw new HttpError(400, { error: 'id записи: 8–64 латинских букв, цифр, «-» или «_»' });
+    if (chunk) {
+      if (!id) throw new HttpError(400, { error: 'для части записи нужен id' });
+      if (!target || !VOICE_CHUNK_TARGET_RE.test(target)) {
+        throw new HttpError(400, { error: 'для части записи не указана цель распознавания' });
+      }
+      return { status: 200, body: await voice.transcribe(body, type, id, { target }) };
+    }
     return { status: 200, body: await voice.transcribe(body, type, id) };
   }
   throw new HttpError(404, { error: `маршрут ${method} ${p} не найден` });
