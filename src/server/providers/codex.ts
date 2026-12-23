@@ -37,8 +37,11 @@ export function qedProviderOf(codexId: unknown): string | null | undefined {
 /** The key command's wait: the Credential Manager through PowerShell takes up to KEY_STORE_TIMEOUT_MS (20 s) cold. */
 export const CODEX_KEY_TIMEOUT_MS = 30_000;
 
-/** The relay of the server for a provider: Codex posts `<this>/responses` (bridge/codex.ts). `bridge` — `bridgeBase(port)`. */
-export const codexRelayUrl = (bridge: string, providerId: string): string => `${bridge.replace(/\/+$/, '')}/${providerId}/codex`;
+const CODEX_SESSION_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+/** The relay of the server for a provider: Codex posts `<this>/responses` (bridge/codex.ts). `bridge` — `bridgeBase(port)`. When `session` is set, encodes the QED session id in the path so mandatory sticky headers stay stable and isolated per conversation (M5, T-371). */
+export const codexRelayUrl = (bridge: string, providerId: string, session?: string): string =>
+  `${bridge.replace(/\/+$/, '')}/${providerId}/codex${session && CODEX_SESSION_RE.test(session) ? `/s/${session}` : ''}`;
 
 const OLLAMA_PORT = '11434';
 
@@ -116,7 +119,13 @@ const toml = (s: string): string => JSON.stringify(s);
  * program and the arguments before `provider-key <id>` (`selfCommand()`); `bridge` — the server's `bridgeBase(port)`.
  * No key in them: only the command that prints it.
  */
-export function codexProviderArgs(providers: readonly Provider[], serviceOf: (id: string | null) => ServiceInfo | null, bridge: string, keyCommand: readonly string[]): string[] {
+export function codexProviderArgs(
+  providers: readonly Provider[],
+  serviceOf: (id: string | null) => ServiceInfo | null,
+  bridge: string,
+  keyCommand: readonly string[],
+  session?: string,
+): string[] {
   const [cmd, ...pre] = keyCommand;
   if (!cmd) return [];
   const out: string[] = [];
@@ -126,7 +135,7 @@ export function codexProviderArgs(providers: readonly Provider[], serviceOf: (id
       '-c',
       `${k}.name=${toml(p.name)}`,
       '-c',
-      `${k}.base_url=${toml(codexRelayUrl(bridge, p.id))}`,
+      `${k}.base_url=${toml(codexRelayUrl(bridge, p.id, session))}`,
       '-c',
       `${k}.wire_api="responses"`,
       '-c',

@@ -140,7 +140,7 @@ export class CodexDriver implements AgentDriver {
       env = hostEnv(info, app.port, process.env, network);
       port = await freePort();
       const attachMcp = app.port > 0 && sandbox !== 'read-only' && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
-      const providerArgs = codexProviderArgs(providers, serviceOf, bridgeBase(app.port), selfCommand());
+      const providerArgs = codexProviderArgs(providers, serviceOf, bridgeBase(app.port), selfCommand(), id);
       const serverArgs = [
         ...providerArgs,
         '-c', `sandbox_mode="${sandbox}"`, '-c', `approval_policy="${full ? 'never' : 'on-request'}"`,

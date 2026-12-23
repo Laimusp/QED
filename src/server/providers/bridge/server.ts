@@ -18,7 +18,7 @@ import { BRIDGE_UNFIT_SERVICES, ROUTES, type Provider, type ProviderModel } from
 import { PROVIDER_BRIDGE_UNFIT } from '../../../shared/labels.js';
 import type { Proxy } from '../../voice/proxy.js';
 import type { ProxyKind } from '../../../shared/api.js';
-import { deepMerge, withRoute, withSession } from '../launch.js';
+import { deepMerge, effectiveSticky, mergeHeaders, withRoute, withSession } from '../launch.js';
 import { netStream, NetError, savedProxy, type NetStreamAnswer, type NetStreamRequest } from '../net.js';
 import { serviceById } from '../services.js';
 import { hostOf, readProviders } from '../store.js';
@@ -260,7 +260,11 @@ export class Bridge {
     if (key.startsWith('sk-ant-')) return sendError(res, 401, `${target.provider.name}: пришёл ключ Anthropic — чужому сервису он не уходит → проверь ключ провайдера`);
     const r = readRequest(json);
     if (typeof r === 'string') return sendError(res, 400, r);
-    const session = (typeof req.headers['x-claude-code-session-id'] === 'string' ? req.headers['x-claude-code-session-id'] : '') || r.session || '';
+    const qedSession = typeof req.headers['x-qed-session'] === 'string' ? req.headers['x-qed-session'].trim() : '';
+    const ccSession = typeof req.headers['x-claude-code-session-id'] === 'string' ? req.headers['x-claude-code-session-id'].trim() : '';
+    // For mandatory sticky services (M5, T-371), prefer the stable QED session id sent via ANTHROPIC_CUSTOM_HEADERS
+    // so main turns and auxiliary requests (and post-/clear turns) always share one identical x-opencode-session.
+    const session = (target.service?.sticky?.required ? qedSession || ccSession : ccSession || qedSession) || r.session || '';
     await this.forward(target, r, key, session, req, res);
   }
 
@@ -283,7 +287,7 @@ export class Bridge {
     if (this.longField.has(`${p.id}\0${r.model}`)) dialect.maxField = 'max_completion_tokens';
     const src = carrySource(p.id, r.model);
     let body = t.format === 'openai-responses' ? responsesBody(r, { effort, drop, src }) : chatBody(r, { effort, dialect, drop, src });
-    let headers: Record<string, string> = { ...p.headers };
+    let headers: Record<string, string> = mergeHeaders([p.headers]);
     body = deepMerge(body, withRoute({ ...p.body }, model));
     // a refused field goes from the person's own fields too, else the next request fails the same
     for (const f of drop) for (const k of DROP_KEYS[f]) delete body[k];
@@ -291,10 +295,11 @@ export class Bridge {
       body.max_completion_tokens ??= body.max_tokens;
       delete body.max_tokens;
     }
-    if (p.sticky && session) {
-      const sticky = t.service?.sticky ?? { headers: { 'x-session-id': '{session}' } };
-      body = deepMerge(body, withSession(sticky.body ?? {}, session) as Json);
-      headers = { ...headers, ...(withSession(sticky.headers ?? {}, session) as Record<string, string>) };
+    const sticky = effectiveSticky(p, t.service);
+    const effectiveSession = session || (sticky?.required ? `qed-bridge-${p.id}` : '');
+    if (sticky && effectiveSession) {
+      body = deepMerge(body, withSession(sticky.body ?? {}, effectiveSession) as Json);
+      headers = mergeHeaders([headers, withSession(sticky.headers ?? {}, effectiveSession) as Record<string, string>]);
     }
     // the request stays a stream whatever the person's own fields say: the translator reads a stream
     body.stream = true;
@@ -335,7 +340,7 @@ export class Bridge {
       const up = this.build(t, r, drop, session);
       touch();
       try {
-        ans = await send({ url: up.url, headers: { ...up.headers, authorization: `Bearer ${key}`, accept: 'text/event-stream' }, body: up.body, proxy, signal: ctl.signal });
+        ans = await send({ url: up.url, headers: mergeHeaders([up.headers, { authorization: `Bearer ${key}`, accept: 'text/event-stream' }]), body: up.body, proxy, signal: ctl.signal });
       } catch (e) {
         stopIdle();
         if (ctl.signal.aborted && res.destroyed) return;

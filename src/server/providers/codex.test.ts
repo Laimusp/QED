@@ -47,6 +47,8 @@ const serviceOf = (id: string | null): ServiceInfo | null => SERVICES.find((s) =
 describe('the providers Codex can reach (T-231)', () => {
   it('a root of the Responses format: the format openai-responses, a known service, Ollama in the cloud and on its port', () => {
     expect(responsesRoot(provider(), serviceOf('openrouter'))).toBe('https://openrouter.ai/api/v1');
+    expect(responsesRoot(provider({ service: 'opencode-go', base_url: 'https://opencode.ai/inference/go/anthropic' }), serviceOf('opencode-go'))).toBe('https://opencode.ai/inference/go/openai/v1');
+    expect(responsesRoot(provider({ service: 'opencode', base_url: 'https://opencode.ai/inference/anthropic' }), serviceOf('opencode'))).toBe('https://opencode.ai/inference/openai/v1');
     expect(responsesRoot(provider({ service: 'openai', format: 'openai-responses', base_url: 'https://api.openai.com/v1/' }), serviceOf('openai'))).toBe('https://api.openai.com/v1');
     expect(responsesRoot(provider({ service: null, base_url: 'https://ollama.com' }), null)).toBe('https://ollama.com/v1');
     expect(responsesRoot(provider({ service: null, base_url: 'http://localhost:11434' }), null)).toBe('http://localhost:11434/v1');
@@ -93,6 +95,9 @@ describe('the providers Codex can reach (T-231)', () => {
     expect(args.join(' ')).not.toMatch(/sk-or/);
     expect(codexProviderArgs([provider()], serviceOf, 'http://x/llm', [])).toEqual([]);
     expect(codexRelayUrl('http://127.0.0.1:4311/llm/', 'abc')).toBe('http://127.0.0.1:4311/llm/abc/codex');
+    expect(codexRelayUrl('http://127.0.0.1:4311/llm/', 'abc', 'ses-123')).toBe('http://127.0.0.1:4311/llm/abc/codex/s/ses-123');
+    const withSes = codexProviderArgs([provider()], serviceOf, 'http://127.0.0.1:4311/llm', ['node', 'cli.js'], 'ses-123');
+    expect(withSes).toContain('model_providers.qed-f7a238d9.base_url="http://127.0.0.1:4311/llm/f7a238d9/codex/s/ses-123"');
   });
 
   it('the target of a session: the provider with its model, or why not', () => {

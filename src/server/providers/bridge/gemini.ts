@@ -17,7 +17,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { Provider, ProviderModel, ThinkLevel } from '../../../shared/api.js';
-import { deepMerge, withRoute, withSession } from '../launch.js';
+import { deepMerge, effectiveSticky, mergeHeaders, withRoute, withSession } from '../launch.js';
 import { levelBody } from '../probe.js';
 import type { ServiceInfo } from '../types.js';
 import {
@@ -475,11 +475,12 @@ export function anthropicUpstreamRequest(
   const lvl = levelBody(effectiveLevel, service, {});
   body = deepMerge(body, lvl, withRoute({ ...p.body }, model));
 
-  let headers: Record<string, string> = { ...p.headers };
-  if (p.sticky && o.session) {
-    const sticky = service?.sticky ?? { headers: { 'x-session-id': '{session}' } };
-    body = deepMerge(body, withSession(sticky.body ?? {}, o.session) as Json);
-    headers = { ...headers, ...(withSession(sticky.headers ?? {}, o.session) as Record<string, string>) };
+  let headers: Record<string, string> = mergeHeaders([p.headers]);
+  const sticky = effectiveSticky(p, service);
+  const effectiveSession = o.session || (sticky?.required ? `qed-agy-${p.id}` : '');
+  if (sticky && effectiveSession) {
+    body = deepMerge(body, withSession(sticky.body ?? {}, effectiveSession) as Json);
+    headers = mergeHeaders([headers, withSession(sticky.headers ?? {}, effectiveSession) as Record<string, string>]);
   }
   for (const f of drop) for (const k of ANTHROPIC_DROP_KEYS[f]) delete body[k];
   body.stream = true;

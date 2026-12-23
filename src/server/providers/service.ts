@@ -14,7 +14,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   AI_SETUP_TEXT_MAX,
   BRIDGE_UNFIT_SERVICES,
@@ -34,6 +34,7 @@ import {
   choosableLevels,
   foundLevels,
   hasEndpoints,
+  hasUsage,
   providerModelProfiles,
   type AgentKind,
   type AiSetup,
@@ -53,6 +54,7 @@ import {
   type ProviderPending,
   type ProviderReport,
   type ProviderRoute,
+  type ProviderUsageResponse,
   type PriceCurrency,
   type ProvidersResponse,
   type ThinkLevel,
@@ -67,9 +69,9 @@ import { proxyLine, proxyView } from '../voice/proxy.js';
 import { completeModel, fillFrom, modelsDevIndex, readCatalog, readEndpoints, type ListedModel, type ModelsDevIndex } from './catalog.js';
 import { AI_TIMEOUT_MS, aiPrompt, runDocs, docsPrompt, type DocsModel, type DocsResult, type DocsRunning, type DocsRunOptions } from './docs.js';
 import { defaultKeyStore, keyHint, type KeyStore } from './keys.js';
-import { launchForProfile, withRoute, type ProviderLaunch } from './launch.js';
+import { effectiveSticky, launchForProfile, withRoute, withSession, type ProviderLaunch } from './launch.js';
 import { configuredProxy, netRequest, proxyUrl, savedAgentNetwork, savedNetwork, savedProxy } from './net.js';
-import { checkModel, detectFormat } from './probe.js';
+import { checkModel, detectFormat, openaiHeaders, parseOpenCodeGoUsage, stopWords } from './probe.js';
 import { saveLearned, serviceById, serviceOfUrl } from './services.js';
 import { hostOf, orderLevels, priceFromRaw, PROVIDER_MODEL_RE, readProviders, writeProviders } from './store.js';
 import type { GetJson, ServiceInfo } from './types.js';
@@ -98,6 +100,8 @@ export const MODELS_DEV_WAIT_MS = 2_500;
 export const MODELS_DEV_RETRY_MS = 10 * 60_000;
 /** A model's suppliers are read again after this long (the window «Поставщики» has «Обновить» besides). */
 export const ENDPOINTS_TTL_MS = 10 * 60_000;
+/** Subscription usage limits of a provider (`GET /api/providers/:id/usage`, T-371) are cached for this long. */
+export const USAGE_TTL_MS = 60_000;
 const KEY_RE = /^[\x21-\x7e]{8,500}$/;
 /** The fields of a model the chosen suppliers decide (T-141). */
 const ROUTE_FIELDS = ['context', 'output', 'price'] as const satisfies readonly ModelField[];
@@ -271,11 +275,22 @@ export class ProvidersService {
   private devInflight: Promise<ModelsDevIndex | null> | null = null;
   private devFileRead = false;
   private devRetryAt = 0;
-  /** the suppliers of `<provider>
-<model>` as last read */
+  /** the suppliers of `<provider>\n<model>` as last read */
   private readonly endpointLists = new Map<string, { at: number; resp: ProviderEndpointsResponse }>();
+  /** subscription usage limits of `<provider>` (`GET /api/providers/:id/usage`, T-371) */
+  private readonly usageLists = new Map<string, { at: number; resp: ProviderUsageResponse }>();
+  /** monotonic revision per provider: incremented on key/proxy/service/base_url change or removal so stale inflight usage writes are discarded (M6, T-371) */
+  private readonly usageRev = new Map<string, number>();
+  /** inflight usage fetches per provider: coalesces concurrent calls on empty/stale cache */
+  private readonly usageInflight = new Map<string, { rev: number; run: Promise<ProviderUsageResponse> }>();
   /** one check of a provider at a time: a second press waits for the first */
   private readonly checking = new Map<string, Promise<ProviderReport>>();
+
+  private invalidateUsage(id: string): void {
+    this.usageRev.set(id, (this.usageRev.get(id) ?? 0) + 1);
+    this.usageLists.delete(id);
+    this.usageInflight.delete(id);
+  }
 
   constructor(o: ProvidersOptions) {
     this.o = o;
@@ -575,6 +590,8 @@ export class ProvidersService {
     const p = this.get(id);
     const set: Partial<Provider> = {};
     const log: string[] = [];
+    let newKey: string | null = null;
+    // Validate every field before mutating the Credential Manager or settings (m7, T-371)
     for (const [k, v] of Object.entries(b)) {
       if (k === 'name') {
         const name = typeof v === 'string' ? v.trim() : '';
@@ -585,6 +602,9 @@ export class ProvidersService {
         set.currency = v;
       } else if (k === 'proxy' || k === 'sticky' || k === 'strict') {
         if (typeof v !== 'boolean') throw new ProviderRefusal(400, `${k} — true или false`);
+        if (k === 'sticky' && v === false && this.service(p)?.sticky?.required) {
+          throw new ProviderRefusal(400, `${p.name}: сервис требует метку сессии на каждом запросе — этот переключатель нельзя выключить`);
+        }
         set[k] = v;
       } else if (k === 'body') {
         set.body = bodyOf(v);
@@ -593,18 +613,24 @@ export class ProvidersService {
       } else if (k === 'key') {
         const key = typeof v === 'string' ? v.trim() : '';
         if (!KEY_RE.test(key)) throw new ProviderRefusal(400, 'ключ — строка без пробелов, как её дал сервис → скопируй его целиком');
-        try {
-          await this.keys.set(id, key);
-        } catch (e) {
-          throw new ProviderRefusal(500, `ключ не сохранён в диспетчере учётных данных Windows: ${(e as Error).message}`);
-        }
+        newKey = key;
         set.key_hint = keyHint(key);
         log.push(`провайдер «${p.name}»: новый ключ ${set.key_hint}`);
       } else throw new ProviderRefusal(400, `неизвестное поле ${k}`);
     }
     if (set.proxy) this.proxyFor({ proxy: true, name: p.name });
+    if (newKey !== null) {
+      try {
+        await this.keys.set(id, newKey);
+      } catch (e) {
+        throw new ProviderRefusal(500, `ключ не сохранён в диспетчере учётных данных Windows: ${(e as Error).message}`);
+      }
+    }
     const next = this.mutate(id, (x) => ({ ...x, ...set }));
-    if (set.proxy !== undefined || set.key_hint) this.catalogs.delete(id);
+    if (set.proxy !== undefined || set.key_hint) {
+      this.catalogs.delete(id);
+      this.invalidateUsage(id);
+    }
     for (const l of log) this.o.log(l);
     if (Object.keys(set).some((k) => k !== 'key_hint')) this.o.log(`провайдер «${next.name}» изменён: ${Object.keys(set).filter((k) => k !== 'key_hint').join(', ')}`);
     return next;
@@ -626,6 +652,7 @@ export class ProvidersService {
       throw new ProviderRefusal(500, `настройки не сохранены: ${(e as Error).message}`);
     }
     this.catalogs.delete(id);
+    this.invalidateUsage(id);
     this.drafts.delete(id);
     this.jobs.delete(id);
     // the entry is gone; a key left in the Credential Manager is only a leftover
@@ -835,6 +862,44 @@ export class ProvidersService {
     return resp;
   }
 
+  /** Live subscription usage limits of a provider (T-371, OpenCode Go `GET /inference/go/v1/usage`): cached `USAGE_TTL_MS`, coalesced and version-guarded (M6). */
+  async usage(id: string, refresh = false): Promise<ProviderUsageResponse> {
+    const p = this.get(id);
+    const service = this.service(p);
+    if (!hasUsage(p) || !service?.usage_url) throw new ProviderRefusal(404, `у ${p.name} нет чтения лимитов подписки`);
+    const rev = this.usageRev.get(id) ?? 0;
+    const kept = this.usageLists.get(id);
+    if (!refresh && kept && Date.now() - kept.at < USAGE_TTL_MS) return kept.resp;
+    const active = this.usageInflight.get(id);
+    if (!refresh && active && active.rev === rev) return active.run;
+    const run = this.fetchUsage(p, service.usage_url, rev).finally(() => {
+      if (this.usageInflight.get(id)?.run === run) this.usageInflight.delete(id);
+    });
+    this.usageInflight.set(id, { rev, run });
+    return run;
+  }
+
+  private async fetchUsage(p: Provider, url: string, rev: number): Promise<ProviderUsageResponse> {
+    const key = await this.keyOf(p);
+    let a: Awaited<ReturnType<typeof netRequest>>;
+    try {
+      a = await netRequest({ url, headers: openaiHeaders(key), proxy: this.proxyFor(p), timeoutMs: 15_000 });
+    } catch (e) {
+      throw new ProviderRefusal(502, `${p.name}: лимиты не прочитаны — ${(e as Error).message}`);
+    }
+    const stop = stopWords(a, p.name, key);
+    if (stop) throw new ProviderRefusal(a.status, stop);
+    if (a.status === 429) throw new ProviderRefusal(429, `${p.name}: слишком много запросов — попробуй позже`);
+    if (a.status !== 200) throw new ProviderRefusal(502, `${p.name}: лимиты не прочитаны — сервис ответил ${a.status}`);
+    const windows = parseOpenCodeGoUsage(a.json);
+    if (!windows) throw new ProviderRefusal(502, `${p.name}: ответ лимитов не читается`);
+    const resp: ProviderUsageResponse = { windows, fetched_at: this.now().toISOString() };
+    if ((this.usageRev.get(p.id) ?? 0) === rev && this.read().some((x) => x.id === p.id)) {
+      this.usageLists.set(p.id, { at: Date.now(), resp });
+    }
+    return resp;
+  }
+
   removeModel(id: string, mid: string): Provider {
     const p = this.get(id);
     if (!p.models.some((m) => m.id === mid)) return p;
@@ -864,16 +929,19 @@ export class ProvidersService {
   private async checkConnection(id: string): Promise<ProviderReport> {
     const p = this.get(id);
     const key = await this.keyOf(p);
-    const service = this.service(p);
+    // Recognize newly built-in services for legacy providers saved with service: null (m1, T-371)
+    const recognized = p.service ? null : serviceOfUrl(p.base_url, this.env);
+    const service = this.service(p) ?? recognized;
     const proxy = this.proxyFor(p);
-    const found = await detectFormat(p.base_url, service, { key, proxy });
+    const found = await detectFormat(p.base_url, service, { key, proxy }, p.format);
     if ('error' in found) {
       const next = this.mutate(id, (x) => ({ ...x, checked_at: this.now().toISOString(), error: found.error }));
       return { provider: next, lines: [found.error] };
     }
-    const lines = [...found.lines];
+    const lines = [...(recognized ? [`узнал сервис: ${recognized.name}`] : []), ...found.lines];
     let listed: ListedModel[] | null = null;
-    const [r, dev] = await Promise.all([this.readList({ ...p, base_url: found.base }, key, true).catch((e: Error) => e), this.dev().catch(() => null)]);
+    const probeProvider = recognized ? { ...p, service: recognized.id, base_url: found.base } : { ...p, base_url: found.base };
+    const [r, dev] = await Promise.all([this.readList(probeProvider, key, true).catch((e: Error) => e), this.dev().catch(() => null)]);
     if (r instanceof Error) lines.push(`список моделей не получен: ${r.message}`);
     else {
       listed = r.models;
@@ -908,10 +976,19 @@ export class ProvidersService {
       });
       const rest = { ...x };
       delete rest.error;
-      return { ...rest, format: found.format, base_url: found.base, models, missing: missingOf(models, listed), checked_at: this.now().toISOString() };
+      return {
+        ...rest,
+        ...(recognized ? { service: recognized.id, notes: freshNotes(x.notes, recognized), ...(recognized.sticky?.required ? { sticky: true } : {}) } : {}),
+        format: found.format,
+        base_url: found.base,
+        models,
+        missing: missingOf(models, listed),
+        checked_at: this.now().toISOString(),
+      };
     });
+    if (recognized) this.invalidateUsage(id);
     if (p.models.length) lines.push(changed ? `обновлено полей у моделей: ${changed}` : 'поля моделей не изменились');
-    const bridgeLine = formatLine(found.format, p.service);
+    const bridgeLine = formatLine(found.format, next.service);
     if (bridgeLine) lines.push(bridgeLine);
     if (next.missing.length) lines.push(`Не получилось достать: ${next.missing.join(', ')}`);
     this.o.log(`провайдер «${p.name}» проверен: ${PROVIDER_FORMAT_LABEL[found.format]}`);
@@ -925,9 +1002,8 @@ export class ProvidersService {
     if (!p.format) throw new ProviderRefusal(409, `${p.name}: формат не определён → сначала «Проверить подключение»`);
     const key = await this.keyOf(p);
     const service = this.service(p);
-    const sticky = p.sticky ? (service?.sticky ?? { headers: { 'x-session-id': '{session}' } }) : null;
-    const session = `qed-check-${newId()}`;
-    const fill = (v: Record<string, unknown> | undefined) => (v ? (JSON.parse(JSON.stringify(v).split('{session}').join(session)) as Record<string, unknown>) : undefined);
+    const sticky = effectiveSticky(p, service);
+    const session = `qed-check-${randomUUID()}`;
     const result = await checkModel({
       format: p.format,
       base: p.base_url,
@@ -935,7 +1011,12 @@ export class ProvidersService {
       service,
       body: withRoute(p.body, m),
       headers: p.headers,
-      sticky: sticky ? { body: fill(sticky.body), headers: fill(sticky.headers) as Record<string, string> | undefined } : null,
+      sticky: sticky
+        ? {
+            body: sticky.body ? (withSession(sticky.body, session) as Record<string, unknown>) : undefined,
+            headers: sticky.headers ? (withSession(sticky.headers, session) as Record<string, string>) : undefined,
+          }
+        : null,
       ctx: { key, proxy: this.proxyFor(p), cacheWaitMs: this.o.cacheWaitMs },
       now: () => this.now(),
     });
@@ -969,23 +1050,34 @@ export class ProvidersService {
     const known = this.service(p);
     if (known && !draft) return null;
     const host = hostOf(p.base_url);
+    const mergedModels = new Map<string, CatalogModel>((known?.models ?? []).map((m) => [m.id, m]));
+    for (const m of p.models) {
+      mergedModels.set(m.id, { id: m.id, name: m.name, context: m.context, output: m.output, price: m.price, levels: m.levels });
+    }
+    const draftSticky =
+      draft?.sticky_header || draft?.sticky_body_field
+        ? {
+            ...(draft.sticky_body_field ? { body: { [draft.sticky_body_field]: '{session}' } } : {}),
+            ...(draft.sticky_header ? { headers: { [draft.sticky_header]: '{session}' } } : {}),
+          }
+        : undefined;
+    // Preserve every built-in field (paths, catalog_url, key_url, usage_url, models_dev, both base/openai urls, mandatory sticky) (M1, T-371)
+    const sticky = known?.sticky?.required ? known.sticky : (draftSticky ?? known?.sticky);
     const s: ServiceInfo = {
+      ...(known ?? {}),
       id: known?.id ?? host,
-      name: p.name,
+      name: known?.name ?? p.name,
       hosts: known?.hosts ?? [host],
-      format: p.format ?? 'anthropic',
-      ...(p.format === 'anthropic' ? { base_url: p.base_url } : { openai_url: p.base_url }),
+      format: known?.format ?? p.format ?? 'anthropic',
+      ...(p.format === 'anthropic' ? { base_url: known?.base_url ?? p.base_url } : known?.base_url ? { base_url: known.base_url } : {}),
+      ...(p.format !== 'anthropic' ? { openai_url: known?.openai_url ?? p.base_url } : known?.openai_url ? { openai_url: known.openai_url } : {}),
       currency: p.currency,
       catalog: known?.catalog ?? 'models',
       levels: known?.levels ?? { kind: 'effort' },
-      ...(draft?.sticky_header || draft?.sticky_body_field
-        ? { sticky: { ...(draft.sticky_body_field ? { body: { [draft.sticky_body_field]: '{session}' } } : {}), ...(draft.sticky_header ? { headers: { [draft.sticky_header]: '{session}' } } : {}) } }
-        : known?.sticky
-          ? { sticky: known.sticky }
-          : {}),
+      ...(sticky ? { sticky } : {}),
       cache: draft?.cache && draft.cache !== 'unknown' ? draft.cache : (known?.cache ?? 'auto'),
       notes: p.notes,
-      models: p.models.map((m) => ({ id: m.id, name: m.name, context: m.context, output: m.output, price: m.price, levels: m.levels })),
+      models: [...mergedModels.values()],
     };
     try {
       saveLearned(s, this.env);
@@ -1276,8 +1368,14 @@ export class ProvidersService {
     let format: ProviderFormat | null = found?.format ?? target?.format ?? null;
     const service = serviceOfUrl(base, this.env) ?? (target && base === target.base_url ? this.service(target) : null);
     if (service?.format === 'none') throw new ProviderRefusal(422, `${service.name} не годится для сессий: ${service.notes[0] ?? 'нет вызова инструментов'}`);
-    // a known service's address for Claude Code is its own: the network may give its site or its OpenAI root
-    if (service?.format === 'anthropic' && service.base_url && format !== 'anthropic') {
+    const sameBase = (a: string, b: string) => a.trim().replace(/\/+$/, '').toLowerCase() === b.trim().replace(/\/+$/, '').toLowerCase();
+    const keepOpenAi =
+      !!target &&
+      (target.format === 'openai-chat' || target.format === 'openai-responses') &&
+      (!found || (found.format !== 'anthropic' && sameBase(found.base, target.base_url)));
+    // a known service's address for Claude Code is its own: the network may give its site or its OpenAI root,
+    // unless an existing provider intentionally uses an OpenAI format and the AI did not ask to switch it (M4, T-371)
+    if (!keepOpenAi && service?.format === 'anthropic' && service.base_url && format !== 'anthropic') {
       base = service.base_url;
       format = 'anthropic';
     }
@@ -1323,7 +1421,7 @@ export class ProvidersService {
     let listed: ListedModel[] | null = null;
     const dev = await this.dev().catch(() => null);
     if (key) {
-      const det = await detectFormat(base, service, { key, proxy, cacheWaitMs: this.o.cacheWaitMs });
+      const det = await detectFormat(base, service, { key, proxy, cacheWaitMs: this.o.cacheWaitMs }, keepOpenAi ? target.format : format);
       if ('error' in det) lines.push(`адрес не подтвердился запросом: ${det.error}`);
       else {
         base = det.base;
@@ -1431,6 +1529,9 @@ export class ProvidersService {
         lines.push('ключ заменён — «Вернуть как было» прежний ключ не вернёт');
       }
       if (!checked) this.catalogs.delete(target.id);
+      if (job.key || base !== target.base_url || (service?.id ?? null) !== target.service) {
+        this.invalidateUsage(target.id);
+      }
       const next = this.mutate(target.id, (x) => {
         const models = merge(x.models);
         const { pending: was, error: lastError, ...rest } = x;
@@ -1440,7 +1541,7 @@ export class ProvidersService {
           service: service?.id ?? (base === x.base_url ? x.service : null),
           format,
           ...(job.key ? { key_hint: keyHint(job.key) } : {}),
-          sticky: r.sticky ?? x.sticky,
+          sticky: service?.sticky?.required ? true : (r.sticky ?? x.sticky),
           strict: r.strict ?? x.strict,
           body: body ?? x.body,
           headers: headers ?? x.headers,
@@ -1462,7 +1563,7 @@ export class ProvidersService {
     const draft: Provider = {
       ...shell(),
       key_hint: job.key ? keyHint(job.key) : null,
-      sticky: r.sticky ?? !!service?.sticky,
+      sticky: service?.sticky?.required ? true : (r.sticky ?? !!service?.sticky),
       strict: r.strict ?? !!service?.strict,
       body: body ?? {},
       headers: headers ?? {},
@@ -1523,6 +1624,7 @@ export class ProvidersService {
     // the key in the Credential Manager is the current one: its hint stays
     this.mutate(id, (x) => ({ ...before, id: x.id, key_hint: x.key_hint }));
     this.catalogs.delete(id);
+    this.invalidateUsage(id);
     this.drafts.delete(id);
     this.o.log(`провайдер «${p.name}»: настройка нейросети отменена`);
     return this.list();

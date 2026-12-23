@@ -120,6 +120,55 @@ export const SERVICES: readonly ServiceInfo[] = [
     ],
   },
   {
+    id: 'opencode-go',
+    name: 'OpenCode Go',
+    hosts: ['opencode.ai'],
+    paths: ['/inference/go', '/zen/go', '/docs/console/go', '/console/go', '/docs/go'],
+    format: 'anthropic',
+    base_url: 'https://opencode.ai/inference/go/anthropic',
+    openai_url: 'https://opencode.ai/inference/go/openai/v1',
+    responses_url: 'https://opencode.ai/inference/go/openai/v1',
+    currency: 'USD',
+    catalog: 'opencode',
+    catalog_url: 'https://opencode.ai/inference/go/v1/models',
+    key_url: 'https://opencode.ai/inference/go/v1/usage',
+    usage_url: 'https://opencode.ai/inference/go/v1/usage',
+    models_dev: 'opencode-go',
+    levels: { kind: 'effort' },
+    sticky: { headers: { 'x-opencode-session': '{session}' }, required: true },
+    cache: 'auto',
+    notes: [
+      'для DeepSeek и LongCat включи регион Global в кабинете OpenCode (Settings → Privacy)',
+      'множитель расхода лимита 2× у DeepSeek по будням в 01:00–04:00 и 06:00–10:00 UTC',
+      'автоустановщик npx @opencode/console setup запускать не нужно — он перезапишет настройки агентов',
+      'кэш автоматический, требует заголовок x-opencode-session (QED передаёт его во всех агентах)',
+      'для нативного chat-completions через переходник QED подключи https://opencode.ai/inference/go/openai/v1/chat/completions',
+    ],
+  },
+  {
+    id: 'opencode',
+    name: 'OpenCode Console',
+    hosts: ['opencode.ai'],
+    format: 'anthropic',
+    base_url: 'https://opencode.ai/inference/anthropic',
+    openai_url: 'https://opencode.ai/inference/openai/v1',
+    responses_url: 'https://opencode.ai/inference/openai/v1',
+    currency: 'USD',
+    catalog: 'opencode',
+    catalog_url: 'https://opencode.ai/inference/v1/models',
+    key_url: 'https://opencode.ai/inference/v1/models',
+    models_dev: 'opencode',
+    levels: { kind: 'effort' },
+    sticky: { headers: { 'x-opencode-session': '{session}' } },
+    cache: 'auto',
+    notes: [
+      'оплата с баланса рабочего пространства OpenCode Console по личному ключу (oc_sk_…)',
+      'бесплатные модели (*-free) работают только внутри OpenCode — снаружи сервис отвечает 403',
+      'автоустановщик npx @opencode/console setup запускать не нужно — он перезапишет настройки агентов',
+      'для подписки OpenCode Go укажи адрес https://opencode.ai/inference/go',
+    ],
+  },
+  {
     id: 'anymodel',
     name: 'AnyModel',
     hosts: ['anymodel.org', '.anymodel.org'],
@@ -696,7 +745,10 @@ function claim(s: ServiceInfo, host: string, path: string): number {
   }
   if (!best || !s.paths?.length) return best;
   const p = path.toLowerCase();
-  const hit = s.paths.filter((x) => p.startsWith(x.toLowerCase()));
+  const hit = s.paths.filter((x) => {
+    const q = x.toLowerCase().replace(/\/+$/, '');
+    return q === '' || p === q || p.startsWith(`${q}/`);
+  });
   return hit.length ? best + Math.max(...hit.map((x) => x.length)) : 0;
 }
 

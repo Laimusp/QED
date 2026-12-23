@@ -5,6 +5,8 @@ import type { ServiceInfo } from './types.js';
 
 const IDS = [
   'openrouter',
+  'opencode-go',
+  'opencode',
   'anymodel',
   'vercel',
   'huggingface',
@@ -60,12 +62,12 @@ describe('SERVICES', () => {
     expect(SERVICES.filter((s) => s.format === 'anthropic' && !s.base_url).map((s) => s.id).sort()).toEqual(['alibaba', 'ark', 'bedrock', 'foundry', 'newapi']);
   });
 
-  it('the formats of the reports: 15 with an Anthropic address, the OpenAI ones wait for the translator, Replicate is unfit', () => {
+  it('the formats of the reports: 17 with an Anthropic address, the OpenAI ones wait for the translator, Replicate is unfit', () => {
     const of = (f: string) => SERVICES.filter((s) => s.format === f).map((s) => s.id).sort();
     expect(of('openai-chat')).toEqual(['gemini', 'gigachat', 'mistral', 'mws']);
     expect(of('openai-responses')).toEqual(['openai', 'xai']);
     expect(of('none')).toEqual(['replicate']);
-    expect(of('anthropic')).toHaveLength(15);
+    expect(of('anthropic')).toHaveLength(17);
     for (const id of ['openai', 'gemini', 'xai', 'mistral', 'mws', 'gigachat']) expect(byId(id).notes.join(' '), id).toMatch(/переходник/);
     expect(byId('replicate').notes.join(' ')).toMatch(/нет вызова инструментов/);
   });
@@ -85,6 +87,13 @@ describe('SERVICES', () => {
     expect(byId('alibaba').notes.join(' ')).toMatch(/зависит от региона и тарифного плана/);
     expect(byId('anymodel').notes.join(' ')).toMatch(/скидки за кэш нет/);
     expect(byId('anymodel').cache).toBe('none');
+    expect(byId('opencode-go').notes.join(' ')).toMatch(/Global/);
+    expect(byId('opencode-go').notes.join(' ')).toMatch(/console setup/);
+    expect(byId('opencode-go').sticky).toEqual({ headers: { 'x-opencode-session': '{session}' }, required: true });
+    expect(byId('opencode-go').responses_url).toBe('https://opencode.ai/inference/go/openai/v1');
+    expect(byId('opencode-go').key_url).toBe('https://opencode.ai/inference/go/v1/usage');
+    expect(byId('opencode-go').usage_url).toBe('https://opencode.ai/inference/go/v1/usage');
+    expect(byId('opencode').sticky).toEqual({ headers: { 'x-opencode-session': '{session}' } });
   });
 
   it('a reader of its own has its list address; the services that list nothing are `none`', () => {
@@ -156,6 +165,17 @@ describe('recognize', () => {
     ['https://www.openrouter.ai/', 'openrouter'],
     ['https://eu.openrouter.ai/api/v1/messages', 'openrouter'],
     ['https://openrouter.ai/docs/guides/routing/provider-selection', 'openrouter'],
+    ['https://opencode.ai/inference/go', 'opencode-go'],
+    ['https://opencode.ai/inference/go/anthropic', 'opencode-go'],
+    ['https://opencode.ai/inference/go/openai/v1', 'opencode-go'],
+    ['https://opencode.ai/zen/go', 'opencode-go'],
+    ['https://opencode.ai/docs/console/go', 'opencode-go'],
+    ['https://opencode.ai/console/go', 'opencode-go'],
+    ['https://opencode.ai/inference', 'opencode'],
+    ['https://opencode.ai/inference/anthropic', 'opencode'],
+    ['https://opencode.ai/inference/openai/v1', 'opencode'],
+    ['https://opencode.ai/inference/google/v1beta/models/gemini-4-argon', 'opencode'],
+    ['https://opencode.ai', 'opencode'],
     ['https://anymodel.org/v1', 'anymodel'],
     ['anymodel.org', 'anymodel'],
     ['https://anymodel.org/en/use/claude-code', 'anymodel'],
@@ -229,7 +249,7 @@ describe('recognize', () => {
     expect(recognize(url)?.id).toBe(id);
   });
 
-  it('every one of the 22 is recognized by some address', () => {
+  it('every one of the built-in services is recognized by some address', () => {
     expect([...new Set(cases.map((c) => c[1]))].sort()).toEqual([...IDS].sort());
   });
 
@@ -287,6 +307,9 @@ describe('anthropicBase', () => {
   it('a known service: its address first, then the person\'s without /v1/messages and /v1', () => {
     expect(base('https://openrouter.ai')).toEqual(['https://openrouter.ai/api', 'https://openrouter.ai']);
     expect(base('https://openrouter.ai/api/v1')).toEqual(['https://openrouter.ai/api']);
+    expect(base('https://opencode.ai/inference/go')).toEqual(['https://opencode.ai/inference/go/anthropic', 'https://opencode.ai/inference/go']);
+    expect(base('https://opencode.ai/docs/console/go')).toEqual(['https://opencode.ai/inference/go/anthropic']);
+    expect(base('https://opencode.ai/inference')).toEqual(['https://opencode.ai/inference/anthropic', 'https://opencode.ai/inference']);
     expect(base('https://api.deepseek.com/v1')).toEqual(['https://api.deepseek.com/anthropic', 'https://api.deepseek.com']);
     expect(base('https://ai-gateway.vercel.sh/v1')).toEqual(['https://ai-gateway.vercel.sh/claude-code', 'https://ai-gateway.vercel.sh']);
     expect(base('https://anymodel.org/v1')).toEqual(['https://anymodel.org']);
@@ -353,6 +376,8 @@ describe('openaiBase', () => {
   it('a known service: its OpenAI root first, then the person\'s with /v1 and as is', () => {
     expect(base('https://openrouter.ai')).toEqual(['https://openrouter.ai/api/v1', 'https://openrouter.ai/v1', 'https://openrouter.ai']);
     expect(base('https://openrouter.ai/api')).toEqual(['https://openrouter.ai/api/v1', 'https://openrouter.ai/api']);
+    expect(base('https://opencode.ai/inference/go')[0]).toBe('https://opencode.ai/inference/go/openai/v1');
+    expect(base('https://opencode.ai/inference')[0]).toBe('https://opencode.ai/inference/openai/v1');
     expect(base('https://api.deepseek.com/anthropic')).toEqual(['https://api.deepseek.com', 'https://api.deepseek.com/anthropic/v1', 'https://api.deepseek.com/anthropic']);
     expect(base('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions')).toEqual(['https://generativelanguage.googleapis.com/v1beta/openai']);
     expect(base('https://api.openai.com/v1/responses')).toEqual(['https://api.openai.com/v1']);

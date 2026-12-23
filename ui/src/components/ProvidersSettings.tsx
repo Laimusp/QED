@@ -18,6 +18,7 @@ import {
   PROVIDER_MODELS_MAX,
   PROVIDER_ROUTE_MAX,
   hasEndpoints,
+  hasRequiredSticky,
   PROVIDER_NAME_MAX,
   PROVIDERS_MAX,
   foundLevels,
@@ -827,17 +828,32 @@ function AddModelRow({ p }: { p: Provider }) {
 
 // ---------- request settings --------------------------------------------------------------------------------------
 
-function SwitchRow({ p, field, label, hint, disabled = false }: { p: Provider; field: 'sticky' | 'strict' | 'proxy'; label: string; hint?: string; disabled?: boolean }) {
+function SwitchRow({
+  p,
+  field,
+  label,
+  hint,
+  disabled = false,
+  forcedOn = false,
+}: {
+  p: Provider;
+  field: 'sticky' | 'strict' | 'proxy';
+  label: string;
+  hint?: string;
+  disabled?: boolean;
+  forcedOn?: boolean;
+}) {
   const { busy, error, run } = usePatch(p.id);
   const off = busy || disabled;
+  const on = forcedOn || p[field];
   return (
     <ProvRow
       label={label}
       hint={error || hint ? <span className={`set-hint${error ? ' set-err' : ''}`}>{error ? `Не сохранено: ${error}` : hint}</span> : undefined}
       className="has-switch"
-      onToggle={!off ? () => void run({ [field]: !p[field] }) : undefined}
+      onToggle={!off ? () => void run({ [field]: !on }) : undefined}
     >
-      <OnOff label={label} on={p[field]} disabled={off} onChange={(on) => void run({ [field]: on })} />
+      <OnOff label={label} on={on} disabled={off} onChange={(v) => void run({ [field]: v })} />
     </ProvRow>
   );
 }
@@ -1023,6 +1039,9 @@ function ProviderBody({ p, proxy, report, onReport }: { p: Provider; proxy: stri
         p={p}
         field="sticky"
         label="Держать сессию у одного поставщика"
+        hint={hasRequiredSticky(p) ? 'Сервис требует метку сессии на каждом запросе — всегда включено' : undefined}
+        disabled={hasRequiredSticky(p)}
+        forcedOn={hasRequiredSticky(p)}
       />
       <SwitchRow p={p} field="strict" label="Строгий режим" hint="Для сервисов, которые отвергают незнакомые поля" />
       {(proxy !== null || p.proxy) && <SwitchRow p={p} field="proxy" label="Требовать прокси" hint={proxyHint} disabled={proxy === null && !p.proxy} />}

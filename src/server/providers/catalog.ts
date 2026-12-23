@@ -22,7 +22,17 @@ export interface ListedModel extends CatalogModel {
   sources?: Partial<Record<ModelField, FieldSource>>;
 }
 
-// ---------- reading unknown JSON -----------------------------------------------------------------------------------
+/** Non-enumerable marker set when a catalog explicitly declares reasoning unsupported (`capabilities.reasoning.supported === false`). */
+const NO_REASONING = Symbol('noReasoning');
+
+function markNoReasoning(m: ListedModel): void {
+  Object.defineProperty(m, NO_REASONING, { value: true, enumerable: false, configurable: true });
+}
+
+const isNoReasoning = (m: ListedModel): boolean => (m as ListedModel & { [NO_REASONING]?: boolean })[NO_REASONING] === true;
+
+/** Non-chat model id heuristic for abbreviated catalog entries without `type`/`modalities` metadata (m5, T-371). */
+const OPENCODE_NON_CHAT_ID_RE = /(embed|whisper|tts|speech|audio|image|video|dall-e|rerank|moderation|ocr|transcri|vision-only|guard)/i;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -131,7 +141,7 @@ function apiParam(o: Obj, code: string): Obj | null {
 }
 
 /** The levels a list entry names, by the forms services use; [] — none named. */
-function levelsOf(o: Obj): { levels: ThinkLevel[]; default_level: ThinkLevel | null } {
+function levelsOf(o: Obj): { levels: ThinkLevel[]; default_level: ThinkLevel | null; unsupported?: true } {
   // OpenRouter: `reasoning.supported_efforts` (`mandatory` — `none` is refused)
   const r = o.reasoning;
   if (isObj(r)) {
@@ -154,6 +164,23 @@ function levelsOf(o: Obj): { levels: ThinkLevel[]; default_level: ThinkLevel | n
   // BotHub: `apiParams[{code:'reasoning_effort', enum, default}]`
   const ap = apiParam(o, 'reasoning_effort');
   if (ap) return { levels: levelList(ap.enum) ?? [], default_level: toLevel(ap.default) };
+  // OpenCode V2 / models.dev v2: `capabilities.reasoning.{supported, effort, toggle, budget, default}`
+  const capR = at(o, 'capabilities.reasoning');
+  if (isObj(capR)) {
+    if (capR.supported === false) return { levels: [], default_level: null, unsupported: true };
+    const effort = levelList(capR.effort) ?? [];
+    const out: ThinkLevel[] = [...effort];
+    if (capR.toggle === true) out.push('off');
+    if (!effort.some((l) => l !== 'off') && (capR.toggle === true || isObj(capR.budget))) {
+      out.push('high');
+      if (isObj(capR.budget) && capR.budget.min === 0) out.push('off');
+    }
+    if (out.length) {
+      const defObj = isObj(capR.default) ? capR.default : null;
+      const def = defObj?.type === 'effort' ? toLevel(defObj.value) : toLevel(capR.default);
+      return { levels: orderLevels(out), default_level: def };
+    }
+  }
   // Anthropic: `capabilities.effort.<level>.supported`, `capabilities.thinking.types.disabled.supported`
   const caps = o.capabilities;
   if (isObj(caps) && (isObj(caps.effort) || isObj(caps.thinking))) {
@@ -229,6 +256,11 @@ const PRICES: { f: keyof ModelPrice; p: string; scale: number | 'auto' }[] = [
   { f: 'output', p: 'cost.output', scale: 1 },
   { f: 'cache_read', p: 'cost.cache_read', scale: 1 },
   { f: 'cache_write', p: 'cost.cache_write', scale: 1 },
+  // per 1M, numbers: OpenCode V2 / models.dev v2 (`cost.text.*`)
+  { f: 'input', p: 'cost.text.input.price', scale: 1 },
+  { f: 'output', p: 'cost.text.output.price', scale: 1 },
+  { f: 'cache_read', p: 'cost.text.input.cache.read', scale: 1 },
+  { f: 'cache_write', p: 'cost.text.input.cache.write', scale: 1 },
   { f: 'input', p: 'metadata.prompt_tokens_cost', scale: 1 },
   { f: 'output', p: 'metadata.generated_tokens_cost', scale: 1 },
   { f: 'cache_read', p: 'metadata.cache_read_tokens_cost', scale: 1 },
@@ -249,6 +281,21 @@ function priceOf(o: Obj): ModelPrice {
     if (price[f] != null) continue;
     const v = at(o, p);
     price[f] = amount(v, scale === 'auto' ? (typeof v === 'string' ? 1e6 : 1) : scale);
+  }
+  // OpenCode V2: `cost.text.input.cache.write` may be a TTL map (`{"5m":1.875,"1h":3}` or `{"30m":0.125,"12h":0.25}`)
+  if (price.cache_write == null) {
+    const cw = at(o, 'cost.text.input.cache.write');
+    if (isObj(cw)) {
+      const picked =
+        amount(cw['5m'], 1) ??
+        amount(cw['30m'], 1) ??
+        Object.values(cw)
+          .map((x) => amount(x, 1))
+          .filter((x): x is number => x != null)
+          .sort((a, b) => a - b)[0] ??
+        null;
+      if (picked != null) price.cache_write = picked;
+    }
   }
   // DeepInfra: the cache as a share of the input
   const input = price.input;
@@ -302,9 +349,11 @@ function genericModel(o: Obj): ListedModel | null {
   if (!raw) return null;
   const id = raw.replace(/^models\//, '');
   const name = str(o.display_name) ?? str(o.displayName) ?? str(o.label) ?? (str(o.id) ? str(o.name) : null) ?? str(at(o, 'metadata.name')) ?? id;
-  const context = firstTokens(o, WINDOW);
-  const { levels, default_level } = levelsOf(o);
-  return {
+  let context = firstTokens(o, WINDOW);
+  const limitInput = tokens(at(o, 'limit.input'));
+  if (limitInput != null && (context == null || limitInput < context)) context = limitInput;
+  const { levels, default_level, unsupported } = levelsOf(o);
+  const model: ListedModel = {
     id,
     name,
     context,
@@ -313,6 +362,8 @@ function genericModel(o: Obj): ListedModel | null {
     levels,
     default_level: default_level && (!levels.length || levels.includes(default_level)) ? default_level : null,
   };
+  if (unsupported) markNoReasoning(model);
+  return model;
 }
 
 /**
@@ -486,6 +537,30 @@ export function readDeepSeek(json: unknown): ListedModel[] {
 }
 
 /**
+ * OpenCode V2 (`GET /inference/go/v1/models` and `GET /inference/v1/models`, T-371): text chat models only
+ * (`type === 'chat'`, `modalities.output` includes `'text'`), skipping free-only models (`*-free` or zero-price models
+ * outside Go — OpenCode returns HTTP 403 for them outside the OpenCode app). Every text model is served through
+ * OpenCode's Anthropic address (`anthropic: true`).
+ */
+export function readOpenCode(json: unknown): ListedModel[] {
+  return readWith(json, (m, o) => {
+    if (o.type != null) {
+      if (o.type !== 'chat') return null;
+    } else if (OPENCODE_NON_CHAT_ID_RE.test(m.id)) {
+      return null;
+    }
+    const outs = at(o, 'modalities.output');
+    if (Array.isArray(outs) && !outs.includes('text')) return null;
+    const isGo = isObj(o.go);
+    const zeroPrice = !emptyPrice(m.price) && (m.price.input ?? 0) === 0 && (m.price.output ?? 0) === 0;
+    if (m.id.endsWith('-free') || (!isGo && (zeroPrice || o.free === true || o.tier === 'free'))) return null;
+    // Mark Anthropic compatibility only when entry metadata confirms text chat (m5: abbreviated entries stay undecided)
+    if (o.type === 'chat' || (Array.isArray(outs) && outs.includes('text'))) m.anthropic = true;
+    return m;
+  });
+}
+
+/**
  * BotHub `GET https://bothub.chat/api/v2/model/list/compact` (no key): groups of models with `children`; the text models
  * (`TEXT_TO_TEXT`) open to the API; `contextLength`, `apiParams` `max_tokens.maximum` (the output) and `reasoning_effort`
  * (`enum`, `default`). Its own `pricing` is an inner base, not the price — the prices come from `bothubPrices`.
@@ -539,6 +614,7 @@ const DEFAULT_URL: Partial<Record<ServiceInfo['catalog'], string>> = {
   cloudru: 'https://foundation-models.api.cloud.ru/v1/models',
   huggingface: 'https://router.huggingface.co/v1/models',
   deepseek: 'https://api.deepseek.com/models',
+  opencode: 'https://opencode.ai/inference/v1/models',
 };
 
 const READERS: Partial<Record<ServiceInfo['catalog'], (json: unknown) => ListedModel[]>> = {
@@ -549,6 +625,7 @@ const READERS: Partial<Record<ServiceInfo['catalog'], (json: unknown) => ListedM
   cloudru: readCloudRu,
   huggingface: readHuggingFace,
   deepseek: readDeepSeek,
+  opencode: readOpenCode,
   models: parseModelsList,
 };
 
@@ -783,7 +860,7 @@ function authorOf(id: string): string | null {
   return null;
 }
 
-/** A models.dev entry → a model: the window is the input limit when there is a smaller one (`limit.input`: GPT's 272K of 400K). */
+/** A models.dev entry → a model: supports both v1 (`cost.*`, `reasoning_options`) and v2 (`cost.text.*`, `capabilities.reasoning`) schemas (M3, T-371). */
 function devModel(provider: string, id: string, o: Obj): DevModel {
   const context = tokens(at(o, 'limit.context'));
   const input = tokens(at(o, 'limit.input'));
@@ -793,13 +870,8 @@ function devModel(provider: string, id: string, o: Obj): DevModel {
     name: str(o.name),
     context: input != null && (context == null || input < context) ? input : context,
     output: tokens(at(o, 'limit.output')),
-    price: {
-      input: amount(at(o, 'cost.input'), 1),
-      output: amount(at(o, 'cost.output'), 1),
-      cache_read: amount(at(o, 'cost.cache_read'), 1),
-      cache_write: amount(at(o, 'cost.cache_write'), 1),
-    },
-    levels: o.reasoning === false ? [] : levelsOfOptions(o.reasoning_options),
+    price: priceOf(o),
+    levels: o.reasoning === false ? [] : levelsOf(o).levels,
   };
 }
 
@@ -899,8 +971,16 @@ export function completeModel(
   currency: PriceCurrency = s?.currency ?? 'USD',
 ): ListedModel {
   let out = model;
+  const noReasoning = isNoReasoning(model);
   const more = idx ? (modelsDevLookup(idx, model.id, s?.models_dev) as Partial<ListedModel> | null) : null;
-  if (more) out = fillFrom(out, currency === 'USD' ? more : { ...more, price: undefined }, 'models.dev');
-  if (!out.levels.length && s?.default_levels?.length) out = fillFrom(out, { levels: [...s.default_levels] }, 'service');
+  if (more) {
+    const patch: Partial<ListedModel> = {
+      ...(currency === 'USD' ? more : { ...more, price: undefined }),
+      ...(noReasoning ? { levels: undefined, default_level: undefined } : {}),
+    };
+    out = fillFrom(out, patch, 'models.dev');
+  }
+  if (!noReasoning && !out.levels.length && s?.default_levels?.length) out = fillFrom(out, { levels: [...s.default_levels] }, 'service');
+  if (noReasoning) markNoReasoning(out);
   return out;
 }

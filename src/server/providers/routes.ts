@@ -49,7 +49,7 @@ async function route(s: ProvidersService, { method, path: p, query, body }: Prov
     if (method === 'DELETE') return { status: 200, body: s.dropAi(ai[1]) };
     throw only('DELETE');
   }
-  const m = /^\/api\/providers\/([^/]+)(?:\/(check|catalog|models|docs|endpoints|pending))?$/.exec(p);
+  const m = /^\/api\/providers\/([^/]+)(?:\/(check|catalog|models|docs|endpoints|usage|pending))?$/.exec(p);
   if (!m || !PROVIDER_ID_RE.test(m[1])) throw new HttpError(404, { error: 'провайдера нет — его удалили, обнови окно настроек' });
   const id = m[1];
   switch (m[2]) {
@@ -71,6 +71,9 @@ async function route(s: ProvidersService, { method, path: p, query, body }: Prov
     case 'endpoints':
       if (method !== 'GET') throw only('GET');
       return { status: 200, body: await s.endpoints(id, query.get('model') ?? '', query.get('refresh') === '1') };
+    case 'usage':
+      if (method !== 'GET') throw only('GET');
+      return { status: 200, body: await s.usage(id, query.get('refresh') === '1') };
     case 'pending':
       if (method !== 'POST') throw only('POST');
       return { status: 200, body: await s.settlePending(id, body) };

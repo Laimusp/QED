@@ -2,7 +2,7 @@ import { sampleLoginUrl } from '../../../test/helpers/urls.js';
 import { describe, expect, it } from 'vitest';
 import type { Provider, ProviderModel } from '../../shared/api.js';
 import { argsWithKeyHelper, sessionEnv } from '../sessions.js';
-import { bridgeBase, deepMerge, levelSend, PROVIDER_UNSET, profileTarget, providerEnv, sessionLevel, withKeyHelper } from './launch.js';
+import { bridgeBase, deepMerge, effectiveSticky, levelSend, mergeHeaders, PROVIDER_UNSET, profileTarget, providerEnv, sessionLevel, withKeyHelper } from './launch.js';
 import type { ServiceInfo } from './types.js';
 
 const model: ProviderModel = {
@@ -156,5 +156,51 @@ describe('provider launch (T-134)', () => {
 
   it('deep merge: objects key by key, anything else — the later', () => {
     expect(deepMerge({ a: { b: 1, c: [1] } }, { a: { c: [2], d: 3 } }, undefined, { e: 1 })).toEqual({ a: { b: 1, c: [2], d: 3 }, e: 1 });
+  });
+
+  it('OpenCode Go mandatory sticky session (T-371): x-opencode-session sent directly and x-qed-session sent to bridge even if sticky is off', () => {
+    const opencodeGo: ServiceInfo = {
+      id: 'opencode-go',
+      name: 'OpenCode Go',
+      hosts: ['opencode.ai'],
+      format: 'anthropic',
+      base_url: 'https://opencode.ai/inference/go/anthropic',
+      openai_url: 'https://opencode.ai/inference/go/openai/v1',
+      currency: 'USD',
+      catalog: 'opencode',
+      levels: { kind: 'effort' },
+      sticky: { headers: { 'x-opencode-session': '{session}' }, required: true },
+      cache: 'auto',
+      notes: [],
+    };
+    expect(effectiveSticky({ sticky: false }, opencodeGo)).toEqual(opencodeGo.sticky);
+    const direct = env({
+      provider: provider({
+        service: 'opencode-go',
+        base_url: 'https://opencode.ai/inference/go/anthropic',
+        sticky: false,
+        body: {},
+        headers: { 'X-OpenCode-Session': 'user-override', 'x-qed-session': 'must-drop', 'X-Team': 'ok' },
+      }),
+      service: opencodeGo,
+      session: 'ses-go-1',
+    });
+    if ('problem' in direct) throw new Error(direct.problem);
+    // Case-insensitive merge: mandatory x-opencode-session replaces X-OpenCode-Session, x-qed-session is stripped (m3)
+    expect(direct.env.ANTHROPIC_CUSTOM_HEADERS).toBe('x-opencode-session: ses-go-1\nX-Team: ok');
+    expect(mergeHeaders([{ 'X-OpenCode-Session': 'a', 'X-QED-Session': 'drop', 'X-Keep': '1' }, { 'x-opencode-session': 'b' }])).toEqual({
+      'X-Keep': '1',
+      'x-opencode-session': 'b',
+    });
+
+    const bridged = env({
+      provider: provider({ service: 'opencode-go', format: 'openai-chat', base_url: 'https://opencode.ai/inference/go/openai/v1', sticky: false, body: {} }),
+      service: opencodeGo,
+      session: 'ses-go-2',
+      bridge: bridgeBase(4242),
+    });
+    if ('problem' in bridged) throw new Error(bridged.problem);
+    expect(bridged.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:4242/llm/abcd1234');
+    expect(bridged.env.ANTHROPIC_CUSTOM_HEADERS).toBe('x-qed-session: ses-go-2');
   });
 });

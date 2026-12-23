@@ -23,7 +23,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { Provider, ProviderModel, ProxyKind } from '../../../shared/api.js';
 import type { Proxy } from '../../voice/proxy.js';
 import { codexProblem, responsesRoot, thinkLevelOf } from '../codex.js';
-import { deepMerge, withRoute, withSession } from '../launch.js';
+import { deepMerge, effectiveSticky, mergeHeaders, withRoute, withSession } from '../launch.js';
 import { netStream, NetError, savedProxy, type NetStreamAnswer, type NetStreamRequest } from '../net.js';
 import { serviceById } from '../services.js';
 import { hostOf, readProviders } from '../store.js';
@@ -263,13 +263,17 @@ export function withModelLevel(body: Json, model: Pick<ProviderModel, 'levels' |
   return out;
 }
 
-/** The session Codex names (its thread): the headers it sends with each request, else the body's cache key. */
+/** The session Codex names (its thread): the headers it sends with each request, else the body's cache key or client metadata. */
 function sessionOf(req: http.IncomingMessage, body: Json): string {
-  for (const h of ['session-id', 'thread-id', 'session_id']) {
+  for (const h of ['session-id', 'session_id', 'thread-id', 'x-opencode-session', 'x-codex-session-id', 'conversation-id']) {
     const v = req.headers[h];
     if (typeof v === 'string' && v.trim()) return v.trim();
   }
-  return typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key : '';
+  if (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim()) return body.prompt_cache_key.trim();
+  if (isObj(body.client_metadata) && typeof body.client_metadata.session_id === 'string' && body.client_metadata.session_id.trim()) {
+    return body.client_metadata.session_id.trim();
+  }
+  return '';
 }
 
 function keyOf(req: http.IncomingMessage): string {
@@ -371,8 +375,14 @@ export class CodexRelay {
     }
   }
 
-  /** `rest` — the path after `/llm/<provider>/codex` (`/responses`, `/models`). */
+  /** `rest` — the path after `/llm/<provider>/codex` (`/responses`, `/models`, or `/s/<session>/responses`). */
   async handle(pid: string, rest: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    let urlSession = '';
+    const sm = /^\/s\/([A-Za-z0-9._-]{1,128})(\/.*)?$/.exec(rest);
+    if (sm) {
+      urlSession = sm[1];
+      rest = sm[2] ?? '/';
+    }
     const method = (req.method ?? 'GET').toUpperCase();
     if (method === 'HEAD') {
       res.statusCode = 200;
@@ -397,7 +407,11 @@ export class CodexRelay {
     const key = keyOf(req);
     if (!key) return sendError(res, 401, `${t.provider.name}: ключ не пришёл → проверь ключ в настройках провайдера`);
     if (key.startsWith('sk-ant-')) return sendError(res, 401, `${t.provider.name}: пришёл ключ Anthropic — чужому сервису он не уходит → проверь ключ провайдера`);
-    await this.forward(t, json, key, sessionOf(req, json), res);
+    const reqSession = sessionOf(req, json);
+    // For mandatory sticky services (M5, T-371), prefer the per-session relay URL id so every request of a Codex
+    // conversation shares one stable x-opencode-session and two conversations stay isolated even without body metadata.
+    const session = t.service?.sticky?.required ? urlSession || reqSession : reqSession || urlSession;
+    await this.forward(t, json, key, session, res);
   }
 
   private target(pid: string): CodexTarget | { problem: string; status: number } {
@@ -415,11 +429,12 @@ export class CodexRelay {
     const p = t.provider;
     const model = p.models.find((m) => m.id === body.model) ?? null;
     let out = deepMerge(withModelLevel(body, model), withRoute({ ...p.body }, model));
-    let headers: Record<string, string> = { ...p.headers };
-    if (p.sticky && session) {
-      const sticky = t.service?.sticky ?? { headers: { 'x-session-id': '{session}' } };
-      out = deepMerge(out, withSession(sticky.body ?? {}, session) as Json);
-      headers = { ...headers, ...(withSession(sticky.headers ?? {}, session) as Record<string, string>) };
+    let headers: Record<string, string> = mergeHeaders([p.headers]);
+    const sticky = effectiveSticky(p, t.service);
+    const effectiveSession = session || (sticky?.required ? `qed-codex-${p.id}` : '');
+    if (sticky && effectiveSession) {
+      out = deepMerge(out, withSession(sticky.body ?? {}, effectiveSession) as Json);
+      headers = mergeHeaders([headers, withSession(sticky.headers ?? {}, effectiveSession) as Record<string, string>]);
     }
     for (const k of drop) delete out[k];
     // Codex reads a stream; the provider's own fields do not change that
@@ -462,7 +477,7 @@ export class CodexRelay {
       sentBody = up.body;
       touch();
       try {
-        ans = await send({ url: up.url, headers: { ...up.headers, authorization: `Bearer ${key}`, accept: 'text/event-stream' }, body: up.body, proxy, signal: ctl.signal });
+        ans = await send({ url: up.url, headers: mergeHeaders([up.headers, { authorization: `Bearer ${key}`, accept: 'text/event-stream' }]), body: up.body, proxy, signal: ctl.signal });
       } catch (e) {
         stopIdle();
         if (ctl.signal.aborted && res.destroyed) return;

@@ -91,6 +91,43 @@ export function withSession(v: unknown, session: string): unknown {
   return v;
 }
 
+/**
+ * Effective session stickiness rule for a provider (T-371): when the known service mandates a session marker
+ * (`sticky.required`, e.g. OpenCode Go's `x-opencode-session`), it is ALWAYS applied even if `provider.sticky` was
+ * toggled off; otherwise applied when `provider.sticky` is true (defaulting to `x-session-id` for unknown services).
+ */
+export function effectiveSticky(
+  p: Pick<Provider, 'sticky'>,
+  service: Pick<ServiceInfo, 'sticky'> | null,
+): NonNullable<ServiceInfo['sticky']> | null {
+  if (service?.sticky?.required) return service.sticky;
+  if (!p.sticky) return null;
+  return service?.sticky ?? { headers: { 'x-session-id': '{session}' } };
+}
+
+/**
+ * Merges HTTP header maps case-insensitively: later maps win and replace any earlier entry with the same lowercase
+ * header name (preserving the winning map's casing). Always strips the internal bridge header `x-qed-session` before
+ * sending headers upstream unless `keepInternal` is true (m3, T-371).
+ */
+export function mergeHeaders(
+  maps: ReadonlyArray<Record<string, string> | undefined>,
+  opts?: { keepInternal?: boolean },
+): Record<string, string> {
+  const byLower = new Map<string, [string, string]>();
+  for (const m of maps) {
+    if (!m) continue;
+    for (const [k, v] of Object.entries(m)) {
+      const low = k.toLowerCase();
+      if (!opts?.keepInternal && low === 'x-qed-session') continue;
+      byLower.set(low, [k, v]);
+    }
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of byLower.values()) out[k] = v;
+  return out;
+}
+
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
 /** Deep merge: objects merge key by key, anything else — the later wins. */
@@ -190,23 +227,26 @@ export function providerEnv(o: {
       Object.assign(env, send.env ?? {});
       if (send.body) env.CLAUDE_CODE_EXTRA_BODY = JSON.stringify(send.body);
     }
+    // For services that mandate a session marker (T-371, e.g. OpenCode Go), pass the QED session id to the local
+    // bridge so auxiliary requests without Claude Code's native session header still keep a stable x-opencode-session.
+    if (service?.sticky?.required && o.session) env.ANTHROPIC_CUSTOM_HEADERS = `x-qed-session: ${o.session}`;
     // a proxy of the server's environment must not take the request to the translator on this machine
     env.NO_PROXY = env.no_proxy = [o.configuredNetwork ? '' : process.env.NO_PROXY ?? process.env.no_proxy, '127.0.0.1', 'localhost'].filter(Boolean).join(',');
     return { env, unset, keyHelper: o.keyHelper };
   }
   if (p.strict || service?.strict) env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS = '1';
   let body: Record<string, unknown> = withRoute({ ...p.body }, model);
-  const headers: Record<string, string> = { ...p.headers };
+  let headers: Record<string, string> = mergeHeaders([p.headers]);
   if (o.level) {
     const send = levelSend(o.level, service);
     Object.assign(env, send.env ?? {});
     body = deepMerge(body, send.body);
   }
-  if (p.sticky) {
-    // a service whose key of stickiness is not known: the header — an unknown header is dropped, an unknown body field may be refused
-    const sticky = service?.sticky ?? { headers: { 'x-session-id': '{session}' } };
-    body = deepMerge(body, withSession(sticky.body ?? {}, o.session) as Record<string, unknown>);
-    Object.assign(headers, withSession(sticky.headers ?? {}, o.session) as Record<string, string>);
+  const sticky = effectiveSticky(p, service);
+  const stickySession = o.session || (sticky?.required ? `qed-claude-${p.id}` : '');
+  if (sticky && stickySession) {
+    body = deepMerge(body, withSession(sticky.body ?? {}, stickySession) as Record<string, unknown>);
+    headers = mergeHeaders([headers, withSession(sticky.headers ?? {}, stickySession) as Record<string, string>]);
   }
   if (Object.keys(body).length) env.CLAUDE_CODE_EXTRA_BODY = JSON.stringify(body);
   const lines = Object.entries(headers).map(([k, v]) => `${k}: ${v}`);

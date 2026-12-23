@@ -12,12 +12,12 @@ import type { CatalogModel, ModelPrice, PriceCurrency, ProviderFormat, ThinkLeve
  * - `openrouter` — `GET {root}/api/v1/models` (no key needed): `context_length`, `top_provider.max_completion_tokens`,
  *   `pricing` (per token, strings), `reasoning.supported_efforts`;
  * - `vercel` — `GET https://ai-gateway.vercel.sh/v1/models`: `context_window`, `max_tokens`, `pricing`, `reasoning_options`;
- * - `deepinfra`, `bothub`, `cloudru`, `huggingface`, `deepseek` — their own lists (see the T-133 reports);
+ * - `deepinfra`, `bothub`, `cloudru`, `huggingface`, `deepseek`, `opencode` — their own lists (see the T-133 / T-371 reports);
  * - `models` — the generic `GET {base}/v1/models` (OpenAI and Anthropic shape `{ data: [{ id, … }] }`), fields read by
  *   the table of common names (`context_length` / `context_window` / `max_context_length` / `max_input_tokens`…);
  * - `none` — the service lists nothing: the models come from `ServiceInfo.models` and models.dev.
  */
-export type CatalogKind = 'openrouter' | 'vercel' | 'deepinfra' | 'bothub' | 'cloudru' | 'huggingface' | 'deepseek' | 'models' | 'none';
+export type CatalogKind = 'openrouter' | 'vercel' | 'deepinfra' | 'bothub' | 'cloudru' | 'huggingface' | 'deepseek' | 'opencode' | 'models' | 'none';
 
 /** What a level sends: variables of Claude Code and fields merged into the body (`CLAUDE_CODE_EXTRA_BODY`). */
 export interface LevelSend {
@@ -71,9 +71,11 @@ export interface ServiceInfo {
   catalog_url?: string;
   /**
    * where the key alone is checked by one GET (T-141, OpenRouter `…/api/v1/key`: 401 for a wrong key, the money left for a
-   * good one): the check of a service of a known format then sends no request to a model
+   * good one; T-371, OpenCode Go `…/inference/go/v1/usage`): the check of a service of a known format then sends no request to a model
    */
   key_url?: string;
+  /** subscription usage limits endpoint (T-371, OpenCode Go `…/inference/go/v1/usage` — rolling 5h, weekly, monthly) */
+  usage_url?: string;
   /** the suppliers of a model (T-141, `hasEndpoints`): `{model}` — its id with its `/` (OpenRouter `…/models/{model}/endpoints`) */
   endpoints_url?: string;
   /** its id in models.dev (`openrouter`, `deepseek`, `alibaba`, `volcengine`…): the fields its list lacks */
@@ -83,9 +85,11 @@ export interface ServiceInfo {
   default_levels?: ThinkLevel[];
   /**
    * «держать сессию у одного поставщика»: what goes into the body and the headers, `{session}` — the session's id;
+   * `required` — the service mandates this session marker on every inference request (e.g. OpenCode Go's
+   * `x-opencode-session`, HTTP 400 `MissingSessionID` without it): QED always sends it across probes and all agents;
    * absent — the service has no such key (the switch is not shown)
    */
-  sticky?: { body?: Record<string, unknown>; headers?: Record<string, string> };
+  sticky?: { body?: Record<string, unknown>; headers?: Record<string, string>; required?: boolean };
   /** the cache: `auto` — by the prefix, nothing to mark; `marks` — `cache_control` marks Claude Code puts; `none` — no discount */
   cache: 'auto' | 'marks' | 'none';
   /** the service refuses the experimental fields of Claude Code: sessions go in the strict mode */

@@ -18,6 +18,7 @@ import {
   readDeepInfra,
   readDeepSeek,
   readHuggingFace,
+  readOpenCode,
   readOpenRouter,
   readVercel,
   type ListedModel,
@@ -233,6 +234,71 @@ describe('the readers of the services\' lists (saved answers)', () => {
     const ms = readDeepSeek(fx('deepseek-models.json'));
     expect(byId(ms, 'deepseek-flash')).toMatchObject({ levels: ['off', 'low', 'high', 'max'], default_level: 'high', context: 1_048_576, output: 393_216 });
   });
+
+  it('OpenCode Go / V2: cost.text.*, TTL cache.write objects, capabilities.reasoning, limit.input, chat-only non-free filtering', () => {
+    const ms = readOpenCode(fx('opencode-go-models.json'));
+    expect(ms.map((m) => m.id)).toEqual(['deepseek-v4.1-flash', 'deepseek-v4.1-flash-fast', 'gpt-6-luna', 'claude-haiku-5-5', 'qwen4-max', 'minimax-m3']);
+    expect(byId(ms, 'deepseek-v4.1-flash')).toMatchObject({
+      name: 'DeepSeek V4.1 Flash 1214',
+      context: 1_000_000,
+      output: 384_000,
+      price: { input: 0.15, output: 0.6, cache_read: 0.003, cache_write: null },
+      levels: ['low', 'high', 'max'],
+      default_level: null,
+      anthropic: true,
+    });
+    expect(byId(ms, 'deepseek-v4.1-flash-fast').levels).toEqual(['off', 'low', 'high', 'max']);
+    expect(byId(ms, 'gpt-6-luna')).toMatchObject({
+      context: 922_000,
+      output: 128_000,
+      price: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 },
+      levels: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+    });
+    expect(byId(ms, 'claude-haiku-5-5')).toMatchObject({
+      price: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 },
+      levels: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+      default_level: 'medium',
+    });
+    expect(byId(ms, 'qwen4-max')).toMatchObject({
+      price: { input: 1.5, output: 4.5, cache_read: 0.075, cache_write: 1.875 },
+      levels: ['off', 'low', 'high', 'xhigh'],
+    });
+    expect(byId(ms, 'minimax-m3').levels).toEqual(['off', 'high']);
+    // generic parseModelsList also understands OpenCode V2 fields directly
+    const generic = parseModelsList(fx('opencode-go-models.json'));
+    expect(byId(generic, 'deepseek-v4.1-flash')).toMatchObject({
+      context: 1_000_000,
+      output: 384_000,
+      price: { input: 0.15, output: 0.6, cache_read: 0.003, cache_write: null },
+      levels: ['low', 'high', 'max'],
+    });
+    // m5: non-`-free` zero-price model outside Go (e.g. big-pickle) and abbreviated non-chat models are filtered;
+    // abbreviated metadata-less chat model stays without claiming `anthropic: true`
+    const edge = readOpenCode({
+      data: [
+        { id: 'big-pickle', type: 'chat', modalities: { output: ['text'] }, go: null, cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+        { id: 'zero-input-only', type: 'chat', modalities: { output: ['text'] }, cost: { text: { input: { price: 0 } } } },
+        { id: 'text-embedding-3-large' },
+        { id: 'abbreviated-chat-model', name: 'Abbreviated Chat' },
+      ],
+    });
+    expect(edge.map((m) => m.id)).toEqual(['abbreviated-chat-model']);
+    expect(edge[0].anthropic).toBeUndefined();
+    // m4: empty capabilities.reasoning does not shadow Anthropic capabilities.effort
+    const fallbackCaps = parseModelsList({
+      data: [
+        {
+          id: 'hybrid-caps',
+          capabilities: {
+            reasoning: {},
+            effort: { low: { supported: true }, high: { supported: true } },
+            thinking: { types: { disabled: { supported: true } } },
+          },
+        },
+      ],
+    });
+    expect(fallbackCaps[0].levels).toEqual(['off', 'low', 'high']);
+  });
 });
 
 /** A fake of the GET: answers by the address, records the calls. */
@@ -344,7 +410,7 @@ describe('readCatalog', () => {
     expect(calls[0].url).toBe('https://dashscope-us.aliyuncs.com/compatible-mode/v1/models');
   });
 
-  it('every reader of the 22 services runs on its saved answer or its description', async () => {
+  it('every reader of the built-in services runs on its saved answer or its description', async () => {
     const answers: Record<string, unknown> = {
       openrouter: fx('openrouter-models.json'),
       vercel: fx('vercel-models.json'),
@@ -353,6 +419,7 @@ describe('readCatalog', () => {
       cloudru: fx('cloudru-models.json'),
       deepseek: fx('deepseek-models.json'),
       bothub: fx('bothub-model-list-compact.json'),
+      opencode: fx('opencode-go-models.json'),
     };
     for (const s of SERVICES) {
       const get: GetJson = async (url) => {
@@ -461,5 +528,44 @@ describe('models.dev', () => {
     const unknown: ListedModel = { ...bare, id: 'grok-9-secret', name: 'grok-9-secret' };
     expect(completeModel(unknown, idx, service('xai'))).toMatchObject({ levels: ['low', 'medium', 'high', 'xhigh'], sources: { levels: 'service' } });
     expect(completeModel(unknown, null, null)).toEqual(unknown);
+  });
+
+  it('models.dev v2 schema (M3) and explicit capabilities.reasoning.supported=false (m4)', () => {
+    const v2 = modelsDevIndex({
+      'opencode-go': {
+        models: {
+          'v2-model': {
+            id: 'v2-model',
+            name: 'V2 Model',
+            limit: { context: 1_000_000, input: 900_000, output: 128_000 },
+            cost: { text: { input: { price: 0.5, cache: { read: 0.05, write: { '5m': 0.625, '1h': 1 } } }, output: { price: 2 } } },
+            capabilities: { reasoning: { supported: true, effort: ['low', 'high', 'max'], toggle: true } },
+          },
+        },
+      },
+    });
+    expect(modelsDevLookup(v2, 'v2-model', 'opencode-go')).toEqual({
+      name: 'V2 Model',
+      context: 900_000,
+      output: 128_000,
+      price: { input: 0.5, output: 2, cache_read: 0.05, cache_write: 0.625 },
+      levels: ['off', 'low', 'high', 'max'],
+    });
+    const bare: ListedModel = { id: 'v2-model', name: 'v2-model', context: null, output: null, price: { ...NO_PRICE }, levels: [] };
+    const filled = completeModel(bare, v2, service('opencode-go'));
+    expect(filled).toMatchObject({
+      name: 'V2 Model',
+      context: 900_000,
+      output: 128_000,
+      price: { input: 0.5, output: 2, cache_read: 0.05, cache_write: 0.625 },
+      levels: ['off', 'low', 'high', 'max'],
+    });
+    // m4: explicitly non-reasoning model in list does not get levels backfilled from models.dev or service.default_levels
+    const [noReason] = parseModelsList({
+      data: [{ id: 'v2-model', capabilities: { reasoning: { supported: false } } }],
+    });
+    const completed = completeModel(noReason, v2, service('xai'));
+    expect(completed.levels).toEqual([]);
+    expect(completed.price.input).toBe(0.5);
   });
 });

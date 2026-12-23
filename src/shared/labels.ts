@@ -44,6 +44,7 @@ import type {
   ProfilePromptMode,
   ProfileSendMode,
   ProviderFormat,
+  ProviderUsageWindowKind,
   ThinkLevel,
   PairState,
   ProxyKind,
@@ -956,6 +957,13 @@ export const PROVIDER_FORMAT_LABEL: Record<ProviderFormat, string> = {
   anthropic: 'формат Anthropic',
   'openai-chat': 'формат OpenAI Chat',
   'openai-responses': 'формат OpenAI Responses',
+};
+
+/** Окна лимитов подписки провайдера (T-371, OpenCode Go: 5 часов, неделя, месяц). */
+export const PROVIDER_USAGE_WINDOW_LABEL: Record<ProviderUsageWindowKind, string> = {
+  five_hour: '5 ч',
+  weekly: 'неделя',
+  monthly: 'месяц',
 };
 
 /** Сервис, который переходник пока не берёт (`BRIDGE_UNFIT_SERVICES`): что не так. */

@@ -12,7 +12,7 @@ import { recognize, SERVICES } from './known.js';
 import { modelFromRaw, orderLevels } from './store.js';
 import type { CatalogKind, ServiceInfo } from './types.js';
 
-const CATALOGS: readonly CatalogKind[] = ['openrouter', 'vercel', 'deepinfra', 'bothub', 'cloudru', 'huggingface', 'deepseek', 'models', 'none'];
+const CATALOGS: readonly CatalogKind[] = ['openrouter', 'vercel', 'deepinfra', 'bothub', 'cloudru', 'huggingface', 'deepseek', 'opencode', 'models', 'none'];
 const SERVICE_ID_RE = /^[a-z0-9][a-z0-9.-]{0,99}$/;
 
 export function servicesDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -45,15 +45,25 @@ export function serviceFromRaw(v: unknown): ServiceInfo | null {
     format,
     ...(typeof o.base_url === 'string' && /^https?:\/\//.test(o.base_url) ? { base_url: o.base_url } : {}),
     ...(typeof o.openai_url === 'string' && /^https?:\/\//.test(o.openai_url) ? { openai_url: o.openai_url } : {}),
+    ...(typeof o.responses_url === 'string' && /^https?:\/\//.test(o.responses_url) ? { responses_url: o.responses_url } : {}),
     currency: isPriceCurrency(o.currency) ? o.currency : 'USD',
     catalog: (CATALOGS as readonly string[]).includes(o.catalog as string) ? (o.catalog as CatalogKind) : 'models',
     ...(typeof o.catalog_url === 'string' && /^https?:\/\//.test(o.catalog_url) ? { catalog_url: o.catalog_url } : {}),
     ...(typeof o.key_url === 'string' && /^https?:\/\//.test(o.key_url) ? { key_url: o.key_url } : {}),
+    ...(typeof o.usage_url === 'string' && /^https?:\/\//.test(o.usage_url) ? { usage_url: o.usage_url } : {}),
     ...(typeof o.endpoints_url === 'string' && /^https?:\/\//.test(o.endpoints_url) && o.endpoints_url.includes('{model}') ? { endpoints_url: o.endpoints_url } : {}),
     ...(typeof o.models_dev === 'string' ? { models_dev: o.models_dev } : {}),
     levels: { kind: 'effort', ...(map ? { map: map as NonNullable<ServiceInfo['levels']['map']> } : {}) },
     ...(orderLevels(o.default_levels).length ? { default_levels: orderLevels(o.default_levels) } : {}),
-    ...(sticky ? { sticky: { ...(obj(sticky.body) ? { body: obj(sticky.body)! } : {}), ...(obj(sticky.headers) ? { headers: obj(sticky.headers) as Record<string, string> } : {}) } } : {}),
+    ...(sticky
+      ? {
+          sticky: {
+            ...(obj(sticky.body) ? { body: obj(sticky.body)! } : {}),
+            ...(obj(sticky.headers) ? { headers: obj(sticky.headers) as Record<string, string> } : {}),
+            ...(sticky.required === true ? { required: true } : {}),
+          },
+        }
+      : {}),
     cache: o.cache === 'marks' || o.cache === 'none' ? o.cache : 'auto',
     ...(o.strict === true ? { strict: true } : {}),
     notes: strs(o.notes).slice(0, 20),

@@ -111,6 +111,7 @@ export const ROUTES = {
   // /api/providers/:id/models POST|PATCH ProviderModelEdit → Provider; DELETE ?model=<id> → Provider
   // /api/providers/:id/docs POST → 202 DocsJob; GET → DocsJob; DELETE → DocsJob
   // /api/providers/:id/endpoints GET ?model=<id> → ProviderEndpointsResponse (T-141, only `hasEndpoints`)
+  // /api/providers/:id/usage GET → ProviderUsageResponse (T-371, only `hasUsage`: OpenCode Go 5h/weekly/monthly limits)
   // /api/providers/:id/pending POST ProviderPendingSettle → ProvidersResponse (T-143: «Сохранить» / «Вернуть как было»)
   // /api/providers/ai GET → AiSetupsResponse; POST AiSetupRequest → 202 AiSetup («Пояснить нейронке», T-143); /api/providers/ai/:id DELETE → AiSetupsResponse
   // ---- the translator of the sessions on the OpenAI formats (T-139, SPEC §«HTTP/WS API» «Переходник к форматам OpenAI») ----
@@ -2113,6 +2114,39 @@ export interface ProviderEndpoint {
 export interface ProviderEndpointsResponse {
   model: string;
   endpoints: ProviderEndpoint[];
+  /** ISO */
+  fetched_at: string;
+}
+
+/**
+ * Known services that expose subscription usage limits via a dedicated endpoint (T-371, `GET /api/providers/:id/usage`):
+ * OpenCode Go (`GET /inference/go/v1/usage` — rolling 5h, weekly, monthly).
+ */
+export const USAGE_SERVICES: readonly string[] = ['opencode-go'];
+export const hasUsage = (p: Pick<Provider, 'service'>): boolean => !!p.service && USAGE_SERVICES.includes(p.service);
+
+/**
+ * Known services that mandate a session marker on every inference request (T-371, OpenCode Go `x-opencode-session`).
+ * The UI renders the sticky switch locked on, and the server always enforces the header.
+ */
+export const REQUIRED_STICKY_SERVICES: readonly string[] = ['opencode-go'];
+export const hasRequiredSticky = (p: Pick<Provider, 'service'>): boolean => !!p.service && REQUIRED_STICKY_SERVICES.includes(p.service);
+
+/** Subscription usage window of a provider (OpenCode Go: rolling 5-hour, weekly, monthly). */
+export type ProviderUsageWindowKind = 'five_hour' | 'weekly' | 'monthly';
+
+export interface ProviderUsageWindow {
+  kind: ProviderUsageWindowKind;
+  status: 'ok' | 'rate-limited';
+  /** used share of the window, % (0…100) */
+  used: number;
+  /** ISO time the window resets, or null when absent */
+  resets_at: string | null;
+}
+
+/** GET /api/providers/:id/usage — live subscription limits of a provider (`hasUsage`). */
+export interface ProviderUsageResponse {
+  windows: ProviderUsageWindow[];
   /** ISO */
   fetched_at: string;
 }

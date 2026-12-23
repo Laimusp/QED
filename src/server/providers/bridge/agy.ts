@@ -21,7 +21,7 @@ import type { AgyEffort, Provider, ProviderModel, ProxyKind } from '../../../sha
 import type { Proxy } from '../../voice/proxy.js';
 import { agyProviderProblem } from '../agy.js';
 import { defaultKeyStore, type KeyStore } from '../keys.js';
-import { deepMerge, withRoute, withSession } from '../launch.js';
+import { deepMerge, effectiveSticky, mergeHeaders, withRoute, withSession } from '../launch.js';
 import { netStream, NetError, savedProxy, type NetStreamAnswer, type NetStreamRequest } from '../net.js';
 import { serviceById } from '../services.js';
 import { hostOf, readProviders } from '../store.js';
@@ -390,17 +390,18 @@ export class AgyBridge {
       p.format === 'openai-responses'
         ? responsesBody(reqCopy, { effort, drop, src })
         : chatBody(reqCopy, { effort, dialect, drop, src });
-    let headers: Record<string, string> = { ...p.headers };
+    let headers: Record<string, string> = mergeHeaders([p.headers]);
     body = deepMerge(body, withRoute({ ...p.body }, t.model));
     for (const f of drop) for (const k of OPENAI_DROP_KEYS[f]) delete body[k];
     if (dialect.maxField === 'max_completion_tokens' && body.max_tokens !== undefined && p.format === 'openai-chat') {
       body.max_completion_tokens ??= body.max_tokens;
       delete body.max_tokens;
     }
-    if (p.sticky && session) {
-      const sticky = t.service?.sticky ?? { headers: { 'x-session-id': '{session}' } };
-      body = deepMerge(body, withSession(sticky.body ?? {}, session) as Json);
-      headers = { ...headers, ...(withSession(sticky.headers ?? {}, session) as Record<string, string>) };
+    const sticky = effectiveSticky(p, t.service);
+    const effectiveSession = session || (sticky?.required ? `qed-agy-${p.id}` : '');
+    if (sticky && effectiveSession) {
+      body = deepMerge(body, withSession(sticky.body ?? {}, effectiveSession) as Json);
+      headers = mergeHeaders([headers, withSession(sticky.headers ?? {}, effectiveSession) as Record<string, string>]);
     }
     body.stream = true;
     const base = p.base_url.replace(/\/+$/, '');
@@ -455,7 +456,7 @@ export class AgyBridge {
           : { authorization: `Bearer ${key}`, accept: 'text/event-stream' };
       touch();
       try {
-        ans = await send({ url: up.url, headers: { ...up.headers, ...authHeaders }, body: up.body, proxy, signal: ctl.signal });
+        ans = await send({ url: up.url, headers: mergeHeaders([up.headers, authHeaders]), body: up.body, proxy, signal: ctl.signal });
       } catch (e) {
         stopIdle();
         if (ctl.signal.aborted && res.destroyed) return;
