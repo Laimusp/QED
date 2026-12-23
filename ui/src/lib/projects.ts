@@ -40,8 +40,8 @@ export function orderProjects(prev: readonly string[], repo: Pick<RepoInfo, 'roo
     const cur = first.get(k);
     if (cur === undefined || t < cur) first.set(k, t);
   };
-  if (repo) for (const s of sessions) if (live(s)) note(repo.root, s.started);
-  for (const a of away) if (live(a)) note(a.repo, a.started);
+  if (repo) for (const s of sessions) if (live(s) && !s.loose) note(repo.root, s.started);
+  for (const a of away) if (live(a) && !a.loose) note(a.repo, a.started);
   const kept = prev.filter((k) => first.has(k));
   const fresh = [...first.keys()].filter((k) => !kept.includes(k)).sort((a, b) => first.get(a)! - first.get(b)!);
   const next = [...kept, ...fresh];
@@ -73,7 +73,7 @@ export function openProjects(
   const out: OpenProject[] = [];
   for (const key of order) {
     if (key === here && repo) {
-      const mine = sessions.filter(live);
+      const mine = sessions.filter((s) => live(s) && !s.loose);
       if (mine.length) out.push({ root: repo.root, name: repo.name, live: mine.length, waiting: mine.filter((s) => waits(s, reviews, holds)).length, current: true });
       continue;
     }

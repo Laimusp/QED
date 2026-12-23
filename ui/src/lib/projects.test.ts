@@ -279,4 +279,26 @@ describe('T-076: pinned projects and own names in the project menu', () => {
     const groups = awayGroups([projectKey(SCI)], [a1, a2, a3], { [projectKey(SCI)]: ['a3', 'a1'] });
     expect(groups[0].sessions.map((s) => s.session_id)).toEqual(['a3', 'a1', 'a2']);
   });
+
+  it('T-369: чаты без проекта (loose) не включают пустой проект в orderProjects и не меняют счётчики openProjects', () => {
+    const loose = session('l1', 'waiting', '2026-10-24T08:00:00+03:00', { task: null, chat: true, loose: true });
+    const b1 = away('b1', SCI, 'running', '2026-10-24T10:00:00+03:00');
+    const q1 = session('q1', 'running', '2026-10-24T11:00:00+03:00');
+    // empty open project with only a loose chat stays out of «Открытые» and stands last in «Сессии»
+    const orderEmpty = orderProjects([], QED, [loose], [b1]);
+    expect(orderEmpty).toEqual([projectKey(SCI)]);
+    expect(homeAt(orderEmpty, QED.root, [{ root: SCI }])).toBe(1);
+    // switching to SCI and back to empty QED never moves SCI or shifts order
+    const orderInSci = orderProjects(orderEmpty, { root: SCI }, [session('b1', 'running', '2026-10-24T10:00:00+03:00'), loose], []);
+    expect(orderInSci).toBe(orderEmpty);
+    const orderBack = orderProjects(orderInSci, QED, [loose], [b1]);
+    expect(orderBack).toBe(orderEmpty);
+    // when QED does have an own session, loose chat neither pulls QED ahead of SCI nor inflates live/waiting counts
+    const orderWithOwn = orderProjects([], QED, [loose, q1], [b1]);
+    expect(orderWithOwn).toEqual([projectKey(SCI), projectKey(QED.root)]);
+    expect(openProjects(orderWithOwn, QED, [loose, q1], [b1])).toEqual([
+      { root: SCI, name: 'shop-api', live: 1, waiting: 0, current: false },
+      { root: QED.root, name: 'qed', live: 1, waiting: 0, current: true },
+    ]);
+  });
 });

@@ -3883,12 +3883,9 @@ body.card-drag.card-drag-no * {
 .sess-row.dead {
   color: var(--fg-2);
 }
-/* another project's session: a button with no × — the row's text runs to its right edge */
+/* another project's session: no × — the row's text runs to its right edge */
 .sess-row.away {
-  width: 100%;
-  align-items: stretch;
   padding-right: 10px;
-  text-align: left;
 }
 /* how long it is in its state (T-180): the end of the first line, at 10 from the row's edge — over the padding the ×
    keeps; the × takes its place under the pointer and on the chosen row */

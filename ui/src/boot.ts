@@ -3,7 +3,7 @@ import { restoreTabs } from './actions';
 import { ws } from './api';
 import { restoreBoardReload, watchBoardBuild } from './boardreload';
 import { isDraftMessage } from './chat/drafts';
-import { chatHub, drafts, startChats } from './chat/store';
+import { chatHub, drafts, startChats, viewOf } from './chat/store';
 import { report, reportBoardLoad, setDiagContext, startDiag } from './diag';
 import { watchDisplayMode } from './lib/appwindow';
 import { PHONE_QUERY, isWindowsPath, matches } from './lib/mobile';
@@ -120,8 +120,12 @@ export function boot(opts: BootOptions = {}): void {
         chatHub.reopen();
       }
       // after the re-attach: every live session has its tab — after a reload, on return to a project (T-080); a tab
-      // opened here attaches once
+      // opened here attaches once (applyState already populated tabs atomically, ensure term-view terminals attach too)
       restoreTabs(state.sessions);
+      const after = getState().dock;
+      for (const id of after.tabs) {
+        if (viewOf(after.views, id) === 'term' && !terminals.has(id)) terminals.open(id);
+      }
       if (connected) {
         restoreBoard();
         if (!firstState) {

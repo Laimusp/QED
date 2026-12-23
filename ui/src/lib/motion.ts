@@ -84,3 +84,74 @@ export function motionMs(token: '--t-fast' | '--t-base' | '--t-slow'): number {
 export function motionEase(): string {
   return cssToken('--ease') || 'ease-out';
 }
+
+export interface FlipItemInput {
+  key: string;
+  /** visual top in scroll-content coordinates, corrected for enter scale when needed */
+  visualTop: number;
+  /** active vertical WAAPI `translate` offset (px); 0 when not moving */
+  translateY: number;
+  /** true while a FLIP animation is active on this element */
+  moving: boolean;
+  /** true when the element has a non-zero box intersecting the scroll viewport */
+  visible: boolean;
+  /** true when pointer drag currently controls the element (preserve previous rest position, do not animate) */
+  dragged: boolean;
+}
+
+export interface FlipPlan {
+  /** next map of key → layout rest top in scroll-content coordinates */
+  rest: Map<string, number>;
+  /** items whose layout moved and should glide from `translate: 0 ${dy}px` to `0 0` */
+  moves: Array<{ key: string; dy: number }>;
+  /** items whose running FLIP animation should be cancelled without launching a new one */
+  stops: string[];
+  /** newly added visible items to animate in */
+  enters: string[];
+}
+
+/**
+ * Scroll-safe vertical FLIP planner (T-369): compares layout rest positions (`visualTop - translateY`) against `prev`
+ * so unrelated re-renders mid-flight never read an animated coordinate or invert a running glide. When layout shifts
+ * while an item is mid-flight, the new flight starts from where the item was visually (`prevRest + translateY`).
+ */
+export function planVerticalFlip(
+  items: readonly FlipItemInput[],
+  prev: ReadonlyMap<string, number> | null,
+  captured: ReadonlyMap<string, number> | null,
+  eps = 1,
+): FlipPlan {
+  const rest = new Map<string, number>();
+  const moves: Array<{ key: string; dy: number }> = [];
+  const stops: string[] = [];
+  const enters: string[] = [];
+  for (const item of items) {
+    if (item.dragged) {
+      const kept = prev?.get(item.key);
+      if (kept !== undefined) rest.set(item.key, kept);
+      continue;
+    }
+    const at = item.visualTop - item.translateY;
+    rest.set(item.key, at);
+    if (!prev) continue;
+    if (captured) {
+      const from = captured.get(item.key);
+      if (from !== undefined) {
+        const dy = from - at;
+        if (Math.abs(dy) > eps) moves.push({ key: item.key, dy });
+        else if (item.moving) stops.push(item.key);
+      }
+      continue;
+    }
+    const prevRest = prev.get(item.key);
+    if (prevRest === undefined) {
+      if (item.visible) enters.push(item.key);
+      continue;
+    }
+    if (Math.abs(prevRest - at) <= eps) continue;
+    const dy = prevRest + item.translateY - at;
+    if (Math.abs(dy) > eps) moves.push({ key: item.key, dy });
+    else if (item.moving) stops.push(item.key);
+  }
+  return { rest, moves, stops, enters };
+}

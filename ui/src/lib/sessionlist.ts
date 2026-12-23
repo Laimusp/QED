@@ -226,12 +226,17 @@ function moveOf(s: SessionInfo | undefined, live: boolean): Pick<SessRow, 'move'
   return s?.move && live ? { move: { name: s.move.name, loose: s.move.to === null, shown: false } } : {};
 }
 
+/** Stable block key for a project across `home` ↔ `away` switches so React keeps its DOM nodes and headings in place. */
+function projectBlockKey(root: string | null | undefined): string {
+  return `proj:${projectKey(root)}`;
+}
+
 /** The key of the block a chat whose move waits for Claude stands in (T-205): «Без проекта», the open project, another one. */
 function moveKey(r: SessRow, home: string, repo: SessionListInput['repo']): string | undefined {
   const to = r.move && r.session?.move ? r.session.move.to : undefined;
   if (to === undefined) return undefined;
   if (to === null) return 'loose';
-  return repo && projectKey(to) === projectKey(repo.root) ? home : `away:${projectKey(to)}`;
+  return repo && projectKey(to) === projectKey(repo.root) ? home : projectBlockKey(to);
 }
 
 /**
@@ -273,7 +278,7 @@ export function sessionBlocks(i: SessionListInput): SessionList {
   // a tab keeps its place among the tabs (Ctrl+N) whichever block it goes to
   const tabs = i.tabs.map((id, n) => tabRow(id, n, i));
   const home: SessBlock = {
-    key: `home:${projectKey(i.repo?.root)}`,
+    key: projectBlockKey(i.repo?.root),
     head: i.repo?.name ?? 'этот проект',
     headTitle: i.repo?.root,
     home: true,
@@ -281,7 +286,7 @@ export function sessionBlocks(i: SessionListInput): SessionList {
     rows: tabs.filter((r) => !r.loose),
   };
   const loose: SessBlock = { key: 'loose', head: LOOSE_HEAD, drop: null, rows: tabs.filter((r) => r.loose) };
-  const awayBlock = (g: (typeof groups)[number]): SessBlock => ({ key: `away:${projectKey(g.root)}`, head: g.name, headTitle: g.root, drop: g.root, rows: g.sessions.map(awayRow) });
+  const awayBlock = (g: (typeof groups)[number]): SessBlock => ({ key: projectBlockKey(g.root), head: g.name, headTitle: g.root, drop: g.root, rows: g.sessions.map(awayRow) });
   const all = [...groups.slice(0, at).map(awayBlock), home, ...groups.slice(at).map(awayBlock), loose];
   if (i.order === 'project') placeMoves(all, home.key, i.repo);
   if (i.sessionOrder) {

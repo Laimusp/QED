@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Task, TaskStatus } from '@shared/api';
 import { canDrag, depRef, dropRule, openDeps } from './drop';
-import { centerInside, intersect, invert, near, parseTime, parseTranslate, sameSize, type Box } from './motion';
+import { centerInside, intersect, invert, near, parseTime, parseTranslate, planVerticalFlip, sameSize, type Box, type FlipItemInput } from './motion';
 
 const task = (id: string, status: TaskStatus, depends_on: string[] = []): Task =>
   ({
@@ -147,5 +147,98 @@ describe('FLIP math', () => {
     expect(parseTime('')).toBe(0);
     expect(parseTime('fast')).toBe(0);
     expect(parseTime('-5ms')).toBe(0);
+  });
+});
+
+describe('planVerticalFlip (T-369): rest-position FLIP without mid-flight inversion', () => {
+  const item = (key: string, visualTop: number, over: Partial<FlipItemInput> = {}): FlipItemInput => ({
+    key,
+    visualTop,
+    translateY: 0,
+    moving: false,
+    visible: true,
+    dragged: false,
+    ...over,
+  });
+
+  it('first mount records rest positions and produces no moves or enters', () => {
+    const plan = planVerticalFlip([item('a', 10), item('b', 64)], null, null);
+    expect([...plan.rest]).toEqual([['a', 10], ['b', 64]]);
+    expect(plan.moves).toEqual([]);
+    expect(plan.stops).toEqual([]);
+    expect(plan.enters).toEqual([]);
+  });
+
+  it('unrelated re-render mid-flight subtracts active translateY and leaves the glide untouched', () => {
+    // s1 inserted above b (54px tall): b shifted 100 -> 154, started translateY -54 -> 0
+    const p1 = planVerticalFlip([item('s1', 100), item('b', 154)], new Map([['b', 100]]), null);
+    expect(p1.enters).toEqual(['s1']);
+    expect(p1.moves).toEqual([{ key: 'b', dy: -54 }]);
+    expect(p1.rest.get('b')).toBe(154);
+
+    // 40 ms later b is visually at 120 (translateY = -34); unrelated status render must not invert or restart b
+    const p2 = planVerticalFlip(
+      [item('s1', 100), item('b', 120, { translateY: -34, moving: true })],
+      p1.rest,
+      null,
+    );
+    expect(p2.moves).toEqual([]);
+    expect(p2.stops).toEqual([]);
+    expect(p2.enters).toEqual([]);
+    expect(p2.rest.get('b')).toBe(154);
+  });
+
+  it('second rapid insertion mid-flight continues smoothly from current visual position with zero reversal', () => {
+    const prev = new Map([['s1', 100], ['b', 154]]);
+    // s2 inserted while b still has translateY = -24 (visually at 130); b now rests at 208 -> visualTop = 208 - 24 = 184
+    const p = planVerticalFlip(
+      [item('s1', 100), item('s2', 154), item('b', 184, { translateY: -24, moving: true })],
+      prev,
+      null,
+    );
+    expect(p.enters).toEqual(['s2']);
+    expect(p.rest.get('b')).toBe(208);
+    // 208 + (-78) = 130: exact visual continuity from where b stood on the previous frame
+    expect(p.moves).toEqual([{ key: 'b', dy: -78 }]);
+  });
+
+  it('stops a running animation when layout lands directly on its current visual spot', () => {
+    // b rested at 154 with translateY = -54 (visually at 100); row above disappeared so b now rests at 100 (visualTop 46)
+    const p = planVerticalFlip([item('b', 46, { translateY: -54, moving: true })], new Map([['b', 154]]), null);
+    expect(p.rest.get('b')).toBe(100);
+    expect(p.moves).toEqual([]);
+    expect(p.stops).toEqual(['b']);
+  });
+
+  it('preserves previous rest coordinates while dragged and settles smoothly from captured positions', () => {
+    const prev = new Map([['a', 10], ['b', 64]]);
+    const duringDrag = planVerticalFlip(
+      [item('a', 90, { dragged: true }), item('b', 10, { dragged: true })],
+      prev,
+      null,
+    );
+    expect([...duringDrag.rest]).toEqual([['a', 10], ['b', 64]]);
+    expect(duringDrag.moves).toEqual([]);
+    expect(duringDrag.enters).toEqual([]);
+
+    // Drop commits: b is now at 10, a at 64; captured visual spots were b=10, a=60 (4px shy of final slot)
+    const captured = new Map([['b', 10], ['a', 60]]);
+    const settled = planVerticalFlip(
+      [item('b', 10, { moving: true }), item('a', 64)],
+      duringDrag.rest,
+      captured,
+    );
+    expect(settled.moves).toEqual([{ key: 'a', dy: -4 }]);
+    expect(settled.stops).toEqual(['b']);
+  });
+
+  it('skips enter animations for off-screen new items', () => {
+    const p = planVerticalFlip(
+      [item('a', 10), item('off', 900, { visible: false })],
+      new Map([['a', 10]]),
+      null,
+    );
+    expect(p.enters).toEqual([]);
+    expect(p.rest.get('off')).toBe(900);
   });
 });

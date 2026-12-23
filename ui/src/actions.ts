@@ -9,14 +9,19 @@ import {
   applyServer,
   applyState,
   beginBusy,
+  beginSessionSwitch,
+  clearSessionSwitch,
   closeTab,
+  closingTabs,
   endBusy,
   flashTab,
   getState,
   isLive,
   linkResultCount,
   markLinking,
+  markTabClosing,
   openTab,
+  openTabs,
   revealSessions,
   selectTask,
   sessionsById,
@@ -168,11 +173,16 @@ export async function goToSession(sessionId: string, select = false): Promise<bo
     addToast('info', 'Эта сессия уже закрыта.');
     return false;
   }
-  if ((await openRepo(away.repo)) !== 'ok') return false;
-  if (!sameRoot(getState().repo?.root, away.repo)) return false;
-  if (here()) return true;
-  addToast('info', `${away.repo_name}: эта сессия уже закрыта.`);
-  return false;
+  const token = beginSessionSwitch(away.repo, sessionId, select);
+  try {
+    if ((await openRepo(away.repo)) !== 'ok') return false;
+    if (!sameRoot(getState().repo?.root, away.repo)) return false;
+    if (here()) return true;
+    addToast('info', `${away.repo_name}: эта сессия уже закрыта.`);
+    return false;
+  } finally {
+    clearSessionSwitch(token);
+  }
 }
 
 /**
@@ -317,16 +327,16 @@ export async function wakeSession(sessionId: string): Promise<void> {
   }
 }
 
-/** Tabs being closed: their pty is being stopped, and a `session` message meanwhile must not bring a chat tab back. */
-const closing = new Set<string>();
-
 /** Every live session gets its tab back (`tabsToOpen`) — not in front: the dock keeps showing what it shows. */
 export function restoreTabs(sessions: readonly SessionInfo[]): void {
   const st = getState();
-  for (const id of tabsToOpen(sessions, st.dock.tabs, closing, st.repo?.root, st.sessionOrder)) {
-    openTab(id, false);
+  const ids = tabsToOpen(sessions, st.dock.tabs, closingTabs(), st.repo?.root, st.sessionOrder);
+  if (!ids.length) return;
+  openTabs(ids);
+  const views = getState().dock.views;
+  for (const id of ids) {
     // its chat opens with the tab (chat/store.ts); a terminal — only where the tab shows one
-    if (viewOf(getState().dock.views, id) === 'term') terminals.open(id);
+    if (viewOf(views, id) === 'term' && !terminals.has(id)) terminals.open(id);
   }
 }
 
@@ -633,7 +643,7 @@ export async function killSession(sessionId: string): Promise<void> {
 
 /** Close the tab and dispose its xterm; kills the pty if live, or forgets an ended session on the server so other devices drop its tab too (T-277). */
 export async function closeSessionTab(sessionId: string, kill: boolean): Promise<void> {
-  closing.add(sessionId);
+  markTabClosing(sessionId, true);
   try {
     if (kill) {
       await killSession(sessionId);
@@ -651,7 +661,7 @@ export async function closeSessionTab(sessionId: string, kill: boolean): Promise
       }
     }
   } finally {
-    closing.delete(sessionId);
+    markTabClosing(sessionId, false);
   }
 }
 

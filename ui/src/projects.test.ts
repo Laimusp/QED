@@ -40,6 +40,8 @@ import {
   setConn,
   setDoneErrors,
   setSearch,
+  setView,
+  subscribe,
   upsertSession,
 } from './store';
 
@@ -127,21 +129,25 @@ describe('the board goes to another project', () => {
     const a1 = session('a1', 'T-002', 'running');
     const a2 = session('a2', 'T-004', 'waiting');
     const b1 = session('b1', 'T-004', 'running', { cwd: B });
+    const C = 'C:\\Users\\dev\\empty-proj';
     applyState(project(A, A_TASKS, [a1, a2]));
     openTab('a1');
     openTab('a2');
     openTab('a1');
     expect(getState().dock).toMatchObject({ tabs: ['a1', 'a2'], active: 'a1' });
+    // switching to a project with live sessions restores its live tabs atomically on the same commit (T-369)
     applyState(project(B, B_TASKS, [b1], [away(a1, A), away(a2, A)]));
+    expect(getState().dock).toMatchObject({ tabs: ['b1'], active: 'b1' });
+    // switching to a project with no live sessions has an empty dock
+    applyState(project(C, [], [], [away(a1, A), away(a2, A), away(b1, B)]));
     expect(getState().dock).toMatchObject({ tabs: [], active: null });
-    openTab('b1');
     // back in A: a2 ended there meanwhile with its task closed — QED took it away
     const a2closed = { ...a2, state: 'ended' as const, end_reason: END_REASON_TASK_CLOSED };
     applyState(project(A, A_TASKS, [a1, a2closed], [away(b1, B)]));
     expect(getState().dock).toMatchObject({ tabs: ['a1'], active: 'a1' });
     applyState(project(B, B_TASKS, [b1], [away(a1, A)]));
     expect(getState().dock).toMatchObject({ tabs: ['b1'], active: 'b1' });
-    expect([...getState().projectDocks.keys()]).toEqual([projectKey(A)]);
+    expect([...getState().projectDocks.keys()].sort()).toEqual([projectKey(A), projectKey(C)].sort());
   });
 
   it('a project opened anew, a reload: every live session of it gets its tab back — behind the shown one, the dock as it was (T-080)', () => {
@@ -247,6 +253,49 @@ describe('goToSession: a row of «Ждут тебя», a notification', () => {
     expect(getState()).toMatchObject({ selected: 'T-002', dock: { active: 'a1' } });
     expect(await goToSession('nope')).toBe(false);
     expect(getState().toasts.at(-1)?.message).toBe('Эта сессия уже закрыта.');
+  });
+
+  it('T-369: switching to a non-first away session sets tabs, active, task and loose chats in one commit without flashing another tab', async () => {
+    setConn('open');
+    setView('sessions');
+    const a1 = session('a1', 'T-002', 'running');
+    const l1 = session('l1', null, 'waiting', { chat: true, loose: true, cwd: 'C:\\Users\\dev\\.qed\\chats' });
+    const b1 = session('b1', 'T-002', 'running', { cwd: B, started: '2026-10-24T09:00:00+03:00' });
+    const b2 = session('b2', 'T-004', 'waiting', { cwd: B, started: '2026-10-24T10:00:00+03:00' });
+    applyState(project(A, A_TASKS, [a1, l1], [away(b1, B, 'Разбор PDF'), away(b2, B, 'Импорт статей')]));
+    expect(getState().dock).toMatchObject({ tabs: ['a1', 'l1'], active: 'a1' });
+
+    const seen: Array<{ repo: string | null; active: string | null; selected: string | null; tabs: string[] }> = [];
+    const off = subscribe(() => {
+      const s = getState();
+      seen.push({ repo: s.repo?.root ?? null, active: s.dock.active, selected: s.selected, tabs: [...s.dock.tabs] });
+    });
+    try {
+      vi.mocked(rest.openRepo).mockImplementation(async () => {
+        // Server broadcasts WS state before answering POST /api/repos
+        applyServer({ type: 'state', state: project(B, B_TASKS, [b1, b2, l1], [away(a1, A, 'Кэш ответов API')]) });
+        return { recent: [B, A], current: B };
+      });
+      expect(await goToSession('b2', true)).toBe(true);
+    } finally {
+      off();
+    }
+    // Single atomic transition: never flashed b1, never dropped loose chat l1 or sibling b1
+    expect(seen).toEqual([{ repo: B, active: 'b2', selected: 'T-004', tabs: ['b1', 'b2', 'l1'] }]);
+  });
+
+  it('T-369: HTTP fallback in goToSession restores all sibling live sessions and loose chats of the target project', async () => {
+    const a1 = session('a1', 'T-002', 'running');
+    const l1 = session('l1', null, 'waiting', { chat: true, loose: true, cwd: 'C:\\Users\\dev\\.qed\\chats' });
+    const b1 = session('b1', 'T-002', 'running', { cwd: B, started: '2026-10-24T09:00:00+03:00' });
+    const b2 = session('b2', 'T-004', 'waiting', { cwd: B, started: '2026-10-24T10:00:00+03:00' });
+    applyState(project(A, A_TASKS, [a1, l1], [away(b1, B, 'Разбор PDF'), away(b2, B, 'Импорт статей')]));
+    // WS is closed -> openRepo falls back to rest.state()
+    vi.mocked(rest.openRepo).mockResolvedValue({ recent: [B, A], current: B });
+    vi.mocked(rest.state).mockResolvedValue(project(B, B_TASKS, [b1, b2, l1], [away(a1, A, 'Кэш ответов API')]));
+    expect(await goToSession('b2', true)).toBe(true);
+    expect(getState().dock).toMatchObject({ tabs: ['b1', 'b2', 'l1'], active: 'b2', open: true });
+    expect(getState().selected).toBe('T-004');
   });
 });
 

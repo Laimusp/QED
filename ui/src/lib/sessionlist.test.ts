@@ -314,6 +314,24 @@ describe('серверный порядок строк (T-324)', () => {
     const flat = sessionBlocks(input({ list, all: true, order: 'flat', projects: ['c:\\qed', 'c:\\b'], away: awayList, sessionOrder }));
     expect(flat.blocks[0].rows.map((r) => r.id)).toEqual(['s2', 's1', 'b2', 'b1', 'l3', 'l1', 'l2']);
   });
+
+  it('T-369: ключи блоков проектов стабильны при смене открытого проекта (home ↔ away)', () => {
+    const aSess = s('a1', 'running');
+    const bSess = s('b1', 'waiting', { cwd: 'C:\\b' });
+    const projects = ['c:\\qed', 'c:\\b'];
+    const inA = sessionBlocks(input({ all: true, list: [aSess], projects, away: [away('b1', 'waiting', 'C:\\b')] }));
+    const inB = sessionBlocks(
+      input({
+        all: true,
+        repo: { root: 'C:\\b', name: 'b' },
+        list: [bSess],
+        projects,
+        away: [away('a1', 'running', 'C:\\qed')],
+      }),
+    );
+    expect(inA.blocks.map((b) => b.key)).toEqual(['proj:c:\\qed', 'proj:c:\\b']);
+    expect(inB.blocks.map((b) => b.key)).toEqual(inA.blocks.map((b) => b.key));
+  });
 });
 
 describe('«ждёт второе мнение» (sessionstate)', () => {

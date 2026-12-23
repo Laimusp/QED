@@ -488,6 +488,14 @@ export function subscribe(fn: () => void): () => void {
 }
 export function setState(patch: Partial<UiState> | ((s: UiState) => Partial<UiState>)): void {
   const p = typeof patch === 'function' ? patch(state) : patch;
+  let changed = false;
+  for (const k in p) {
+    if (!Object.is(state[k as keyof UiState], p[k as keyof UiState])) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return;
   state = { ...state, ...p };
   for (const l of listeners) l();
 }
@@ -520,6 +528,38 @@ let stoppedAt = -1;
 const fresh = new Map<string, number>();
 export const FRESH_MS = 15_000;
 
+/** Tabs being closed right now (`closeSessionTab`): an incoming `state` / `session` must not reopen them mid-kill. */
+const closing = new Set<string>();
+export function markTabClosing(sessionId: string, on: boolean): void {
+  if (on) closing.add(sessionId);
+  else closing.delete(sessionId);
+}
+export function closingTabs(): ReadonlySet<string> {
+  return closing;
+}
+
+/**
+ * Target session of an in-flight cross-project `goToSession` switch (T-369): consumed inside `applyState` as soon as
+ * the target project's `state` lands so the clicked session and its task become active on the very first commit
+ * instead of flashing another tab for a frame.
+ */
+interface PendingSwitch {
+  token: number;
+  repo: string;
+  sessionId: string;
+  select: boolean;
+}
+let switchSeq = 0;
+let pendingSwitch: PendingSwitch | null = null;
+export function beginSessionSwitch(repo: string, sessionId: string, select: boolean): number {
+  const token = ++switchSeq;
+  pendingSwitch = { token, repo, sessionId, select };
+  return token;
+}
+export function clearSessionSwitch(token: number): void {
+  if (pendingSwitch?.token === token) pendingSwitch = null;
+}
+
 /** test/dev helper */
 export function resetStore(): void {
   for (const id of [...attentionTimers.keys()]) cancelAttentionTimer(id);
@@ -528,6 +568,8 @@ export function resetStore(): void {
   toastHolds.clear();
   linkResults.clear();
   fresh.clear();
+  closing.clear();
+  pendingSwitch = null;
   opened = 0;
   stoppedAt = -1;
   state = initial();
@@ -724,7 +766,7 @@ export function markServerStopped(): void {
  * changes one card redraws that card, not the board.
  */
 export function applyState(app: AppState): void {
-  const afterApply: { waiting?: Set<string>; follow: Array<{ id: string; before: CallKind; after: CallKind }> } = { follow: [] };
+  const afterApply: { waiting?: Set<string>; cancelTimers: string[]; follow: Array<{ id: string; before: CallKind; after: CallKind }> } = { cancelTimers: [], follow: [] };
   setState((s) => {
     // a server older than T-030 sends no `away`
     const away = share(s.away, Array.isArray(app.away) ? app.away : []);
@@ -733,7 +775,13 @@ export function applyState(app: AppState): void {
     let dock: ProjectDock = { tabs: s.dock.tabs, active: s.dock.active };
     if (!sameRepo) {
       const next = new Map(projectDocks);
-      if (s.repo) next.set(projectKey(s.repo.root), dock);
+      if (s.repo) {
+        // loose chats belong to the board across every project, not to the project being left
+        const prevById = sessionsById(s.sessions);
+        const ownTabs = s.dock.tabs.filter((id) => prevById.get(id)?.loose !== true);
+        const ownActive = s.dock.active && ownTabs.includes(s.dock.active) ? s.dock.active : null;
+        next.set(projectKey(s.repo.root), { tabs: ownTabs, active: ownActive });
+      }
       dock = (app.repo && next.get(projectKey(app.repo.root))) || { tabs: [], active: null };
       if (app.repo) next.delete(projectKey(app.repo.root));
       projectDocks = next;
@@ -764,21 +812,51 @@ export function applyState(app: AppState): void {
     const sessionOrder = s.sessionOrderHold ? s.sessionOrder : share(s.sessionOrder, sessionOrderOf(app.session_order));
     const byNext = sessionsById(sessions);
     const tabbed = new Set(sessions.filter((x) => !tabDropped(x)).map((x) => x.session_id));
-    const tabs = share(s.dock.tabs, orderTabs(dock.tabs.filter((id) => tabbed.has(id)), byNext, app.repo?.root, sessionOrder));
+    // keep loose tabs across project switches and open every live/idle-asleep session atomically here (T-080, T-369)
+    // so neither `startChats` nor HTTP fallbacks ever see an empty/partial `dock.tabs`
+    const looseCarry = !sameRepo
+      ? s.dock.tabs.filter((id) => byNext.get(id)?.loose === true && tabbed.has(id) && !closing.has(id))
+      : [];
+    const keptTabs: string[] = [];
+    const seenTab = new Set<string>();
+    for (const id of [...dock.tabs, ...looseCarry]) {
+      if (!tabbed.has(id) || closing.has(id) || seenTab.has(id)) continue;
+      seenTab.add(id);
+      keptTabs.push(id);
+    }
+    const autoTabs = tabsToOpen(sessions, keptTabs, closing, app.repo?.root, sessionOrder);
+    let rawTabs = autoTabs.length ? [...keptTabs, ...autoTabs] : keptTabs;
     const phone = phoneNow();
-    let active = dock.active && tabs.includes(dock.active) ? dock.active : null;
-    if (!active && tabs.length) {
-      if (sameRepo && dock.active && phone) {
-        const prev = byNext.get(dock.active) ?? sessionsById(s.sessions).get(dock.active);
-        if (prev) {
-          const loose = prev.loose === true;
-          const same = tabs.filter((id) => (byNext.get(id)?.loose === true) === loose);
-          if (same.length) active = same[same.length - 1];
+    const matchedSwitch = pendingSwitch && app.repo && sameRoot(pendingSwitch.repo, app.repo.root) ? pendingSwitch : null;
+    if (matchedSwitch) pendingSwitch = null;
+    const switchTarget = matchedSwitch ? byNext.get(matchedSwitch.sessionId) : undefined;
+    const switchHit = !!matchedSwitch && !!switchTarget && !tabDropped(switchTarget);
+    if (switchHit && !rawTabs.includes(matchedSwitch.sessionId)) rawTabs = [...rawTabs, matchedSwitch.sessionId];
+    const tabs = share(s.dock.tabs, orderTabs(rawTabs, byNext, app.repo?.root, sessionOrder));
+    let active: string | null;
+    if (switchHit) {
+      active = matchedSwitch.sessionId;
+    } else {
+      active = dock.active && tabs.includes(dock.active) ? dock.active : null;
+      if (!active && tabs.length) {
+        if (dock.active) {
+          if (sameRepo && phone) {
+            const prev = byNext.get(dock.active) ?? sessionsById(s.sessions).get(dock.active);
+            if (prev) {
+              const loose = prev.loose === true;
+              const same = tabs.filter((id) => (byNext.get(id)?.loose === true) === loose);
+              if (same.length) active = same[same.length - 1];
+            }
+          }
+          active ??= tabs[tabs.length - 1];
+        } else {
+          active = tabs[0];
         }
       }
-      active ??= tabs[tabs.length - 1];
     }
-    const dockOpen = tabs.length === 0 && phone ? false : s.dock.open;
+    const dockOpen = switchHit ? true : tabs.length === 0 && phone ? false : s.dock.open;
+    const nextView: View = switchHit && s.dock.place === 'tab' && s.view !== 'sessions' && !phone ? 'sessions' : s.view;
+    if (nextView !== s.view) lsSet(LS.view, nextView);
     // a call for attention lasts while its session waits — as with a single session message: after a restart the
     // sessions it called for are over, and «(N) QED» must not come back for them; another project's waits count too;
     // one that waits only for review (T-180), automatic merge queue or active release (T-365) calls nobody
@@ -808,7 +886,28 @@ export function applyState(app: AppState): void {
     }
     const attention = new Set<string>();
     for (const id of s.attention) if (waiting.has(id)) attention.add(id);
+    if (switchHit) {
+      attention.delete(matchedSwitch.sessionId);
+      afterApply.cancelTimers.push(matchedSwitch.sessionId);
+    }
     const keep = (id: string | null) => sameRepo && !!id && app.tasks.some((t) => t.id === id);
+    const switchSelected =
+      switchHit && matchedSwitch.select && switchTarget.task && app.tasks.some((t) => t.id === switchTarget.task)
+        ? switchTarget.task
+        : null;
+    if (switchSelected) {
+      const live = sessionsByTask(sessions).get(switchSelected);
+      if (live) {
+        attention.delete(live.session_id);
+        afterApply.cancelTimers.push(live.session_id);
+      }
+    }
+    const baseSelected = switchSelected ?? (keep(s.selected) ? s.selected : null);
+    const basePanelRecord = switchSelected ? null : keep(s.selected) ? s.panelRecord : null;
+    const panelPatch =
+      active !== s.dock.active || !sameRepo || nextView !== s.view
+        ? panelFor({ ...s, sessions, tasks: app.tasks, selected: baseSelected }, nextView, active)
+        : {};
     return {
       loaded: true,
       serverStopped: s.serverStopped && opened === stoppedAt,
@@ -848,20 +947,20 @@ export function applyState(app: AppState): void {
       agyLimitSleep: share(s.agyLimitSleep, app.agy_limit_sleep ?? null),
       // a server older than T-184 sends none: no button
       update: share(s.update, app.update ?? null),
+      ...(nextView !== s.view ? { view: nextView } : {}),
       dock: tabs === s.dock.tabs && active === s.dock.active && dockOpen === s.dock.open ? s.dock : { ...s.dock, tabs, active, open: dockOpen },
       attention: shareSet(s.attention, attention),
-      selected: keep(s.selected) ? s.selected : null,
-      panelRecord: keep(s.selected) ? s.panelRecord : null,
+      selected: baseSelected,
+      panelRecord: basePanelRecord,
       ...(sameRepo ? {} : { dropAsk: null, deleteAsk: null, linkErrors: new Map(), doneErrors: new Map(), search: '', flash: null }),
       // «Сессии» of another project (or a tab gone): the panel shows the task of the session now in the middle
-      ...(active !== s.dock.active || !sameRepo
-        ? panelFor({ ...s, sessions, tasks: app.tasks, selected: keep(s.selected) ? s.selected : null }, s.view, active)
-        : {}),
+      ...panelPatch,
     };
   });
   if (afterApply.waiting) {
     for (const id of [...attentionTimers.keys()]) if (!afterApply.waiting.has(id)) cancelAttentionTimer(id);
   }
+  for (const id of afterApply.cancelTimers) cancelAttentionTimer(id);
   for (const x of afterApply.follow) followAttention(x.id, x.before, x.after);
 }
 
@@ -1191,7 +1290,7 @@ function callAttention(id: string): void {
     const cur = sessionsById(s.sessions).get(id) ?? s.away.find((x) => x.session_id === id);
     if (!cur || !callsPerson(cur, reviewOf(cur, s.reviews), taskHoldOf(cur, holdsOf(s))) || s.attention.has(id)) return {};
     const here = sessionsById(s.sessions).has(id);
-    const visible = here && shownSession(s) === id && typeof document !== 'undefined' && document.hasFocus();
+    const visible = here && shownSession(s) === id && typeof document !== 'undefined' && typeof document.hasFocus === 'function' && document.hasFocus();
     return visible ? {} : { attention: new Set(s.attention).add(id) };
   });
 }
@@ -1368,15 +1467,28 @@ export function selectTask(id: string | null, instant = false): void {
         attention = cleared;
       }
     }
+    const panelInstant = !!id && (instant || (!!s.selected && s.panelInstant));
+    const dropAsk = s.dropAsk === id ? s.dropAsk : null;
+    const deleteAsk = s.deleteAsk === id ? s.deleteAsk : null;
+    if (
+      s.selected === id &&
+      s.panelInstant === panelInstant &&
+      s.panelRecord === null &&
+      attention === s.attention &&
+      s.dropAsk === dropAsk &&
+      s.deleteAsk === deleteAsk
+    ) {
+      return {};
+    }
     return {
       selected: id,
       // kept while the panel stays open: another task in it must not bring the entrance back (its class going away
       // would start the fade-in on the shown panel)
-      panelInstant: !!id && (instant || (!!s.selected && s.panelInstant)),
+      panelInstant,
       panelRecord: null,
       attention,
-      dropAsk: s.dropAsk === id ? s.dropAsk : null,
-      deleteAsk: s.deleteAsk === id ? s.deleteAsk : null,
+      dropAsk,
+      deleteAsk,
     };
   });
 }
@@ -1454,10 +1566,30 @@ export function openTab(sessionId: string, activate = true): void {
     const raw = s.dock.tabs.includes(sessionId) ? s.dock.tabs : [...s.dock.tabs, sessionId];
     const tabs = share(s.dock.tabs, orderTabs(raw, sessionsById(s.sessions), s.repo?.root, s.sessionOrder));
     const active = activate ? sessionId : (s.dock.active ?? sessionId);
+    const open = activate ? true : s.dock.open;
+    const attention = activate ? withoutAttention(s.attention, sessionId) : s.attention;
+    const panel = active !== s.dock.active ? panelFor(s, s.view, active) : {};
+    const dockChanged = tabs !== s.dock.tabs || active !== s.dock.active || open !== s.dock.open;
+    if (!dockChanged && attention === s.attention && Object.keys(panel).length === 0) return {};
     return {
-      dock: { ...s.dock, tabs, active, open: activate ? true : s.dock.open },
-      attention: activate ? withoutAttention(s.attention, sessionId) : s.attention,
-      ...(active !== s.dock.active ? panelFor(s, s.view, active) : {}),
+      ...(dockChanged ? { dock: { ...s.dock, tabs, active, open } } : {}),
+      ...(attention !== s.attention ? { attention } : {}),
+      ...panel,
+    };
+  });
+}
+/** Batched non-activating tab open for `restoreTabs` — one store commit for any number of sessions. */
+export function openTabs(sessionIds: readonly string[]): void {
+  if (!sessionIds.length) return;
+  setState((s) => {
+    const add = sessionIds.filter((id) => !s.dock.tabs.includes(id));
+    if (!add.length) return {};
+    const tabs = share(s.dock.tabs, orderTabs([...s.dock.tabs, ...add], sessionsById(s.sessions), s.repo?.root, s.sessionOrder));
+    const active = s.dock.active ?? tabs[0] ?? add[0];
+    const panel = active !== s.dock.active ? panelFor(s, s.view, active) : {};
+    return {
+      dock: { ...s.dock, tabs, active },
+      ...panel,
     };
   });
 }

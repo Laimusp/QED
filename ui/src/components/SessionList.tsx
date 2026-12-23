@@ -18,7 +18,7 @@ import {
   targetDy,
   type RowRect,
 } from '../lib/draglist';
-import { motionEase, motionMs } from '../lib/motion';
+import { motionEase, motionMs, parseTranslate, planVerticalFlip, type FlipItemInput } from '../lib/motion';
 import { moveItem, withPins } from '../lib/projects';
 import { SESSIONS_ORDERS, clampSessListWidth, movableRow, moveWaitText, sessionBlocks, type SessBlock, type SessRow } from '../lib/sessionlist';
 import { ageText, reviewOf, reviewWaitTitle, reviewWho, shownLabel, shownSince, shownState } from '../lib/sessionstate';
@@ -300,102 +300,156 @@ function Row({ r, on, flash, named, now, hint, grab, step, swallowed }: RowProps
     return true;
   };
   const extra = grab ? 'movable' : '';
-  if (!own)
-    return (
-      <button
-        className={`sess-row away${extra ? ` ${extra}` : ''}`}
-        data-session={r.id}
-        data-flip={r.id}
-        title={`${r.project} · ${who} — ${said}\nЩелчок — открыть проект ${r.project} и эту сессию${hint ? `\n${hint}` : ''}`}
-        onPointerDown={grab}
-        onKeyDown={moveKeys}
-        onClick={() => {
-          if (!swallowed?.()) void goToSession(r.id, true);
-        }}
-      >
-        {line}
-      </button>
-    );
-  const show = () => {
+  const activate = () => {
     if (swallowed?.()) return;
+    if (!own) {
+      void goToSession(r.id, true);
+      return;
+    }
     activateTab(r.id);
     // chosen by the person: the pty takes this board's size (another board may have it)
     terminals.claimFor(r.id);
   };
-  const cls = ['sess-row', on ? 'on' : '', r.live ? '' : 'dead', flash ? 'flash' : '', extra].filter(Boolean).join(' ');
+  const cls = ['sess-row', !own ? 'away' : '', own && on ? 'on' : '', own && !r.live ? 'dead' : '', own && flash ? 'flash' : '', extra].filter(Boolean).join(' ');
+  const title = !own
+    ? `${r.project} · ${who} — ${said}\nЩелчок — открыть проект ${r.project} и эту сессию${hint ? `\n${hint}` : ''}`
+    : `${who}${said ? ` — ${said}` : ''}${r.tab !== null && r.tab < 9 ? ` · Ctrl+${r.tab + 1}` : ''}${hint ? `\n${hint}` : ''}`;
+  // Same outer tag (`div`) for both own and away rows so switching projects keeps every DOM node mounted in place (T-369).
   return (
     <div
       className={cls}
       role="tab"
-      aria-selected={on}
+      aria-selected={own ? on : false}
       data-session={r.id}
       data-flip={r.id}
       tabIndex={0}
       onPointerDown={grab}
-      onClick={show}
+      onClick={activate}
       onKeyDown={(e) => {
         if (e.target !== e.currentTarget || moveKeys(e) || (e.key !== 'Enter' && e.key !== ' ')) return;
         e.preventDefault();
-        show();
+        activate();
       }}
       // Ctrl+1..9 go by the tabs, whatever the order of the list
-      title={`${who}${said ? ` — ${said}` : ''}${r.tab !== null && r.tab < 9 ? ` · Ctrl+${r.tab + 1}` : ''}${hint ? `\n${hint}` : ''}`}
+      title={title}
     >
       {line}
-      <button
-        className="x"
-        title={r.live ? (chat !== null ? 'Остановить чат и закрыть' : 'Остановить сессию и закрыть') : 'Закрыть'}
-        aria-label={r.live ? 'Остановить и закрыть' : 'Закрыть'}
-        onClick={(e) => {
-          e.stopPropagation();
-          void closeTabAsking(r.id);
-        }}
-      >
-        <IcClose size={16} />
-      </button>
+      {own && (
+        <button
+          className="x"
+          title={r.live ? (chat !== null ? 'Остановить чат и закрыть' : 'Остановить сессию и закрыть') : 'Закрыть'}
+          aria-label={r.live ? 'Остановить и закрыть' : 'Закрыть'}
+          onClick={(e) => {
+            e.stopPropagation();
+            void closeTabAsking(r.id);
+          }}
+        >
+          <IcClose size={16} />
+        </button>
+      )}
     </div>
   );
 }
 
 // ---------- FLIP and unified drag-reorder / cross-project move (T-200, T-324) -----------------------------------
 
+/** Bulk reveals (toggling «Все проекты» with dozens of rows, bulk reconnect) skip enter animations. */
+const MAX_SESS_ENTERS = 24;
+
 interface SessionFlip {
   /** captures current visual positions in scroll-content coordinates so the next commit animates smoothly from them */
   capture(): void;
+  /** cancels running FLIP animations before pointer drag measures clean resting rects */
+  cancelAll(): void;
 }
 
 /**
- * Scroll-safe FLIP for `.sess-rows` (as `useFlip` in `ProjectMenu.tsx`): rows and group headings (`[data-flip]`)
- * glide on `translate` (`--t-slow`) whenever order or grouping changes, without animating on scroll or during drag.
+ * Scroll-safe FLIP for `.sess-rows` (T-324, T-369): rows and group headings (`[data-flip]`) glide on `translate`
+ * (`--t-slow`) whenever their layout rest position changes, and newly added rows enter smoothly on `opacity` + `scale`
+ * (`--t-base`). Active WAAPI `translate` is subtracted before comparing with the previous rest position so unrelated
+ * renders mid-flight never read an animated coordinate or invert a running glide.
  */
 function useSessionFlip(box: RefObject<HTMLDivElement | null>): SessionFlip {
   const last = useRef<Map<string, number> | null>(null);
   const seen = useRef<Map<string, number> | null>(null);
+  const moving = useRef(new WeakMap<HTMLElement, Animation>());
+  const entering = useRef(new WeakMap<HTMLElement, Animation>());
+
+  const cancelMove = (el: HTMLElement) => {
+    const a = moving.current.get(el);
+    if (!a) return;
+    moving.current.delete(el);
+    a.cancel();
+  };
+
   useLayoutEffect(() => {
     const root = box.current;
-    if (!root) return;
-    const base = root.getBoundingClientRect().top - root.scrollTop;
+    if (!root || (!root.clientHeight && !root.clientWidth)) return;
+    const rootRect = root.getBoundingClientRect();
+    const base = rootRect.top - root.scrollTop;
     const prev = last.current;
     const captured = seen.current;
     seen.current = null;
     const dragging = root.classList.contains('dragging');
-    const next = new Map<string, number>();
-    const moves: { el: HTMLElement; dy: number }[] = [];
+    const byKey = new Map<string, HTMLElement>();
+    const items: FlipItemInput[] = [];
     for (const el of root.querySelectorAll<HTMLElement>('[data-flip]')) {
       const key = el.dataset.flip!;
-      const at = el.getBoundingClientRect().top - base;
-      next.set(key, at);
-      if (!prev || (dragging && !captured) || (el.style.transform && !captured)) continue;
-      const from = captured?.get(key) ?? prev.get(key);
-      if (from !== undefined && Math.abs(from - at) > 0.5) moves.push({ el, dy: from - at });
+      byKey.set(key, el);
+      const dragged = (dragging && !captured) || (!!el.style.transform && !captured);
+      if (dragged) {
+        items.push({ key, visualTop: 0, translateY: 0, moving: false, visible: false, dragged: true });
+        continue;
+      }
+      const rect = el.getBoundingClientRect();
+      if (!rect.width && !rect.height) continue;
+      // centered scale from an active enter animation shifts rect.top by (offsetHeight - rect.height)/2 — subtract it
+      const scaleOff = entering.current.has(el) ? (el.offsetHeight - rect.height) / 2 : 0;
+      const run = moving.current.get(el);
+      const translateY = run ? parseTranslate(getComputedStyle(el).translate).y : 0;
+      const visible = rect.bottom > rootRect.top && rect.top < rootRect.bottom;
+      items.push({ key, visualTop: rect.top - scaleOff - base, translateY, moving: !!run, visible, dragged: false });
     }
-    last.current = next;
+    const plan = planVerticalFlip(items, prev, captured);
+    last.current = plan.rest;
     const slow = motionMs('--t-slow');
-    if (!slow || !moves.length) return;
+    const baseMs = motionMs('--t-base');
+    if (!slow) {
+      for (const el of byKey.values()) cancelMove(el);
+      return;
+    }
     const ease = motionEase();
-    for (const { el, dy } of moves) {
-      for (const a of el.getAnimations()) if (a.id === 'sess-flip') a.cancel();
-      el.animate({ translate: [`0 ${dy}px`, '0 0'] }, { duration: slow, easing: ease }).id = 'sess-flip';
+    for (const key of plan.stops) {
+      const el = byKey.get(key);
+      if (el) cancelMove(el);
+    }
+    for (const { key, dy } of plan.moves) {
+      const el = byKey.get(key);
+      if (!el) continue;
+      cancelMove(el);
+      const anim = el.animate({ translate: [`0 ${dy}px`, '0 0'] }, { duration: slow, easing: ease });
+      anim.id = 'sess-flip';
+      moving.current.set(el, anim);
+      const done = () => {
+        if (moving.current.get(el) === anim) moving.current.delete(el);
+      };
+      anim.onfinish = done;
+      anim.oncancel = done;
+    }
+    if (baseMs && plan.enters.length > 0 && plan.enters.length <= MAX_SESS_ENTERS) {
+      for (const key of plan.enters) {
+        const el = byKey.get(key);
+        if (!el) continue;
+        entering.current.get(el)?.cancel();
+        const anim = el.animate({ opacity: [0, 1], scale: [0.98, 1] }, { duration: baseMs, easing: ease });
+        anim.id = 'sess-enter';
+        entering.current.set(el, anim);
+        const done = () => {
+          if (entering.current.get(el) === anim) entering.current.delete(el);
+        };
+        anim.onfinish = done;
+        anim.oncancel = done;
+      }
     }
   });
   return {
@@ -406,6 +460,11 @@ function useSessionFlip(box: RefObject<HTMLDivElement | null>): SessionFlip {
       const m = new Map<string, number>();
       for (const el of root.querySelectorAll<HTMLElement>('[data-flip]')) m.set(el.dataset.flip!, el.getBoundingClientRect().top - base);
       seen.current = m;
+    },
+    cancelAll() {
+      const root = box.current;
+      if (!root) return;
+      for (const el of root.querySelectorAll<HTMLElement>('[data-flip]')) cancelMove(el);
     },
   };
 }
@@ -805,6 +864,7 @@ function useChatDrag(
     };
 
     const lift = () => {
+      flipRef.current?.cancelAll();
       d.rows = [...d.groupEl.querySelectorAll<HTMLElement>(':scope > .sess-row')];
       const measured = measureRows(d.rows, root);
       if (!measured.rects[d.fromIndex]) {
