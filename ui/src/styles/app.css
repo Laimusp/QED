@@ -1612,28 +1612,58 @@ body.proj-drag * {
 .lim-bar.big .track {
   border-radius: 4px;
 }
-/* the card: a .menu opening towards the larger free side of the bar; long ones scroll */
+/* the card: a .menu opening towards the larger free side of the bar; fixed head + scrollable body on every viewport (T-364) */
 .limits-card {
   left: auto;
   right: 0;
   width: 360px;
   max-width: calc(100vw - 32px);
-  padding: 12px 16px;
-  overflow-y: auto;
+  max-height: calc(var(--app-h, 100dvh) - var(--header-h, 52px) - 24px);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 .limits-card.up {
   top: auto;
   bottom: calc(100% + 6px);
 }
 .lc-head {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin: -4px -8px 0 0;
+  min-height: 44px;
+  padding: 6px 10px 6px 16px;
+  border-bottom: 1px solid var(--line);
+  box-shadow: var(--seam-hi);
+}
+.lc-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.lc-back {
+  flex: none;
 }
 .lc-title {
   font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lc-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+  padding: 10px 16px 12px;
 }
 .lc-caption {
   color: var(--fg-2);
@@ -6007,4 +6037,283 @@ body.card-drag.card-drag-no * {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+/* ---------- fine-tuning limits display & scroll card controls (T-364) -------------------------------- */
+/* keep floating-layer icon buttons inside .limits-card crisp even when mounted under .dock-group.top-limits */
+.dock-group .limits-card .lc-head .btn.icon.ghost,
+.limits-card .lc-head .btn.icon.ghost {
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  box-shadow: none;
+}
+.dock-group .limits-card .lc-head .btn.icon.ghost:hover:not(:disabled),
+.limits-card .lc-head .btn.icon.ghost:hover:not(:disabled) {
+  background: var(--fill-1);
+  color: var(--fg-0);
+}
+.dock-group .limits-card .lc-head .btn.icon.ghost:active:not(:disabled),
+.limits-card .lc-head .btn.icon.ghost:active:not(:disabled) {
+  background: var(--bg-2);
+  box-shadow: var(--press-in);
+}
+.lc-muted-ic {
+  opacity: 0.55;
+}
+.lc-empty {
+  margin: 0;
+  padding: 8px 0;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+.lc-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 4px 0;
+}
+.lc-empty-sub {
+  margin: 0;
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
+.lc-cfg {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.lc-cfg-top {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lc-cfg-top-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: var(--ctl-sm);
+}
+.lc-cfg-label {
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--fg-1);
+}
+.lc-reset {
+  color: var(--fg-1);
+}
+.lc-cfg-seg {
+  width: 100%;
+  display: flex;
+}
+.lc-cfg-seg button {
+  flex: 1 1 0;
+  min-width: 0;
+  justify-content: center;
+  padding-inline: 8px;
+}
+.lc-cfg-bar {
+  display: flex;
+  justify-content: flex-end;
+}
+.lc-cfg-list {
+  margin-top: 0;
+}
+.lc-cfg-agent {
+  padding: 8px 14px 4px;
+}
+.lc-cfg-agent.is-off {
+  padding-bottom: 8px;
+}
+.lc-cfg-agent-head {
+  align-items: center;
+  padding-bottom: 8px;
+}
+.lc-cfg-agent.is-off .lc-cfg-agent-head {
+  padding-bottom: 0;
+}
+.lc-cfg-agent-info {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.lc-cfg-agent.is-off .hl-model-title {
+  color: var(--fg-2);
+}
+.lc-cfg-off-note {
+  font-size: var(--fs-13);
+  color: var(--fg-2);
+  flex: none;
+}
+.lc-cfg-wins {
+  display: flex;
+  flex-direction: column;
+}
+.lc-cfg-win {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+}
+.lc-cfg-win-main {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.lc-cfg-win-name {
+  font-size: var(--fs-14);
+  font-weight: 500;
+  color: var(--fg-0);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lc-cfg-win.is-off .lc-cfg-win-name {
+  color: var(--fg-2);
+}
+.lc-cfg-win-pct {
+  flex: none;
+  font-size: var(--fs-13);
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+}
+.lc-cfg-win-ctl {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.lc-pin {
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-2);
+  cursor: pointer;
+  flex: none;
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.lc-pin:hover:not(:disabled) {
+  background: var(--fill-1);
+  color: var(--fg-0);
+}
+.lc-pin.on {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+.lc-pin.on:hover:not(:disabled) {
+  background: var(--accent-dim-hover);
+}
+.lc-pin:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.lc-pin:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.lim-switch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: var(--ctl-sm);
+  padding: 0 3px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  flex: none;
+}
+.lim-switch:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.lim-switch-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 38px;
+  height: 22px;
+  padding: 2px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line);
+  background: var(--bg-field);
+  box-shadow: var(--sink);
+  transition:
+    background var(--t-fast) var(--ease),
+    border-color var(--t-fast) var(--ease),
+    box-shadow var(--t-fast) var(--ease);
+}
+.lim-switch:hover:not(:disabled) .lim-switch-track {
+  background: var(--bg-field-hover);
+}
+.lim-switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--r-full);
+  background: var(--fg-2);
+  transform: translateX(0);
+  transition:
+    transform var(--t-fast) var(--ease),
+    background var(--t-fast) var(--ease);
+}
+.lim-switch:hover:not(:disabled) .lim-switch-thumb {
+  background: var(--fg-1);
+}
+.lim-switch.on .lim-switch-track {
+  border-color: transparent;
+  background: var(--accent);
+  box-shadow: var(--raise-solid);
+}
+.lim-switch.on:hover:not(:disabled) .lim-switch-track {
+  background: var(--accent-hover);
+}
+.lim-switch.on .lim-switch-thumb {
+  background: var(--fg-0);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  transform: translateX(16px);
+}
+.lim-switch:focus-visible {
+  outline: none;
+}
+.lim-switch:focus-visible .lim-switch-track {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+@media (pointer: coarse) {
+  .lim-switch {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .lc-pin {
+    width: 44px;
+    height: 44px;
+  }
+  .dock-group .limits-card .lc-head .btn.icon.ghost,
+  .limits-card .lc-head .btn.icon.ghost {
+    width: 44px;
+    height: 44px;
+  }
+  .limits-card .lc-back {
+    min-height: 44px;
+  }
 }

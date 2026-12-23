@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { HelperLimits, LimitWindow, LimitsResponse } from '@shared/api';
-import { HelperLimitsSections } from '../components/HelperLimits';
+import type { AgentKind, HelperId, HelperLimits, LimitWindow, LimitsResponse } from '@shared/api';
+import { HelperLimitsSections, HelperLimitsView } from '../components/HelperLimits';
 import { LimitsCard, LimitsMiniView, LimitsView, limitsProblemText, limitsStale } from '../components/Limits';
+import { LimitsCustomizeView } from '../components/LimitsCustomize';
+import { claimsDone } from '@shared/schema';
 import {
   NOT_STARTED_TEXT,
   blockTimeText,
   RESET_PASSED_TEXT,
+  buildLimitsCatalog,
+  canonicalWindowKey,
   clockLong,
   clockShort,
   compactWindows,
@@ -16,6 +20,9 @@ import {
   elapsedShare,
   exhaustAt,
   exhaustedText,
+  filterVisibleWindows,
+  hasLimitsCustomizations,
+  headerCompactWindows,
   limitHitText,
   limitLevel,
   nextReset,
@@ -28,8 +35,12 @@ import {
   untilText,
   updatedText,
   windowKey,
+  windowKeyLabel,
   worstLevel,
+  type LimitsVisibility,
 } from './limits';
+import { filterVisibleHelperLimits } from './helpers';
+import { effectiveHeaderLimitAgent, type HeaderLimitsContext } from './agent';
 
 const MIN = 60_000;
 const H = 60 * MIN;
@@ -315,5 +326,326 @@ describe('limits: a session stopped on the limit (T-100)', () => {
     expect(single).toContain('<span class="lc-title">Лимиты Claude</span>');
     expect(single).toContain('class="lc-row');
     expect(single).not.toContain('hl-model');
+  });
+});
+
+describe('T-364: canonical keys, visibility filtering, header pinning and agent fallback', () => {
+  const gwin = (group: string, kind: 'five_hour' | 'seven_day', used: number, resetsIn: number): LimitWindow => ({
+    kind,
+    model: group,
+    used,
+    resets_at: iso(NOW + resetsIn),
+  });
+
+  it('canonicalWindowKey matches LimitWindow and HelperLimitWindow across all agents including Claude per-model weeks', () => {
+    expect(canonicalWindowKey({ kind: 'five_hour' })).toBe('five_hour');
+    expect(canonicalWindowKey({ kind: 'five_hour', group: '' })).toBe('five_hour');
+    expect(canonicalWindowKey({ kind: 'seven_day' })).toBe('seven_day');
+    expect(canonicalWindowKey({ kind: 'seven_day', group: '' })).toBe('seven_day');
+    expect(canonicalWindowKey({ kind: 'seven_day_model', model: 'Opus' })).toBe('seven_day:Opus');
+    expect(canonicalWindowKey({ kind: 'seven_day', group: 'Opus' })).toBe('seven_day:Opus');
+    expect(canonicalWindowKey({ kind: 'five_hour', model: 'Gemini' })).toBe('five_hour:Gemini');
+    expect(canonicalWindowKey({ kind: 'five_hour', group: 'Gemini' })).toBe('five_hour:Gemini');
+    expect(canonicalWindowKey({ kind: 'seven_day', group: 'Claude и GPT' })).toBe('seven_day:Claude и GPT');
+    expect(windowKeyLabel('five_hour')).toBe('5 часов');
+    expect(windowKeyLabel('seven_day')).toBe('Неделя');
+    expect(windowKeyLabel('seven_day:Opus', 'claude')).toBe('Неделя, Opus');
+    expect(windowKeyLabel('five_hour:Gemini', 'antigravity')).toBe('Gemini · 5 часов');
+    expect(windowKeyLabel('seven_day:Claude и GPT', 'antigravity')).toBe('Claude и GPT · неделя');
+  });
+
+  it('hides windows and agents, pins explicit header windows, and falls back to smart compactWindows on remaining visible windows', () => {
+    const agWindows = [
+      gwin('Gemini', 'five_hour', 15, 2 * H),
+      gwin('Gemini', 'seven_day', 35, 4 * D),
+      gwin('Claude и GPT', 'five_hour', 92, 2 * H),
+      gwin('Claude и GPT', 'seven_day', 10, 4 * D),
+    ];
+    // Hiding Claude и GPT without pins automatically promotes both Gemini windows in header and drops red 92 % from worstLevel
+    const hideGpt: LimitsVisibility = {
+      hiddenAgents: [],
+      hiddenWindows: { antigravity: ['five_hour:Claude и GPT', 'seven_day:Claude и GPT'] },
+      headerWindows: {},
+    };
+    const visibleAg = filterVisibleWindows('antigravity', agWindows, hideGpt);
+    expect(visibleAg.map(canonicalWindowKey)).toEqual(['five_hour:Gemini', 'seven_day:Gemini']);
+    expect(worstLevel(visibleAg, NOW)).toBe('ok');
+    expect(headerCompactWindows('antigravity', agWindows, hideGpt, NOW).map((w) => displayWindowLabel(w, true))).toEqual([
+      'Gemini 5 ч',
+      'Gemini неделя',
+    ]);
+    expect(hasLimitsCustomizations(hideGpt)).toBe(true);
+
+    // Explicit pin shows exact pinned visible windows
+    const pinWeek: LimitsVisibility = {
+      hiddenAgents: [],
+      hiddenWindows: {},
+      headerWindows: { antigravity: ['seven_day:Gemini'] },
+    };
+    expect(headerCompactWindows('antigravity', agWindows, pinWeek, NOW).map(canonicalWindowKey)).toEqual(['seven_day:Gemini']);
+
+    // If pinned window is also hidden, falls back to smart compactWindows over visible windows
+    const pinHidden: LimitsVisibility = {
+      hiddenAgents: [],
+      hiddenWindows: { antigravity: ['seven_day:Gemini'] },
+      headerWindows: { antigravity: ['seven_day:Gemini'] },
+    };
+    expect(headerCompactWindows('antigravity', agWindows, pinHidden, NOW).map(canonicalWindowKey)).toEqual([
+      'five_hour:Gemini',
+      'five_hour:Claude и GPT',
+    ]);
+
+    // Helper limits filter drops hidden agent and hidden windows of remaining agents
+    const hl: HelperLimits[] = [
+      { id: 'codex', windows: [{ kind: 'five_hour', group: '', used: 95, resets_at: iso(NOW + H) }, { kind: 'seven_day', group: '', used: 20, resets_at: iso(NOW + D) }], fetched_at: iso(NOW - MIN) },
+      { id: 'claude', windows: [{ kind: 'five_hour', group: '', used: 10, resets_at: iso(NOW + H) }], fetched_at: iso(NOW - MIN) },
+    ];
+    const filtered = filterVisibleHelperLimits(hl, {
+      hiddenAgents: ['claude'],
+      hiddenWindows: { codex: ['five_hour'] },
+      headerWindows: {},
+    });
+    expect(filtered.map((x) => x.id)).toEqual(['codex']);
+    expect(filtered[0].windows.map(canonicalWindowKey)).toEqual(['seven_day']);
+  });
+
+  it('effectiveHeaderLimitAgent falls back via limits_agent -> chat_agent -> remaining visible and returns null when all are hidden', () => {
+    const mkCtx = (s: Record<string, unknown>, activeAgent?: 'codex' | 'antigravity'): HeaderLimitsContext => ({
+      settings: {
+        settings: {
+          chat_agent: 'codex',
+          limits_dynamic: true,
+          limits_agent: 'antigravity',
+          limits_hidden_agents: [],
+          limits_hidden_windows: {},
+          limits_header_windows: {},
+          ...s,
+        },
+        inherited_effort: null,
+        link_inherited: { model: 'opus', effort: 'medium' },
+      } as unknown as HeaderLimitsContext['settings'],
+      sessions: activeAgent ? ([{ session_id: 's1', task: null, agent: activeAgent, state: 'waiting', started: '', updated: '', cwd: '', cols: 80, rows: 24, worktree: false }] as HeaderLimitsContext['sessions']) : [],
+      tasks: [],
+      selected: null,
+      view: 'board',
+      dock: { active: activeAgent ? 's1' : null, open: !!activeAgent, place: 'bottom' },
+    });
+
+    // Active session is codex, codex hidden → falls back to limits_agent (antigravity)
+    expect(effectiveHeaderLimitAgent(mkCtx({ limits_hidden_agents: ['codex'] }, 'codex'), ['claude', 'codex', 'antigravity'])).toBe('antigravity');
+    // Both antigravity and claude hidden → falls back to chat_agent (codex)
+    expect(effectiveHeaderLimitAgent(mkCtx({ limits_hidden_agents: ['antigravity', 'claude'] }), ['claude', 'codex', 'antigravity'])).toBe('codex');
+    // limits_agent and chat_agent both hidden → falls back to remaining visible (claude)
+    expect(effectiveHeaderLimitAgent(mkCtx({ limits_hidden_agents: ['antigravity', 'codex'] }), ['claude', 'codex', 'antigravity'])).toBe('claude');
+    // All available agents hidden → null
+    expect(effectiveHeaderLimitAgent(mkCtx({ limits_hidden_agents: ['claude', 'codex', 'antigravity'] }), ['claude', 'codex', 'antigravity'])).toBeNull();
+  });
+
+  it('buildLimitsCatalog keeps stable agent order and preserves temporarily absent saved window keys', () => {
+    const catalog = buildLimitsCatalog({
+      leadAgent: 'antigravity',
+      visibility: {
+        hiddenAgents: ['claude'],
+        hiddenWindows: { antigravity: ['seven_day:Gemini 4 Argon', 'five_hour:Claude и GPT'] },
+        headerWindows: { antigravity: ['five_hour:Gemini'] },
+      },
+      claudeLimits: { windows: [win('five_hour', 18, H), mwin('Opus', 42, D)], fetched_at: iso(NOW - MIN) },
+      helperLimits: [
+        {
+          id: 'antigravity',
+          windows: [
+            { kind: 'five_hour', group: 'Gemini', used: 25, resets_at: iso(NOW + H) },
+            { kind: 'five_hour', group: 'Claude и GPT', used: 50, resets_at: iso(NOW + H) },
+          ],
+          fetched_at: iso(NOW - MIN),
+        },
+        {
+          id: 'codex',
+          windows: [{ kind: 'five_hour', group: '', used: 12, resets_at: iso(NOW + H) }],
+          fetched_at: iso(NOW - MIN),
+        },
+      ],
+      now: NOW,
+    });
+    expect(catalog.map((a) => [a.agent, a.visible])).toEqual([
+      ['antigravity', true],
+      ['claude', false],
+      ['codex', true],
+    ]);
+    expect(catalog[0].windows).toEqual([
+      { key: 'five_hour:Gemini', label: 'Gemini · 5 часов', used: 25, present: true, visible: true, pinned: true },
+      { key: 'five_hour:Claude и GPT', label: 'Claude и GPT · 5 часов', used: 50, present: true, visible: false, pinned: false },
+      { key: 'seven_day:Gemini 4 Argon', label: 'Gemini 4 Argon · неделя', used: null, present: false, visible: false, pinned: false },
+    ]);
+    expect(catalog[1].windows.map((w) => [w.key, w.label, w.used])).toEqual([
+      ['five_hour', '5 часов', 18],
+      ['seven_day:Opus', 'Неделя, Opus', 42],
+    ]);
+  });
+
+  it('T-364 UI: fixed header + scrollable body, in-place customize mode, switches, pins, all-hidden restore button and sleep visibility', () => {
+    const noop = () => {};
+    const agWindows = [
+      gwin('Gemini', 'five_hour', 25, 2 * H),
+      gwin('Gemini', 'seven_day', 40, 4 * D),
+      gwin('Claude и GPT', 'five_hour', 80, 2 * H),
+    ];
+    const vis: LimitsVisibility = {
+      hiddenAgents: ['claude'],
+      hiddenWindows: { antigravity: ['five_hour:Claude и GPT'] },
+      headerWindows: { antigravity: ['seven_day:Gemini'] },
+    };
+    const visibleAg = filterVisibleWindows('antigravity', agWindows, vis);
+
+    // Wide desktop LimitsView pins only «Gemini неделя» in header bar, keeps fixed .lc-head + .lc-body and «Настроить» button
+    const blockHtml = renderToStaticMarkup(
+      createElement(LimitsView, {
+        limits: { windows: visibleAg, fetched_at: iso(NOW - MIN) },
+        down: false,
+        now: NOW,
+        agent: 'antigravity',
+        visibility: vis,
+        allWindowsCount: agWindows.length,
+        who: 'Antigravity',
+        open: true,
+        maxHeight: 540,
+        onCustomize: noop,
+      }),
+    );
+    expect(blockHtml).toContain('Gemini неделя');
+    expect(blockHtml).not.toContain('Claude и GPT 5 ч');
+    expect(blockHtml).toContain('style="max-height:540px"');
+    expect(blockHtml).toContain('class="lc-head"');
+    expect(blockHtml).toContain('class="lc-body"');
+    expect(blockHtml).toContain('aria-label="Настроить лимиты"');
+    expect(claimsDone(blockHtml)).toBe(false);
+
+    // Read-only device without settings permission: no «Настроить» button in header
+    const readOnlyHtml = renderToStaticMarkup(
+      createElement(LimitsCard, {
+        limits: { windows: visibleAg, fetched_at: iso(NOW - MIN) },
+        down: false,
+        now: NOW,
+        who: 'Antigravity',
+      }),
+    );
+    expect(readOnlyHtml).not.toContain('aria-label="Настроить лимиты"');
+
+    // In-place customize mode inside LimitsCard keeps active sleep line visible alongside customize body
+    const catalog = buildLimitsCatalog({
+      leadAgent: 'antigravity',
+      visibility: vis,
+      claudeLimits: { windows: [win('five_hour', 15, H)], fetched_at: iso(NOW - MIN) },
+      helperLimits: [
+        {
+          id: 'antigravity',
+          windows: [
+            { kind: 'five_hour', group: 'Gemini', used: 25, resets_at: iso(NOW + 2 * H) },
+            { kind: 'seven_day', group: 'Gemini', used: 40, resets_at: iso(NOW + 4 * D) },
+            { kind: 'five_hour', group: 'Claude и GPT', used: 80, resets_at: iso(NOW + 2 * H) },
+          ],
+          fetched_at: iso(NOW - MIN),
+        },
+        {
+          id: 'codex',
+          windows: [{ kind: 'five_hour', group: '', used: 10, resets_at: iso(NOW + 2 * H) }],
+          fetched_at: iso(NOW - MIN),
+        },
+      ],
+      now: NOW,
+    });
+    const customizeEl = createElement(LimitsCustomizeView, {
+      catalog,
+      plans: new Map<AgentKind, string>([
+        ['antigravity', 'pro'],
+        ['codex', 'plus'],
+      ]),
+      dynamic: false,
+      fixedAgent: 'antigravity',
+      hasCustomizations: true,
+      onToggleAgent: noop,
+      onToggleWindow: noop,
+      onTogglePin: noop,
+      onReset: noop,
+    });
+    const customizingCard = renderToStaticMarkup(
+      createElement(LimitsCard, {
+        limits: { windows: visibleAg, fetched_at: iso(NOW - MIN) },
+        down: false,
+        now: NOW,
+        customizing: true,
+        onBack: noop,
+        customizeBody: customizeEl,
+        sleep: {
+          agent: 'antigravity',
+          since: iso(NOW - MIN),
+          until: iso(NOW + H),
+          windows: [{ kind: 'five_hour', used: 99, resets_at: iso(NOW + H) }],
+        },
+      }),
+    );
+    expect(customizingCard).toContain('Настройка лимитов');
+    expect(customizingCard).toContain('Назад');
+    expect(customizingCard).toContain('lc-sleep');
+    expect(customizingCard).toContain('Разбудить');
+    expect(customizingCard).toContain('Сбросить');
+    expect(customizingCard).toContain('role="switch"');
+    expect(customizingCard).toContain('aria-pressed="true"');
+    // Hidden Claude card is collapsed (`is-off` + `скрыт`) without rendering its window switches
+    expect(customizingCard).toContain('hl-model lc-cfg-agent is-off');
+    expect(customizingCard).toContain('скрыт');
+    expect(claimsDone(customizingCard)).toBe(false);
+
+    // All-hidden state in LimitsMiniView keeps quiet restore gauge button and turns red on active sleep
+    const allHiddenQuiet = renderToStaticMarkup(
+      createElement(LimitsMiniView, {
+        limits: { windows: [], fetched_at: null },
+        down: false,
+        now: NOW,
+        allHidden: true,
+        open: true,
+        maxHeight: 620,
+        onCustomize: noop,
+      }),
+    );
+    expect(allHiddenQuiet).toContain('Лимиты скрыты — нажми, чтобы настроить');
+    expect(allHiddenQuiet).toContain('lc-muted-ic');
+    expect(allHiddenQuiet).toContain('style="max-height:620px"');
+    expect(allHiddenQuiet).toContain('Настроить отображение');
+    expect(claimsDone(allHiddenQuiet)).toBe(false);
+
+    const allHiddenSleep = renderToStaticMarkup(
+      createElement(LimitsMiniView, {
+        limits: { windows: [], fetched_at: null },
+        down: false,
+        now: NOW,
+        allHidden: true,
+        sleep: {
+          agent: 'claude',
+          since: iso(NOW - MIN),
+          until: iso(NOW + H),
+          windows: [{ kind: 'five_hour', used: 99, resets_at: iso(NOW + H) }],
+        },
+      }),
+    );
+    expect(allHiddenSleep).toMatch(/<svg[^>]*class="ic st-err"/);
+
+    // HelperLimitsView keeps fixed .lc-head + .lc-body, «Настроить» button, and empty-windows notice
+    const helperHtml = renderToStaticMarkup(
+      createElement(HelperLimitsView, {
+        list: [{ id: 'codex', windows: [], fetched_at: iso(NOW - MIN) }],
+        plans: new Map<HelperId, string>([['codex', 'plus']]),
+        down: false,
+        now: NOW,
+        open: true,
+        maxHeight: 500,
+        onCustomize: noop,
+      }),
+    );
+    expect(helperHtml).toContain('class="lc-head"');
+    expect(helperHtml).toContain('class="lc-body"');
+    expect(helperHtml).toContain('aria-label="Настроить лимиты"');
+    expect(helperHtml).toContain('Все окна скрыты');
+    expect(claimsDone(helperHtml)).toBe(false);
   });
 });

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BUILTIN_SKILLS, CORE_SKILLS, EFFORT_LEVELS, OPTIONAL_SKILLS, clampEffort, isCoreSkill, isModelValue, isOptionalSkill, isSkillDisabled, type ModelOption, type OptionalSkillName } from '../shared/api.js';
+import { BUILTIN_SKILLS, CORE_SKILLS, EFFORT_LEVELS, OPTIONAL_SKILLS, canonicalWindowKey, clampEffort, isCoreSkill, isModelValue, isOptionalSkill, isSkillDisabled, isValidLimitWindowKey, type ModelOption, type OptionalSkillName } from '../shared/api.js';
 import { BUILTIN_SKILL_HINT, BUILTIN_SKILL_LABEL, CORE_SKILL_BADGE_LABEL, EFFORT_LABEL } from '../shared/labels.js';
 import { DEFAULT_CONFIG, claimsDone } from '../shared/schema.js';
 import { isDeferredTrusted, trustDeferred } from '../shared/deferred-trust.js';
@@ -11,7 +11,7 @@ import { chatEffortEnv, chatModelEnv, inheritedEffort, parseSettingsUpdate, read
 import { parseAgyModelList } from './agy/models.js';
 import { networkFile, networkFromRaw } from './voice/network.js';
 
-const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
+const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
 
 describe('board settings file (~/.qed/settings.json)', () => {
   let dir: string;
@@ -449,6 +449,79 @@ describe('what the server says and logs', () => {
     expect(settingsLog({ limits_dynamic: true, limits_agent: null }, { ...NONE, chat_agent: 'codex' })).toEqual([
       'лимиты в шапке по открытой сессии: включены',
       'агент лимитов в шапке: основной агент (Codex)',
+    ]);
+  });
+
+  it('T-364: limits visibility and header pins — validates keys, drops empties, falls back safely on disk, logs cleanly', () => {
+    expect(canonicalWindowKey({ kind: 'seven_day_model', model: 'Opus' })).toBe('seven_day:Opus');
+    expect(canonicalWindowKey({ kind: 'seven_day', group: 'Opus' })).toBe('seven_day:Opus');
+    expect(isValidLimitWindowKey('five_hour')).toBe(true);
+    expect(isValidLimitWindowKey('seven_day:Claude и GPT')).toBe(true);
+    expect(isValidLimitWindowKey('five_hour:')).toBe(false);
+    expect(isValidLimitWindowKey('other:Gemini')).toBe(false);
+    expect(isValidLimitWindowKey('five_hour:a\nb')).toBe(false);
+
+    expect(
+      parseSettingsUpdate({
+        limits_hidden_agents: ['claude', 'claude', 'codex'],
+        limits_hidden_windows: { antigravity: ['five_hour:Claude и GPT', 'five_hour:Claude и GPT'], codex: [] },
+        limits_header_windows: { antigravity: ['five_hour:Gemini', 'seven_day:Gemini'] },
+      }),
+    ).toEqual({
+      limits_hidden_agents: ['claude', 'codex'],
+      limits_hidden_windows: { antigravity: ['five_hour:Claude и GPT'] },
+      limits_header_windows: { antigravity: ['five_hour:Gemini', 'seven_day:Gemini'] },
+    });
+
+    for (const bad of [
+      { limits_hidden_agents: 'claude' },
+      { limits_hidden_agents: ['gpt'] },
+      { limits_hidden_windows: [] },
+      { limits_hidden_windows: { gpt: ['five_hour'] } },
+      { limits_hidden_windows: { codex: 'five_hour' } },
+      { limits_hidden_windows: { codex: ['bad_key'] } },
+      { limits_header_windows: { antigravity: ['five_hour:'] } },
+    ]) {
+      expect(parseSettingsUpdate(bad), JSON.stringify(bad)).toBeTypeOf('string');
+    }
+
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'qed-settings-limvis-')), 'settings.json');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        limits_hidden_agents: ['claude', 'unknown', 'claude'],
+        limits_hidden_windows: { antigravity: [' five_hour : Gemini ', 'bad', 'five_hour:Gemini'], unknown: ['five_hour'] },
+        limits_header_windows: 'broken',
+      }),
+    );
+    expect(readSettings(file)).toEqual({
+      ...NONE,
+      limits_hidden_agents: ['claude'],
+      limits_hidden_windows: { antigravity: ['five_hour:Gemini'] },
+      limits_header_windows: {},
+    });
+
+    const saved = writeSettings(
+      {
+        limits_hidden_agents: ['claude'],
+        limits_hidden_windows: { antigravity: ['five_hour:Claude и GPT'] },
+        limits_header_windows: { antigravity: ['five_hour:Gemini', 'seven_day:Gemini'] },
+      },
+      file,
+    );
+    expect(
+      settingsLog(
+        {
+          limits_hidden_agents: ['claude'],
+          limits_hidden_windows: { antigravity: ['five_hour:Claude и GPT'] },
+          limits_header_windows: { antigravity: ['five_hour:Gemini', 'seven_day:Gemini'] },
+        },
+        saved,
+      ),
+    ).toEqual([
+      'скрытые агенты в лимитах: Claude Code',
+      'скрытые окна лимитов: 1 шт.',
+      'закреплённые окна в шапке: 2 шт.',
     ]);
   });
 

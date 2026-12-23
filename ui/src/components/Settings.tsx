@@ -79,6 +79,7 @@ import type { DockPlace } from '../lib/dockplace';
 import { setBoardOnSwitch, setDockPlace, setGraphVisible, setSettingsOpen, setSettingsTheme, setSound, useStore, type UiState } from '../store';
 import { OtherModels, useOtherModelsShown } from './Helpers';
 import { AgyPickRows, AgySessions } from './AgySettings';
+import { LimitsCustomize } from './LimitsCustomize';
 import { agyModelGone, agyModelsProblem } from '../lib/agy';
 import { ModelSelect } from './ModelSelect';
 import { ProfilesSettings } from './ProfilesSettings';
@@ -377,13 +378,20 @@ function HeaderLimitsSetting() {
   const ready = !!settings && !error && !old;
   const fixed = ready && isAgentKind(settings.settings.limits_agent) ? settings.settings.limits_agent : mainAgentOf(settings);
   return (
-    <HeaderLimitsRow
-      dynamic={ready ? settings.settings.limits_dynamic : null}
-      agent={fixed}
-      problem={error ?? (old ? OLD_SERVER : refused)}
-      onDynamic={setLimitsDynamic}
-      onAgent={setLimitsAgent}
-    />
+    <>
+      <HeaderLimitsRow
+        dynamic={ready ? settings.settings.limits_dynamic : null}
+        agent={fixed}
+        problem={error ?? (old ? OLD_SERVER : refused)}
+        onDynamic={setLimitsDynamic}
+        onAgent={setLimitsAgent}
+      />
+      {!old && (
+        <SettingRow label="Агенты и окна в лимитах" wide>
+          <LimitsCustomize showHeaderMode={false} />
+        </SettingRow>
+      )}
+    </>
   );
 }
 

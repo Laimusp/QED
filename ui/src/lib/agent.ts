@@ -5,9 +5,10 @@
  * agent's row of `AGENT_CAPS` (`capsOf`): the board asks the table, not the agent's name. A session of Claude Code keeps
  * its words as they were.
  */
-import { agentOf, capsOf, DEFAULT_AGENT, END_REASON_IDLE, isAgentKind, LAUNCH_AGENT_SETTINGS, launchAgent, taskAgentSetting, type AgentCaps, type AgentKind, type SessionInfo, type SessionState, type SettingsResponse, type Task, type TaskKind } from '@shared/api';
+import { AGENT_KINDS, agentOf, capsOf, DEFAULT_AGENT, END_REASON_IDLE, isAgentKind, LAUNCH_AGENT_SETTINGS, launchAgent, taskAgentSetting, type AgentCaps, type AgentKind, type SessionInfo, type SessionState, type SettingsResponse, type Task, type TaskKind } from '@shared/api';
 import { AGENT_LABEL, AGENT_WHO, IDLE_ASLEEP_LABEL, agentRunningLabel } from '@shared/labels';
 import { sessionOnScreen, type DockPlace } from './dockplace';
+import { isAgentHidden, limitsVisibilityOf } from './limits';
 
 /**
  * The board's main agent (`chat_agent`): the fallback for new conversations and the main gauge of limits.
@@ -141,6 +142,34 @@ export function headerLimitAgent(ctx: HeaderLimitsContext): AgentKind {
     if (task) return taskLaunchAgent(ctx.settings, task.kind);
   }
   return main;
+}
+
+/**
+ * Effective leading agent for the header limits block and `LimitsMini` after applying `limits_hidden_agents` (T-364):
+ * - preferred agent (`headerLimitAgent`), when visible and available;
+ * - else `limits_agent` → `chat_agent` → remaining visible available agents;
+ * - returns `null` when every available agent is hidden (the header shows the quiet restore button instead).
+ */
+export function effectiveHeaderLimitAgent(
+  ctx: HeaderLimitsContext,
+  available?: readonly AgentKind[],
+): AgentKind | null {
+  const vis = limitsVisibilityOf(ctx.settings);
+  const pool = available ? [...new Set(available)] : [...AGENT_KINDS];
+  const canPick = (a: AgentKind | null | undefined): a is AgentKind =>
+    !!a && pool.includes(a) && !isAgentHidden(a, vis);
+
+  const preferred = headerLimitAgent(ctx);
+  if (canPick(preferred)) return preferred;
+
+  const fixed = ctx.settings?.settings.limits_agent;
+  if (isAgentKind(fixed) && canPick(fixed)) return fixed;
+
+  const main = mainAgentOf(ctx.settings);
+  if (canPick(main)) return main;
+
+  for (const a of pool) if (canPick(a)) return a;
+  return null;
 }
 
 /**

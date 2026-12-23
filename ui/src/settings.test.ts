@@ -18,6 +18,7 @@ import { ApiError, rest } from './api';
 import { pickEffort, pickGroups, pickKey, pickLevels, pickName, parsePickKey } from './lib/modelchoice';
 import {
   CODEX_OLD_SERVER,
+  applyServerSettings,
   choose,
   chatPick,
   linkEffortShown,
@@ -32,7 +33,9 @@ import {
   noDisabledSkills,
   noHeaderLimits,
   noIdleSleep,
+  noLimitsVisibility,
   oldServer,
+  resetLimitsVisibility,
   resetSettingsSync,
   setAgyEffort,
   setAgyModel,
@@ -54,6 +57,9 @@ import {
   setLinkModel,
   setLinkPick,
   toggleBuiltinSkill,
+  toggleLimitsAgent,
+  toggleLimitsHeaderWindow,
+  toggleLimitsWindow,
 } from './settings';
 import { getState, resetStore } from './store';
 
@@ -662,5 +668,67 @@ describe('T-211: the model of linking and of the sessions — the chat menu’s 
     toggleBuiltinSkill('qed-visual', false);
     await tick();
     expect(getState().toasts.at(-1)?.message).toBe('Настройки встроенных скиллов не сохранены: базовый скилл нельзя выключить');
+  });
+
+  it('T-364: limits visibility/pinning helpers detect old server, preserve absent keys, reset cleanly and apply live WS sync', async () => {
+    const full = resp(null, 'max', {
+      limits_hidden_agents: [],
+      limits_hidden_windows: { antigravity: ['seven_day:Gemini 4 Argon'] },
+      limits_header_windows: {},
+    });
+    get.mockResolvedValueOnce(full);
+    await loadSettings();
+    expect(noLimitsVisibility(full)).toBe(false);
+    expect(noLimitsVisibility(resp(null))).toBe(true);
+
+    patch.mockImplementation(async (u: SettingsUpdate) => {
+      const cur = getState().settings ?? full;
+      return { ...cur, settings: { ...cur.settings, ...u } };
+    });
+
+    // Hiding Claude does not erase Antigravity's per-window settings
+    toggleLimitsAgent('claude', false);
+    expect(patch).toHaveBeenLastCalledWith({ limits_hidden_agents: ['claude'] });
+    await tick();
+    expect(getState().settings?.settings.limits_hidden_agents).toEqual(['claude']);
+    expect(getState().settings?.settings.limits_hidden_windows).toEqual({ antigravity: ['seven_day:Gemini 4 Argon'] });
+
+    // Toggling another Antigravity window preserves the temporarily absent Gemini 4 Argon key
+    toggleLimitsWindow('antigravity', 'five_hour:Claude и GPT', false);
+    expect(patch).toHaveBeenLastCalledWith({
+      limits_hidden_windows: { antigravity: ['seven_day:Gemini 4 Argon', 'five_hour:Claude и GPT'] },
+    });
+    await tick();
+
+    // Pinning Gemini windows in header
+    toggleLimitsHeaderWindow('antigravity', 'five_hour:Gemini', true);
+    expect(patch).toHaveBeenLastCalledWith({ limits_header_windows: { antigravity: ['five_hour:Gemini'] } });
+    await tick();
+
+    // Reset clears all three maps in one PATCH
+    resetLimitsVisibility();
+    expect(patch).toHaveBeenLastCalledWith({
+      limits_hidden_agents: [],
+      limits_hidden_windows: {},
+      limits_header_windows: {},
+    });
+    await tick();
+
+    // Live WebSocket settings sync updates store when idle
+    const pushed = resp(null, 'max', {
+      limits_hidden_agents: ['codex'],
+      limits_hidden_windows: {},
+      limits_header_windows: { antigravity: ['seven_day:Gemini'] },
+    });
+    applyServerSettings(pushed);
+    expect(getState().settings?.settings.limits_hidden_agents).toEqual(['codex']);
+    expect(getState().settings?.settings.limits_header_windows).toEqual({ antigravity: ['seven_day:Gemini'] });
+
+    // Refused save rolls back and shows limits visibility toast
+    patch.mockRejectedValueOnce(new ApiError(403, 'нужно право Настройки'));
+    toggleLimitsAgent('claude', false);
+    await tick();
+    expect(getState().settings?.settings.limits_hidden_agents).toEqual(['codex']);
+    expect(getState().toasts.at(-1)?.message).toBe('Настройка отображения лимитов не сохранена: нужно право Настройки');
   });
 });

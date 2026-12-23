@@ -90,7 +90,7 @@ import {
 } from './server-testkit.js';
 
 describe('qed serve (HTTP + WS)', () => {
-  const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [], git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default', chat_agent: 'claude', task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, discord_presence: false, discord_app_id: null, discord_project_whitelist: [], discord_games_extra: [], discord_games_ignore: [] };
+  const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [], git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default', chat_agent: 'claude', task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [], discord_games_extra: [], discord_games_ignore: [] };
   let root: string;
   let srv: RunningServer;
   let base: string;
@@ -871,6 +871,36 @@ human_reviewed: false
       clearSpy.mockRestore();
       await s2.close();
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('T-364: PATCH /api/settings persists limits visibility/pins and broadcasts live settings over WebSocket', async () => {
+    const file = srv.app.settingsFile;
+    const client = await ws();
+    await client.waitFor(isType('state'));
+    try {
+      const patch = {
+        limits_hidden_agents: ['claude'] as const,
+        limits_hidden_windows: { antigravity: ['five_hour:Claude и GPT', 'seven_day:Claude и GPT'] },
+        limits_header_windows: { antigravity: ['five_hour:Gemini', 'seven_day:Gemini'] },
+      };
+      const r = await api<SettingsResponse>(base, 'PATCH', '/api/settings', patch);
+      expect(r.status, r.text).toBe(200);
+      expect(r.body.settings.limits_hidden_agents).toEqual(['claude']);
+      expect(r.body.settings.limits_hidden_windows).toEqual(patch.limits_hidden_windows);
+      expect(r.body.settings.limits_header_windows).toEqual(patch.limits_header_windows);
+
+      const pushed = await client.waitFor(isType('settings'));
+      expect(pushed.settings.settings.limits_hidden_agents).toEqual(['claude']);
+      expect(pushed.settings.settings.limits_hidden_windows).toEqual(patch.limits_hidden_windows);
+      expect(pushed.settings.settings.limits_header_windows).toEqual(patch.limits_header_windows);
+
+      const got = await api<SettingsResponse>(base, 'GET', '/api/settings');
+      expect(got.status).toBe(200);
+      expect(got.body.settings.limits_hidden_agents).toEqual(['claude']);
+      expect(got.body.settings.limits_header_windows).toEqual(patch.limits_header_windows);
+    } finally {
+      fs.rmSync(file, { force: true });
     }
   });
 

@@ -5,7 +5,7 @@
  * a missing, broken or hand-edited file never stops them: a value this server does not know reads as «not chosen»,
  * keys it does not know are kept on write.
  */
-import { AGENT_KINDS, AGY_EFFORTS, ANSWER_STYLES, CODEX_EFFORTS, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, EFFORT_LEVELS, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LAUNCH_AGENT_SETTINGS, LIMIT_SLEEP_AT, PROFILE_ID_RE, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isCoreSkill, isEffortLevel, isLaunchAgentSetting, isModelValue, isOptionalSkill, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, type AgentKind, type AgyEffort, type AgyModel, type BoardSettings, type CodexModel, type EffortLevel, type HelperId, type ModelOption, type OptionalSkillName, type QedConfig, type SettingsResponse, type SettingsUpdate } from '../shared/api.js';
+import { AGENT_KINDS, AGY_EFFORTS, ANSWER_STYLES, CODEX_EFFORTS, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, EFFORT_LEVELS, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LAUNCH_AGENT_SETTINGS, LIMIT_SLEEP_AT, LIMIT_WINDOWS_PER_AGENT_MAX, PROFILE_ID_RE, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isCoreSkill, isEffortLevel, isLaunchAgentSetting, isModelValue, isOptionalSkill, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, type AgentKind, type AgyEffort, type AgyModel, type BoardSettings, type CodexModel, type EffortLevel, type HelperId, type LimitsWindowMap, type ModelOption, type OptionalSkillName, type QedConfig, type SettingsResponse, type SettingsUpdate } from '../shared/api.js';
 import { AGENT_LABEL, AGY_EFFORT_LABEL, ANSWER_STYLE_LABEL, CODEX_EFFORT_LABEL, EFFORT_LABEL, LAUNCH_AGENT_LABEL, idleSleepDuration } from '../shared/labels.js';
 import { agyChoiceProblem, agySplitChoice } from './agy/models.js';
 import { linkAi } from '../shared/schema.js';
@@ -152,6 +152,19 @@ export function parseSettingsUpdate(
     } else if (k === 'limits_agent') {
       if (v !== null && !isAgentKind(v)) return `агент лимитов в шапке ${JSON.stringify(v)} — нужен один из: ${AGENT_KINDS.join(', ')} (null — основной агент)`;
       out.limits_agent = v;
+    } else if (k === 'limits_hidden_agents') {
+      if (!Array.isArray(v)) return 'скрытые агенты лимитов — нужен список агентов';
+      const list: AgentKind[] = [];
+      for (const item of v) {
+        if (!isAgentKind(item)) return `скрытый агент лимитов ${JSON.stringify(item)} — нужен один из: ${AGENT_KINDS.join(', ')}`;
+        if (!list.includes(item)) list.push(item);
+      }
+      out.limits_hidden_agents = list;
+    } else if (k === 'limits_hidden_windows' || k === 'limits_header_windows') {
+      const label = k === 'limits_hidden_windows' ? 'скрытые окна лимитов' : 'закреплённые окна лимитов в шапке';
+      const parsed = parseLimitsWindowMap(v, label);
+      if (typeof parsed === 'string') return parsed;
+      out[k] = parsed;
     } else if (k === 'discord_presence') {
       if (typeof v !== 'boolean') return `статус в Discord ${JSON.stringify(v)} — нужно true или false`;
       out.discord_presence = v;
@@ -332,12 +345,46 @@ export function settingsLog(update: SettingsUpdate, s: BoardSettings, nameOf: (i
   if ('link_agy_effort' in update) out.push(`глубина Antigravity для названий и связей: ${s.link_agy_effort ? AGY_EFFORT_LABEL[s.link_agy_effort] : 'не выбрана, как в config.yaml проекта'}`);
   if ('limits_dynamic' in update) out.push(`лимиты в шапке по открытой сессии: ${s.limits_dynamic ? 'включены' : 'выключены'}`);
   if ('limits_agent' in update) out.push(`агент лимитов в шапке: ${s.limits_agent ? AGENT_LABEL[s.limits_agent] : `основной агент (${AGENT_LABEL[s.chat_agent]})`}`);
+  if ('limits_hidden_agents' in update)
+    out.push(`скрытые агенты в лимитах: ${s.limits_hidden_agents?.length ? s.limits_hidden_agents.map((a) => AGENT_LABEL[a]).join(', ') : 'нет — видны все'}`);
+  if ('limits_hidden_windows' in update) {
+    const n = countWindowMap(s.limits_hidden_windows);
+    out.push(`скрытые окна лимитов: ${n ? `${n} шт.` : 'нет — видны все'}`);
+  }
+  if ('limits_header_windows' in update) {
+    const n = countWindowMap(s.limits_header_windows);
+    out.push(`закреплённые окна в шапке: ${n ? `${n} шт.` : 'автовыбор'}`);
+  }
   if ('discord_presence' in update) out.push(`статус работы в Discord: ${s.discord_presence ? 'включён' : 'выключен'}`);
   if ('discord_app_id' in update) out.push(`Discord Application ID: ${s.discord_app_id ?? 'не задан'}`);
   if ('discord_project_whitelist' in update)
     out.push(`белый список проектов для Discord: ${s.discord_project_whitelist.length ? `${s.discord_project_whitelist.length} шт.` : 'пуст — названия скрыты'}`);
   if ('discord_games_extra' in update) out.push(`дополнительные игры для Discord: ${s.discord_games_extra.length} шт.`);
   if ('discord_games_ignore' in update) out.push(`исключения игр для Discord: ${s.discord_games_ignore.length} шт.`);
+  return out;
+}
+
+function countWindowMap(map: LimitsWindowMap | undefined): number {
+  if (!map) return 0;
+  let total = 0;
+  for (const list of Object.values(map)) if (Array.isArray(list)) total += list.length;
+  return total;
+}
+
+function parseLimitsWindowMap(v: unknown, label: string): LimitsWindowMap | string {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return `${label} — нужен объект по агентам`;
+  const out: LimitsWindowMap = {};
+  for (const [agent, list] of Object.entries(v as Record<string, unknown>)) {
+    if (!isAgentKind(agent)) return `${label}: неизвестный агент ${JSON.stringify(agent)} — нужен один из: ${AGENT_KINDS.join(', ')}`;
+    if (!Array.isArray(list)) return `${label} (${AGENT_LABEL[agent]}) — нужен список ключей окон`;
+    if (list.length > LIMIT_WINDOWS_PER_AGENT_MAX) return `${label} (${AGENT_LABEL[agent]}) — не больше ${LIMIT_WINDOWS_PER_AGENT_MAX} окон`;
+    const keys: string[] = [];
+    for (const item of list) {
+      if (!isValidLimitWindowKey(item)) return `${label} (${AGENT_LABEL[agent]}): неверный ключ окна ${JSON.stringify(item)}`;
+      if (!keys.includes(item)) keys.push(item);
+    }
+    if (keys.length) out[agent] = keys;
+  }
   return out;
 }
 

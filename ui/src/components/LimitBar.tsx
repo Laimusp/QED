@@ -2,8 +2,11 @@
  * Parts of both limits cards — Claude's (Limits.tsx) and the other models' (HelperLimits.tsx): the thin bar, the way a
  * card closes, a clock of half a minute.
  */
-import { useEffect, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useCallback, useEffect, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { limitLevel, pct } from '../lib/limits';
+
+/** Gap between the trigger and its card (the `.menu` offset) plus air to the window edge. */
+export const LIMITS_CARD_MARGIN = 6 + 16;
 
 /** Date.now(), again every `ms` (the times of the limits read in minutes). */
 export function useClock(ms = 30_000): number {
@@ -13,6 +16,43 @@ export function useClock(ms = 30_000): number {
     return () => clearInterval(t);
   }, [ms]);
   return now;
+}
+
+/**
+ * Measures available viewport space above/below `wrap` for a floating `.limits-card` and updates it on window resize
+ * so the card always fits inside the screen with a fixed header and scrollable body (MacBook 768–1599 px and wide PC).
+ */
+export function useCardPlacement(
+  open: boolean,
+  wrap: RefObject<HTMLElement | null>,
+  active: boolean,
+): { up: boolean; maxHeight: number | undefined; measure: () => void } {
+  const [place, setPlace] = useState<{ up: boolean; maxHeight: number }>({ up: false, maxHeight: 0 });
+  const measure = useCallback(() => {
+    if (!active) return;
+    const r = wrap.current?.getBoundingClientRect();
+    if (!r) return;
+    const vh = window.visualViewport?.height ?? window.innerHeight;
+    const above = r.top;
+    const below = vh - r.bottom;
+    const up = above > below;
+    const maxHeight = Math.max(160, Math.floor((up ? above : below) - LIMITS_CARD_MARGIN));
+    setPlace((prev) => (prev.up === up && prev.maxHeight === maxHeight ? prev : { up, maxHeight }));
+  }, [active, wrap]);
+
+  useEffect(() => {
+    if (!open || !active) return;
+    measure();
+    window.addEventListener('resize', measure);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', measure);
+    return () => {
+      window.removeEventListener('resize', measure);
+      vv?.removeEventListener('resize', measure);
+    };
+  }, [open, active, measure]);
+
+  return { up: active ? place.up : false, maxHeight: active && place.maxHeight ? place.maxHeight : undefined, measure };
 }
 
 /**

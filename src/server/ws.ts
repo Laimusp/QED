@@ -131,6 +131,8 @@ interface Client {
   draftsDue: boolean;
   /** this device's own info/permissions changed while hidden: send `me` on `presence` visible (T-341) */
   deviceDue: boolean;
+  /** board settings changed while hidden: send latest `settings` on `presence` visible (T-364) */
+  settingsDue: boolean;
   /** the project of the last state synced to this client */
   root: string | null;
 }
@@ -247,6 +249,7 @@ export function attachWs(server: http.Server | https.Server, app: App, log: (lin
   wss.on('error', (e) => log(`ws: ошибка сервера: ${e.message}`));
   const clients = new Set<Client>();
   let nextConnId = 0;
+  let lastSettings: string | null = null;
 
   /** The device has no access any more: its board shows the pairing screen instead of reconnecting. */
   const closeUnpaired = (c: Client): void => {
@@ -377,9 +380,11 @@ export function attachWs(server: http.Server | https.Server, app: App, log: (lin
       }
       return;
     }
+    if (msg.type === 'settings') lastSettings = text;
     for (const c of clients) {
       if (c.hidden) {
         if (msg.type === 'drafts') c.draftsDue = true;
+        if (msg.type === 'settings') c.settingsDue = true;
         continue;
       }
       sendRaw(c, text);
@@ -696,6 +701,7 @@ export function attachWs(server: http.Server | https.Server, app: App, log: (lin
       stateDue: false,
       draftsDue: false,
       deviceDue: false,
+      settingsDue: false,
       root: null,
     };
     clients.add(c);
@@ -826,6 +832,10 @@ export function attachWs(server: http.Server | https.Server, app: App, log: (lin
           c.deviceDue = false;
           const info = dev.deviceInfo?.(c.device) ?? null;
           if (info) send(c, { type: 'me', device: info });
+        }
+        if (c.settingsDue) {
+          c.settingsDue = false;
+          if (lastSettings) sendRaw(c, lastSettings);
         }
         for (const [session, sub] of c.chats) {
           if (!sub.paused) continue;

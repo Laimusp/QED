@@ -13,7 +13,7 @@ import { loadHelpers, startHelperLimits } from './helpers';
 import { startLimits } from './limits';
 import { startNotifications } from './notify';
 import { updateMeDevice } from './remote/access';
-import { loadCodexModels, loadModels, loadSettings } from './settings';
+import { applyServerSettings, loadCodexModels, loadModels, loadSettings } from './settings';
 import { acceptsInput, applyServer, clearAttention, closeCardMenu, closeTab, getState, isLive, openRecord, revived, selectTask, sessionById, sessionsById, setConn, setDockOpen, setPickerOpen, setSettingsTheme, subscribe, tabDropped } from './store';
 import mobileCss from './styles/mobile.css?inline';
 import { terminals } from './terminals';
@@ -61,6 +61,11 @@ export function boot(opts: BootOptions = {}): void {
       // live update of this device's own permissions/info (T-341)
       if (msg.type === 'me') {
         updateMeDevice(msg.device);
+        return;
+      }
+      // live sync of board settings changed on another device (T-364)
+      if (msg.type === 'settings') {
+        applyServerSettings(msg.settings);
         return;
       }
       // read before the store takes the message: the session ended until now

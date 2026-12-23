@@ -33,7 +33,7 @@ import {
   REVIEW_SEVERITY_FORMS,
   plural,
 } from '@shared/labels';
-import { NOT_STARTED_TEXT, limitLevel, pctText, resetText, shownUsed, type LimitLevel } from './limits';
+import { NOT_STARTED_TEXT, filterVisibleWindows, isAgentHidden, limitLevel, pctText, resetText, shownUsed, type LimitLevel, type LimitsVisibility } from './limits';
 import { clock, parseIso } from './time';
 
 /** A line of words for a hint: a sentence starts with a capital. */
@@ -174,8 +174,15 @@ export function shownHelperLimits(limits: HelperLimitsResponse | null, helpers: 
 }
 
 /** «Лимиты других моделей» (T-241, T-261): every shown model but the agent leading the header — its numbers are the main gauge. */
-export function otherModelLimits(list: readonly HelperLimits[], main: AgentKind): HelperLimits[] {
-  return list.filter((l) => l.id !== main);
+export function otherModelLimits(list: readonly HelperLimits[], main: AgentKind | null): HelperLimits[] {
+  return main ? list.filter((l) => l.id !== main) : [...list];
+}
+
+/** Applies display visibility (`limits_hidden_agents`, `limits_hidden_windows`, T-364) to other-model limits. */
+export function filterVisibleHelperLimits(list: readonly HelperLimits[], vis: LimitsVisibility): HelperLimits[] {
+  return list
+    .filter((l) => !isAgentHidden(l.id, vis))
+    .map((l) => ({ ...l, windows: filterVisibleWindows(l.id, l.windows, vis) }));
 }
 
 /**

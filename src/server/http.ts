@@ -1019,7 +1019,10 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     // Built-in skills sync across Claude Code, Codex and Antigravity for new sessions (T-351)
     if ('disabled_skills' in update) app.syncBuiltinSkills(settings);
     noteBoard();
-    sendJson(res, 200, boardSettings(app, settings));
+    const resp = boardSettings(app, settings);
+    // Live settings sync across connected PC, MacBook and phone boards (T-364)
+    app.broadcast({ type: 'settings', settings: resp });
+    sendJson(res, 200, resp);
     return;
   }
 

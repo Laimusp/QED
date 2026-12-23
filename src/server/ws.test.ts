@@ -509,4 +509,42 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
     const me = inbox.slice(mark).find((m): m is Extract<ServerMessage, { type: 'me' }> => m.type === 'me');
     expect(me?.device.permissions?.settings).toBe(true);
   });
+
+  it('T-364: pushes settings broadcast immediately to visible clients and defers it for hidden devices until wake', async () => {
+    const { remote } = deviceGate();
+    const { app } = makeRichApp();
+    const { port } = await listen(app, { remote, pingIntervalMs: 40, hiddenIdleMaxMs: 500 });
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?slim=1`, {
+      headers: { Origin: 'https://board.example', Host: 'board.example', Cookie: '__Host-qed=ok' },
+    });
+    cleanups.push(async () => ws.close());
+    const inbox: ServerMessage[] = [];
+    ws.on('message', (raw) => inbox.push(JSON.parse(String(raw)) as ServerMessage));
+    await new Promise<void>((r) => ws.once('open', () => r()));
+    await expect.poll(() => inbox.some((m) => m.type === 'state')).toBe(true);
+
+    const payload = {
+      settings: { limits_hidden_agents: ['claude'] },
+      inherited_effort: null,
+      link_inherited: { model: 'opus', effort: 'medium' },
+    } as unknown as Extract<ServerMessage, { type: 'settings' }>['settings'];
+    app.emit('message', { type: 'settings', settings: payload } satisfies ServerMessage);
+    await expect.poll(() => inbox.some((m) => m.type === 'settings')).toBe(true);
+
+    ws.send(JSON.stringify({ type: 'presence', visible: false }));
+    ws.send(JSON.stringify({ type: 'ping' }));
+    await expect.poll(() => inbox.some((m) => m.type === 'pong')).toBe(true);
+    const mark = inbox.length;
+
+    const updated = { ...payload, settings: { ...payload.settings, limits_hidden_agents: ['codex'] } };
+    app.emit('message', { type: 'settings', settings: updated } satisfies ServerMessage);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(inbox.slice(mark)).toEqual([]);
+
+    ws.send(JSON.stringify({ type: 'presence', visible: true }));
+    ws.send(JSON.stringify({ type: 'ping' }));
+    await expect.poll(() => inbox.slice(mark).some((m) => m.type === 'pong')).toBe(true);
+    const synced = inbox.slice(mark).find((m): m is Extract<ServerMessage, { type: 'settings' }> => m.type === 'settings');
+    expect(synced?.settings.settings.limits_hidden_agents).toEqual(['codex']);
+  });
 });

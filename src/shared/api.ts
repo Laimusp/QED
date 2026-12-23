@@ -916,6 +916,39 @@ export interface LimitWindow {
   resets_at: string | null;
 }
 
+/** Max length of a canonical limit window key (`five_hour`, `seven_day:Gemini`, `seven_day:Opus`, T-364). */
+export const LIMIT_WINDOW_KEY_MAX = 120;
+/** Max window keys stored per agent in `limits_hidden_windows` / `limits_header_windows` (T-364). */
+export const LIMIT_WINDOWS_PER_AGENT_MAX = 64;
+
+/** Per-agent map of canonical limit window keys (`~/.qed/settings.json`, T-364). */
+export type LimitsWindowMap = Partial<Record<AgentKind, string[]>>;
+
+/**
+ * Canonical window key shared across `/api/limits` (`LimitWindow`) and `/api/helpers/limits` (`HelperLimitWindow`) (T-364):
+ * `five_hour`, `seven_day`, `five_hour:Gemini`, `seven_day:Claude и GPT`, `seven_day:Opus` (`seven_day_model` normalises
+ * to `seven_day:<model>` so the same key matches Claude in both endpoints).
+ */
+export function canonicalWindowKey(w: Pick<LimitWindow, 'kind' | 'model'> | Pick<HelperLimitWindow, 'kind' | 'group'>): string {
+  const base: 'five_hour' | 'seven_day' = w.kind === 'five_hour' ? 'five_hour' : 'seven_day';
+  const raw = 'group' in w ? w.group : w.model;
+  const group = raw?.trim() ?? '';
+  return group ? `${base}:${group}` : base;
+}
+
+/** True when `v` is a well-formed canonical limit window key (`five_hour` | `seven_day`, optional `:<group>`). */
+export function isValidLimitWindowKey(v: unknown): v is string {
+  if (typeof v !== 'string' || v.length === 0 || v.length > LIMIT_WINDOW_KEY_MAX) return false;
+  if (v === 'five_hour' || v === 'seven_day') return true;
+  const sep = v.indexOf(':');
+  if (sep < 0) return false;
+  const base = v.slice(0, sep);
+  if (base !== 'five_hour' && base !== 'seven_day') return false;
+  const group = v.slice(sep + 1);
+  if (!group || group !== group.trim() || /[\r\n\t\0]/.test(group)) return false;
+  return true;
+}
+
 /**
  * Why there are no fresh numbers: `no-login` — Claude Code is not logged in with a subscription (no OAuth login, or
  * one that may not read usage); `expired` — Anthropic refused the stored login (Claude Code renews it with its next
@@ -1154,6 +1187,12 @@ export interface BoardSettings extends Record<LaunchAgentSetting, AgentKind | nu
   limits_dynamic: boolean;
   /** T-261: fixed agent shown in the header when `limits_dynamic` is off; null — the main agent (`chat_agent`) */
   limits_agent: AgentKind | null;
+  /** T-364: agents hidden from header limits, cards, tooltips and badge colour; never affects limit sleep or second opinion */
+  limits_hidden_agents?: AgentKind[];
+  /** T-364: canonical window keys hidden per agent (`five_hour`, `seven_day:Gemini`, `seven_day:Opus`) */
+  limits_hidden_windows?: LimitsWindowMap;
+  /** T-364: canonical window keys pinned to the wide desktop header per agent; empty falls back to `compactWindows` */
+  limits_header_windows?: LimitsWindowMap;
   /** T-316: publish live work status to local Discord Rich Presence (off by default; zero IPC/OS polling while off) */
   discord_presence: boolean;
   /** T-316: Discord Application ID (numeric snowflake) for local IPC handshake; null — not set */
@@ -3981,6 +4020,8 @@ export type ServerMessage =
   | { type: 'remote'; remote: RemoteStatus }
   /** to this device's own sockets only (T-341): its DeviceInfo changed (permissions, mini-agent, push) */
   | { type: 'me'; device: DeviceInfo }
+  /** board settings changed (`PATCH /api/settings`, T-364): live sync across connected PC, MacBook and phone boards */
+  | { type: 'settings'; settings: SettingsResponse }
   /** the chat of a session as it is now: the answer to `chat-open` (and after a gap the board cannot fill) */
   | { type: 'chat'; snapshot: ChatSnapshot }
   /**

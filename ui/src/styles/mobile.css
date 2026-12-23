@@ -329,7 +329,8 @@
   }
   /* «Доска / Граф» of the header as icons: the words go, the icons stay (their size is their own). Only here — the
      segments elsewhere (the settings) keep their words */
-  .topbar .seg button {
+  /* only the board/graph/sessions segment directly in .topbar is icon-only; segments inside .limits-card keep words */
+  .topbar > .seg button {
     font-size: 0;
     gap: 0;
     padding: 0 10px;
@@ -364,6 +365,23 @@
     min-width: 0;
     max-width: none;
     max-height: calc(var(--app-h, 100dvh) - var(--header-h) - 16px);
+  }
+  .topbar .limits-card .lc-head .btn.icon.ghost.sm,
+  .topbar .limits-card .lc-pin {
+    width: 44px;
+    height: 44px;
+  }
+  .topbar .limits-card .lim-switch,
+  .topbar .limits-card .lc-back {
+    min-height: 44px;
+  }
+  .topbar .limits-card .lc-cfg-seg {
+    height: 44px;
+  }
+  .topbar .limits-card .lc-cfg-seg button {
+    font-size: var(--fs-13);
+    height: 100%;
+    padding: 0 10px;
   }
   /* the spacer is 0 wide on a phone: one of its two gaps goes back to the project's name */
   .topbar .spacer {
@@ -1395,10 +1413,11 @@
   .topbar {
     --topbar-gap: 6px;
   }
-  .topbar .seg button {
+  .topbar > .seg button {
     padding: 0 8px;
   }
-  .topbar .btn.icon {
+  .topbar > .btn.icon,
+  .topbar > .limits-mini > .btn.icon {
     width: var(--ctl-sm);
   }
 }

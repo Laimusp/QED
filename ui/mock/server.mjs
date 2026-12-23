@@ -208,9 +208,15 @@ const boardSettings = {
   // T-201: Claude's messages to the phone — on by default
   claude_notify: true,
   // T-229: the main agent and Codex's model and level of new Codex conversations
-  chat_agent: arg('--agent', 'claude') === 'codex' ? 'codex' : 'claude',
+  chat_agent: arg('--agent', 'claude') === 'codex' ? 'codex' : arg('--agent', 'claude') === 'antigravity' ? 'antigravity' : 'claude',
   codex_model: null,
   codex_effort: null,
+  // T-261, T-364: header limits switching and per-agent/per-window display customization
+  limits_dynamic: true,
+  limits_agent: null,
+  limits_hidden_agents: [],
+  limits_hidden_windows: {},
+  limits_header_windows: {},
 };
 /** T-229: GET /api/codex/models scenario, and the sessions that run on Codex */
 const CODEX = arg('--codex', 'ok');
@@ -4536,10 +4542,18 @@ const server = http.createServer(async (req, res) => {
             if (v !== null && (CODEX !== 'ok' || !CODEX_MODELS.some((x) => x.value === v))) return json(res, 400, { error: `настройки: модели ${v} нет в списке Codex — выбери из списка` });
           } else if (k === 'codex_effort') {
             if (v !== null && !CODEX_EFFORTS.includes(v)) return json(res, 400, { error: `настройки: глубина Codex ${JSON.stringify(v)} — нужна одна из: ${CODEX_EFFORTS.join(', ')} (null — не выбрана)` });
+          } else if (k === 'limits_dynamic') {
+            if (typeof v !== 'boolean') return json(res, 400, { error: `настройки: limits_dynamic — нужно true или false` });
+          } else if (k === 'limits_agent') {
+            if (v !== null && !['claude', 'codex', 'antigravity'].includes(v)) return json(res, 400, { error: `настройки: неверный агент ${JSON.stringify(v)}` });
+          } else if (k === 'limits_hidden_agents') {
+            if (!Array.isArray(v) || v.some((a) => !['claude', 'codex', 'antigravity'].includes(a))) return json(res, 400, { error: 'настройки: неверный список скрытых агентов' });
+          } else if (k === 'limits_hidden_windows' || k === 'limits_header_windows') {
+            if (!v || typeof v !== 'object' || Array.isArray(v)) return json(res, 400, { error: `настройки: ${k} — нужен объект` });
           } else return json(res, 400, { error: `настройки: неизвестная настройка ${k}` });
         }
         if (LATENCY_MS) await new Promise((r) => setTimeout(r, LATENCY_MS));
-        for (const k of ['chat_effort', 'link_model', 'link_effort', 'link_profile', 'chat_model', 'chat_profile', 'limit_sleep', 'idle_sleep', 'idle_sleep_minutes', 'chat_loose', 'claude_notify', 'chat_agent', 'codex_model', 'codex_effort']) if (k in body) boardSettings[k] = body[k];
+        for (const k of ['chat_effort', 'link_model', 'link_effort', 'link_profile', 'chat_model', 'chat_profile', 'limit_sleep', 'idle_sleep', 'idle_sleep_minutes', 'chat_loose', 'claude_notify', 'chat_agent', 'codex_model', 'codex_effort', 'limits_dynamic', 'limits_agent', 'limits_hidden_agents', 'limits_hidden_windows', 'limits_header_windows']) if (k in body) boardSettings[k] = body[k];
         // T-211: a model clears the profile of its pair and back, as the real server does
         for (const [m, pr] of [['link_model', 'link_profile'], ['chat_model', 'chat_profile']]) {
           if (body[m] != null && !(pr in body)) boardSettings[pr] = null;
@@ -4553,12 +4567,14 @@ const server = http.createServer(async (req, res) => {
         }
         log('settings', JSON.stringify(boardSettings));
       }
-      return json(res, 200, {
+      const resp = {
         settings: { ...boardSettings },
         inherited_effort: INHERITED_EFFORT,
         link_inherited: LINK_INHERITED,
         ...(OLD_SERVER ? {} : { session_agents: ['claude', 'codex', 'antigravity'] }),
-      });
+      };
+      if (m === 'PATCH') broadcast({ type: 'settings', settings: resp });
+      return json(res, 200, resp);
     }
     // T-329: a picture attached by the person to a chat message (`GET|HEAD /api/sessions/:id/image?item=&index=`)
     if ((m === 'GET' || m === 'HEAD') && /^\/api\/sessions\/[^/]+\/image$/.test(p)) {

@@ -2,9 +2,11 @@
  * Claude subscription limits for the board (GET /api/limits): levels, the windows of the compact block, reset,
  * pace and «updated» texts. Pure functions, `now` is a parameter — tests pin the clock.
  */
-import { LIMIT_WINDOW_MS, type LimitWindow, type LimitWindowKind, type LimitsResponse } from '@shared/api';
+import { AGENT_KINDS, LIMIT_WINDOW_MS, canonicalWindowKey, type AgentKind, type BoardSettings, type HelperInfo, type HelperLimitWindow, type HelperLimits, type LimitWindow, type LimitWindowKind, type LimitsResponse, type LimitsWindowMap, type SettingsResponse } from '@shared/api';
 import { LIMIT_WINDOW_LABEL, LIMIT_WINDOW_SHORT_LABEL, limitWindowLabel, plural } from '@shared/labels';
 import { clock, parseIso } from './time';
+
+export { canonicalWindowKey };
 
 export type LimitLevel = 'ok' | 'warn' | 'err';
 /** From this share the bar turns amber: under a third of the window is left — time to plan. */
@@ -94,6 +96,207 @@ export function compactWindows(windows: readonly LimitWindow[], now = Date.now()
 /** A stable key of a window: kind, plus the model for per-model weeks. */
 export function windowKey(w: LimitWindow): string {
   return w.model ? `${w.kind}:${w.model}` : w.kind;
+}
+
+/** Human label reconstructed from a canonical window key (`five_hour`, `seven_day:Gemini`, `seven_day:Opus`, T-364). */
+export function windowKeyLabel(key: string, agent?: AgentKind): string {
+  const sep = key.indexOf(':');
+  const base = (sep < 0 ? key : key.slice(0, sep)) as 'five_hour' | 'seven_day';
+  const group = sep < 0 ? '' : key.slice(sep + 1).trim();
+  if (!group) return LIMIT_WINDOW_LABEL[base] ?? key;
+  if (agent === 'claude' && base === 'seven_day') return `${LIMIT_WINDOW_LABEL.seven_day}, ${group}`;
+  const kind = LIMIT_WINDOW_LABEL[base] ?? base;
+  return `${group} · ${kind.charAt(0).toLowerCase()}${kind.slice(1)}`;
+}
+
+/** Display-only visibility and header pinning settings for limits UI (T-364). */
+export interface LimitsVisibility {
+  hiddenAgents: readonly AgentKind[];
+  hiddenWindows: Readonly<LimitsWindowMap>;
+  headerWindows: Readonly<LimitsWindowMap>;
+}
+
+export const EMPTY_LIMITS_VISIBILITY: LimitsVisibility = {
+  hiddenAgents: [],
+  hiddenWindows: {},
+  headerWindows: {},
+};
+
+/** Extracts limits visibility preferences from `SettingsResponse` (missing/older server → all visible, smart header). */
+export function limitsVisibilityOf(settings: SettingsResponse | { settings?: Partial<BoardSettings> } | null | undefined): LimitsVisibility {
+  const st = settings?.settings;
+  if (!st) return EMPTY_LIMITS_VISIBILITY;
+  return {
+    hiddenAgents: Array.isArray(st.limits_hidden_agents) ? st.limits_hidden_agents : [],
+    hiddenWindows: st.limits_hidden_windows && typeof st.limits_hidden_windows === 'object' ? st.limits_hidden_windows : {},
+    headerWindows: st.limits_header_windows && typeof st.limits_header_windows === 'object' ? st.limits_header_windows : {},
+  };
+}
+
+/** True when any agent or window is hidden or any header window is explicitly pinned (controls «Сбросить» button). */
+export function hasLimitsCustomizations(vis: LimitsVisibility): boolean {
+  if (vis.hiddenAgents.length > 0) return true;
+  for (const list of Object.values(vis.hiddenWindows)) if (list && list.length > 0) return true;
+  for (const list of Object.values(vis.headerWindows)) if (list && list.length > 0) return true;
+  return false;
+}
+
+export function isAgentHidden(agent: AgentKind, vis: LimitsVisibility): boolean {
+  return vis.hiddenAgents.includes(agent);
+}
+
+export function isWindowHidden(agent: AgentKind, key: string, vis: LimitsVisibility): boolean {
+  return vis.hiddenWindows[agent]?.includes(key) ?? false;
+}
+
+export function isWindowPinned(agent: AgentKind, key: string, vis: LimitsVisibility): boolean {
+  return vis.headerWindows[agent]?.includes(key) ?? false;
+}
+
+/** Filters windows of `agent` by display visibility (`limits_hidden_agents` and `limits_hidden_windows`, T-364). */
+export function filterVisibleWindows<T extends Pick<LimitWindow, 'kind' | 'model'> | Pick<HelperLimitWindow, 'kind' | 'group'>>(
+  agent: AgentKind,
+  windows: readonly T[],
+  vis: LimitsVisibility,
+): T[] {
+  if (isAgentHidden(agent, vis)) return [];
+  const hidden = vis.hiddenWindows[agent];
+  if (!hidden?.length) return [...windows];
+  return windows.filter((w) => !hidden.includes(canonicalWindowKey(w)));
+}
+
+/**
+ * Windows shown in the compact header bar (>= 1600 px) for `agent` (T-364):
+ * - filters out hidden windows first;
+ * - if the user pinned one or more currently visible windows (`limits_header_windows[agent]`), shows exactly those;
+ * - otherwise falls back to smart `compactWindows` over the remaining visible windows.
+ */
+export function headerCompactWindows(
+  agent: AgentKind,
+  windows: readonly LimitWindow[],
+  vis: LimitsVisibility,
+  now = Date.now(),
+  fetchedAt?: string | null,
+): LimitWindow[] {
+  const visible = filterVisibleWindows(agent, windows, vis);
+  const pinned = vis.headerWindows[agent];
+  if (pinned?.length) {
+    const picked = visible.filter((w) => pinned.includes(canonicalWindowKey(w)));
+    if (picked.length > 0) return picked;
+  }
+  return compactWindows(visible, now, fetchedAt);
+}
+
+/** One window row inside the interactive limits customization panel (T-364). */
+export interface LimitCatalogWindow {
+  key: string;
+  label: string;
+  /** current displayed share (0…100); null when unknown, reset passed, or temporarily absent */
+  used: number | null;
+  /** true when the window is present in the latest provider response; false = saved in settings while temporarily absent */
+  present: boolean;
+  visible: boolean;
+  pinned: boolean;
+}
+
+/** One agent block inside the interactive limits customization panel (T-364). */
+export interface LimitCatalogAgent {
+  agent: AgentKind;
+  visible: boolean;
+  windows: LimitCatalogWindow[];
+}
+
+const DEFAULT_AGENT_WINDOWS: Record<AgentKind, readonly string[]> = {
+  claude: ['five_hour', 'seven_day'],
+  codex: ['five_hour', 'seven_day'],
+  antigravity: ['five_hour:Gemini', 'seven_day:Gemini', 'five_hour:Claude и GPT', 'seven_day:Claude и GPT'],
+};
+
+/**
+ * Builds the stable catalog of known agents and their windows for the customize panel (limits cards & Settings → Сессии, T-364).
+ * Order starts with `leadAgent` (preferred agent ignoring hidden state so toggling switches never jumps cards around).
+ * Preserves temporarily absent keys saved in `limits_hidden_windows` / `limits_header_windows`.
+ */
+export function buildLimitsCatalog(opts: {
+  leadAgent: AgentKind;
+  visibility: LimitsVisibility;
+  claudeLimits?: LimitsResponse | null;
+  helperLimits?: readonly HelperLimits[];
+  helpers?: readonly HelperInfo[] | null;
+  sessionAgents?: readonly AgentKind[] | null;
+  now?: number;
+}): LimitCatalogAgent[] {
+  const { leadAgent, visibility, claudeLimits, helperLimits = [], helpers, sessionAgents, now = Date.now() } = opts;
+  const order: AgentKind[] = [leadAgent, ...AGENT_KINDS.filter((a) => a !== leadAgent)];
+  const helperById = new Map(helperLimits.map((l) => [l.id, l]));
+  const infoById = new Map((helpers ?? []).map((h) => [h.id, h]));
+
+  const hasSavedFor = (a: AgentKind): boolean =>
+    visibility.hiddenAgents.includes(a) ||
+    Boolean(visibility.hiddenWindows[a]?.length) ||
+    Boolean(visibility.headerWindows[a]?.length);
+
+  const isKnownAgent = (a: AgentKind): boolean => {
+    if (a === leadAgent || hasSavedFor(a)) return true;
+    if (a === 'claude' && claudeLimits) return true;
+    if (helperById.has(a)) return true;
+    if (sessionAgents?.includes(a)) return true;
+    const info = infoById.get(a);
+    if (info) return info.state !== 'missing';
+    // When neither helpers nor sessionAgents metadata has loaded, offer all agents so settings remain usable.
+    return !helpers && !sessionAgents;
+  };
+
+  return order.filter(isKnownAgent).map((agent) => {
+    const windows: LimitCatalogWindow[] = [];
+    const seen = new Set<string>();
+    const addWindow = (key: string, label: string, used: number | null, present: boolean) => {
+      if (seen.has(key)) return;
+      seen.add(key);
+      windows.push({
+        key,
+        label,
+        used,
+        present,
+        visible: !isWindowHidden(agent, key, visibility),
+        pinned: isWindowPinned(agent, key, visibility),
+      });
+    };
+
+    if (agent === 'claude' && claudeLimits?.windows.length) {
+      for (const w of claudeLimits.windows) {
+        addWindow(canonicalWindowKey(w), displayWindowLabel(w), shownUsed(w, now, claudeLimits.fetched_at), true);
+      }
+    } else {
+      const hl = helperById.get(agent);
+      if (hl?.windows.length) {
+        for (const w of hl.windows) {
+          const key = canonicalWindowKey(w);
+          const label = agent === 'claude' && w.kind === 'seven_day' && w.group.trim()
+            ? `${LIMIT_WINDOW_LABEL.seven_day}, ${w.group.trim()}`
+            : windowKeyLabel(key, agent);
+          addWindow(key, label, shownUsed(w, now, hl.fetched_at), true);
+        }
+      }
+    }
+
+    if (windows.length === 0) {
+      for (const key of DEFAULT_AGENT_WINDOWS[agent]) {
+        addWindow(key, windowKeyLabel(key, agent), null, false);
+      }
+    }
+
+    // Keep temporarily absent keys that already have saved visibility or pin preferences so the user can still manage them.
+    for (const key of [...(visibility.hiddenWindows[agent] ?? []), ...(visibility.headerWindows[agent] ?? [])]) {
+      addWindow(key, windowKeyLabel(key, agent), null, false);
+    }
+
+    return {
+      agent,
+      visible: !isAgentHidden(agent, visibility),
+      windows,
+    };
+  });
 }
 
 /**

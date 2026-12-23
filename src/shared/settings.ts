@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_AGENT, DEFAULT_ANSWER_STYLE, DEFAULT_PROFILE_SEND_MODE, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, IDLE_SLEEP_MINUTES_DEFAULT, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isEffortLevel, isModelValue, isOptionalSkill, isProfileLevel, isProfilePromptMode, isProfileSendMode, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, PROFILE_ID_RE, PROFILE_NAME_MAX, PROFILES_MAX, providerModelProfileId, type AgentRole, type AgyEffort, type BoardSettings, type CodexEffort, type EffortLevel, type ModelProfile } from './api.js';
+import { DEFAULT_AGENT, DEFAULT_ANSWER_STYLE, DEFAULT_PROFILE_SEND_MODE, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, IDLE_SLEEP_MINUTES_DEFAULT, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LIMIT_WINDOWS_PER_AGENT_MAX, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isEffortLevel, isModelValue, isOptionalSkill, isProfileLevel, isProfilePromptMode, isProfileSendMode, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, PROFILE_ID_RE, PROFILE_NAME_MAX, PROFILES_MAX, providerModelProfileId, type AgentKind, type AgentRole, type AgyEffort, type BoardSettings, type CodexEffort, type EffortLevel, type LimitsWindowMap, type ModelProfile } from './api.js';
 import { rolesFromRaw } from './roles.js';
 import { setStartAtTimeZoneReader, validTimeZone } from './startat.js';
 
@@ -64,6 +64,39 @@ function stringListOf(v: unknown, normalize: (item: unknown) => string | null): 
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(norm);
+  }
+  return out;
+}
+
+function limitAgentsListOf(v: unknown): AgentKind[] {
+  if (!Array.isArray(v)) return [];
+  const out: AgentKind[] = [];
+  for (const item of v) {
+    if (isAgentKind(item) && !out.includes(item)) out.push(item);
+  }
+  return out;
+}
+
+function normalizeLimitWindowKey(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const trimmed = v.trim();
+  const sep = trimmed.indexOf(':');
+  const norm = sep < 0 ? trimmed : `${trimmed.slice(0, sep).trim()}:${trimmed.slice(sep + 1).trim()}`;
+  return isValidLimitWindowKey(norm) ? norm : null;
+}
+
+function limitWindowMapOf(v: unknown): LimitsWindowMap {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+  const out: LimitsWindowMap = {};
+  for (const [k, list] of Object.entries(v as Record<string, unknown>)) {
+    if (!isAgentKind(k) || !Array.isArray(list)) continue;
+    const keys: string[] = [];
+    for (const item of list) {
+      if (keys.length >= LIMIT_WINDOWS_PER_AGENT_MAX) break;
+      const norm = normalizeLimitWindowKey(item);
+      if (norm && !keys.includes(norm)) keys.push(norm);
+    }
+    if (keys.length) out[k] = keys;
   }
   return out;
 }
@@ -147,6 +180,10 @@ export function settingsFromRaw(raw: Record<string, unknown>): BoardSettings {
     // on unless switched off (T-261): the header limits follow the open chat or task
     limits_dynamic: raw.limits_dynamic !== false,
     limits_agent: isAgentKind(raw.limits_agent) ? raw.limits_agent : null,
+    // display-only visibility and header pinning (T-364): empty = all agents and windows visible, smart header selection
+    limits_hidden_agents: limitAgentsListOf(raw.limits_hidden_agents),
+    limits_hidden_windows: limitWindowMapOf(raw.limits_hidden_windows),
+    limits_header_windows: limitWindowMapOf(raw.limits_header_windows),
     // off unless switched on (T-316): Discord Rich Presence and OS window/game polling stay completely inactive
     discord_presence: raw.discord_presence === true,
     discord_app_id: typeof raw.discord_app_id === 'string' && DISCORD_APP_ID_RE.test(raw.discord_app_id.trim()) ? raw.discord_app_id.trim() : null,

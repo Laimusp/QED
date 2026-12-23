@@ -6,7 +6,7 @@
  * The model list of «Названия и связи задач» comes from GET /api/models — Claude Code's own list, kept by the server;
  * Codex's (T-229) from GET /api/codex/models.
  */
-import { EFFORT_LEVELS, OPTIONAL_SKILLS, clampEffort, isAgentKind, isAnswerStyle, isLaunchAgentSetting, type AgentKind, type AgyEffort, type AnswerStyle, type CodexEffort, type EffortLevel, type LaunchAgentSetting, type ModelOption, type OptionalSkillName, type SettingsResponse, type SettingsUpdate } from '@shared/api';
+import { AGENT_KINDS, EFFORT_LEVELS, OPTIONAL_SKILLS, clampEffort, isAgentKind, isAnswerStyle, isLaunchAgentSetting, isValidLimitWindowKey, type AgentKind, type AgyEffort, type AnswerStyle, type CodexEffort, type EffortLevel, type LaunchAgentSetting, type LimitsWindowMap, type ModelOption, type OptionalSkillName, type SettingsResponse, type SettingsUpdate } from '@shared/api';
 import { ApiError, rest } from './api';
 import { validTimeZone } from '@shared/startat';
 import { linkAgentOf } from './lib/agent';
@@ -44,6 +44,13 @@ export async function loadSettings(): Promise<void> {
     if (at !== epoch || saving) return;
     setState({ settingsError: readError(e) });
   }
+}
+
+/** Live settings broadcast over WebSocket (`type: 'settings'`, T-364): keeps PC, MacBook and phone boards in sync. */
+export function applyServerSettings(r: SettingsResponse): void {
+  confirmed = r;
+  if (saving || pending) return;
+  setState({ settings: r, settingsError: null, settingsSaveError: null });
 }
 
 /** Claude Code's model list; the server answers from its copy (the first read starts Claude Code, ~1 s). */
@@ -121,6 +128,87 @@ export function setLimitsAgent(agent: AgentKind): void {
 /** A server from before T-261: its settings have no `limits_dynamic` (it would refuse the field). */
 export function noHeaderLimits(s: SettingsResponse): boolean {
   return typeof s.settings.limits_dynamic !== 'boolean';
+}
+
+/** A server from before T-364: its settings have no per-agent/per-window limits visibility fields. */
+export function noLimitsVisibility(s: SettingsResponse): boolean {
+  return (
+    !Array.isArray(s.settings.limits_hidden_agents) ||
+    !s.settings.limits_hidden_windows ||
+    typeof s.settings.limits_hidden_windows !== 'object' ||
+    !s.settings.limits_header_windows ||
+    typeof s.settings.limits_header_windows !== 'object'
+  );
+}
+
+function cleanWindowMap(map: LimitsWindowMap): LimitsWindowMap {
+  const out: LimitsWindowMap = {};
+  for (const agent of AGENT_KINDS) {
+    const list = map[agent];
+    if (!Array.isArray(list)) continue;
+    const keys: string[] = [];
+    for (const k of list) if (isValidLimitWindowKey(k) && !keys.includes(k)) keys.push(k);
+    if (keys.length) out[agent] = keys;
+  }
+  return out;
+}
+
+/** Sets the full list of hidden agents in limits UI (`limits_hidden_agents`, T-364). */
+export function setLimitsHiddenAgents(agents: readonly AgentKind[]): void {
+  const unique = AGENT_KINDS.filter((a) => agents.includes(a));
+  choose({ limits_hidden_agents: unique });
+}
+
+/** Sets hidden windows per agent (`limits_hidden_windows`, T-364). */
+export function setLimitsHiddenWindows(map: LimitsWindowMap): void {
+  choose({ limits_hidden_windows: cleanWindowMap(map) });
+}
+
+/** Sets header-pinned windows per agent (`limits_header_windows`, T-364). */
+export function setLimitsHeaderWindows(map: LimitsWindowMap): void {
+  choose({ limits_header_windows: cleanWindowMap(map) });
+}
+
+/** Shows or hides an agent in limits UI without erasing its individual window settings (T-364). */
+export function toggleLimitsAgent(agent: AgentKind, visible: boolean): void {
+  const s = getState().settings;
+  if (!s || noLimitsVisibility(s)) return;
+  const cur = s.settings.limits_hidden_agents ?? [];
+  const next = visible ? cur.filter((a) => a !== agent) : cur.includes(agent) ? cur : [...cur, agent];
+  setLimitsHiddenAgents(next);
+}
+
+/** Shows or hides one canonical window of an agent, keeping temporarily absent keys intact (T-364). */
+export function toggleLimitsWindow(agent: AgentKind, key: string, visible: boolean): void {
+  const s = getState().settings;
+  if (!s || noLimitsVisibility(s) || !isValidLimitWindowKey(key)) return;
+  const curMap = s.settings.limits_hidden_windows ?? {};
+  const cur = curMap[agent] ?? [];
+  const nextList = visible ? cur.filter((k) => k !== key) : cur.includes(key) ? cur : [...cur, key];
+  const nextMap: LimitsWindowMap = { ...curMap };
+  if (nextList.length) nextMap[agent] = nextList;
+  else delete nextMap[agent];
+  setLimitsHiddenWindows(nextMap);
+}
+
+/** Pins or unpins one canonical window of an agent in the wide header bar (T-364). */
+export function toggleLimitsHeaderWindow(agent: AgentKind, key: string, pinned: boolean): void {
+  const s = getState().settings;
+  if (!s || noLimitsVisibility(s) || !isValidLimitWindowKey(key)) return;
+  const curMap = s.settings.limits_header_windows ?? {};
+  const cur = curMap[agent] ?? [];
+  const nextList = pinned ? (cur.includes(key) ? cur : [...cur, key]) : cur.filter((k) => k !== key);
+  const nextMap: LimitsWindowMap = { ...curMap };
+  if (nextList.length) nextMap[agent] = nextList;
+  else delete nextMap[agent];
+  setLimitsHeaderWindows(nextMap);
+}
+
+/** Clears all hidden agents, hidden windows and header pins back to defaults (T-364). */
+export function resetLimitsVisibility(): void {
+  const s = getState().settings;
+  if (!s || noLimitsVisibility(s)) return;
+  choose({ limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {} });
 }
 
 /** A server from before the Codex sessions: its settings have no `chat_agent` (it would refuse the field). */
@@ -391,7 +479,7 @@ export function choose(update: SettingsUpdate): void {
     Object.entries(update).filter(([k, v]) => {
       const cur = s.settings[k as keyof SettingsUpdate] ?? null;
       const next = v ?? null;
-      if (Array.isArray(cur) && Array.isArray(next)) return JSON.stringify(cur) !== JSON.stringify(next);
+      if (cur && next && typeof cur === 'object' && typeof next === 'object') return JSON.stringify(cur) !== JSON.stringify(next);
       return cur !== next;
     }),
   ) as SettingsUpdate;
@@ -412,6 +500,7 @@ function whatFailed(u: SettingsUpdate): string {
   if (keys.every((k) => k === 'link_codex_model' || k === 'link_codex_profile')) return 'Модель Codex для названий и связей не сохранена';
   if (keys.every((k) => k === 'agy_model' || k === 'agy_provider' || k === 'agy_profile')) return 'Модель Antigravity не сохранена';
   if (keys.every((k) => k === 'link_agy_model' || k === 'link_agy_profile')) return 'Модель Antigravity для названий и связей не сохранена';
+  if (keys.every((k) => k === 'limits_hidden_agents' || k === 'limits_hidden_windows' || k === 'limits_header_windows')) return 'Настройка отображения лимитов не сохранена';
   if (keys.length > 1) return 'Настройки не сохранены';
   if ('chat_agent' in u) return 'Основной агент не сохранён';
   if (keys.some(isLaunchAgentSetting)) return 'Агент для запуска не сохранён';

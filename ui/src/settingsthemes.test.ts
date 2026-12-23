@@ -125,6 +125,25 @@ it('shows host policies on the PC and points paired devices to their location un
   expect(allowedSessions).toContain('Отключённые серверы MCP');
   expect(allowedSessions).toContain('Часовой пояс задач');
   expect(allowedSessions).toContain('Семейство моделей Antigravity');
+  expect(allowedSessions).toContain('Лимиты в шапке');
+
+  // T-364: limits customization block renders in «Настройки → Сессии» when server supports header limits
+  setState({
+    settings: {
+      ...settings,
+      settings: {
+        ...settings.settings,
+        limits_dynamic: true,
+        limits_agent: null,
+        limits_hidden_agents: [],
+        limits_hidden_windows: {},
+        limits_header_windows: {},
+      },
+    } as SettingsResponse,
+  });
+  const withLimitsCfg = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'claude'), current: 'claude' });
+  expect(withLimitsCfg).toContain('Агенты и окна в лимитах');
+  expect(withLimitsCfg).toContain('role="switch"');
 
   const allowedNetwork = html({ themes: networkOnly, current: 'network' });
   expect(allowedNetwork).toContain('Проверять обновления');
