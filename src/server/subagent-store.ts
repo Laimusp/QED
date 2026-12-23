@@ -6,7 +6,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgyEffort, ChatAgent, CodexEffort } from '../shared/api.js';
+import type { AgyEffort, ChatAgent, CodexEffort, SubagentStatus } from '../shared/api.js';
 import { writeFileAtomic } from '../shared/store.js';
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -15,6 +15,9 @@ const MAX_CHILDREN_PER_PARENT = 200;
 export interface PersistedSubagent {
   parent: string;
   agent: ChatAgent;
+  /** Unlike a plaque, a wait distinguishes interruption by the user from a closed session. */
+  status?: SubagentStatus;
+  request_id?: string;
   /** All parent tool_use ids bound to this child (initial launch + resumed calls, T-307). */
   tool_uses?: string[];
   cwd: string;
@@ -117,7 +120,9 @@ export class SubagentStore {
     if (!isSafeId(parent)) return;
     const list = [...map.values()];
     if (list.length > MAX_CHILDREN_PER_PARENT) {
-      list.sort((a, b) => (a.agent.started < b.agent.started ? -1 : a.agent.started > b.agent.started ? 1 : 0));
+      // A slow active branch must not lose its launch policy or its bindings to newer finished calls.
+      const active = (r: PersistedSubagent) => Number(r.agent.state === 'running' || r.agent.state === 'needs_input');
+      list.sort((a, b) => active(a) - active(b) || String(a.agent.started).localeCompare(String(b.agent.started)));
       const dropped = list.splice(0, list.length - MAX_CHILDREN_PER_PARENT);
       const idx = this.loadIndex();
       let indexDirty = false;

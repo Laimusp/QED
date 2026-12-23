@@ -612,7 +612,10 @@ export class AgySession {
     if (this.isWorking()) return;
     const info = this.app.info(this.id);
     if (this.sessionId && info && this.turnSeen) {
-      if (!this.serverPort && (info.state === 'running' || info.state === 'starting')) this.scheduleTurnEnd(this.endOfTurn());
+      // The old board may still show an approval that was answered just before disconnect.
+      // Only a settled journal with no pending approval can take its place.
+      const missedApproval = info.parent_session && info.state === 'needs_input' && !this.ask;
+      if (!this.serverPort && (info.state === 'running' || info.state === 'starting' || missedApproval)) this.scheduleTurnEnd(this.endOfTurn());
       else if (
         (info.state === 'background' || (this.serverPort && info.state === 'running' && this.replaySelf)) &&
         !this.bg.hasAwaited() &&

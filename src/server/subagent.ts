@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { takeChildHook } from '../shared/subagent-hook.js';
 import {
   AGY_EFFORTS,
   SUBAGENT_DEPTH_MAX,
@@ -282,7 +283,35 @@ function sleep(ms: number): Promise<void> {
 
 export { subagentClaudeSettings } from './sessions.js';
 
+/** Only for a planned hand-off to the next server, in the terminal holder's memory.
+ * The initial prompt is never written to the plaque history or sent again after submission. */
+export interface KeptSubagent {
+  startedMs: number;
+  status: SubagentStatus;
+  readOnly: boolean;
+  startedSeen: boolean;
+  requestId?: string;
+  toolUses?: string[];
+  pendingPrompt?: string;
+  pendingStop?: { answer: string; transcript: string; offset: number };
+  pendingAgyAnswer?: string;
+  result?: string;
+  error?: string;
+}
+
+export function isKeptSubagent(value: unknown): value is KeptSubagent {
+  if (!value || typeof value !== 'object') return false;
+  const s = value as Partial<KeptSubagent>;
+  const stop = s.pendingStop;
+  return Number.isFinite(s.startedMs) && typeof s.readOnly === 'boolean' && typeof s.startedSeen === 'boolean' &&
+    !!s.status && ['running', 'needs_input', 'done', 'interrupted', 'failed', 'stopped'].includes(s.status) &&
+    [s.pendingPrompt, s.pendingAgyAnswer, s.result, s.error, s.requestId].every((v) => v === undefined || typeof v === 'string') &&
+    (s.toolUses === undefined || (Array.isArray(s.toolUses) && s.toolUses.every((v) => typeof v === 'string'))) &&
+    (stop === undefined || (!!stop && typeof stop.answer === 'string' && typeof stop.transcript === 'string' && Number.isSafeInteger(stop.offset) && stop.offset >= 0));
+}
+
 interface SubagentRun {
+  requestId?: string;
   id: string;
   parent: string;
   agent: SubagentProgram;
@@ -318,6 +347,9 @@ interface SubagentRun {
   role?: RoleCallInfo;
   /** T-302: initial prompt queued for delivery via `sendChat` once Claude Code fires `SessionStart` (never passed in argv) */
   pendingPrompt?: string;
+  delivering?: boolean;
+  pendingStop?: KeptSubagent['pendingStop'];
+  pendingAgyAnswer?: string;
   /** T-302: whether Claude Code has shown signs of life (`SessionStart` / any hook / journal output) */
   startedSeen: boolean;
   /** T-302: silent-start watchdog timer for Claude Code children */
@@ -358,6 +390,11 @@ function defaultDesc(prompt: string): string {
 
 function isActiveSubagentStatus(status: SubagentStatus): boolean {
   return status === 'running' || status === 'needs_input';
+}
+
+function storedStatus(rec: PersistedSubagent): SubagentStatus {
+  if (rec.agent.state === 'stopped' && rec.status === 'interrupted') return 'interrupted';
+  return rec.agent.state;
 }
 
 const PERM_TITLE_MAX = 140;
@@ -538,7 +575,40 @@ function pickAgyModel(
 
 export class SubagentManager {
   private readonly runs = new Map<string, SubagentRun>();
+  private readonly launching = new Map<string, Promise<{ status: number; body: SubagentStartResponse }>>();
+  private readonly opening = new Set<Promise<void>>();
   private readonly store: SubagentStore;
+  private closing: 'restart' | 'stop' | undefined;
+
+  get restarting(): boolean {
+    return this.closing === 'restart';
+  }
+
+  get shuttingDown(): boolean {
+    return !!this.closing;
+  }
+
+  /** The terminal exists before its driver knows the conversation id and submits the first message. */
+  trackOpening(opening: Promise<void>): void {
+    this.opening.add(opening);
+    const forget = () => this.opening.delete(opening);
+    void opening.then(forget, forget);
+  }
+
+  async beginShutdown(keep: boolean): Promise<void> {
+    this.closing = keep ? 'restart' : 'stop';
+    // Let in-flight submissions settle before taking the snapshot, within the launcher's stop deadline.
+    if (keep && this.opening.size) {
+      let timeout: ReturnType<typeof setTimeout>;
+      const deadline = new Promise<void>((resolve) => { timeout = setTimeout(resolve, 1200); });
+      await Promise.race([Promise.allSettled(this.opening), deadline]);
+      clearTimeout(timeout!);
+    }
+  }
+
+  private checkOpen(): void {
+    if (this.closing) throw new HttpError(503, { error: 'Сервер QED выключается. Новый запуск не принят.' });
+  }
   /** T-293: the role a request was called by — its run takes it when it is made (`createRun`, `continueLive`) */
   private readonly roleCalls = new WeakMap<CreateSubagentRequest, RoleCallInfo>();
   private readonly onOpsBound: (session: string) => void;
@@ -565,7 +635,8 @@ export class SubagentManager {
   }
 
   /** `POST /api/sessions/subagent`: create or continue a live child session for Claude Code, Codex or Antigravity. */
-  async start(raw: Record<string, unknown>): Promise<{ status: number; body: SubagentStartResponse }> {
+  async start(raw: Record<string, unknown>, bindingHint?: string): Promise<{ status: number; body: SubagentStartResponse; replay?: boolean }> {
+    this.checkOpen();
     const req = this.parseRequest(raw);
     const parentId = this.app.sessions.resolve(req.parent_session);
     const parentInfo = this.app.sessions.get(parentId);
@@ -574,6 +645,54 @@ export class SubagentManager {
     if (depth > SUBAGENT_DEPTH_MAX) {
       throw new HttpError(409, { error: `достигнута максимальная глубина вложенности субагентов (${SUBAGENT_DEPTH_MAX}) → выполни работу в этом агенте` });
     }
+    // A transport retry can arrive before the first launch returns or after a restart. Never
+    // deduplicate by prompt, model or JSON-RPC sequence number: parallel equal jobs are legitimate.
+    const toolId = req.tool_use_id;
+    const requestId = req.request_id;
+    // A best-effort match in the chat history is for display only.
+    if (!toolId) req.tool_use_id = bindingHint;
+    if (!toolId && !requestId) return this.launch(req, parentInfo, depth);
+    const key = JSON.stringify([parentId, toolId, requestId]);
+    const inFlight = this.launching.get(key);
+    if (inFlight) return inFlight;
+    const prior = this.store.listForParent(parentId).find((r) =>
+      toolId ? r.agent.tool_use === toolId || r.tool_uses?.includes(toolId) : r.request_id === requestId);
+    if (prior) {
+      const session = this.app.sessions.get(prior.agent.id) ?? this.historicalSession(prior.agent.id);
+      if (!session || session.parent_session !== parentId) throw new HttpError(409, { error: 'этот субагент принадлежит другой родительской сессии' });
+      return { status: 200, replay: true, body: {
+        session, session_id: session.session_id, agent: subagentProgramOf(session), model: prior.agent.model, role: prior.agent.role,
+      } };
+    }
+    const start = this.launch(req, parentInfo, depth);
+    this.launching.set(key, start);
+    try {
+      return await start;
+    } finally {
+      this.launching.delete(key);
+    }
+  }
+
+  /** Only the caller's direct children, including an answer returned while its connection was down. */
+  children(parent: string): ChatAgent[] {
+    const children = new Map(this.store.listForParent(parent).map((r) => [r.agent.id, r.agent]));
+    for (const run of this.runs.values()) {
+      if (run.parent === parent) children.set(run.id, this.buildChatAgent(run));
+    }
+    return [...children.values()].reverse();
+  }
+
+  recoverStart(parent: string, request: string): Pick<SubagentStartResponse, 'session_id' | 'agent' | 'model'> {
+    const owner = this.app.sessions.resolve(parent);
+    if (!SESSION_ID_RE.test(request) || !this.app.sessions.get(owner)) throw new HttpError(404, { error: 'запуск не найден' });
+    if (this.launching.has(JSON.stringify([owner, undefined, request]))) throw new HttpError(503, { error: 'субагент ещё запускается' });
+    const record = this.store.listForParent(owner).find((r) => r.request_id === request);
+    if (!record || this.parentOf(record.agent.id) !== owner) throw new HttpError(404, { error: 'запуск не найден' });
+    return { session_id: record.agent.id, agent: record.agent.program ?? 'claude', model: record.agent.model };
+  }
+
+  private async launch(req: CreateSubagentRequest, parentInfo: SessionInfo, depth: number) {
+    const parentId = parentInfo.session_id;
     // A read-only child cannot delegate a write to its own children, even through an editing role.
     if ((parentInfo.parent_session && this.isReadOnly(parentId)) || (req.resume && this.isReadOnly(req.resume))) req.mode = 'plan';
     const desc = req.desc ? shorten(oneLine(req.desc), DESC_MAX) : defaultDesc(req.prompt);
@@ -593,7 +712,7 @@ export class SubagentManager {
     agent: SubagentProgram,
     desc: string,
   ): Promise<{ status: number; body: SubagentStartResponse }> {
-
+    this.checkOpen();
     if (req.resume) {
       const existing = this.app.sessions.get(req.resume) ?? this.historicalSession(req.resume);
       if (existing) {
@@ -673,7 +792,8 @@ export class SubagentManager {
     const rec = this.store.getChild(sid);
     if (!rec) throw new HttpError(404, { error: 'субагент не найден — возможно, родительская сессия уже закрыта' });
     if (parentId && rec.parent !== parentId) throw new HttpError(409, { error: 'этот субагент принадлежит другой родительской сессии' });
-    const status: SubagentStatus = rec.agent.state === 'done' ? 'done' : rec.agent.state === 'failed' ? 'failed' : 'stopped';
+    const saved = storedStatus(rec);
+    const status: SubagentStatus = isActiveSubagentStatus(saved) ? 'stopped' : saved;
     const startMs = Date.parse(rec.agent.started);
     const endMs = rec.agent.ended ? Date.parse(rec.agent.ended) : NaN;
     return {
@@ -748,6 +868,7 @@ export class SubagentManager {
    * a child that has already started working (T-306).
    */
   onSyncWaitAborted(id: string): void {
+    if (this.closing) return;
     const sid = this.app.sessions.resolve(id);
     const run = this.runs.get(sid);
     if (!run || run.status !== 'running' || run.background || run.waiters.size > 0) return;
@@ -758,7 +879,7 @@ export class SubagentManager {
     if (run.abortCancelTimer) clearTimeout(run.abortCancelTimer);
     run.abortCancelTimer = setTimeout(() => {
       run.abortCancelTimer = undefined;
-      if (run.status !== 'running' || run.background || run.waiters.size > 0 || run.startedSeen) return;
+      if (this.closing || run.status !== 'running' || run.background || run.waiters.size > 0 || run.startedSeen) return;
       this.app.log(`субагент ${run.id}: ожидание qed agent прервано до старта — останавливаю дочерний процесс`);
       try {
         this.cancel(run.id, 'команда qed agent прервана');
@@ -770,40 +891,113 @@ export class SubagentManager {
   }
 
   /** `GET /api/sessions/subagent/:id/wait`: long-poll until the active turn ends or `timeoutMs` elapses. */
-  async wait(id: string, timeoutMs = WAIT_SLICE_DEFAULT_MS, onAbort?: (stop: () => void) => void): Promise<SubagentWaitResponse> {
-    const run = this.requireRun(id);
+  async wait(id: string, timeoutMs = WAIT_SLICE_DEFAULT_MS, onAbort?: (stop: () => void) => void, parentId?: string): Promise<SubagentWaitResponse> {
+    const sid = this.app.sessions.resolve(id);
+    const run = this.runs.get(sid);
+    if (!run || (parentId && run.parent !== parentId)) {
+      if (parentId) return this.statusOrPersisted(sid, parentId);
+      throw new HttpError(404, { error: 'субагент не найден — возможно, родительская сессия уже закрыта' });
+    }
     if (run.abortCancelTimer) {
       clearTimeout(run.abortCancelTimer);
       run.abortCancelTimer = undefined;
     }
-    if (run.status !== 'running') return this.waitPayload(run);
+    if (this.restarting || this.branch(run).status !== 'running') return this.waitPayload(run);
     const slice = Number.isFinite(timeoutMs) ? Math.min(Math.max(100, Math.floor(timeoutMs)), WAIT_SLICE_MAX_MS) : WAIT_SLICE_DEFAULT_MS;
-    await new Promise<void>((resolve) => {
+    return new Promise<SubagentWaitResponse>((resolve) => {
       let settled = false;
       const done = () => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         run.waiters.delete(done);
-        resolve();
+        // Snapshot before another caller can resume the same conversation or dispose clears the manager.
+        resolve(this.waitPayload(run));
       };
       const timer = setTimeout(done, slice);
       timer.unref?.();
       run.waiters.add(done);
       onAbort?.(done);
     });
-    return this.waitPayload(run);
   }
 
-  /** Server restart (`adoptPtys`): restore tracking & parent projection for a live child session (T-274, T-306, T-349). */
+  keptState(id: string): KeptSubagent | undefined {
+    const r = this.runs.get(id);
+    if (!r) return;
+    return {
+      startedMs: r.startedMs,
+      status: r.status, readOnly: r.readOnly, startedSeen: r.startedSeen,
+      requestId: r.requestId, toolUses: [...r.toolUses],
+      pendingPrompt: r.pendingPrompt, pendingStop: r.pendingStop, pendingAgyAnswer: r.pendingAgyAnswer,
+      result: r.result, error: r.error,
+    };
+  }
+
+  recoverClaudeHook(id: string): void {
+    const run = this.runs.get(id);
+    const info = this.app.sessions.get(id);
+    if (this.closing || run?.agent !== 'claude' || !info?.parent_session || !this.app.pty.isLive(id)) return;
+    try {
+      // The request may have left Claude before shutdown and reached a closing socket afterwards.
+      const hook = takeChildHook(this.app.settingsFile, id, info.cwd, run.startedMs);
+      if (hook && isActiveSubagentStatus(run.status)) this.app.ingestHook(hook);
+    } catch (e) {
+      this.app.log(`субагент ${id}: не удалось прочитать событие перезапуска: ${(e as Error).message}`);
+    }
+  }
+
+  /** Register the entire tree before projecting any parent state or waking a pending Stop. */
+  adoptAll(children: SessionInfo[], kept: Map<string, KeptSubagent>): void {
+    const restored = children.map((info) => this.restoreRun(info, kept.get(info.session_id)));
+    for (const run of restored) if (run) this.syncParent(run, { persist: true });
+    for (const run of restored) {
+      if (!run || !isActiveSubagentStatus(run.status)) continue;
+      const state = kept.get(run.id);
+      if (run.agent === 'claude') {
+        this.recoverClaudeHook(run.id);
+        const info = this.app.sessions.get(run.id);
+        if (info && state?.pendingStop && !run.stopSeq) {
+          void this.finishClaudeTurn(run, info, state.pendingStop.answer, {}, state.pendingStop);
+        }
+        if (run.pendingPrompt && !run.delivering) {
+          if (!run.startedSeen) this.armStartTimer(run);
+          else void this.deliverInitialPrompt(run, run.pendingPrompt);
+        }
+      }
+      if (run.agent === 'antigravity' && state?.pendingAgyAnswer !== undefined) {
+        this.onAgyTurnEnded(run.id, { status: 'completed', answer: state.pendingAgyAnswer });
+      }
+    }
+  }
+
   adopt(info: SessionInfo): void {
+    this.adoptAll([info], new Map());
+  }
+
+  /** A terminal may stay live long after Esc, failure or a final answer. */
+  private restoreRun(info: SessionInfo, kept?: KeptSubagent): SubagentRun | undefined {
     if (!info.parent_session) return;
-    const saved = this.store.getChild(info.session_id);
+    const rec = this.store.getChild(info.session_id);
+    const saved = rec?.parent === info.parent_session ? rec : undefined;
     const agent = subagentProgramOf(info);
-    const needsInput = info.state === 'needs_input';
-    const running = info.state === 'starting' || info.state === 'running' || info.state === 'background';
-    const active = running || needsInput;
-    const agyFailed = !active && agent === 'antigravity' && saved?.agent.state === 'failed';
+    const previous = kept?.status ?? (saved && storedStatus(saved));
+    const exited = info.exit_code !== undefined;
+    let status: SubagentStatus;
+    if (previous && !isActiveSubagentStatus(previous) && (kept || !info.permission)) status = previous;
+    else if (exited) status = info.state === 'crashed' ? 'failed' : 'stopped';
+    else if (info.state === 'needs_input' || kept?.status === 'needs_input') status = 'needs_input';
+    else if (info.state === 'crashed' || info.state === 'limit') status = 'failed';
+    else if (info.state === 'waiting' && !kept?.pendingStop && kept?.pendingAgyAnswer === undefined && !kept?.pendingPrompt) status = 'done';
+    else status = 'running';
+    const active = isActiveSubagentStatus(status);
+    const needsInput = status === 'needs_input';
+    const readOnly = kept?.readOnly === true || saved?.read_only === true;
+    const ended = saved?.agent.ended || info.ended || info.updated;
+    const priorResult = previous === status ? (kept?.result ?? saved?.agent.result) : undefined;
+    if (!active && !exited && (info.state === 'starting' || info.state === 'running' || info.state === 'needs_input')) {
+      info.state = 'waiting';
+      delete info.permission;
+    }
     const roleName = info.subagent_role || saved?.agent.role;
     const perm = needsInput
       ? info.permission
@@ -817,38 +1011,41 @@ export class SubagentManager {
     const run: SubagentRun = {
       id: info.session_id,
       parent: info.parent_session,
+      requestId: kept?.requestId ?? saved?.request_id,
       agent,
       description: info.subagent_desc || saved?.agent.description || 'Субагент',
-      modelLabel: this.modelLabelOf(info, agent) || saved?.agent.model || '',
+      modelLabel: saved?.agent.model || this.modelLabelOf(info, agent),
       ...(saved?.choice_name ? { choiceName: saved.choice_name } : {}),
       instructions: saved?.instructions ?? false,
       background: saved?.agent.background ?? false,
-      readOnly: saved?.read_only === true,
+      readOnly,
       fullAccess: saved?.read_full_access === true,
       startedIso: saved?.agent.started || info.started,
-      startedMs: Date.parse(saved?.agent.started || info.started) || Date.now(),
-      ...(active ? {} : { endedIso: info.ended || info.updated, endedMs: Date.parse(info.ended || info.updated) || Date.now() }),
-      status: needsInput ? 'needs_input' : running ? 'running' : info.state === 'crashed' || agyFailed ? 'failed' : 'done',
+      startedMs: kept?.startedMs ?? (Date.parse(saved?.agent.started || info.started) || Date.now()),
+      ...(active ? {} : { endedIso: ended, endedMs: Date.parse(ended) || Date.now() }),
+      status,
       ...(needsInput ? { statusBeforeInput: 'running' as const } : {}),
       ...(perm ? { permission: perm } : {}),
       ...(reason ? { needsInputReason: reason } : {}),
-      result: agyFailed ? '' : info.last_message ?? saved?.agent.result ?? '',
-      ...(agyFailed ? { error: saved.agent.result || 'Ошибка Antigravity' } : {}),
+      result: status === 'done' ? (priorResult ?? info.last_message ?? '') : '',
+      ...(!active && status !== 'done' ? { error: kept?.error || (previous === status && saved?.agent.result) || info.end_reason || info.last_message } : {}),
       steps: saved?.agent.steps ?? 0,
       ...(saved?.agent.last ? { last: saved.agent.last } : {}),
       turnItemFloor: 0,
       waiters: new Set(),
-      startedSeen: true,
+      startedSeen: kept?.startedSeen ?? true,
+      ...(active && agent === 'claude' && kept?.pendingPrompt ? { pendingPrompt: kept.pendingPrompt } : {}),
       stopSeq: 0,
-      ...(saved?.agent.tool_use ? { toolUse: saved.agent.tool_use } : {}),
-      toolUses: new Set([...(saved?.tool_uses ?? []), ...(saved?.agent.tool_use ? [saved.agent.tool_use] : [])]),
+      toolUse: saved?.agent.tool_use || kept?.toolUses?.at(-1),
+      toolUses: new Set([...(kept?.toolUses ?? []), ...(saved?.tool_uses ?? []), ...(saved?.agent.tool_use ? [saved.agent.tool_use] : [])]),
       ...(info.codex_thread ? { persistedCodexThread: info.codex_thread } : {}),
       ...(info.agy_session ? { persistedAgySession: info.agy_session } : {}),
-      ...(saved?.read_only !== true && saved?.agent.state === 'done' && saved?.agent.files?.length ? { files: saved.agent.files } : {}),
+      ...(!readOnly && status === 'done' && saved?.agent.files?.length ? { files: saved.agent.files } : {}),
       ...(roleName ? { role: { id: '', name: roleName, mode: 'edit' as const, reason: '', project: '', task: null, logged: true } } : {}),
     };
     this.runs.set(info.session_id, run);
-    this.syncParent(run, { persist: true });
+    this.app.chat.hydrateLiveAgent(run.parent, saved?.agent ?? this.buildChatAgent(run), [...run.toolUses]);
+    return run;
   }
 
   /** Called by `ChatHub` when a parent tool row binds to child `childId`: persists `tool_use` across restarts (T-306, T-307). */
@@ -926,15 +1123,13 @@ export class SubagentManager {
     if (!run) return;
     this.noteStarted(run);
     if (event === 'session-start') {
-      if (run.pendingPrompt !== undefined) {
-        const prompt = run.pendingPrompt;
-        delete run.pendingPrompt;
-        void this.deliverInitialPrompt(run, prompt);
-      }
+      if (run.pendingPrompt !== undefined && !run.delivering) void this.deliverInitialPrompt(run, run.pendingPrompt);
       return;
     }
     if (event === 'user-prompt-submit') {
       run.stopSeq++;
+      delete run.pendingPrompt;
+      delete run.pendingStop;
       if (run.status !== 'running') {
         run.status = 'running';
         delete run.statusBeforeInput;
@@ -945,11 +1140,14 @@ export class SubagentManager {
         delete run.endedMs;
         delete run.error;
         run.turnItemFloor = this.app.chat.items(run.id).length;
-        this.syncParent(run);
+        run.result = '';
+        delete run.files;
+        this.syncParent(run, { persist: true });
       }
       return;
     }
     if (event === 'stop') {
+      delete run.pendingPrompt;
       if (info.state === 'background') return; // still waiting on its own background tasks
       const msg = typeof payload.last_assistant_message === 'string' && payload.last_assistant_message.trim() ? payload.last_assistant_message.trim() : '';
       void this.finishClaudeTurn(run, info, msg, payload);
@@ -972,7 +1170,7 @@ export class SubagentManager {
   /** Codex main turn ended (`CodexSession.turnEnded`). */
   onCodexTurnEnded(id: string, outcome: CodexTurnOutcome): void {
     const run = this.runs.get(id);
-    if (!run) return;
+    if (!run || !isActiveSubagentStatus(run.status)) return;
     if (outcome.status === 'interrupted') {
       this.finishRun(run, 'interrupted', '', 'остановлено пользователем');
       return;
@@ -988,7 +1186,7 @@ export class SubagentManager {
   /** Antigravity main turn ended (`AgySession.turnEnded` / `finishSelfTurn`). */
   onAgyTurnEnded(id: string, outcome: AgyTurnOutcome): void {
     const run = this.runs.get(id);
-    if (!run) return;
+    if (!run || !isActiveSubagentStatus(run.status)) return;
     if (outcome.status === 'interrupted') {
       this.finishRun(run, 'interrupted', '', 'остановлено пользователем');
       return;
@@ -1005,6 +1203,7 @@ export class SubagentManager {
     }
     if (this.app.attachments.hasGrants(id)) {
       const seq = ++run.stopSeq;
+      run.pendingAgyAnswer = answer;
       void this.app.chat
         .readNow(id)
         .catch(() => undefined)
@@ -1075,6 +1274,8 @@ export class SubagentManager {
         dirty = true;
       } else if (info.state === 'running' && run.status !== 'running') {
         run.status = 'running';
+        run.result = '';
+        delete run.files;
         delete run.statusBeforeInput;
         delete run.permission;
         delete run.needsInputReason;
@@ -1137,6 +1338,10 @@ export class SubagentManager {
     this.app.chat.off('ops', this.onOpsBound);
     for (const run of this.runs.values()) {
       this.clearRunTimers(run);
+      run.stopSeq++;
+      if (this.closing === 'stop' && isActiveSubagentStatus(run.status)) {
+        this.finishRun(run, 'stopped', '', 'сервер QED выключен');
+      }
       for (const w of [...run.waiters]) w();
       run.waiters.clear();
     }
@@ -1178,6 +1383,7 @@ export class SubagentManager {
     const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
     return {
       parent_session: parent,
+      request_id: typeof raw.request_id === 'string' && SESSION_ID_RE.test(raw.request_id) ? raw.request_id : undefined,
       agent: isSubagentProgram(agentRaw) ? agentRaw : undefined,
       model: str(raw.model),
       provider: str(raw.provider),
@@ -1361,6 +1567,8 @@ export class SubagentManager {
       };
       this.runs.set(id, run);
     } else {
+      delete run.pendingAgyAnswer;
+      delete run.pendingStop;
       if (req.desc) {
         run.description = desc;
         info.subagent_desc = desc;
@@ -1386,6 +1594,7 @@ export class SubagentManager {
       // a turn gone on with by plain `--resume` is no call of a role; one by `--role` gets its own line
       delete run.role;
     }
+    run.requestId = req.request_id;
     const roleCall = this.roleCalls.get(req);
     if (roleCall) {
       run.role = roleCall;
@@ -1490,7 +1699,10 @@ export class SubagentManager {
     }
     this.syncParent(run, { persist: true });
     try {
-      await this.app.sendChat(id, { text: req.prompt });
+      this.checkOpen();
+      const submission = this.app.sendChat(id, { text: req.prompt });
+      this.trackOpening(submission);
+      await submission;
     } catch (e) {
       this.finishRun(run, 'failed', '', (e as Error).message);
       throw e;
@@ -1739,12 +1951,13 @@ export class SubagentManager {
     const sandbox = readOnly ? 'read-only' : undefined;
     const run = this.createRun(info, 'codex', desc, modelLabelText || info.codex_model || 'Codex', modelLabelText || undefined, instructions, req.detach === true, readOnly, fullAccess, req);
     try {
-      await driver.spawn(
+      const spawned = await driver.spawn(
         this.app,
         root,
         info,
         {
           conversation: prev?.codex_thread,
+          gone: () => this.shuttingDown,
           prompt: req.prompt,
           was: info,
           headless: true,
@@ -1753,6 +1966,7 @@ export class SubagentManager {
         },
         who,
       );
+      if (!spawned) this.checkOpen();
     } catch (e) {
       this.finishRun(run, 'failed', '', (e as Error).message);
       throw e;
@@ -1885,12 +2099,13 @@ export class SubagentManager {
       req,
     );
     try {
-      await driver.spawn(
+      const spawned = await driver.spawn(
         this.app,
         root,
         info,
         {
           conversation: prev?.agy_session,
+          gone: () => this.shuttingDown,
           prompt: req.prompt,
           was: info,
           headless: true,
@@ -1899,6 +2114,7 @@ export class SubagentManager {
         },
         who,
       );
+      if (!spawned) this.checkOpen();
     } catch (e) {
       this.finishRun(run, 'failed', '', (e as Error).message);
       throw e;
@@ -1932,6 +2148,7 @@ export class SubagentManager {
     fullAccess: boolean,
     req?: CreateSubagentRequest,
   ): SubagentRun {
+    this.checkOpen();
     const role = req ? this.roleCalls.get(req) : undefined;
     if (role) info.subagent_role = role.name;
     const run: SubagentRun = {
@@ -1939,6 +2156,7 @@ export class SubagentManager {
       parent: info.parent_session!,
       agent,
       description,
+      requestId: req?.request_id,
       modelLabel: modelLabelText,
       choiceName,
       instructions,
@@ -1962,12 +2180,45 @@ export class SubagentManager {
     return run;
   }
 
-  /** Actively running direct children of `parentId` (T-302, T-337: finished `waiting` and `needs_input` children do not count as background work). */
+  /** The stored outcome belongs to one turn. Its projection also accounts for work below it:
+   * a nested confirmation wakes each ancestor, without granting access to the descendant's wait or files. */
+  private branch(run: SubagentRun, depth = 1): SubagentRun {
+    if (depth >= SUBAGENT_DEPTH_MAX || (run.status !== 'running' && run.status !== 'done')) return run;
+    let running = false;
+    for (const child of this.runs.values()) {
+      if (child.parent !== run.id) continue;
+      const nested = this.branch(child, depth + 1);
+      if (nested.status === 'needs_input') {
+        return {
+          ...run, status: 'needs_input', result: '', endedIso: undefined, endedMs: undefined,
+          needsInputReason: 'вложенный субагент ждёт ответа в своём чате',
+        };
+      }
+      if (nested.status === 'running') running = true;
+    }
+    return running && run.status === 'done'
+      ? { ...run, status: 'running', endedIso: undefined, endedMs: undefined, result: '' }
+      : run;
+  }
+
+  /** Project a detached descendant into the intermediate chat without changing its driver's own turn state. */
+  sessionView(info: SessionInfo): SessionInfo {
+    if (info.state !== 'waiting') return info;
+    const run = this.runs.get(info.session_id);
+    if (!run) return info;
+    const view = this.branch(run);
+    if (view === run) return info;
+    return view.status === 'needs_input'
+      ? { ...info, state: 'needs_input', last_ask: view.needsInputReason }
+      : { ...info, state: 'background', background_kinds: ['subagent'] };
+  }
+
+  /** Count each direct branch once, even when several descendants are active. */
   runningCount(parentId: string): number {
     const owner = this.app.sessions.resolve(parentId);
     let n = 0;
     for (const r of this.runs.values()) {
-      if (r.parent === owner && r.status === 'running') n++;
+      if (r.parent === owner && this.branch(r).status === 'running') n++;
     }
     return n;
   }
@@ -1977,7 +2228,7 @@ export class SubagentManager {
     const owner = this.app.sessions.resolve(parentId);
     let n = 0;
     for (const r of this.runs.values()) {
-      if (r.parent === owner && r.status === 'needs_input') n++;
+      if (r.parent === owner && this.branch(r).status === 'needs_input') n++;
     }
     return n;
   }
@@ -1991,7 +2242,7 @@ export class SubagentManager {
   private trimIdleChildren(parentId: string): void {
     const idle: SubagentRun[] = [];
     for (const r of this.runs.values()) {
-      if (r.parent === parentId && !isActiveSubagentStatus(r.status) && this.app.pty.isLive(r.id)) idle.push(r);
+      if (r.parent === parentId && !isActiveSubagentStatus(this.branch(r).status) && this.app.pty.isLive(r.id)) idle.push(r);
     }
     if (idle.length <= SUBAGENT_PER_PARENT_MAX) return;
     idle.sort((a, b) => (a.endedMs ?? a.startedMs) - (b.endedMs ?? b.startedMs));
@@ -2045,10 +2296,11 @@ export class SubagentManager {
   }
 
   private async deliverInitialPrompt(run: SubagentRun, prompt: string): Promise<void> {
+    run.delivering = true;
     try {
       const maxWait = !this.promptReadyOverridden && process.env.QED_CLAUDE_BIN ? Math.min(this.timings.promptReadyWaitMs, 200) : this.timings.promptReadyWaitMs;
       const deadline = Date.now() + maxWait;
-      while (run.status === 'running' && this.app.pty.isLive(run.id)) {
+      while (!this.closing && run.status === 'running' && this.app.pty.isLive(run.id)) {
         const lines = await this.app.pty.screen(run.id).catch(() => null);
         if (lines === null) break;
         if (promptShown(lines)) {
@@ -2058,25 +2310,32 @@ export class SubagentManager {
         if (Date.now() >= deadline) break;
         await sleep(100);
       }
-      if (run.status !== 'running' || !this.app.pty.isLive(run.id)) return;
-      await this.app.sendChat(run.id, { text: prompt });
+      if (this.closing || run.pendingPrompt !== prompt || run.status !== 'running' || !this.app.pty.isLive(run.id)) return;
+      delete run.pendingPrompt;
+      const submission = this.app.sendChat(run.id, { text: prompt });
+      this.trackOpening(submission);
+      await submission;
     } catch (e) {
-      if (run.status === 'running') {
+      if (!this.closing && run.status === 'running') {
         this.finishRun(run, 'failed', '', `не удалось передать задачу субагенту: ${(e as Error).message}`);
       }
+    } finally {
+      delete run.delivering;
     }
   }
 
-  private async finishClaudeTurn(run: SubagentRun, info: SessionInfo, hookMsg: string, payload: Record<string, unknown>): Promise<void> {
+  private async finishClaudeTurn(run: SubagentRun, info: SessionInfo, hookMsg: string, payload: Record<string, unknown>, pending?: KeptSubagent['pendingStop']): Promise<void> {
     const seq = ++run.stopSeq;
-    const tp = (typeof payload.transcript_path === 'string' && payload.transcript_path.trim()) || this.app.chat.transcriptOf(run.id) || '';
+    const tp = pending?.transcript || (typeof payload.transcript_path === 'string' && payload.transcript_path.trim()) || this.app.chat.transcriptOf(run.id) || '';
+    run.pendingStop = pending ?? { answer: hookMsg, transcript: tp, offset: tp ? stopScanOffset(tp) : 0 };
     if (tp && fs.existsSync(tp)) {
-      const scanFrom = stopScanOffset(tp);
+      const scanFrom = run.pendingStop.offset;
       const deadline = Date.now() + this.timings.stopSettleMaxMs;
       for (;;) {
         if (run.stopSeq !== seq || !isActiveSubagentStatus(run.status)) return;
         const outcome = inspectStopTranscript(tp, scanFrom);
         if (outcome === 'blocked') {
+          delete run.pendingStop;
           // A third-party Stop hook blocked Stop: keep waiting for the second pass (T-302)
           if (info.state === 'waiting') {
             info.state = 'running';
@@ -2101,9 +2360,11 @@ export class SubagentManager {
   }
 
   private finishRun(run: SubagentRun, status: SubagentStatus, result: string, error?: string): void {
-    if (!isActiveSubagentStatus(run.status) && status === 'stopped') return;
+    if (!isActiveSubagentStatus(run.status) || this.runs.get(run.id) !== run) return;
     this.clearRunTimers(run);
     delete run.pendingPrompt;
+    delete run.pendingStop;
+    delete run.pendingAgyAnswer;
     delete run.statusBeforeInput;
     delete run.permission;
     delete run.needsInputReason;
@@ -2132,8 +2393,7 @@ export class SubagentManager {
       this.logRole(run.role, null, run.parent, run, status as RoleCallStatus, run.endedMs - run.startedMs, result || error || '');
     }
     this.syncParent(run, { persist: true });
-    for (const w of [...run.waiters]) w();
-    run.waiters.clear();
+    if (this.branch(run).status !== 'running') for (const w of [...run.waiters]) w();
   }
 
   private onChildChatOps(sessionId: string): void {
@@ -2189,6 +2449,8 @@ export class SubagentManager {
     if (s?.agy_session) run.persistedAgySession = s.agy_session;
     const rec: PersistedSubagent = {
       parent: run.parent,
+      request_id: run.requestId,
+      status: run.status,
       agent,
       ...(run.toolUses.size ? { tool_uses: [...run.toolUses] } : {}),
       cwd,
@@ -2214,7 +2476,8 @@ export class SubagentManager {
   }
 
   private syncParent(run: SubagentRun, opts?: { persist?: boolean }): void {
-    const chatAgent = this.buildChatAgent(run);
+    const view = this.branch(run);
+    const chatAgent = this.buildChatAgent(view);
     this.app.chat.upsertLiveAgent(run.parent, chatAgent);
     // Pick up any `tool_use` just discovered by `upsertLiveAgent` before writing to disk
     const bound = this.app.chat.liveAgentOf(run.parent, run.id)?.tool_use;
@@ -2223,8 +2486,17 @@ export class SubagentManager {
       run.toolUses.add(bound);
       chatAgent.tool_use = bound;
     }
-    if (opts?.persist) this.persistRun(run, undefined, chatAgent);
+    if (opts?.persist) this.persistRun(run, undefined, view === run ? chatAgent : undefined);
     this.app.syncParentSubagentState(run.parent);
+    // The branch changed, but the intermediate process itself may not have emitted any event.
+    let ancestor = this.runs.get(run.parent);
+    for (let depth = 1; ancestor && depth < SUBAGENT_DEPTH_MAX; depth++) {
+      const projected = this.branch(ancestor);
+      this.app.chat.upsertLiveAgent(ancestor.parent, this.buildChatAgent(projected));
+      if (projected.status !== 'running') for (const wake of [...ancestor.waiters]) wake();
+      this.app.syncParentSubagentState(ancestor.parent);
+      ancestor = this.runs.get(ancestor.parent);
+    }
   }
 
   private modelLabelOf(info: SessionInfo, agent: SubagentProgram): string {
@@ -2238,7 +2510,8 @@ export class SubagentManager {
     return this.app.chat.snapshot(info.session_id)?.model ?? '';
   }
 
-  private waitPayload(run: SubagentRun): SubagentWaitResponse {
+  private waitPayload(child: SubagentRun): SubagentWaitResponse {
+    const run = this.branch(child);
     const snap = this.app.chat.snapshot(run.id);
     const usage = run.usage ?? snap?.usage;
     const duration_ms = (run.endedMs ?? Date.now()) - run.startedMs;

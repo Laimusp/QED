@@ -92,6 +92,18 @@ function harness(o: { thread?: string | null; model?: string; history?: (thread:
 }
 
 describe('the live recording replayed (rich.jsonl)', () => {
+  it('lets the server shut down during the first history read without publishing the discarded chat', async () => {
+    let loaded!: (history: CodexHistory) => void;
+    const h = harness({ history: () => new Promise((resolve) => { loaded = resolve; }) });
+    const start = h.chat.start();
+    h.chat.stop();
+    loaded(recordedHistory());
+    await start;
+    expect(h.chat.items()).toEqual([]);
+    expect(h.ops()).toEqual([]);
+    expect(h.asked).toEqual([MAIN]);
+  });
+
   it('the rows of the main thread in order; the subagent’s thread adds none of its own', async () => {
     const h = harness();
     await h.chat.start();

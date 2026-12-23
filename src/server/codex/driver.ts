@@ -160,12 +160,13 @@ export class CodexDriver implements AgentDriver {
     app.persistSession(info);
     app.startChat(info);
     const profilePrompt = opts.noPrompt || !profileUsesBackgroundPrompt(prof) ? undefined : prof?.prompt;
-    void this.sessions.start(id, threadParams(info, undefined, sandbox, profilePrompt, app.rolesPromptOf(info), undefined, chosen.disabled_skills), { thread, prompt: opts.prompt }).catch((e: unknown) => {
+    const opening = this.sessions.start(id, threadParams(info, undefined, sandbox, profilePrompt, app.rolesPromptOf(info), undefined, chosen.disabled_skills), { thread, prompt: opts.prompt }).catch((e: unknown) => {
       const why = (e as Error).message;
       app.log(`${who}: разговор Codex не начат — ${why}`);
       if (info.parent_session) app.onSubagentStartFailed(id, why);
       else if (app.pty.isLive(id)) app.toast('error', `${who}: разговор Codex не начат — ${why}`);
     });
+    if (info.parent_session) app.subagents.trackOpening(opening);
     return true;
   }
 

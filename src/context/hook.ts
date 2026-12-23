@@ -12,6 +12,7 @@ import path from 'node:path';
 import type { HookEvent, HookIngest, LinkWaitResponse, OptionalSkillName, SessionOriginResponse } from '../shared/api.js';
 import { DEFAULT_AGENT, LINK_WAIT_MAX_SEC, QED_SUBAGENT_RULE, ROUTES, SKILL_DONE, SKILL_TASK, agentOf, type AgentKind } from '../shared/api.js';
 import { answerOnPrompt, answerOnStop, readAnswer, writeAnswer, type AnswerFile } from '../shared/answer.js';
+import { saveChildHook } from '../shared/subagent-hook.js';
 import {
   ANALYSIS_DIR,
   type DecisionRecord,
@@ -438,16 +439,25 @@ async function postToServer(env: NodeJS.ProcessEnv, body: HookIngest): Promise<v
   const port = boardPortOf(env);
   if (!port) return;
   const qedSession = typeof env.QED_SESSION === 'string' && env.QED_SESSION.trim() ? env.QED_SESSION.trim() : undefined;
-  try {
+  const post = async (value: HookIngest) => {
     const res = await fetch(`http://127.0.0.1:${port}${ROUTES.hook}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(qedSession ? { ...body, qed_session: qedSession } : body),
+      body: JSON.stringify(qedSession ? { ...value, qed_session: qedSession } : value),
       signal: AbortSignal.timeout(300),
     });
     await res.arrayBuffer().catch(() => undefined);
-  } catch {
-    /* сервер не обязателен */
+    return res.status;
+  };
+  const sent = Date.now();
+  const status = await post(body).catch(() => 0);
+  if (env.QED_SUBAGENT === '1' && qedSession && (!status || status === 503)) {
+    // The new listener may come up between the failed POST and the atomic write. The second
+    // request only asks it to consume the file, so a simultaneous startup scan cannot replay it twice.
+    const settings = settingsPath(env.QED_HOME ? env : process.env);
+    if (saveChildHook(settings, qedSession, body, sent)) {
+      await post({ ...body, payload: { qed_subagent: true, qed_pending: true } }).catch(() => undefined);
+    }
   }
 }
 

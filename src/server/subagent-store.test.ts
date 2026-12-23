@@ -32,6 +32,25 @@ const makeAgent = (id: string, patch: Partial<ChatAgent> = {}): ChatAgent => ({
 });
 
 describe('SubagentStore (T-306)', () => {
+  it('evicts old finished plaques before active children when the history is full', () => {
+    const dir = tempDir();
+    const settings = path.join(dir, 'settings.json');
+    const rec = (agent: ChatAgent) => ({ parent: 'root', cwd: dir, updated: agent.started, agent });
+    const children = [
+      rec(makeAgent('busy')),
+      { ...rec(makeAgent('asking', { state: 'needs_input' })), read_only: true },
+      ...Array.from({ length: 198 }, (_, i) => rec(makeAgent('old-' + i, { state: 'done' }))),
+    ];
+    fs.mkdirSync(path.join(dir, 'subagents'));
+    fs.writeFileSync(path.join(dir, 'subagents', 'root.json'), JSON.stringify({ v: 1, parent: 'root', children }));
+    new SubagentStore(settings).upsert(rec(makeAgent('new')));
+    const store = new SubagentStore(settings);
+    expect(store.listForParent('root')).toHaveLength(200);
+    expect(store.getChild('busy')?.agent.state).toBe('running');
+    expect(store.getChild('asking')?.read_only).toBe(true);
+    expect(store.getChild('old-0')).toBeNull();
+  });
+
   it('persists parent -> child metadata across store instances, patches tool_use, preserves thread/session ids, and falls back when index.json is missing', () => {
     const dir = tempDir();
     const settingsFile = path.join(dir, 'settings.json');

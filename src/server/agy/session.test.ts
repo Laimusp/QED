@@ -235,6 +235,27 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.chat.items().filter((i) => i.kind === 'user')).toHaveLength(1);
   });
 
+  it.each(['running', 'needs_input'] as const)('recovers the child answer from the journal after disconnect in %s', async (state) => {
+    const t = await setup();
+    t.info.parent_session = 'parent';
+    await t.s.begin({ cwd: t.dir }, {});
+    await t.s.send('hello', []);
+    await until(() => t.info.state === 'waiting');
+    t.s.close();
+    t.info.state = state;
+    const outcomes: AgyTurnOutcome[] = [];
+    t.app.onTurnEnded = (_, outcome) => outcomes.push(outcome);
+    const s = new AgySession(t.app, 's1', t.spec.port, { token: t.spec.token });
+    sessions.push(s);
+    await s.connect();
+    await s.rejoin();
+    await until(() => outcomes.length > 0);
+    expect(t.info.state).toBe('waiting');
+    await s.rejoin();
+    expect(outcomes).toEqual([{ status: 'completed', answer: 'ok: hello' }]);
+    expect(t.prompts()).toHaveLength(1);
+  });
+
   it('a new server takes the session up from the journal: no hook for the past, a turn ended unheard gets its Stop once', async () => {
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});

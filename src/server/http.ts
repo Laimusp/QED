@@ -400,6 +400,14 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     if (method !== 'POST') throw new HttpError(405, { error: 'только POST' });
     const parsed = parseHookIngest(await readJson(req));
     if (!parsed.ok) throw new HttpError(400, { error: `данные обработчика: ${parsed.error}` });
+    if (app.subagents.restarting && parsed.value.payload.qed_subagent === true) {
+      throw new HttpError(503, { error: 'Сервер QED перезапускается' });
+    }
+    if (parsed.value.payload.qed_pending === true && parsed.value.qed_session) {
+      app.subagents.recoverClaudeHook(parsed.value.qed_session);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
     const session = app.ingestHook(parsed.value);
     sendJson(res, 200, { ok: true, session });
     return;
@@ -604,6 +612,12 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
   }
 
   // live inter-environment subagents (T-274, `qed agent`): PC only, matched before `/api/sessions/:id`
+  if (p === ROUTES.subagents && method === 'GET') {
+    if (device) throw pcOnly();
+    if (app.subagents.restarting) throw new HttpError(503, { error: 'Сервер QED перезапускается' });
+    sendJson(res, 200, app.subagents.recoverStart(url.searchParams.get('parent') ?? '', url.searchParams.get('request_id') ?? ''));
+    return;
+  }
   if (p === ROUTES.subagents && method === 'POST') {
     if (device) throw pcOnly();
     const r = await app.subagents.start(asObject(await readJson(req, CHAT_BODY_BYTES)));
@@ -613,6 +627,10 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
   m = matchPath(p, `${ROUTES.subagents}/:id/wait`);
   if (m && method === 'GET') {
     if (device) throw pcOnly();
+    if (app.subagents.restarting) throw new HttpError(503, { error: 'Сервер QED перезапускается' });
+    const parent = url.searchParams.get('parent');
+    const owner = parent ? app.sessions.resolve(parent) : undefined;
+    if (owner && !app.sessions.get(owner)) throw new HttpError(404, { error: 'родительская сессия не найдена' });
     const timeoutRaw = url.searchParams.get('timeout');
     const timeoutMs = timeoutRaw !== null ? Number(timeoutRaw) : undefined;
     const sync = url.searchParams.get('sync') === '1';
@@ -625,8 +643,9 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
           stop();
         };
         res.once('close', onClose);
-      });
+      }, owner);
       if (sync && aborted) app.subagents.onSyncWaitAborted(m.id);
+      if (answer.status === 'running' && app.subagents.restarting) throw new HttpError(503, { error: 'Сервер QED перезапускается' });
       if (!res.writableEnded && !res.destroyed) sendJson(res, 200, answer);
     } finally {
       if (onClose) res.off('close', onClose);

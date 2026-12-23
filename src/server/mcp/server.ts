@@ -167,11 +167,12 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
   },
   {
     name: 'list_agents',
-    description: 'Показать доступные роли из настроек доски, профили и модели Claude Code, Codex и Antigravity для call_agent / start_agent.',
+    description: 'Показать роли, профили и модели для call_agent / start_agent. При потере ответа на запуск укажи children: true, чтобы узнать номера уже запущенных субагентов.',
     inputSchema: {
       type: 'object',
       properties: {
         agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Показать список только для указанной среды (необязательно).' },
+        children: { type: 'boolean', description: 'Показать только субагентов этого чата и их session_id для wait_agent.' },
       },
       additionalProperties: false,
     },
@@ -215,6 +216,7 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
 ];
 
 const SERVER_INSTRUCTIONS =
+  'После обрыва связи продолжай ждать через wait_agent по прежнему session_id. Если номер потерян, вызови list_agents с children: true. Не повторяй запуск. ' +
   'Единый MCP-мост доски QED: call_agent и start_agent открывают живой дочерний чат с кликабельной плашкой (модели и роли — list_agents, параллельная работа — start_agent + wait_agent, продолжить — resume); attach_file явно прикрепляет файлы с диска (включая TXT) кнопками в чат; close_chat закрывает текущий обычный чат без задачи по явной просьбе пользователя после конца хода.';
 
 function isObj(v: unknown): v is Record<string, unknown> {
@@ -541,7 +543,7 @@ export class QedMcpBridge {
     const args = isObj(params.arguments) ? params.arguments : {};
     switch (name) {
       case 'list_agents':
-        return this.toolListAgents(args);
+        return this.toolListAgents(args, parentRaw);
       case 'start_agent':
         return this.toolStartOrCall(args, params, parentRaw, req, res, true, onProgress);
       case 'call_agent':
@@ -557,13 +559,21 @@ export class QedMcpBridge {
     }
   }
 
-  private async toolListAgents(args: Record<string, unknown>): Promise<McpToolResult> {
+  private async toolListAgents(args: Record<string, unknown>, parentRaw: string): Promise<McpToolResult> {
     let wantAgent: SubagentProgram | undefined;
     if (args.agent !== undefined && args.agent !== null && args.agent !== '') {
       if (!isSubagentProgram(args.agent)) {
         return errTool(`среда «${String(args.agent)}» не поддерживается → укажи claude, codex или antigravity`);
       }
       wantAgent = args.agent;
+    }
+    if (args.children === true) {
+      const parent = this.resolveParent(parentRaw);
+      if ('error' in parent) return errTool(parent.error);
+      const rows = this.app.subagents.children(parent.parentId)
+        .filter((child) => !wantAgent || child.program === wantAgent)
+        .map((child) => `${child.started} · ${child.model || child.program} · ${child.description} · wait_agent с session_id="${child.id}"`);
+      return okTool(rows.length ? rows.join('\n') : 'В этом чате субагентов нет.');
     }
     const sf = this.app.settingsFile;
     const roles = readRoles(sf);
@@ -756,7 +766,7 @@ export class QedMcpBridge {
 
     const toolName = detach ? 'start_agent' : 'call_agent';
     const explicitToolUseId = extractMcpToolUseId(params);
-    const toolUseId = explicitToolUseId ?? this.app.chat.findUnboundMcpTool(parent.parentId, toolName, args);
+    const bindingHint = explicitToolUseId ? undefined : this.app.chat.findUnboundMcpTool(parent.parentId, toolName, args);
 
     const payload: Record<string, unknown> = {
       parent_session: parent.parentId,
@@ -772,12 +782,12 @@ export class QedMcpBridge {
       ...(args.resume !== undefined ? { resume: args.resume } : {}),
       ...(args.no_prompt === true ? { no_prompt: true } : {}),
       ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
-      ...(toolUseId ? { tool_use_id: toolUseId } : {}),
+      ...(explicitToolUseId ? { tool_use_id: explicitToolUseId } : {}),
     };
 
     let started;
     try {
-      started = await this.app.subagents.start(payload);
+      started = await this.app.subagents.start(payload, bindingHint);
     } catch (e) {
       if (e instanceof HttpError) return errTool(httpErrorText(e));
       return errTool((e as Error).message || 'не удалось запустить субагента');
@@ -788,14 +798,14 @@ export class QedMcpBridge {
     if (detach) {
       return okTool(
         [
-          `Субагент запущен в фоне (${modelInfo}).`,
+          started.replay ? `Повторный вызов относится к прежнему субагенту (${modelInfo}).` : `Субагент запущен в фоне (${modelInfo}).`,
           `session_id: ${childId}`,
           `Для ожидания результата вызови wait_agent с session_id="${childId}".`,
         ].join('\n'),
       );
     }
 
-    onProgress?.(`субагент запущен (${modelInfo})`);
+    onProgress?.(`субагент запущен (${modelInfo}), session_id=${childId}`);
     return this.waitForChild(childId, parent.parentId, timeoutMs, req, res, true, onProgress);
   }
 
@@ -817,6 +827,7 @@ export class QedMcpBridge {
       return errTool('этот субагент принадлежит другой родительской сессии');
     }
 
+    if (this.app.subagents.restarting && owner) return this.restartWait(rawId);
     if (args.non_blocking === true) {
       try {
         const st = this.app.subagents.statusOrPersisted(rawId, parent.parentId);
@@ -830,18 +841,13 @@ export class QedMcpBridge {
     const t = this.parseTimeoutMinutes(args.timeout_minutes);
     if ('error' in t) return errTool(t.error);
 
-    // If the child is no longer in live RAM runs (e.g. finished before server restart), return persisted result directly
-    if (!this.app.subagents.hasRun(rawId)) {
-      try {
-        const st = this.app.subagents.statusOrPersisted(rawId, parent.parentId);
-        return this.formatWaitResult(st, false);
-      } catch (e) {
-        if (e instanceof HttpError) return errTool(httpErrorText(e));
-        return errTool((e as Error).message || 'субагент не найден');
-      }
-    }
-
     return this.waitForChild(rawId, parent.parentId, t.minutes * 60_000, req, res, false, onProgress);
+  }
+
+  private restartWait(childId: string): McpToolResult {
+    return okTool(
+      `Сервер QED перезапускается. Не запускай субагента повторно. После подключения продолжи ожидание через wait_agent с session_id="${childId}".`,
+    );
   }
 
   /**
@@ -888,7 +894,7 @@ export class QedMcpBridge {
     const cappedByClient = clientCapMs !== null && clientCapMs < timeoutMs;
     const effectiveMs = cappedByClient ? clientCapMs : timeoutMs;
     const deadline = Date.now() + effectiveMs;
-    let aborted = false;
+    let aborted = res.destroyed;
     let activeStop: (() => void) | null = null;
     const onClose = () => {
       if (!res.writableEnded) {
@@ -902,6 +908,7 @@ export class QedMcpBridge {
     try {
       for (;;) {
         if (aborted) break;
+        if (this.app.subagents.restarting) return this.restartWait(childId);
         const left = deadline - Date.now();
         if (left <= 0) {
           if (cappedByClient) {
@@ -918,7 +925,7 @@ export class QedMcpBridge {
           last = await this.app.subagents.wait(childId, slice, (stop) => {
             activeStop = stop;
             if (aborted) stop();
-          });
+          }, parentId);
         } catch (e) {
           if (e instanceof HttpError) return errTool(httpErrorText(e));
           return errTool((e as Error).message || 'ошибка ожидания субагента');
@@ -926,6 +933,7 @@ export class QedMcpBridge {
           activeStop = null;
         }
         if (last.status !== 'running') break;
+        if (this.app.subagents.restarting) return this.restartWait(childId);
         if (onProgress && !aborted) {
           const snap = this.app.chat.liveAgentOf(this.app.subagents.parentOf(childId) ?? '', childId);
           onProgress(snap?.last ? `${snap.steps} ш.: ${snap.last}` : undefined);

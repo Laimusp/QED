@@ -10,6 +10,8 @@ import { TASK_FIELD_LABEL } from '../shared/labels.js';
 import { addTaskImages, ensureLooseRoot, isLooseRoot, listRecords, listTasks, newTask, readRecord, readSession, readTask, sessionPath, setTaskStatus, writeRecord, writeSession, writeTask } from '../shared/store.js';
 import { runSelf, selfCommand } from '../shared/self.js';
 import { readAnswer, taskAnswer } from '../shared/answer.js';
+import { settingsPath } from '../shared/settings.js';
+import { takeChildHook } from '../shared/subagent-hook.js';
 import { titleLookup } from './common.js';
 import {
   ASK_RULE,
@@ -1864,6 +1866,19 @@ describe('hook: the answer the closed card keeps (T-066)', () => {
 });
 
 describe('hook: live child subagent isolation (T-274)', () => {
+  it('retains the undelivered child Stop once, without the raw hook, in the private settings directory', async () => {
+    const root = fixtureRepo();
+    const e = env({ QED_HOME: path.join(root, 'home'), QED_PORT: String(await freePort()), QED_SESSION: SID, QED_SUBAGENT: '1' });
+    const answer = 'Первая строка.\nВторая строка.';
+    await runHook('stop', hookPayload('stop', { cwd: root, session_id: SID, last_assistant_message: answer, prompt: 'ignored' }), e);
+    const event = takeChildHook(settingsPath(e), SID, root, 0);
+    expect(event).toMatchObject({ event: 'stop', qed_session: SID, state: 'waiting' });
+    expect(event?.payload).toEqual({ qed_subagent: true, last_assistant_message: answer });
+    expect(takeChildHook(settingsPath(e), SID, root, 0)).toBeUndefined();
+    expect(readSession(root, SID)).toBeNull();
+    expect(readAnswer(root, SID)).toBeNull();
+  });
+
   it('QED_SUBAGENT=1: session-start prints no context, writes no session file or card link, and still reports state to the server', async () => {
     const root = fixtureRepo();
     const beforeCard = readTask(root, 'T-002');

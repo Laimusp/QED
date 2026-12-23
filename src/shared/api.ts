@@ -3603,6 +3603,8 @@ export type SubagentStatus = 'running' | 'needs_input' | 'done' | 'interrupted' 
 /** POST /api/sessions/subagent (PC only, `qed agent`): start or continue a live child subagent session. */
 export interface CreateSubagentRequest {
   parent_session: string;
+  /** CLI correlation id for recovering a lost POST response without submitting the prompt again. */
+  request_id?: string;
   agent?: SubagentProgram;
   /** model / profile query or id */
   model?: string;

@@ -392,6 +392,44 @@ describe('T-173: a restart of the server keeps the sessions', () => {
     return s;
   }
 
+  it('hands off an MCP wait through the menu shutdown route with both child and parent processes intact', async () => {
+    process.env.QED_PTY_CMD = process.execPath;
+    process.env.QED_PTY_ARGS = JSON.stringify(['-e', ECHO]);
+    const root = makeRepo('qed-keep-child-');
+    const { host, pipe } = await holder();
+    const first = await serve(root, await client(pipe), []);
+    const r = await fetch(`${first.url}/api/sessions`, {
+      method: 'POST', headers: { 'content-type': 'application/json', origin: first.url }, body: JSON.stringify({ task: null }),
+    });
+    const parent = ((await r.json()) as CreateSessionResponse).session.session_id;
+    const child = (await first.app.subagents.start({ parent_session: parent, prompt: 'Проверь схему' })).body.session_id;
+    await until(() => host.pty.scrollback(child).toString('utf8').includes('READY'), 'запуск дочернего терминала');
+    const pids = [host.pty.pid(parent), host.pty.pid(child)];
+    const wait = (s: RunningServer) => fetch(`${s.url}/mcp?session=${parent}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', accept: 'text/event-stream, application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'wait_agent', arguments: { session_id: child } } }),
+    });
+    const stream = await wait(first);
+    expect(stream.headers.get('content-type')).toContain('text/event-stream');
+    const stop = await fetch(`${first.url}/api/shutdown?keep=1`, { method: 'POST', headers: { origin: first.url } });
+    expect(await stop.json()).toMatchObject({ live: 2, kept: true });
+    await first.close();
+    const reply = await stream.text();
+    expect(reply).toContain('wait_agent');
+    expect(reply).toContain(child);
+    expect(reply).not.toContain('не найден');
+    const second = await serve(root, await client(pipe), []);
+    expect([second.app.pty.pid(parent), second.app.pty.pid(child)]).toEqual(pids);
+    expect(second.app.subagents.parentOf(child)).toBe(parent);
+    second.app.ingestHook({
+      event: 'stop', session_id: child, task: null, cwd: root, state: 'waiting',
+      payload: { last_assistant_message: 'Проверено.', qed_subagent: true },
+    });
+    expect(await (await wait(second)).text()).toContain('Проверено.');
+    await second.close();
+    await until(() => host.pty.liveIds().length === 0, 'остановка обоих терминалов');
+  }, 20_000);
+
   it('POST /api/shutdown?keep=1 lets go of the chat; the next server shows it live, its screen and its input', async () => {
     process.env.QED_PTY_CMD = process.execPath;
     process.env.QED_PTY_ARGS = JSON.stringify(['-e', ECHO]);

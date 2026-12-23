@@ -1303,7 +1303,7 @@ export async function spawnPty(
     (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
   const effectiveArgs = attachMcp ? ['--mcp-config', qedClaudeMcpConfig(app.port, id), ...claudeArgs] : claudeArgs;
   let launch: { file: string; args: string[] } | null = null;
-  const cancelled = () => app.sessions.get(id) !== info || !isLiveState(info.state);
+  const cancelled = () => (!!info.parent_session && app.subagents.shuttingDown) || app.sessions.get(id) !== info || !isLiveState(info.state);
   try {
     const network = prof?.keyHelper ? undefined : await networkForLaunch(app.settingsFile, 'claude');
     if (cancelled()) throw new HttpError(409, { error: 'Сессия закрыта во время проверки подключения' });

@@ -220,7 +220,7 @@ export class AgyDriver implements AgentDriver {
       mcpServers: agyMcpServersFor(info, app.port, readOnly),
       disabledSkills: chosen.disabled_skills,
     });
-    void this.sessions.start(id, params, { conversation: opts.conversation, prompt: opts.prompt }).catch((e: unknown) => {
+    const opening = this.sessions.start(id, params, { conversation: opts.conversation, prompt: opts.prompt }).catch((e: unknown) => {
       // The same QED id may already belong to a replacement. Only stop our own empty holder.
       if (this.sessions.get(id) !== session) return;
       const why = (e as Error).message;
@@ -229,6 +229,7 @@ export class AgyDriver implements AgentDriver {
       else if (app.pty.isLive(id)) app.toast('error', `${who}: разговор Antigravity не начат — ${why}`);
       if (!session.sessionId && app.pty.isLive(id)) app.pty.kill(id);
     });
+    if (isSubagent) app.subagents.trackOpening(opening);
     return true;
   }
 

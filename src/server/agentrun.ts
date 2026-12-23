@@ -541,10 +541,32 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
       signal?.removeEventListener('abort', done);
       resolve();
     };
+    // Between two HTTP requests this can be the standalone CLI's last live handle.
+    // Unref would let Node exit successfully with an empty answer before reconnecting.
     const t = setTimeout(done, ms);
-    t.unref?.();
     signal?.addEventListener('abort', done, { once: true });
   });
+}
+
+/** POST may already have launched the agent. Only retry a read, never the launch or a local fallback. */
+async function recoverLaunch(port: number, parent: string, request: string, o: AgentCommandOptions): Promise<Omit<SubagentStartResponse, 'session'>> {
+  const query = new URLSearchParams({ parent, request_id: request });
+  const deadline = Date.now() + (o.retryBudgetMs ?? RESTART_RETRY_BUDGET_MS);
+  let delay = o.retryDelayMs ?? 250;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}${ROUTES.subagents}?${query}`, { signal: AbortSignal.timeout(2_000) });
+      if (response.ok) {
+        const found = (await response.json()) as SubagentStartResponse;
+        if (SESSION_ID_RE.test(found.session_id) && isSubagentProgram(found.agent)) return found;
+        break;
+      }
+      if (response.status < 500) break;
+    } catch { /* listener not back yet */ }
+    await sleepAbortable(Math.min(delay, Math.max(0, deadline - Date.now())));
+    delay = Math.min(delay * 2, RESTART_RETRY_MAX_DELAY_MS);
+  }
+  throw new Error('Сервер QED не подтвердил запуск. Не повторяй поручение. Проверь номера субагентов через list_agents с children: true.');
 }
 
 async function pollSubagent(
@@ -560,6 +582,8 @@ async function pollSubagent(
   const retryBudgetMs = o.retryBudgetMs ?? RESTART_RETRY_BUDGET_MS;
   const retry404GraceMs = o.retry404GraceMs ?? RESTART_404_GRACE_MS;
   const baseRetryDelayMs = o.retryDelayMs ?? 250;
+  const parent = parentSessionOf(o.env ?? process.env);
+  const parentParam = parent ? `&parent=${encodeURIComponent(parent)}` : '';
   let last: SubagentWaitResponse | null = null;
   let cancelled = false;
   let activeAbort: AbortController | null = null;
@@ -606,7 +630,7 @@ async function pollSubagent(
       let res: Response;
       try {
         const syncParam = cancelOnSignal ? '&sync=1' : '';
-        res = await fetch(`http://127.0.0.1:${port}${ROUTES.subagents}/${encodeURIComponent(sessionId)}/wait?timeout=${slice}${syncParam}`, {
+        res = await fetch(`http://127.0.0.1:${port}${ROUTES.subagents}/${encodeURIComponent(sessionId)}/wait?timeout=${slice}${syncParam}${parentParam}`, {
           signal: ac.signal,
         });
       } catch (e) {
@@ -860,8 +884,10 @@ export async function agentCommand(o: AgentCommandOptions): Promise<void> {
   if (!task) throw new ValidationFailure(['задача пустая → опиши агенту, что сделать']);
 
   if (canUseServer) {
+    const requestId = randomUUID();
     const reqBody: CreateSubagentRequest = {
       parent_session: parentSession,
+      request_id: requestId,
       ...(wantAgent ? { agent: wantAgent } : {}),
       prompt: task,
       ...(o.model ? { model: o.model } : {}),
@@ -875,7 +901,6 @@ export async function agentCommand(o: AgentCommandOptions): Promise<void> {
       ...(detach ? { detach: true } : {}),
     };
     let res: Response | null = null;
-    let netErr: Error | null = null;
     try {
       res = await fetch(`http://127.0.0.1:${port}${ROUTES.subagents}`, {
         method: 'POST',
@@ -883,23 +908,19 @@ export async function agentCommand(o: AgentCommandOptions): Promise<void> {
         body: JSON.stringify(reqBody),
         signal: AbortSignal.timeout(45_000),
       });
-    } catch (e) {
-      netErr = e as Error;
-    }
+    } catch { /* lost response: recover the original launch below */ }
 
-    // Fallback to standalone `claude -p` only when server is unreachable or older (404 on route) and agent is claude
-    const routeMissing = res !== null && res.status === 404 && !o.resume;
-    if ((netErr || routeMissing) && agent === 'claude' && !detach && (o.model || o.role)) {
-      // fall through to standalone claude -p below
-    } else if (netErr) {
-      throw new Error(`сервер доски QED не ответил: ${netErr.message}`);
-    } else if (res) {
-      if (!res.ok) {
+    // Only an older server without the route is safe for the legacy standalone fallback.
+    const legacy = res?.status === 404 && !o.resume && agent === 'claude' && !detach && (o.model || o.role)
+      && /^(no route|not found|маршрут POST \S+ не найден)$/i.test((await parseErrorBody(res.clone())).error);
+    if (!legacy) {
+      if (res && !res.ok) {
         const info = await parseErrorBody(res);
         if (res.status === 400 || res.status === 404 || res.status === 409) throw new ValidationFailure(info.details ?? [info.error]);
         throw new Error(info.error);
       }
-      const started = (await res.json()) as SubagentStartResponse;
+      const started: Omit<SubagentStartResponse, 'session'> = await res?.json().catch(() => null)
+        ?? await recoverLaunch(port!, parentSession, requestId, o);
       if (detach) {
         if (o.json) {
           out(JSON.stringify(started) + '\n');

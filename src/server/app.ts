@@ -153,7 +153,7 @@ import { readDb } from './chat/sqlite.js';
 import { ChatImages, decodeImages, imageExt } from './chat/images.js';
 import { ChatMessageFiles, MessageOriginals, fileReferencePrompt, isChatCommand, messageFilesRoot, ruToEnLayout } from './chat/delivery.js';
 import { ChatInput, SEND_NOT_LIVE, SEND_WINDOW_OPEN, pasteText, type Pictures } from './chat/input.js';
-import { SubagentManager } from './subagent.js';
+import { isKeptSubagent, SubagentManager, type KeptSubagent } from './subagent.js';
 import { canAutoAllowReadOnlyClaudePermission, isReadOnlyClaudeTool } from './readonly-policy.js';
 import { QedMcpBridge } from './mcp/server.js';
 import { ESC_SETTLE_MS, createJournalChat } from './chat/journal.js';
@@ -1324,8 +1324,8 @@ export class App extends EventEmitter {
     const id = info.session_id;
     if (info.parent_session) {
       this.trackNeeds(info);
-      if (this.sessions.belongs(id)) this.broadcast({ type: 'session', session: info });
       this.subagents.onSessionChanged(info);
+      if (this.sessions.belongs(id)) this.broadcast({ type: 'session', session: this.subagents.sessionView(info) });
       if (info.state === 'running' || info.state === 'background') this.sleepOf(agentOf(info))?.checkLoad();
       return;
     }
@@ -1407,7 +1407,11 @@ export class App extends EventEmitter {
   syncParentSubagentState(parentId: string): void {
     const owner = this.sessions.resolve(parentId);
     const info = this.sessions.get(owner);
-    if (!info || info.parent_session || this.stopping || !isLiveState(info.state)) return;
+    if (!info || this.stopping || !isLiveState(info.state)) return;
+    if (info.parent_session) {
+      if (info.state === 'waiting' && this.sessions.belongs(owner)) this.broadcast({ type: 'session', session: this.subagents.sessionView(info) });
+      return;
+    }
     if (this.sessions.isOwned(owner) && (info.exit_code !== undefined || !this.pty.isLive(owner))) return;
     const changed = this.applySubagentOverlay(info);
     if (!changed) return;
@@ -2099,7 +2103,7 @@ export class App extends EventEmitter {
     const projects = this.projects.get();
     const session_order = this.sessionOrder.get();
     const sessions = this.sessions.list();
-    const subagents = this.sessions.subagents();
+    const subagents = this.sessions.subagents().map((s) => this.subagents.sessionView(s));
     const away = this.awayList();
     const helpers = this.helpers.list(); // T-072: no network, no process — the rows as the server knows them
     const limit_sleep = this.sleep.current();
@@ -3295,6 +3299,8 @@ export class App extends EventEmitter {
   adoptPtys(): number {
     let taken = 0;
     const adoptedDiskOwn = new Map<string, string[] | null>();
+    const keptChildren = new Map<string, KeptSubagent>();
+    const children: SessionInfo[] = [];
     for (const a of this.pty.adopted?.() ?? []) {
       const m = parsePtyMeta(a.meta);
       if (!m || m.info.session_id !== a.id) {
@@ -3303,6 +3309,7 @@ export class App extends EventEmitter {
         continue;
       }
       const info: SessionInfo = { ...m.info };
+      if (info.parent_session && m.child) keptChildren.set(a.id, m.child);
       for (const k of ['exit_code', 'ended', 'end_reason', 'agent_rows', 'permission', 'pid'] as const) delete info[k];
       if (a.cols > 0) info.cols = a.cols;
       if (a.rows > 0) info.rows = a.rows;
@@ -3315,7 +3322,8 @@ export class App extends EventEmitter {
       if (SESSION_ID_RE.test(conv) && conv !== a.id) this.sessions.alias(conv, a.id);
       let hadCrons = m.has_crons === true;
       let diskOwnKinds: string[] | null = null;
-      for (const sid of new Set([a.id, ...(SESSION_ID_RE.test(conv) ? [conv] : [])])) {
+      // QED children have no session files. A file in their working tree cannot speak for them.
+      if (!info.parent_session) for (const sid of new Set([a.id, ...(SESSION_ID_RE.test(conv) ? [conv] : [])])) {
         const file = readSession(checkout, sid);
         if (file) {
           if (file.has_crons) hadCrons = true;
@@ -3328,12 +3336,19 @@ export class App extends EventEmitter {
         }
       }
       if (!info.parent_session) adoptedDiskOwn.set(a.id, diskOwnKinds);
+      if (m.heldBackground !== undefined && info.state === 'background' && m.info.updated === info.updated) {
+        this.subagentHeldBg.add(a.id);
+        if (m.heldBackground) this.ownBackground.set(a.id, m.heldBackground);
+      }
       const who = this.sessionWho(info, root ?? '');
-      if (!a.live) {
+      // The holder may have accepted a manual stop before the OS reports the exit.
+      // Never reconnect such a terminal or deliver its queued first message.
+      if (!a.live || a.killed) {
         const ended = this.sessions.markExit(a.id, a.exitCode ?? -1, { killed: a.killed });
+        if (ended?.parent_session) children.push(ended);
         if (ended) this.persistSession(ended);
         this.pty.release(a.id);
-        if (ended && root) this.tidyAfterExit(root, ended);
+        if (ended && !ended.parent_session && root) this.tidyAfterExit(root, ended);
         this.log(`${who}: процесс вышел, пока сервер перезапускался (код ${a.exitCode ?? -1})`);
         continue;
       }
@@ -3348,7 +3363,7 @@ export class App extends EventEmitter {
       if (driver && port) {
         // a session of a driven agent (T-229, T-249, T-348): its host runs on in the pty — connect again, then the chat follows its conversation.
         // Restore sandbox strictly from trusted ptyhost metadata intersected with current owner & read-only caps.
-        const readOnly = !!info.parent_session && this.subagents.isReadOnly(info.session_id);
+        const readOnly = !!info.parent_session && (m.child?.readOnly === true || this.subagents.isReadOnly(info.session_id));
         const ownerCap = allowedCodexSandbox(readSettings(this.settingsFile), readOnly);
         const sandbox =
           driver.agent === 'codex'
@@ -3391,7 +3406,7 @@ export class App extends EventEmitter {
       }
     }
     for (const s of this.sessions.liveEverywhere()) {
-      if (s.parent_session || s.state !== 'background') continue;
+      if (s.parent_session || s.state !== 'background' || this.subagentHeldBg.has(s.session_id)) continue;
       const pid = s.session_id;
       const diskOwn = adoptedDiskOwn.get(pid) ?? null;
       if (diskOwn !== null) {
@@ -3409,28 +3424,24 @@ export class App extends EventEmitter {
         this.ownBackground.set(pid, [...s.background_kinds]);
       }
     }
-    const adoptedParents = new Set<string>();
+    // Drop orphan branches before adopting any of their descendants, regardless of holder order.
     for (const s of this.sessions.liveEverywhere()) {
-      if (!s.parent_session) {
-        adoptedParents.add(s.session_id);
-        continue;
-      }
-      if (!this.pty.isLive(s.parent_session)) {
+      if (s.parent_session && (!this.sessions.get(s.parent_session) || !this.pty.isLive(s.parent_session))) {
         try {
           this.killSession(s.session_id);
         } catch {
           /* already gone */
         }
-      } else {
-        this.subagents.adopt(s);
-        if (s.state === 'needs_input') this.trackNeeds(s);
-        adoptedParents.add(s.parent_session);
       }
     }
+    const live = this.sessions.liveEverywhere();
+    for (const s of live) if (s.parent_session) children.push(s);
+    this.subagents.adoptAll(children, keptChildren);
     // Restore historical ended subagent plaques and reconcile subagent-held background state for adopted parents (T-306, T-337)
-    for (const pid of adoptedParents) {
-      this.subagents.hydrateParent(pid);
-      this.syncParentSubagentState(pid);
+    for (const s of live) {
+      if (s.parent_session && s.state === 'needs_input') this.trackNeeds(s);
+      this.subagents.hydrateParent(s.session_id);
+      this.syncParentSubagentState(s.session_id);
     }
     const liveIds = new Set(this.sessions.liveEverywhere().map((s) => s.session_id));
     pruneSubagentProfiles(liveIds);
@@ -5816,7 +5827,11 @@ export class App extends EventEmitter {
 
   /** True while `sid` has live QED child subagents or native Claude/Codex subagents still working or awaiting input. */
   private hasRunningSubagents(sid: string): boolean {
-    return this.subagents.activeCount(sid) > 0 || this.sessions.subagentCount(sid) > 0 || this.agentRows.running(sid) > 0 || this.codex.runningAgentCount(sid) > 0;
+    // A finished child keeps its terminal for explicit continuation. Only untracked live sessions
+    // need the conservative fallback, otherwise close_chat would refuse forever after a successful wait.
+    return this.subagents.activeCount(sid) > 0 ||
+      this.sessions.childrenOf(sid).some((s) => !this.subagents.hasRun(s.session_id) && isLiveState(s.state)) ||
+      this.agentRows.running(sid) > 0 || this.codex.runningAgentCount(sid) > 0;
   }
 
   /** Cancels a scheduled chat close (e.g. user sent a new prompt, pressed Esc, or switched mode). */
@@ -6172,6 +6187,7 @@ export class App extends EventEmitter {
     clearInterval(this.sessionTimer);
     for (const id of this.openingWithoutPid.keys()) this.releaseOpening(id);
     const keep = opts.keep === true && this.pty.keepsSessions === true;
+    await this.subagents.beginShutdown(keep);
     if (this.watcher) {
       const w = this.watcher;
       this.watcher = null;
@@ -6220,7 +6236,12 @@ export class App extends EventEmitter {
     for (const r of this.restarts.values()) clearTimeout(r.timer);
     this.restarts.clear();
     // before the chats close: the journal each one follows is part of what the holder keeps
-    if (keep) for (const id of this.pty.liveIds()) this.pty.setMeta?.(id, this.ptyMeta(id));
+    if (keep) for (const id of this.pty.liveIds()) {
+      const meta = this.ptyMeta(id);
+      if (meta.info?.parent_session) meta.child = this.subagents.keptState(id);
+      if (this.subagentHeldBg.has(id)) meta.heldBackground = this.ownBackground.get(id) ?? null;
+      this.pty.setMeta?.(id, meta);
+    }
     this.stoppedClosingTurns.clear();
     this.ownBackground.clear();
     this.subagentHeldBg.clear();
@@ -6252,6 +6273,9 @@ export class App extends EventEmitter {
 /** What the terminal holder keeps next to a pty for the next server (T-173): `App.ptyMeta`, `App.adoptPtys`. */
 export interface PtyMeta {
   v: 1;
+  child?: KeptSubagent;
+  /** If the board overlaid a child wait, the work the parent itself awaited (null = none). */
+  heldBackground?: string[] | null;
   /** the main checkout of the session's project ('' — none) */
   root: string;
   info: SessionInfo | null;
@@ -6283,6 +6307,8 @@ export function parsePtyMeta(v: unknown): Omit<PtyMeta, 'v' | 'info'> & { info: 
   if (m.v !== 1 || !info || typeof info !== 'object' || typeof info.session_id !== 'string' || typeof info.cwd !== 'string' || !info.cwd) return null;
   if (typeof info.state !== 'string' || typeof info.started !== 'string') return null;
   const out: Omit<PtyMeta, 'v' | 'info'> & { info: SessionInfo } = { root: typeof m.root === 'string' ? m.root : '', info };
+  if (info.parent_session && isKeptSubagent(m.child)) out.child = m.child;
+  if (m.heldBackground === null || (Array.isArray(m.heldBackground) && m.heldBackground.every((k) => typeof k === 'string'))) out.heldBackground = m.heldBackground;
   if (typeof m.transcript === 'string' && m.transcript) out.transcript = m.transcript;
   if (m.idle === true) out.idle = true;
   if (m.resuming === true) out.resuming = true;

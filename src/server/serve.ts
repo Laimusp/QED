@@ -212,6 +212,10 @@ export async function startServer(o: StartOptions): Promise<RunningServer> {
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : o.port;
   app.port = port;
+  // A child hook written while the socket was closed is either here or announced on the new listener.
+  for (const info of app.sessions.liveEverywhere()) {
+    if (info.parent_session) app.subagents.recoverClaudeHook(info.session_id);
+  }
   if (o.limitSleep) {
     // Claude's and every driven agent's own (T-232, T-249)
     for (const gate of app.sleepGates()) gate.start();
@@ -238,8 +242,13 @@ export async function startServer(o: StartOptions): Promise<RunningServer> {
       }
       await app.shutdown({ keep: opts.keep === true });
       await new Promise<void>((resolve) => {
-        server.closeAllConnections?.();
-        server.close(() => resolve());
+        // Stop accepting new requests first. Let the woken MCP/CLI waiters flush their last
+        // response, but never let an unrelated long poll hold the launcher indefinitely.
+        const force = setTimeout(() => server.closeAllConnections(), 250);
+        server.close(() => {
+          clearTimeout(force);
+          resolve();
+        });
       });
     })();
     return closed;

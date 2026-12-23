@@ -1330,6 +1330,24 @@ describe('Codex child subagent isolation, headless spec and turn callbacks (T-27
     },
   });
 
+  it('returns a child answer written while disconnected exactly once without starting a turn', async () => {
+    info.state = 'running';
+    srv.lastTurn = { id: 'turn-gap', status: 'completed', error: null };
+    srv.turnItems = [{ turnId: 'turn-gap', item: { type: 'agentMessage', id: 'm', text: 'Полный ответ.', phase: 'final_answer' } }];
+    const s = new CodexSession(makeApp(), id, srv.port);
+    try {
+      await s.connect();
+      await s.rejoin('thr-1');
+      expect(await waitFor(() => outcomes.length > 0)).toBe(true);
+      expect(info.state).toBe('waiting');
+      await s.rejoin('thr-1');
+      expect(outcomes).toEqual([{ id, outcome: { status: 'completed', answer: 'Полный ответ.' } }]);
+      expect(srv.of('turn/start')).toHaveLength(0);
+    } finally {
+      s.close();
+    }
+  });
+
   it('child CodexSession skips hooks, chat names and OPENED_NOTE, updates state in memory, enforces sandbox and fires onTurnEnded', async () => {
     const s = new CodexSession(makeApp(), id, srv.port);
     const chat = new CodexChat({ file: 'codex:sub', cwd: 'C:/repo', onOps: () => undefined, source: s.source, thread: null });
@@ -2847,6 +2865,7 @@ describe('CodexDriver.spawn serverArgs vs tuiArgs separation (T-339)', () => {
       port: 4242,
       log: () => undefined,
       toast: () => undefined,
+      subagents: { trackOpening: vi.fn() },
       sessions: { register: () => undefined, markSpawnError: () => undefined },
       pty: {
         spawn: (o: { args: string[] }) => {
@@ -2932,6 +2951,7 @@ describe('CodexDriver.spawn serverArgs vs tuiArgs separation (T-339)', () => {
     };
     const ok = await driver.spawn(fakeApp, dir, info, { sandbox: 'read-only', headless: true }, 'субагент');
     expect(ok).toBe(true);
+    expect(fakeApp.subagents.trackOpening).toHaveBeenCalledWith(expect.any(Promise));
     const spec = readSpec(specPath());
     expect(spec.headless).toBe(true);
     expect(spec.serverArgs).toContain('sandbox_mode="read-only"');

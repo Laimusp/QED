@@ -383,7 +383,14 @@ export class CodexChat implements JournalChat {
     if (this.main) void this.load(this.main, false);
     else this.drain();
     // a thread named meanwhile is read too: the chat is live once the latest read is in
-    while (this.loading) await this.loading;
+    while (this.loading) {
+      const read = this.loading;
+      await read;
+      // A stop during history() ends load() before it clears this.loading. Awaiting the same
+      // settled promise forever would starve shutdown. Only follow a different, newer read.
+      if (this.loading === read) break;
+    }
+    if (this.stopped) return;
     this.live = true;
     this.told();
   }
