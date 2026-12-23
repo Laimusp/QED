@@ -97,4 +97,15 @@ describe('стили доски', () => {
     const trackOn = app.find((r) => r.selector === '.switch.on .switch-track')?.body ?? '';
     expect(trackOn).toMatch(/background:\s*var\(--switch-on\);/);
   });
+
+  it('ряды вложений под вызовом «Файлы» и под плашкой субагента прижаты к левому краю (T-372)', () => {
+    const chat = rules(fs.readFileSync(path.join(styles, 'chat.css'), 'utf8'));
+    const toolRow = chat.find((r) => r.selector === '.ct > .cf-row')?.body ?? '';
+    // .ce.tool carries margin-inline: -8px, so padding-inline: 8px aligns attachments flush with the column edges
+    expect(toolRow).toMatch(/padding-inline:\s*8px;/);
+    expect(toolRow).not.toMatch(/padding-left:\s*34px/);
+    const agentRow = chat.find((r) => r.selector === '.ca > .cf-row')?.body ?? '';
+    expect(agentRow).toMatch(/margin:\s*0 12px 10px;/);
+    expect(agentRow).not.toMatch(/38px/);
+  });
 });
