@@ -10,6 +10,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import {
   CHAT_SESSION_HEADER,
   ROUTES,
@@ -364,6 +365,12 @@ describe('live inter-environment subagents (T-274, T-275)', () => {
   it('T-275: spawns 3 parallel live Antigravity children with isolated profiles, handles resume, 503 failure, Esc and cascade-close', async () => {
     process.env.QED_AGY_ACP_BIN = FAKE_AGY_ACP;
     const parentId = await openParent();
+    // App releases a child's terminal as soon as it exits, before /wait reports the startup failure.
+    const output = new Map<string, string>();
+    const capture = (id: string, chunk: Buffer) => {
+      if (id !== parentId) output.set(id, ((output.get(id) ?? '') + chunk.toString('utf8')).slice(-2048));
+    };
+    srv.app.pty.on('data', capture);
     try {
       // Launch 3 live Antigravity subagents in parallel through real AgyDriver + AgyHost + fake-agy-acp
       const starts = await Promise.all([
@@ -417,9 +424,12 @@ describe('live inter-environment subagents (T-274, T-275)', () => {
 
       // Wait for all 3 parallel children to complete their real fake-agy-acp turns
       const waited = await Promise.all(ids.map((cid) => api<SubagentWaitResponse>(base, 'GET', `${ROUTES.subagents}/${cid}/wait?timeout=20000`)));
-      expect(waited[0].body).toMatchObject({ session_id: ids[0], agent: 'antigravity', status: 'done', result: 'ok: параллель 1' });
-      expect(waited[1].body).toMatchObject({ session_id: ids[1], agent: 'antigravity', status: 'done', result: 'ok: параллель 2' });
-      expect(waited[2].body).toMatchObject({ session_id: ids[2], agent: 'antigravity', status: 'done', result: 'ok: параллель 3' });
+      for (const [i, response] of waited.entries()) {
+        const terminal = stripVTControlCharacters(output.get(ids[i]) ?? '').trim();
+        expect(response.body, `${response.text}\n${terminal}`).toMatchObject({
+          session_id: ids[i], agent: 'antigravity', status: 'done', result: `ok: параллель ${i + 1}`,
+        });
+      }
 
       // Live resume on child #1 with a follow-up prompt (HTTP 200)
       const resumed = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, {
@@ -473,6 +483,7 @@ describe('live inter-environment subagents (T-274, T-275)', () => {
         expect(srv.app.sessions.get(cid)).toBeUndefined();
       }
     } finally {
+      srv.app.pty.off('data', capture);
       if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
     }
   }, 45_000);

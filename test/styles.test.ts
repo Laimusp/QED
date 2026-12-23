@@ -56,4 +56,9 @@ describe('стили доски', () => {
     expect(field).toMatch(/flex:\s*auto;/);
     expect(app.find((r) => r.selector === '.select > .ic')?.body).toMatch(/pointer-events:\s*none;/);
   });
+
+  it('индикатор загрузки файла остаётся в центре, когда область просмотра растягивает документ (T-358)', () => {
+    const chat = rules(fs.readFileSync(path.join(styles, 'chat.css'), 'utf8'));
+    expect(chat.find((r) => r.selector === '.pv-stage > .fv-wait')?.body).toMatch(/margin:\s*auto;/);
+  });
 });

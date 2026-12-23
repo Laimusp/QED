@@ -3251,6 +3251,10 @@ button.ct-row:hover .ct-title,
   align-items: stretch;
   justify-content: stretch;
 }
+/* Centre the spinner and label together while the document is loading. */
+.pv-stage > .fv-wait {
+  margin: auto;
+}
 .fv-fill {
   position: absolute;
   inset: 0 16px 16px;
