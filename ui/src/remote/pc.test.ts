@@ -17,7 +17,7 @@ vi.mock('../api', () => {
 });
 
 import { getState, resetStore } from '../store';
-import { OLD_SERVER_REMOTE, certLine, checkLine, checkStateLine, deviceLine, dnsSetupHint, headline, livePairing, loadRemote, pairingEnd, setupSummary, startPairing } from './pc';
+import { OLD_SERVER_REMOTE, certLine, checkLine, checkStateLine, deviceLine, deviceRightsSummary, dnsSetupHint, headline, livePairing, loadRemote, pairingEnd, setupSummary, startPairing } from './pc';
 
 const check = (kind: RemoteCheck['kind'], state: RemoteCheck['state'], text = '', hint = ''): RemoteCheck => ({ kind, state, text, hint });
 const base: RemoteStatus = {
@@ -133,6 +133,12 @@ describe('a device in the PC list', () => {
     expect(deviceLine(dev('c', { last_seen: '2026-10-23T17:59:50Z' }), now)).toMatch(/^было на связи только что/);
     expect(deviceLine(dev('d', { last_seen: '2026-10-01T10:00:00Z' }), now)).toMatch(/^было на связи \d\d\.10 · /);
     expect(deviceLine(dev('e'), now)).toMatch(/^ещё не заходило/);
+  });
+  it('T-370: deviceRightsSummary joins granted permission labels or falls back to «Нет прав»', () => {
+    expect(deviceRightsSummary({ board: true, files: false, commands: false, settings: false })).toBe('Доска');
+    expect(deviceRightsSummary({ board: true, files: true, commands: false, settings: false })).toBe('Доска · Приём файлов');
+    expect(deviceRightsSummary({ board: true, files: false, commands: true, settings: true })).toBe('Доска · Выполнение команд · Настройки');
+    expect(deviceRightsSummary({ board: false, files: false, commands: false, settings: false })).toBe('Нет прав');
   });
 });
 

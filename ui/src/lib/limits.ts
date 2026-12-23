@@ -3,7 +3,7 @@
  * pace and «updated» texts. Pure functions, `now` is a parameter — tests pin the clock.
  */
 import { AGENT_KINDS, LIMIT_WINDOW_MS, canonicalWindowKey, type AgentKind, type BoardSettings, type HelperInfo, type HelperLimitWindow, type HelperLimits, type LimitWindow, type LimitWindowKind, type LimitsResponse, type LimitsWindowMap, type SettingsResponse } from '@shared/api';
-import { LIMIT_WINDOW_LABEL, LIMIT_WINDOW_SHORT_LABEL, limitWindowLabel, plural } from '@shared/labels';
+import { AGENT_LABEL, LIMIT_WINDOW_LABEL, LIMIT_WINDOW_SHORT_LABEL, limitWindowLabel, plural } from '@shared/labels';
 import { clock, parseIso } from './time';
 
 export { canonicalWindowKey };
@@ -139,6 +139,35 @@ export function hasLimitsCustomizations(vis: LimitsVisibility): boolean {
   for (const list of Object.values(vis.hiddenWindows)) if (list && list.length > 0) return true;
   for (const list of Object.values(vis.headerWindows)) if (list && list.length > 0) return true;
   return false;
+}
+
+/** Short Russian summary of limits display customizations for the collapsed «Настройки → Сессии» row (T-370). */
+export function limitsSummary(vis: LimitsVisibility, catalog?: readonly LimitCatalogAgent[]): string {
+  if (!hasLimitsCustomizations(vis)) return 'Показаны все';
+  const knownAgents = catalog?.length ? catalog.map((c) => c.agent) : AGENT_KINDS;
+  if (knownAgents.length > 0 && knownAgents.every((a) => vis.hiddenAgents.includes(a))) return 'Скрыты все';
+  const parts: string[] = [];
+  if (vis.hiddenAgents.length === 1) {
+    parts.push(`скрыт ${AGENT_LABEL[vis.hiddenAgents[0]]}`);
+  } else if (vis.hiddenAgents.length > 1) {
+    parts.push(`скрыто агентов: ${vis.hiddenAgents.length}`);
+  }
+  let hiddenWins = 0;
+  for (const [agent, keys] of Object.entries(vis.hiddenWindows)) {
+    if (!keys?.length || vis.hiddenAgents.includes(agent as AgentKind)) continue;
+    hiddenWins += keys.length;
+  }
+  if (hiddenWins > 0) parts.push(`скрыто ${hiddenWins} ${plural(hiddenWins, ['окно', 'окна', 'окон'])}`);
+  let pinnedWins = 0;
+  for (const [agent, keys] of Object.entries(vis.headerWindows)) {
+    if (!keys?.length || vis.hiddenAgents.includes(agent as AgentKind)) continue;
+    const hidden = vis.hiddenWindows[agent as AgentKind] ?? [];
+    pinnedWins += keys.filter((k) => !hidden.includes(k)).length;
+  }
+  if (pinnedWins > 0) parts.push(`закреплено ${pinnedWins} ${plural(pinnedWins, ['окно', 'окна', 'окон'])}`);
+  if (!parts.length) return 'Показаны все';
+  const text = parts.join(' · ');
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 export function isAgentHidden(agent: AgentKind, vis: LimitsVisibility): boolean {

@@ -89,27 +89,16 @@ import { joinWords } from '../voice/audio';
 import { loadVoice } from '../voice/settings';
 import { MicButton, VoiceBar, VoiceWhy, useVoice } from './chat/Voice';
 import { SettingRow } from './Settings';
+import { Switch, canTriggerRowToggle } from './Switch';
 
 const Err = ({ text }: { text: string }) => <span className="set-err">{sentence(text)}</span>;
-
-const ON_OFF: ReadonlyArray<{ value: boolean; label: string }> = [
-  { value: false, label: 'Выкл' },
-  { value: true, label: 'Вкл' },
-];
+const cap = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
 
 const CURRENCY_WORD: Record<PriceCurrency, string> = { USD: 'доллары', RUB: 'рубли', CNY: 'юани' };
 
-/** «Выкл / Вкл» of a row: the value the server keeps; a change waits for its answer. */
+/** Quiet switch for a provider row or form: value stays controlled by the parent or draft. */
 function OnOff({ label, on, disabled, onChange }: { label: string; on: boolean; disabled?: boolean; onChange: (on: boolean) => void }) {
-  return (
-    <div className="seg" role="radiogroup" aria-label={label}>
-      {ON_OFF.map((o) => (
-        <button key={String(o.value)} type="button" role="radio" aria-checked={on === o.value} className={on === o.value ? 'on' : ''} disabled={disabled} onClick={() => on !== o.value && onChange(o.value)}>
-          {o.label}
-        </button>
-      ))}
-    </div>
-  );
+  return <Switch checked={on} label={label} disabled={disabled} onChange={onChange} />;
 }
 
 /** A PATCH of one row: its own wait and its own refusal (shown in that row until the next change). */
@@ -164,18 +153,8 @@ function Report({ caption, lines, tone = 'fact', err = false }: { caption?: stri
 
 function HeadRow({ p, open, onToggle }: { p: Provider; open: boolean; onToggle: () => void }) {
   const id = useId();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const facts = providerFacts(p);
   const going = useStore((s) => s.aiSetups.some((j) => j.state === 'running' && j.provider === p.id));
-  const drop = async () => {
-    if (busy || !window.confirm(`Удалить провайдера «${p.name}»? Его ключ сотрётся с этого ПК, модели уйдут из списка.`)) return;
-    setBusy(true);
-    setError(null);
-    const r = await deleteProvider(p.id);
-    setBusy(false);
-    if (!r.ok) setError(r.error);
-  };
   return (
     <div className={`set-row prov-head${open ? ' open' : ''}`} role="group" aria-labelledby={id}>
       <div className="set-text">
@@ -188,17 +167,37 @@ function HeadRow({ p, open, onToggle }: { p: Provider; open: boolean; onToggle: 
         {p.error && <span className="set-hint set-err">{sentence(p.error)}</span>}
         {going && <span className="set-hint">Нейросеть его настраивает…</span>}
         {p.pending && !going && <span className="set-hint prov-pending-line">Настроила нейросеть → открой, проверь и сохрани.</span>}
-        {error && <span className="set-hint set-err">Не удалён: {error}</span>}
       </div>
       <div className="set-control">
-        <button className="btn sm" aria-expanded={open} onClick={onToggle}>
+        <button type="button" className="btn" aria-expanded={open} onClick={onToggle}>
           {open ? 'Свернуть' : 'Открыть'}
-        </button>
-        <button className="btn sm danger framed" disabled={busy} onClick={() => void drop()}>
-          {busy ? 'Удаляю…' : 'Удалить'}
         </button>
       </div>
     </div>
+  );
+}
+
+/** Delete action placed inside the open provider block (T-370) so collapsed list rows stay uncluttered. */
+function DeleteProviderRow({ p }: { p: Provider }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const drop = async () => {
+    if (busy || !window.confirm(`Удалить провайдера «${p.name}»? Его ключ сотрётся с этого ПК, модели уйдут из списка.`)) return;
+    setBusy(true);
+    setError(null);
+    const r = await deleteProvider(p.id);
+    setBusy(false);
+    if (!r.ok) setError(r.error);
+  };
+  return (
+    <ProvRow
+      label="Удалить провайдера"
+      hint={error ? <span className="set-hint set-err">Не удалён: {error}</span> : <span className="set-hint">Ключ сотрётся с этого ПК, модели уйдут из списка</span>}
+    >
+      <button type="button" className="btn danger framed" disabled={busy} onClick={() => void drop()}>
+        {busy ? 'Удаляю…' : 'Удалить'}
+      </button>
+    </ProvRow>
   );
 }
 
@@ -229,7 +228,7 @@ function ConnectionRow({ p, report, onReport }: { p: Provider; report: string[] 
         <span className="set-hint">{when ? `Проверено ${when}` : 'Не проверялось'}</span>
       )}
       <span className="prov-actions">
-        <button className="btn sm" disabled={busy} onClick={() => void check()}>
+        <button className="btn" disabled={busy} onClick={() => void check()}>
           {busy ? 'Проверяю…' : 'Проверить подключение'}
         </button>
       </span>
@@ -246,10 +245,21 @@ function ConnectionRow({ p, report, onReport }: { p: Provider; report: string[] 
 }
 
 /** A row of an open provider: as SettingRow, the hint may be several lines (each its own `.set-hint`). */
-function ProvRow({ label, hint, wide = false, className = '', children }: { label: ReactNode; hint?: ReactNode; wide?: boolean; className?: string; children?: ReactNode }) {
+function ProvRow({ label, hint, wide = false, className = '', onToggle, children }: { label: ReactNode; hint?: ReactNode; wide?: boolean; className?: string; onToggle?: () => void; children?: ReactNode }) {
   const id = useId();
   return (
-    <div className={`set-row prov-sub${wide ? ' wide' : ''}${className ? ` ${className}` : ''}`} role="group" aria-labelledby={id}>
+    <div
+      className={`set-row prov-sub${wide ? ' wide' : ''}${onToggle ? ' clickable' : ''}${className ? ` ${className}` : ''}`}
+      role="group"
+      aria-labelledby={id}
+      onClick={
+        onToggle
+          ? (e) => {
+              if (canTriggerRowToggle(e)) onToggle();
+            }
+          : undefined
+      }
+    >
       <div className="set-text">
         <span className="set-label" id={id}>
           {label}
@@ -306,11 +316,11 @@ function DocsRow({ p }: { p: Provider }) {
   return (
     <ProvRow label={label} hint={hint} className="prov-docs">
       {running ? (
-        <button className="btn sm" disabled={busy} onClick={() => void stop()}>
+        <button className="btn" disabled={busy} onClick={() => void stop()}>
           {busy ? 'Останавливаю…' : 'Остановить'}
         </button>
       ) : (
-        <button className="btn sm" disabled={busy} onClick={() => void start()}>
+        <button className="btn" disabled={busy} onClick={() => void start()}>
           {busy ? 'Запускаю…' : job ? 'Разобрать снова' : 'Разобрать документацию'}
         </button>
       )}
@@ -416,18 +426,18 @@ function ModelRow({ p, m }: { p: Provider; m: ProviderModel }) {
           </span>
         ))}
         <span className="prov-actions">
-          <button className="btn sm" disabled={!!busy} onClick={() => setEditing(true)}>
+          <button className="btn" disabled={!!busy} onClick={() => setEditing(true)}>
             Изменить
           </button>
           {suppliers && (
-            <button className="btn sm" disabled={!!busy} onClick={() => setRouting(true)}>
+            <button className="btn" disabled={!!busy} onClick={() => setRouting(true)}>
               Поставщики
             </button>
           )}
-          <button className="btn sm" disabled={!!busy} onClick={() => void check()}>
+          <button className="btn" disabled={!!busy} onClick={() => void check()}>
             {busy === 'check' ? 'Проверяю…' : 'Проверить'}
           </button>
-          <button className="btn sm danger framed" disabled={!!busy} onClick={() => void remove()}>
+          <button className="btn danger framed" disabled={!!busy} onClick={() => void remove()}>
             {busy === 'remove' ? 'Убираю…' : 'Убрать'}
           </button>
         </span>
@@ -535,9 +545,15 @@ function RoutePicker({ p, m, onDone }: { p: Provider; m: ProviderModel; onDone: 
             })}
           </div>
         )}
-        <div className="prov-inline">
+        <div
+          className={`prov-inline has-switch${!busy && order.length ? ' clickable' : ''}`}
+          onClick={(e) => {
+            if (!busy && order.length && canTriggerRowToggle(e)) setFallbacks((v) => !v);
+          }}
+        >
           <span className="prov-inline-text">
             <span className="set-label">Если отмеченные не ответят — любой другой</span>
+            {fallbacks !== (m.route?.fallbacks ?? false) && <span className="set-hint form-dirty">Изменится после сохранения</span>}
           </span>
           <OnOff label="Если отмеченные не ответят — любой другой" on={fallbacks} disabled={busy || !order.length} onChange={setFallbacks} />
         </div>
@@ -556,6 +572,9 @@ function RoutePicker({ p, m, onDone }: { p: Provider; m: ProviderModel; onDone: 
           <button className="btn ghost" type="button" disabled={busy} onClick={onDone}>
             Отмена
           </button>
+          {(JSON.stringify(order) !== JSON.stringify(m.route?.order ?? []) || fallbacks !== (m.route?.fallbacks ?? false)) && (
+            <span className="form-dirty">Есть несохранённые изменения</span>
+          )}
         </div>
       </div>
     </ProvRow>
@@ -643,7 +662,7 @@ function ModelForm({ p, m, onDone }: { p: Provider; m: ProviderModel; onDone: ()
             {steps.steps.map((s) => (
               <button key={s.value} type="button" className={`prov-toggle${s.on ? ' on' : ''}`} aria-pressed={s.on} disabled={busy || s.disabled} onClick={() => toggle(s.value)}>
                 {s.on && <IcCheck size={16} />}
-                {s.label}
+                {cap(s.label)}
               </button>
             ))}
           </div>
@@ -653,10 +672,10 @@ function ModelForm({ p, m, onDone }: { p: Provider; m: ProviderModel; onDone: ()
           <span>По умолчанию</span>
           <span className={`select${busy || !levels.length ? ' disabled' : ''}`}>
             <select value={d.default_level ?? ''} disabled={busy || !levels.length} onChange={(e) => set('default_level', (e.currentTarget.value || null) as ModelDraft['default_level'])}>
-              <option value="">{levels.length ? 'без уровня — как решит сервис' : 'уровней нет'}</option>
+              <option value="">{levels.length ? 'Без уровня — как решит сервис' : 'Уровней нет'}</option>
               {levels.map((l) => (
                 <option key={l} value={l}>
-                  {THINK_LEVEL_LABEL[l]}
+                  {cap(THINK_LEVEL_LABEL[l])}
                 </option>
               ))}
             </select>
@@ -709,7 +728,7 @@ function AddModelRow({ p }: { p: Provider }) {
     const hint = full ? `У провайдера уже ${PROVIDER_MODELS_MAX} моделей → убери ненужную, чтобы добавить другую.` : null;
     return (
       <ProvRow label="Добавить модель" hint={hint ? <span className="set-hint">{hint}</span> : undefined}>
-        <button className="btn sm" disabled={full} onClick={() => setOpen(true)}>
+        <button className="btn" disabled={full} onClick={() => setOpen(true)}>
           Выбрать из списка
         </button>
       </ProvRow>
@@ -770,10 +789,10 @@ function AddModelRow({ p }: { p: Provider }) {
               setFailed(null);
             }}
           />
-          <button className="btn sm ghost" type="button" disabled={!list && !error} onClick={() => read(true)}>
+          <button className="btn ghost" type="button" disabled={!list && !error} onClick={() => read(true)}>
             Обновить
           </button>
-          <button className="btn sm ghost" type="button" onClick={() => setOpen(false)}>
+          <button className="btn ghost" type="button" onClick={() => setOpen(false)}>
             Закрыть
           </button>
         </div>
@@ -810,9 +829,15 @@ function AddModelRow({ p }: { p: Provider }) {
 
 function SwitchRow({ p, field, label, hint, disabled = false }: { p: Provider; field: 'sticky' | 'strict' | 'proxy'; label: string; hint?: string; disabled?: boolean }) {
   const { busy, error, run } = usePatch(p.id);
+  const off = busy || disabled;
   return (
-    <ProvRow label={label} hint={error || hint ? <span className={`set-hint${error ? ' set-err' : ''}`}>{error ? `Не сохранено: ${error}` : hint}</span> : undefined}>
-      <OnOff label={label} on={p[field]} disabled={busy || disabled} onChange={(on) => void run({ [field]: on })} />
+    <ProvRow
+      label={label}
+      hint={error || hint ? <span className={`set-hint${error ? ' set-err' : ''}`}>{error ? `Не сохранено: ${error}` : hint}</span> : undefined}
+      className="has-switch"
+      onToggle={!off ? () => void run({ [field]: !p[field] }) : undefined}
+    >
+      <OnOff label={label} on={p[field]} disabled={off} onChange={(on) => void run({ [field]: on })} />
     </ProvRow>
   );
 }
@@ -836,7 +861,7 @@ function ExtraRow({ p }: { p: Provider }) {
     return (
       <ProvRow label="Свои параметры запроса" hint={hint} className="prov-extra">
         <button
-          className="btn sm"
+          className="btn"
           onClick={() => {
             setBody(extraText(p.body));
             setHeaders(extraText(p.headers));
@@ -925,7 +950,7 @@ function TextRow({ p, kind }: { p: Provider; kind: 'name' | 'key' }) {
     return (
       <ProvRow label={label} hint={hint ? <span className={`set-hint${error ? ' set-err' : ''}`}>{hint}</span> : undefined}>
         <button
-          className="btn sm"
+          className="btn"
           onClick={() => {
             setText(isKey ? '' : p.name);
             setDone(false);
@@ -1006,6 +1031,7 @@ function ProviderBody({ p, proxy, report, onReport }: { p: Provider; proxy: stri
       <CurrencyRow p={p} />
       <TextRow p={p} kind="name" />
       <TextRow p={p} kind="key" />
+      <DeleteProviderRow p={p} />
     </>
   );
 }
@@ -1057,34 +1083,45 @@ function AddProvider({ count, proxy, onAdded }: { count: number; proxy: string |
   return (
     <SettingRow label="Новый провайдер" hint={hint} wide>
       <form className="prov-form" onSubmit={connect}>
-        <input
-          className="input"
-          type="url"
-          autoFocus
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="Адрес API, например https://openrouter.ai/api"
-          aria-label="Адрес API провайдера"
-          value={url}
-          disabled={busy}
-          onChange={(e) => setUrl(e.currentTarget.value)}
-        />
-        <input
-          className="input"
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="Ключ из кабинета сервиса"
-          aria-label="Ключ провайдера"
-          value={key}
-          disabled={busy}
-          onChange={(e) => setKey(e.currentTarget.value)}
-        />
+        <label className="prov-field">
+          <span>Адрес API</span>
+          <input
+            className="input"
+            type="url"
+            autoFocus
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Например, https://openrouter.ai/api"
+            aria-label="Адрес API провайдера"
+            value={url}
+            disabled={busy}
+            onChange={(e) => setUrl(e.currentTarget.value)}
+          />
+        </label>
+        <label className="prov-field">
+          <span>Ключ</span>
+          <input
+            className="input"
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Ключ из кабинета сервиса"
+            aria-label="Ключ провайдера"
+            value={key}
+            disabled={busy}
+            onChange={(e) => setKey(e.currentTarget.value)}
+          />
+        </label>
         {proxy !== null && (
-          <div className="prov-inline">
+          <div
+            className={`prov-inline has-switch${!busy ? ' clickable' : ''}`}
+            onClick={(e) => {
+              if (!busy && canTriggerRowToggle(e)) setViaProxy((v) => !v);
+            }}
+          >
             <span className="prov-inline-text">
               <span className="set-label">Требовать прокси</span>
-              <span className="set-hint">{proxy}</span>
+              <span className="set-hint">{proxy}{viaProxy ? ' · применится при подключении' : ''}</span>
             </span>
             <OnOff label="Требовать прокси" on={viaProxy} disabled={busy} onChange={setViaProxy} />
           </div>
@@ -1104,6 +1141,7 @@ function AddProvider({ count, proxy, onAdded }: { count: number; proxy: string |
           >
             Отмена
           </button>
+          {(url.trim() || key.trim() || viaProxy) && <span className="form-dirty">Применится после нажатия «Подключить»</span>}
         </div>
       </form>
     </SettingRow>
@@ -1181,48 +1219,59 @@ function AiForm({ p, proxy, onClose }: { p: Provider | null; proxy: string | nul
   ) : undefined;
   const form = (
     <form className="prov-form" onSubmit={(e) => void send(e)}>
-      <div className={`prov-ai-text${voiceSet ? ' has-mic' : ''}`}>
-        {recording && <VoiceBar v={voice} touch={touch} send={false} className="prov-ai-voice" />}
-        <textarea
-          ref={area}
-          className="edit-text prov-ai-field"
-          autoFocus
-          placeholder={p ? AI_EXAMPLE_CHANGE : AI_EXAMPLE}
-          aria-label="Пояснение для нейросети"
-          value={text}
-          readOnly={busy}
-          autoCapitalize="sentences"
-          onChange={(e) => {
-            setText(e.currentTarget.value);
-            if (error) setError(null);
-          }}
-          onKeyDown={(e) => {
-            if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey) || e.nativeEvent.isComposing) return;
-            e.preventDefault();
-            void send();
-          }}
-        />
-        {voiceSet && !recording && <MicButton onStart={voice.start} disabled={busy} className="prov-ai-mic" />}
+      <div className="prov-field">
+        <span>Что настроить</span>
+        <div className={`prov-ai-text${voiceSet ? ' has-mic' : ''}`}>
+          {recording && <VoiceBar v={voice} touch={touch} send={false} className="prov-ai-voice" />}
+          <textarea
+            ref={area}
+            className="edit-text prov-ai-field"
+            autoFocus
+            placeholder={p ? AI_EXAMPLE_CHANGE : AI_EXAMPLE}
+            aria-label="Пояснение для нейросети"
+            value={text}
+            readOnly={busy}
+            autoCapitalize="sentences"
+            onChange={(e) => {
+              setText(e.currentTarget.value);
+              if (error) setError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey) || e.nativeEvent.isComposing) return;
+              e.preventDefault();
+              void send();
+            }}
+          />
+          {voiceSet && !recording && <MicButton onStart={voice.start} disabled={busy} className="prov-ai-mic" />}
+        </div>
       </div>
       <VoiceWhy v={voice} />
       {!p && (
-        <input
-          className="input"
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="Ключ — можно вписать потом"
-          aria-label="Ключ провайдера"
-          value={key}
-          disabled={busy}
-          onChange={(e) => setKey(e.currentTarget.value)}
-        />
+        <label className="prov-field">
+          <span>Ключ</span>
+          <input
+            className="input"
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Можно вписать потом"
+            aria-label="Ключ провайдера"
+            value={key}
+            disabled={busy}
+            onChange={(e) => setKey(e.currentTarget.value)}
+          />
+        </label>
       )}
       {!p && proxy !== null && (
-        <div className="prov-inline">
+        <div
+          className={`prov-inline has-switch${!busy ? ' clickable' : ''}`}
+          onClick={(e) => {
+            if (!busy && canTriggerRowToggle(e)) setViaProxy((v) => !v);
+          }}
+        >
           <span className="prov-inline-text">
             <span className="set-label">Требовать прокси</span>
-            <span className="set-hint">{proxy}</span>
+            <span className="set-hint">{proxy}{viaProxy ? ' · применится при отправке' : ''}</span>
           </span>
           <OnOff label="Требовать прокси" on={viaProxy} disabled={busy} onChange={setViaProxy} />
         </div>
@@ -1256,7 +1305,7 @@ function AiRow({ p, proxy }: { p: Provider; proxy: string | null }) {
   return (
     <div className="set-row prov-sub">
       {going && <span className="set-hint">Нейросеть его настраивает…</span>}
-      <button className="btn sm" disabled={going} onClick={() => setOpen(true)}>
+      <button className="btn" disabled={going} onClick={() => setOpen(true)}>
         Пояснить нейронке
       </button>
     </div>
@@ -1290,7 +1339,7 @@ function AiSetupRow({ job, provider }: { job: AiSetup; provider: Provider | null
   );
   return (
     <SettingRow label={`Нейросеть: «${aiTitle(job.text)}»`} hint={hint}>
-      <button className="btn sm" disabled={busy} onClick={() => void drop()}>
+      <button className="btn" disabled={busy} onClick={() => void drop()}>
         {running ? (busy ? 'Останавливаю…' : 'Остановить') : busy ? 'Убираю…' : 'Убрать'}
       </button>
     </SettingRow>
@@ -1317,10 +1366,10 @@ function PendingRow({ p }: { p: Provider }) {
       <Report caption="Итог" lines={pend.lines} />
       {error && <span className="set-hint set-err">Не вышло: {error}</span>}
       <span className="prov-actions">
-        <button className="btn sm primary" disabled={!!busy} onClick={() => void settle(true)}>
+        <button className="btn primary" disabled={!!busy} onClick={() => void settle(true)}>
           {busy === 'keep' ? 'Сохраняю…' : 'Сохранить'}
         </button>
-        <button className="btn sm" disabled={!!busy} onClick={() => void settle(false)}>
+        <button className="btn" disabled={!!busy} onClick={() => void settle(false)}>
           {busy === 'back' ? 'Возвращаю…' : pend.before ? 'Вернуть как было' : 'Убрать провайдера'}
         </button>
       </span>

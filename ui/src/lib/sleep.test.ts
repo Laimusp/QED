@@ -66,12 +66,14 @@ describe('the sleep at the limit: drawn', () => {
     expect(asleep).toContain('Разбудить');
     expect(renderToStaticMarkup(createElement(LimitsCard, { limits, down: false, now: NOW }))).not.toContain('lc-sleep');
   });
-  it('the setting: «Выкл / Вкл», the one chosen marked; unknown yet — both disabled', () => {
+  it('the setting: quiet switch, checked state marked; unknown yet — disabled unknown state', () => {
     const on = renderToStaticMarkup(createElement(LimitSleepRow, { on: true, problem: null, onChange: () => {} }));
     expect(on).toContain('Сон у лимита');
-    expect(on).toMatch(/aria-checked="true" class="on">Вкл</);
-    expect(on).toMatch(/aria-checked="false" class="">Выкл</);
-    expect(renderToStaticMarkup(createElement(LimitSleepRow, { on: null, problem: null, onChange: () => {} })).match(/disabled=""/g)).toHaveLength(2);
+    expect(on).toMatch(/role="switch" aria-checked="true" aria-label="Сон у лимита" data-state="on"/);
+    const off = renderToStaticMarkup(createElement(LimitSleepRow, { on: false, problem: null, onChange: () => {} }));
+    expect(off).toMatch(/role="switch" aria-checked="false" aria-label="Сон у лимита" data-state="off"/);
+    const unknown = renderToStaticMarkup(createElement(LimitSleepRow, { on: null, problem: null, onChange: () => {} }));
+    expect(unknown).toMatch(/role="switch"[^>]*data-state="unknown"[^>]*disabled=""/);
   });
 });
 

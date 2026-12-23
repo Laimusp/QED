@@ -7,11 +7,7 @@ import { BUILTIN_SKILL_HINT, BUILTIN_SKILL_LABEL, CORE_SKILL_BADGE_LABEL } from 
 import { OLD_SERVER, noDisabledSkills, toggleBuiltinSkill } from '../settings';
 import { useStore, type UiState } from '../store';
 import { SettingRow } from './Settings';
-
-const ON_OFF_STEPS: ReadonlyArray<{ value: boolean; label: string }> = [
-  { value: false, label: 'Выкл' },
-  { value: true, label: 'Вкл' },
-];
+import { Switch } from './Switch';
 
 function saveError(e: UiState['settingsSaveError']): string | null {
   return e && e.keys.includes('disabled_skills') ? `Не сохранено: ${e.message}` : null;
@@ -27,7 +23,7 @@ export interface OptionalSkillsViewProps {
   onToggle: (name: OptionalSkillName, enabled: boolean) => void;
 }
 
-/** Optional built-in skills: one-click «Выкл | Вкл» segment per skill. */
+/** Optional built-in skills: one-click quiet switch per skill (T-370, D-2026-12-23-T368). */
 export function OptionalSkillsView({ disabledSkills, problem, blocked, onToggle }: OptionalSkillsViewProps) {
   return (
     <>
@@ -37,7 +33,7 @@ export function OptionalSkillsView({ disabledSkills, problem, blocked, onToggle 
         </div>
       )}
       {OPTIONAL_SKILLS.map((name) => {
-        const enabled = disabledSkills ? !disabledSkills.includes(name) : null;
+        const enabled = !blocked && disabledSkills ? !disabledSkills.includes(name) : null;
         return (
           <SettingRow
             key={name}
@@ -48,22 +44,15 @@ export function OptionalSkillsView({ disabledSkills, problem, blocked, onToggle 
               </span>
             }
             hint={BUILTIN_SKILL_HINT[name]}
+            className="has-switch"
+            onToggle={enabled !== null ? () => onToggle(name, !enabled) : undefined}
           >
-            <div className="seg" role="radiogroup" aria-label={BUILTIN_SKILL_LABEL[name]}>
-              {ON_OFF_STEPS.map((step) => (
-                <button
-                  key={String(step.value)}
-                  type="button"
-                  role="radio"
-                  aria-checked={enabled === step.value}
-                  className={enabled === step.value ? 'on' : ''}
-                  disabled={blocked || enabled === null}
-                  onClick={() => onToggle(name, step.value)}
-                >
-                  {step.label}
-                </button>
-              ))}
-            </div>
+            <Switch
+              checked={enabled}
+              label={BUILTIN_SKILL_LABEL[name]}
+              disabled={blocked}
+              onChange={(next) => onToggle(name, next)}
+            />
           </SettingRow>
         );
       })}

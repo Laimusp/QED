@@ -28,8 +28,10 @@ import { loadAgyModels, loadCodexModels } from '../settings';
 import { useStore } from '../store';
 import { InvisibleMarks } from './InvisibleMarks';
 import { SettingRow } from './Settings';
+import { Switch, canTriggerRowToggle } from './Switch';
 
 const Err = ({ text }: { text: string }) => <span className="set-err">{text}</span>;
+const cap = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
 
 /** «DeepSeek V4.1 Flash · OpenRouter · высокая» — what a profile row says under its name. */
 export function profileHint(
@@ -146,7 +148,7 @@ export function ProfileForm({
   const [promptMode, setPromptMode] = useState<ProfilePromptMode>(draft.prompt_mode);
   const [layoutSwitch, setLayoutSwitch] = useState(draft.layout_switch);
   const [sendMode, setSendMode] = useState<ProfileSendMode>(draft.send_mode);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<'save' | 'drop' | null>(null);
   const [error, setError] = useState<string | null>(null);
   /** T-145: the instructions are a dropped file's text, not edited since — the hint names the file */
   const [fromFile, setFromFile] = useState<{ name: string; chars: number } | null>(null);
@@ -164,6 +166,14 @@ export function ProfileForm({
   const hidden = useMemo(() => countInvisible(prompt), [prompt]);
   const long = prompt.length > PROFILE_PROMPT_MAX;
   const ready = !!name.trim() && !!choice && !long && !busy;
+  const dirty =
+    name !== draft.name ||
+    (choice ? choiceValue(choice) : '') !== (draft.choice ? choiceValue(draft.choice) : '') ||
+    level !== draft.level ||
+    prompt !== draft.prompt ||
+    promptMode !== draft.prompt_mode ||
+    layoutSwitch !== draft.layout_switch ||
+    sendMode !== draft.send_mode;
   // A file dropped past the form would make the browser open it in place of the board, the form unsaved: while the
   // form is open such a drop does nothing (the form's own handlers take theirs first and mark the event).
   useEffect(() => {
@@ -243,7 +253,7 @@ export function ProfileForm({
   const save = async (e: FormEvent) => {
     e.preventDefault();
     if (!ready || !choice) return;
-    setBusy(true);
+    setBusy('save');
     setError(null);
     const agent = choiceAgent(choice);
     const why = await saveProfile(draft.id, {
@@ -257,7 +267,16 @@ export function ProfileForm({
       provider: choice.provider,
       level: levels && !levels.empty ? level : null,
     });
-    setBusy(false);
+    setBusy(null);
+    if (why) setError(why);
+    else onDone();
+  };
+  const remove = async () => {
+    if (!draft.id || busy || !window.confirm(`Удалить профиль «${draft.name}» вместе с инструкциями?`)) return;
+    setBusy('drop');
+    setError(null);
+    const why = await removeProfile(draft.id);
+    setBusy(null);
     if (why) setError(why);
     else onDone();
   };
@@ -281,31 +300,37 @@ export function ProfileForm({
     <SettingRow label={draft.id ? `Профиль «${draft.name}»` : 'Новый профиль'} hint={hint} wide>
       <form className="prof-form" onSubmit={save} onDragEnter={dragEnter} onDragLeave={dragLeave} onDragOver={dragOver} onDrop={(e) => void drop(e)}>
         <div className="prof-head">
-          <input
-            className="input"
-            type="text"
-            autoFocus
-            maxLength={PROFILE_NAME_MAX}
-            placeholder="Название, например «Аудит кода»"
-            aria-label="Название профиля"
-            value={name}
-            disabled={busy}
-            onChange={(e) => setName(e.currentTarget.value)}
-          />
-          <ProfileModelSelect value={choice} models={models} providers={providers ?? []} codexModels={codexModels} agyModels={agyModels} onChange={pick} disabled={busy} />
-          <label className="prof-level">
-            Размышления
+          <label className="role-field">
+            <span className="role-field-label">Название</span>
+            <input
+              className="input"
+              type="text"
+              autoFocus
+              maxLength={PROFILE_NAME_MAX}
+              placeholder="Например, «Аудит кода»"
+              aria-label="Название профиля"
+              value={name}
+              disabled={!!busy}
+              onChange={(e) => setName(e.currentTarget.value)}
+            />
+          </label>
+          <label className="role-field">
+            <span className="role-field-label">Модель</span>
+            <ProfileModelSelect value={choice} models={models} providers={providers ?? []} codexModels={codexModels} agyModels={agyModels} onChange={pick} disabled={!!busy} />
+          </label>
+          <label className="role-field">
+            <span className="role-field-label">Размышления</span>
             <span className={`select${busy || !levels || levels.empty ? ' disabled' : ''}`}>
               <select
                 value={level ?? ''}
-                disabled={busy || !levels || levels.empty}
+                disabled={!!busy || !levels || levels.empty}
                 aria-label="Уровень размышлений профиля"
                 onChange={(e) => setLevel((e.currentTarget.value || null) as ProfileLevel | null)}
               >
-                <option value="">{levels?.none ?? 'сначала модель'}</option>
+                <option value="">{cap(levels?.none ?? 'Сначала модель')}</option>
                 {levels?.levels.map((l) => (
                   <option key={l} value={l}>
-                    {profileLevelLabel(l)}
+                    {cap(profileLevelLabel(l))}
                   </option>
                 ))}
               </select>
@@ -313,76 +338,90 @@ export function ProfileForm({
             </span>
           </label>
         </div>
-        <div className="prof-mode">
-          <span className="prof-mode-label">Передача инструкций</span>
-          <div className="seg" role="radiogroup" aria-label="Передача инструкций профиля">
-            {PROFILE_PROMPT_MODES.map((m) => (
-              <button
-                key={m}
-                type="button"
-                role="radio"
-                aria-checked={promptMode === m}
-                className={promptMode === m ? 'on' : ''}
-                disabled={busy}
-                onClick={() => setPromptMode(m)}
-              >
-                {PROFILE_PROMPT_MODE_LABEL[m]}
-              </button>
-            ))}
+        <div className="role-grid">
+          <div className="role-field wide">
+            <span className="role-field-label">Передача инструкций</span>
+            <div className="seg" role="radiogroup" aria-label="Передача инструкций профиля">
+              {PROFILE_PROMPT_MODES.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  role="radio"
+                  aria-checked={promptMode === m}
+                  className={promptMode === m ? 'on' : ''}
+                  disabled={!!busy}
+                  onClick={() => setPromptMode(m)}
+                >
+                  {PROFILE_PROMPT_MODE_LABEL[m]}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="role-field">
+            <span className="role-field-label">Отправка сообщений</span>
+            <div className="seg" role="radiogroup" aria-label="Отправка сообщений профиля">
+              {PROFILE_SEND_MODES.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  role="radio"
+                  aria-checked={sendMode === m}
+                  className={sendMode === m ? 'on' : ''}
+                  disabled={!!busy}
+                  onClick={() => setSendMode(m)}
+                >
+                  {PROFILE_SEND_MODE_LABEL[m]}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
-        <div className="prof-mode">
-          <span className="prof-mode-label">Смена раскладки</span>
-          <div className="seg" role="radiogroup" aria-label="Смена раскладки профиля">
-            <button type="button" role="radio" aria-checked={!layoutSwitch} className={!layoutSwitch ? 'on' : ''} disabled={busy} onClick={() => setLayoutSwitch(false)}>
-              Выкл
-            </button>
-            <button type="button" role="radio" aria-checked={layoutSwitch} className={layoutSwitch ? 'on' : ''} disabled={busy} onClick={() => setLayoutSwitch(true)}>
-              Вкл
-            </button>
+        <div
+          className={`prov-inline has-switch${!busy ? ' clickable' : ''}`}
+          onClick={(e) => {
+            if (!busy && canTriggerRowToggle(e)) setLayoutSwitch((v) => !v);
+          }}
+        >
+          <span className="prov-inline-text">
+            <span className="set-label">Смена раскладки</span>
+            {layoutSwitch !== draft.layout_switch && <span className="set-hint form-dirty">Изменится после сохранения</span>}
+          </span>
+          <Switch checked={layoutSwitch} label="Смена раскладки профиля" disabled={!!busy} onChange={setLayoutSwitch} />
+        </div>
+        <div className="role-field">
+          <span className="role-field-label">Инструкции</span>
+          <div className="prof-prompt-wrap">
+            <textarea
+              ref={promptField}
+              className={`edit-text prof-prompt${over ? ' drop-over' : ''}`}
+              spellCheck={false}
+              placeholder="Инструкции. Файл можно перетащить сюда."
+              aria-label="Инструкции профиля"
+              value={prompt}
+              readOnly={!!busy}
+              onChange={(e) => type(e.currentTarget.value)}
+            />
+            <InvisibleMarks field={promptField} text={prompt} />
           </div>
         </div>
-        <div className="prof-mode">
-          <span className="prof-mode-label">Отправка сообщений</span>
-          <div className="seg" role="radiogroup" aria-label="Отправка сообщений профиля">
-            {PROFILE_SEND_MODES.map((m) => (
-              <button
-                key={m}
-                type="button"
-                role="radio"
-                aria-checked={sendMode === m}
-                className={sendMode === m ? 'on' : ''}
-                disabled={busy}
-                onClick={() => setSendMode(m)}
-              >
-                {PROFILE_SEND_MODE_LABEL[m]}
-              </button>
-            ))}
-          </div>
-        </div>
-        <textarea
-          ref={promptField}
-          className={`edit-text prof-prompt${over ? ' drop-over' : ''}`}
-          spellCheck={false}
-          placeholder="Инструкции. Файл можно перетащить сюда."
-          aria-label="Инструкции профиля"
-          value={prompt}
-          readOnly={busy}
-          onChange={(e) => type(e.currentTarget.value)}
-        />
-        <InvisibleMarks field={promptField} text={prompt} />
         {/* no `accept`: a phone's dialog greys out a .md it knows no type of; what is not text the read refuses in words */}
         <input ref={fileInput} type="file" hidden tabIndex={-1} aria-hidden="true" onChange={(e) => void picked(e.currentTarget)} />
+        {dirty && <div className="form-dirty">Есть несохранённые изменения</div>}
         <div className="prof-actions">
           <button className="btn primary" type="submit" disabled={!ready}>
-            {busy ? 'Сохраняю…' : 'Сохранить'}
+            {busy === 'save' ? 'Сохраняю…' : 'Сохранить'}
           </button>
-          <button className="btn ghost" type="button" disabled={busy} onClick={onDone}>
+          <button className="btn ghost" type="button" disabled={!!busy} onClick={onDone}>
             Отмена
           </button>
-          <button className="btn prof-file" type="button" disabled={busy} onClick={() => fileInput.current?.click()}>
+          <button className="btn prof-file" type="button" disabled={!!busy} onClick={() => fileInput.current?.click()}>
             Выбрать файл…
           </button>
+          {draft.id && (
+            <button className="btn danger framed" type="button" disabled={!!busy} onClick={() => void remove()}>
+              {busy === 'drop' ? 'Удаляю…' : 'Удалить'}
+            </button>
+          )}
         </div>
       </form>
     </SettingRow>
@@ -404,23 +443,10 @@ function ProfileRow({
   agyModels: readonly AgyModel[];
   onEdit: () => void;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const drop = async () => {
-    if (busy || !window.confirm(`Удалить профиль «${p.name}» вместе с инструкциями?`)) return;
-    setBusy(true);
-    setError(null);
-    const why = await removeProfile(p.id);
-    setBusy(false);
-    if (why) setError(why);
-  };
   return (
-    <SettingRow label={p.name} hint={error ? <Err text={`Не удалён: ${error}`} /> : profileHint(p, models, providers, codexModels, agyModels)}>
-      <button className="btn sm" disabled={busy} onClick={onEdit}>
+    <SettingRow label={p.name} hint={profileHint(p, models, providers, codexModels, agyModels)}>
+      <button type="button" className="btn" onClick={onEdit}>
         Изменить
-      </button>
-      <button className="btn sm danger framed" disabled={busy} onClick={() => void drop()}>
-        {busy ? 'Удаляю…' : 'Удалить'}
       </button>
     </SettingRow>
   );

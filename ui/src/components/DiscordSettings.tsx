@@ -27,11 +27,7 @@ import {
 } from '../settings';
 import { useStore, type UiState } from '../store';
 import { SettingRow } from './Settings';
-
-const ON_OFF_STEPS: ReadonlyArray<{ value: boolean; label: string }> = [
-  { value: false, label: 'Выкл' },
-  { value: true, label: 'Вкл' },
-];
+import { Switch } from './Switch';
 
 const POLL_MS = 5_000;
 
@@ -100,7 +96,7 @@ function AppIdRow({ value, disabled, error }: { value: string | null; disabled: 
     return (
       <SettingRow label="Discord Application ID" hint={problem ? <span className="set-err">{problem}</span> : value}>
         <button
-          className="btn sm"
+          className="btn"
           disabled={disabled}
           onClick={() => {
             setDraft(value);
@@ -111,7 +107,7 @@ function AppIdRow({ value, disabled, error }: { value: string | null; disabled: 
           Заменить
         </button>
         <button
-          className="btn sm danger framed"
+          className="btn danger framed"
           disabled={disabled}
           onClick={() => {
             setLocalError(null);
@@ -205,15 +201,15 @@ export function DiscordIconRow({
   return (
     <SettingRow label="Значок в Discord" hint={hint}>
       <div className="discord-actions">
-        <a className="btn sm" href="/icon-maskable-512.png?v=50f2f225c663" download="qed-icon.png">
+        <a className="btn" href="/icon-maskable-512.png?v=50f2f225c663" download="qed-icon.png">
           Скачать значок
         </a>
         {status !== 'ok' && (
-          <a className="btn sm" href={portalUrl} target="_blank" rel="noreferrer">
+          <a className="btn" href={portalUrl} target="_blank" rel="noreferrer">
             Открыть в Discord
           </a>
         )}
-        <button className="btn sm" type="button" disabled={checking} onClick={onCheck}>
+        <button className="btn" type="button" disabled={checking} onClick={onCheck}>
           {checking ? 'Проверяю…' : 'Проверить'}
         </button>
       </div>
@@ -459,21 +455,18 @@ export function DiscordSettings() {
 
   return (
     <>
-      <SettingRow label="Отображать статус в Discord" hint={toggleHint}>
-        <div className="seg" role="radiogroup" aria-label="Отображать статус в Discord">
-          {ON_OFF_STEPS.map((p) => (
-            <button
-              key={String(p.value)}
-              role="radio"
-              aria-checked={on === p.value}
-              className={on === p.value ? 'on' : ''}
-              disabled={on === null || !!error || old}
-              onClick={() => setDiscordPresence(p.value)}
-            >
-              {p.label}
-            </button>
-          ))}
-        </div>
+      <SettingRow
+        label="Отображать статус в Discord"
+        hint={toggleHint}
+        className="has-switch"
+        onToggle={on !== null && !error && !old ? () => setDiscordPresence(!on) : undefined}
+      >
+        <Switch
+          checked={on}
+          label="Отображать статус в Discord"
+          disabled={!!error || old}
+          onChange={setDiscordPresence}
+        />
       </SettingRow>
       {on && settings && (
         <>

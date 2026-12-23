@@ -23,6 +23,7 @@ import {
   filterVisibleWindows,
   hasLimitsCustomizations,
   headerCompactWindows,
+  limitsSummary,
   limitHitText,
   limitLevel,
   nextReset,
@@ -647,5 +648,19 @@ describe('T-364: canonical keys, visibility filtering, header pinning and agent 
     expect(helperHtml).toContain('aria-label="Настроить лимиты"');
     expect(helperHtml).toContain('Все окна скрыты');
     expect(claimsDone(helperHtml)).toBe(false);
+  });
+
+  it('T-370: limitsSummary summarizes defaults, hidden agents, hidden windows and pinned windows', () => {
+    expect(limitsSummary({ hiddenAgents: [], hiddenWindows: {}, headerWindows: {} })).toBe('Показаны все');
+    expect(limitsSummary({ hiddenAgents: ['codex'], hiddenWindows: {}, headerWindows: {} })).toBe('Скрыт Codex');
+    expect(limitsSummary({ hiddenAgents: ['codex', 'claude'], hiddenWindows: {}, headerWindows: {} })).toBe('Скрыто агентов: 2');
+    expect(limitsSummary({ hiddenAgents: ['claude', 'codex', 'antigravity'], hiddenWindows: {}, headerWindows: {} })).toBe('Скрыты все');
+    expect(
+      limitsSummary({
+        hiddenAgents: ['codex'],
+        hiddenWindows: { claude: ['seven_day'], codex: ['five_hour'] },
+        headerWindows: { antigravity: ['five_hour:Gemini'], claude: ['seven_day'] },
+      }),
+    ).toBe('Скрыт Codex · скрыто 1 окно · закреплено 1 окно');
   });
 });

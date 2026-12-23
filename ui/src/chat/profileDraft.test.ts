@@ -234,11 +234,11 @@ describe('ProfileForm mode selector (T-321, T-328)', () => {
     expect(markup).toMatch(/aria-checked="false"[^>]*>В фоне и в чат</);
     expect(markup).toMatch(/aria-checked="false"[^>]*>Только в чат</);
     expect(markup).toContain('Смена раскладки');
-    expect(markup).toMatch(/aria-checked="true"[^>]*>Выкл</);
-    expect(markup).toMatch(/aria-checked="false"[^>]*>Вкл</);
+    expect(markup).toMatch(/role="switch" aria-checked="false" aria-label="Смена раскладки профиля" data-state="off"/);
     expect(markup).toContain('Отправка сообщений');
     expect(markup).toMatch(/aria-checked="true"[^>]*>Текстом</);
     expect(markup).toMatch(/aria-checked="false"[^>]*>Через файл</);
+    expect(markup).not.toContain('>Удалить<');
     expect(markup.toLowerCase()).not.toContain('промпт');
 
     const chatSelected = renderToStaticMarkup(
@@ -254,9 +254,9 @@ describe('ProfileForm mode selector (T-321, T-328)', () => {
     );
     expect(chatSelected).toMatch(/aria-checked="true"[^>]*>Только в чат</);
     expect(chatSelected).toMatch(/aria-checked="false"[^>]*>В фоне</);
-    expect(chatSelected).toMatch(/aria-checked="true"[^>]*>Вкл</);
-    expect(chatSelected).toMatch(/aria-checked="false"[^>]*>Выкл</);
+    expect(chatSelected).toMatch(/role="switch" aria-checked="true" aria-label="Смена раскладки профиля" data-state="on"/);
     expect(chatSelected).toMatch(/aria-checked="true"[^>]*>Через файл</);
     expect(chatSelected).toMatch(/aria-checked="false"[^>]*>Текстом</);
+    expect(chatSelected).toContain('>Удалить<');
   });
 });

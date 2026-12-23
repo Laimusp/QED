@@ -3,8 +3,10 @@
  * focus), status colours only as small marks and the bar of attention, the quiet colours of roles («Глина», T-157:
  * headings, markers, code, the person's block, the ring «идёт», a call's icon) only on their roles, nothing under 13 px,
  * targets ≥ 32 (40–44 under a finger), motion 120–200 ms on opacity/transform only. The face — Golos Text 430
- * (--font-chat), the board outside the chat stays on Segoe UI. Edges (ui/design/volume.md): the chat lies on the canvas, so its blocks are
- * raised (`--bg-chat` + `--raise`) — a sunk block is not seen on near-black; rows inside a block part by seams.
+ * (--font-chat), the board outside the chat stays on Segoe UI. Edges (T-370, D-2026-12-23-T368, ui/design/volume.md):
+ * everything scrolling inside .chat-scroll is flat fills (--bg-chat / --bg-chat-code, parted inside by --guide-line)
+ * without bevel, dark ring or shadow; depth stays on controls outside and over the feed (composer, «к последнему»,
+ * menus, agent layer header, file viewer).
  * Loaded after app.css (main.tsx); the phone's rules are here too — `.chat.phone` / `.chat.touch` come from the
  * component's props, the width of the chat itself from its container (`@container chat`).
  */
@@ -52,6 +54,65 @@
   /* the gutter on both sides: the column stays on the axis of the field below it (with a classic scrollbar it stood
      half a scrollbar to the left of the field) */
   scrollbar-gutter: stable both-edges;
+  /* T-370 (D-2026-12-23-T368): flat feed layer (main chat + both agent layers). Use `0 0 transparent` instead of
+     `none` so composite shadows (`.ca.st-needs_input`) keep their warn bar while losing bevel, ring and drop shadow. */
+  --raise: 0 0 transparent;
+  --raise-hover: 0 0 transparent;
+  --raise-solid: 0 0 transparent;
+  --press: 0 0 transparent;
+  --row-hi: 0 0 transparent;
+  --seam-hi: 0 0 transparent;
+}
+/* Internal seams inside flat feed blocks use --guide-line (never override --line on .chat-scroll itself: .cu-cmd and
+   .cu-thumb keep their dark border rather than gaining a bright outline). */
+.chat-scroll :is(.cmd-code-head, .cmd-table th) {
+  border-bottom-color: var(--guide-line);
+}
+.chat-scroll :is(.cmd-table tr + tr td, .ct-more, .ca.flat + .ca.flat, .ca-body, .cc.ask .cc-actions, .cp-more) {
+  border-top-color: var(--guide-line);
+}
+/* Flat buttons inside the scrolling feed (plan «Утвердить»/«Доработать», question submit, open in terminal): no bevel
+   or press shadow, clear fill steps and focus ring preserved. */
+.chat-scroll .btn:not(.primary):not(.ghost):not(.danger) {
+  background: var(--fill-2);
+  box-shadow: none;
+}
+@media (hover: hover) {
+  .chat-scroll .btn:not(.primary):not(.ghost):not(.danger):hover:not(:disabled) {
+    background: var(--switch-off-hover);
+  }
+  .chat-scroll .btn.ghost:hover:not(:disabled) {
+    background: var(--fill-1);
+    box-shadow: none;
+  }
+  .chat-scroll .cu-thumb:hover {
+    border-color: var(--dash-line);
+  }
+  .chat-scroll .cf:hover {
+    background: var(--bg-ctl-hover);
+  }
+}
+.chat-scroll .btn:not(.primary):not(.ghost):not(.danger):active:not(:disabled) {
+  background: var(--fill-1);
+  box-shadow: none;
+}
+.chat-scroll .btn.primary {
+  box-shadow: none;
+}
+.chat-scroll .btn.primary:active:not(:disabled) {
+  background: var(--accent-active);
+  border-color: var(--accent-active);
+  box-shadow: none;
+}
+.chat-scroll .btn.ghost:active:not(:disabled) {
+  background: var(--fill-2);
+  box-shadow: none;
+}
+.chat-scroll .cf:active {
+  background: var(--bg-3);
+}
+.chat-scroll .ca-row:active {
+  background: var(--fill-2);
 }
 /* one reading column, centred: the text, the cards and the field share its edges — the eye goes straight down */
 .chat-col {
@@ -466,7 +527,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: box-shadow var(--t-fast) var(--ease);
+  transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
 }
 .cu-thumb:hover {
   box-shadow: var(--raise-hover);
@@ -758,6 +819,10 @@
 }
 .cmd-copy:hover {
   background: var(--bg-3);
+  color: var(--fg-0);
+}
+.cmd-copy:active {
+  background: var(--fill-2);
   color: var(--fg-0);
 }
 .cmd-copy:focus-visible {
@@ -2946,10 +3011,12 @@ button.ct-row:hover .ct-title,
   text-align: left;
   text-decoration: none;
   cursor: pointer;
-  transition: box-shadow var(--t-fast) var(--ease);
+  transition: background var(--t-fast) var(--ease);
 }
-.cf:hover {
-  box-shadow: var(--raise-hover);
+@media (hover: hover) {
+  .cf:hover {
+    background: var(--bg-ctl-hover);
+  }
 }
 .cf:focus-visible {
   outline: 2px solid var(--accent);

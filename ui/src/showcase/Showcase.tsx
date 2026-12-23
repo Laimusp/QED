@@ -58,6 +58,7 @@ import { parsePickKey } from '../lib/modelchoice';
 import { parseCodexPick } from '../lib/codex';
 import { StateDot } from '../remote/RemoteSection';
 import { StepSlider } from '../components/StepSlider';
+import { Switch } from '../components/Switch';
 import { ToastView } from '../components/Toasts';
 import * as I from '../icons2';
 import { ICON_NAMES, STATE_NAMES } from '../icons2';
@@ -1568,17 +1569,11 @@ function SliderRows() {
 const SLIDER_SETTINGS: SettingsSection[] = [{ id: 'slider', title: 'Сессии Claude', Body: SliderRows }];
 
 function SampleRows() {
+  const [on, setOn] = useState(true);
   return (
     <>
-      <SettingRow label="Пример настройки" hint="одна строка о том, что она меняет">
-        <div className="seg" role="radiogroup" aria-label="Пример настройки">
-          <button className="on" role="radio" aria-checked="true">
-            Вкл
-          </button>
-          <button role="radio" aria-checked="false">
-            Выкл
-          </button>
-        </div>
+      <SettingRow label="Пример настройки" hint="одна строка о том, что она меняет" className="has-switch" onToggle={() => setOn((v) => !v)}>
+        <Switch checked={on} label="Пример настройки" onChange={setOn} />
       </SettingRow>
       <SettingRow label="Выбор из трёх" hint="длинная подсказка переносится на следующую строку, а выбор остаётся справа, пока ему хватает места">
         <div className="seg" role="radiogroup" aria-label="Выбор из трёх">
@@ -2102,7 +2097,7 @@ const SECTIONS: Section[] = [
   { id: 'kind', title: 'Вид задачи и «Опирается на»', note: 'анализ — слово в рамке 24 (в шапке панели 28), реализация — без пометки · «…» у очереди и работы · «убрать» 32 рядом со строкой', body: <KindSheet /> },
   { id: 'dock', title: 'Док терминалов', note: 'полоса 40 · таб 40 · моно 14 / 1.45', body: <DockSheet /> },
   { id: 'limits', title: 'Лимиты Claude', note: 'кнопка 32 справа в полосе терминалов · < 70 % нейтрально, 70–89 янтарь, ≥ 90 красный · карточка 360', body: <LimitsSheet /> },
-  { id: 'limit-sleep', title: 'Сон у лимита', note: 'окно 480, шапка 56 · что кончилось 15/600 --err · строка карточки err-dim · сегмент «Выкл / Вкл»', body: <LimitSleepSheet /> },
+  { id: 'limit-sleep', title: 'Сон у лимита', note: 'окно 480, шапка 56 · что кончилось 15/600 --err · строка карточки err-dim · тихий тумблер', body: <LimitSleepSheet /> },
   {
     id: 'floating',
     title: 'Меню и уведомления',

@@ -8,7 +8,7 @@ import { createElement, type ComponentType } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { RemoteStatus, SettingsResponse, VoiceStatus } from '@shared/api';
 import { resetAccess } from './remote/access';
-import { PcAccess } from './remote/RemoteSection';
+import { DeviceRights, PcAccess } from './remote/RemoteSection';
 import { SETTINGS_THEMES, SettingRow, ThemesView, type SettingsScope, type SettingsTheme, type ThemesViewProps } from './components/Settings';
 import { getState, resetStore, setSettingsOpen, setSettingsTheme, setState } from './store';
 
@@ -127,7 +127,7 @@ it('shows host policies on the PC and points paired devices to their location un
   expect(allowedSessions).toContain('Семейство моделей Antigravity');
   expect(allowedSessions).toContain('Лимиты в шапке');
 
-  // T-364: limits customization block renders in «Настройки → Сессии» when server supports header limits
+  // T-364 + T-370: limits customization collapses to a summary row with «Настроить» in «Настройки → Сессии»
   setState({
     settings: {
       ...settings,
@@ -143,7 +143,9 @@ it('shows host policies on the PC and points paired devices to their location un
   });
   const withLimitsCfg = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'claude'), current: 'claude' });
   expect(withLimitsCfg).toContain('Агенты и окна в лимитах');
-  expect(withLimitsCfg).toContain('role="switch"');
+  expect(withLimitsCfg).toContain('Показаны все');
+  expect(withLimitsCfg).toContain('Настроить');
+  expect(withLimitsCfg).toContain('aria-expanded="false"');
 
   const allowedNetwork = html({ themes: networkOnly, current: 'network' });
   expect(allowedNetwork).toContain('Проверять обновления');
@@ -156,7 +158,7 @@ it('shows host policies on the PC and points paired devices to their location un
   const blockedDevices = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'devices'), current: 'devices' });
   expect(blockedDevices).toContain('Открой на компьютере');
 
-  // On PC, DeviceRights renders the «Настройки» toggle alongside Доска, Приём файлов, Выполнение команд
+  // On PC, DeviceRights collapses to a summary row («Права» + granted summary + «Настроить») and expands 4 quiet switches
   resetAccess({ phase: 'board', me: { where: 'pc', remote_url: 'https://board.example.org' } });
   const remote: RemoteStatus = {
     configured: true,
@@ -184,25 +186,26 @@ it('shows host policies on the PC and points paired devices to their location un
   };
   setState({ remote });
   const pcAccess = renderToStaticMarkup(createElement(PcAccess));
-  expect(pcAccess).toContain('Доска');
-  expect(pcAccess).toContain('Приём файлов');
-  expect(pcAccess).toContain('Выполнение команд');
-  expect(pcAccess).toContain('Настройки');
-  expect(pcAccess).toMatch(/aria-pressed="true"[^>]*>.*Настройки/);
-  const another = { ...remote.devices[0]!, id: 'tablet', name: 'Планшет' };
+  expect(pcAccess).toContain('Доска · Настройки');
+  expect(pcAccess).toContain('aria-label="Настроить права устройства «MacBook»"');
+  expect(pcAccess).toContain('Отозвать');
+
+  const openRights = renderToStaticMarkup(createElement(DeviceRights, { device: remote.devices[0]!, initialOpen: true }));
+  expect(openRights).toContain('aria-label="Права устройства «MacBook»"');
+  expect(count(openRights, /role="switch"/g)).toBe(4);
+  expect(openRights).toMatch(/role="switch" aria-checked="true" aria-label="Доска — MacBook"/);
+  expect(openRights).toMatch(/role="switch" aria-checked="false" aria-label="Приём файлов — MacBook"/);
+  expect(openRights).toMatch(/role="switch" aria-checked="false" aria-label="Выполнение команд — MacBook"/);
+  expect(openRights).toMatch(/role="switch" aria-checked="true" aria-label="Настройки — MacBook"/);
+  expect(openRights).not.toContain('Файлы и команды — через мини-агента');
+  expect(openRights).not.toContain('настройки — разделы');
+
+  const another = { ...remote.devices[0]!, id: 'tablet', name: 'Планшет', permissions: { board: true, files: true, commands: false, settings: false } };
   setState({ remote: { ...remote, devices: [...remote.devices, another] } });
   const both = renderToStaticMarkup(createElement(PcAccess));
-  for (const page of [pcAccess, both]) {
-    expect(page).not.toContain('Файлы и команды — через мини-агента');
-    expect(page).not.toContain('настройки — разделы');
-    for (const row of page.split('<div class="set-row').filter((s) => s.includes('Права устройства'))) {
-      expect(row).not.toContain('aria-describedby');
-      expect(row).not.toContain('set-hint');
-    }
-    expect(page).not.toContain('Не настроен');
-  }
-  expect(both).toContain('aria-label="Права устройства «Планшет»"');
-  expect(both.match(/aria-pressed=/g)).toHaveLength(8);
+  expect(both).toContain('Доска · Приём файлов');
+  expect(both).toContain('aria-label="Настроить права устройства «Планшет»"');
+  expect(both).not.toContain('Не настроен');
   setState({ remote: { ...remote, devices: [] } });
   const empty = renderToStaticMarkup(createElement(PcAccess));
   expect(empty).toContain('Привязать устройство');
@@ -300,7 +303,7 @@ describe('the themes of the app (T-102 → T-188)', () => {
     expect(voiceRows).not.toContain('Прокси');
   });
 
-  it('T-351: «Встроенные скиллы» shows segmented toggles for optional skills, static badges for core skills, adapts for phone, paired devices and old server', () => {
+  it('T-351 / T-370: «Встроенные скиллы» shows quiet switches for optional skills, static badges for core skills, adapts for phone, paired devices and old server', () => {
     const skillsOnly = SETTINGS_THEMES.filter((t) => t.id === 'skills');
     const settings = {
       settings: {
@@ -309,7 +312,7 @@ describe('the themes of the app (T-102 → T-188)', () => {
     } as unknown as SettingsResponse;
     setState({ settings });
 
-    // PC: optional skills have Выкл/Вкл radios (5 skills * 2 buttons = 10), core skills have static «Всегда включён» (4 badges)
+    // PC: optional skills have quiet switches (5 switches), core skills keep static «Всегда включён» (4 badges)
     const pc = html({ themes: skillsOnly, current: 'skills' });
     expect(pc).toContain('Встроенные скиллы');
     expect(pc).toContain('Дополнительные');
@@ -323,13 +326,13 @@ describe('the themes of the app (T-102 → T-188)', () => {
     expect(pc).toContain('/qed-done');
     expect(pc).toContain('/qed-review');
     expect(pc).toContain('/qed-release');
-    expect(count(pc, /role="radiogroup"/g)).toBe(5);
-    expect(count(pc, /role="radio"/g)).toBe(10);
+    expect(count(pc, /role="switch"/g)).toBe(5);
+    expect(count(pc, /role="radiogroup"/g)).toBe(0);
     expect(count(pc, /Всегда включён/g)).toBe(4);
     expect(pc).not.toContain('type="range"');
-    // qed-visual has Выкл checked, qed-notify has Вкл checked
-    expect(pc).toMatch(/aria-label="Макеты и HTML-отчёты"[^>]*><button[^>]*aria-checked="true"[^>]*>Выкл<\/button>/);
-    expect(pc).toMatch(/aria-label="Уведомления на телефон"[^>]*><button[^>]*aria-checked="false"[^>]*>Выкл<\/button><button[^>]*aria-checked="true"[^>]*>Вкл<\/button>/);
+    // qed-visual is off, qed-notify is on
+    expect(pc).toMatch(/role="switch" aria-checked="false" aria-label="Макеты и HTML-отчёты" data-state="off"/);
+    expect(pc).toMatch(/role="switch" aria-checked="true" aria-label="Уведомления на телефон" data-state="on"/);
 
     // Phone layout: listed under «Вся программа» and opens under back-header
     const phoneList = html({ themes: skillsOnly, narrow: true });
@@ -378,14 +381,15 @@ describe('the themes of the app (T-102 → T-188)', () => {
     });
     const allowed = html({ themes: skillsOnly, current: 'skills' });
     expect(allowed).toContain('/qed-visual');
-    expect(count(allowed, /role="radiogroup"/g)).toBe(5);
+    expect(count(allowed, /role="switch"/g)).toBe(5);
 
-    // Old server without disabled_skills: disables optional toggles and shows restart hint
+    // Old server without disabled_skills: disables optional switches in unknown state (not pretending to be Off) and shows alert
     resetAccess();
     setState({ settings: { settings: {} } as unknown as SettingsResponse });
     const oldSrv = html({ themes: skillsOnly, current: 'skills' });
     expect(oldSrv).toContain('role="alert"');
-    expect(count(oldSrv, /disabled=""/g)).toBe(10);
+    expect(count(oldSrv, /data-state="unknown"/g)).toBe(5);
+    expect(count(oldSrv, /disabled=""/g)).toBe(5);
   });
 });
 

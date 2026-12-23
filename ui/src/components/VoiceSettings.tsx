@@ -43,6 +43,7 @@ import { useStore } from '../store';
 import { setVoiceHotkeyCapturing } from '../voice/hotkey';
 import { voiceReady, checkVoice, loadVoice, loadVoiceModels, notReadyWords, saveVoice } from '../voice/settings';
 import { SettingRow } from './Settings';
+import { Switch } from './Switch';
 
 const sentence = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 const Err = ({ text }: { text: string }) => <span className="set-err">{sentence(text)}</span>;
@@ -110,13 +111,13 @@ function KeyRow() {
   if (has && !editing) {
     return (
       <SettingRow label="Ключ OpenRouter" hint={note ?? status?.key}>
-        <button className="btn sm" disabled={!!busy} onClick={() => void check()}>
+        <button className="btn" disabled={!!busy} onClick={() => void check()}>
           {busy === 'check' ? 'Проверяю…' : 'Проверить'}
         </button>
-        <button className="btn sm" disabled={!!busy} onClick={() => setEditing(true)}>
+        <button className="btn" disabled={!!busy} onClick={() => setEditing(true)}>
           Заменить
         </button>
-        <button className="btn sm danger framed" disabled={!!busy} onClick={() => void forget()}>
+        <button className="btn danger framed" disabled={!!busy} onClick={() => void forget()}>
           {busy === 'forget' ? 'Убираю…' : 'Убрать'}
         </button>
       </SettingRow>
@@ -338,11 +339,11 @@ export function ProxyRow() {
       )}
       {!editing ? (
         <SettingRow label="Прокси" hint={proxyHint}>
-          <button className="btn sm" disabled={!!busy} onClick={() => void check()}>
+          <button className="btn" disabled={!!busy} onClick={() => void check()}>
             {busy === 'check' ? 'Проверяю…' : 'Проверить'}
           </button>
           <button
-            className="btn sm"
+            className="btn"
             disabled={!!busy}
             onClick={() => {
               setEditing(true);
@@ -353,7 +354,7 @@ export function ProxyRow() {
             {saved ? 'Заменить' : 'Добавить'}
           </button>
           {saved && (
-            <button className="btn sm danger framed" disabled={!!busy} onClick={() => void forget()}>
+            <button className="btn danger framed" disabled={!!busy} onClick={() => void forget()}>
               {busy === 'forget' ? 'Убираю…' : 'Убрать'}
             </button>
           )}
@@ -532,7 +533,7 @@ function CodexRow() {
   const hint = note ?? (c.login === 'ready' ? who : <Err text={notReadyWords(status)} />);
   return (
     <SettingRow label="Вход Codex" hint={hint}>
-      <button className="btn sm" disabled={busy || c.login !== 'ready'} onClick={() => void check()}>
+      <button className="btn" disabled={busy || c.login !== 'ready'} onClick={() => void check()}>
         {busy ? 'Проверяю…' : 'Проверить'}
       </button>
     </SettingRow>
@@ -583,9 +584,9 @@ function SpeechRows() {
         </div>
       </SettingRow>
       <SettingRow label="Примеры">
-        <button className="btn sm" disabled={busy} onClick={() => address('https://api.openai.com/v1/audio/transcriptions', 'whisper-1')}>OpenAI</button>
-        <button className="btn sm" disabled={busy} onClick={() => address('https://api.groq.com/openai/v1/audio/transcriptions', 'whisper-large-v3-turbo')}>Groq</button>
-        <button className="btn sm" disabled={busy} onClick={() => address('http://127.0.0.1:8000/v1/audio/transcriptions', 'whisper-1')}>На этом ПК</button>
+        <button className="btn" disabled={busy} onClick={() => address('https://api.openai.com/v1/audio/transcriptions', 'whisper-1')}>OpenAI</button>
+        <button className="btn" disabled={busy} onClick={() => address('https://api.groq.com/openai/v1/audio/transcriptions', 'whisper-large-v3-turbo')}>Groq</button>
+        <button className="btn" disabled={busy} onClick={() => address('http://127.0.0.1:8000/v1/audio/transcriptions', 'whisper-1')}>На этом ПК</button>
       </SettingRow>
       <SettingRow label="Модель" wide>
         <div className="remote-key">
@@ -597,12 +598,12 @@ function SpeechRows() {
         <div className="remote-key">
           <input className="input" type="password" autoComplete="off" aria-label="Ключ сервиса" disabled={busy}
             placeholder={saved.has_key && saved.url === url ? 'Вставь новый ключ для замены' : 'Ключ'} value={key} onChange={(e) => { setKey(e.target.value); setNote(null); }} />
-          {saved.has_key && !changed && <button className="btn sm danger framed" disabled={busy} onClick={() => void submit(true)}>Убрать</button>}
+          {saved.has_key && !changed && <button className="btn danger framed" disabled={busy} onClick={() => void submit(true)}>Убрать</button>}
         </div>
       </SettingRow>
       <SettingRow label="Распознавание" hint={note ?? 'Для проверки отправится короткая запись тишины'}>
-        <button className="btn sm" disabled={busy || changed || !voiceReady(status)} onClick={() => void check()}>Проверить</button>
-        <button className="btn sm" disabled={busy || !changed || !url.trim() || !model.trim()} onClick={() => void submit()}>Сохранить</button>
+        <button className="btn" disabled={busy || changed || !voiceReady(status)} onClick={() => void check()}>Проверить</button>
+        <button className="btn" disabled={busy || !changed || !url.trim() || !model.trim()} onClick={() => void submit()}>Сохранить</button>
       </SettingRow>
     </>
   );
@@ -851,33 +852,18 @@ export function ChunkingRows() {
 
   return (
     <>
-      <SettingRow label="Распознавать по частям" hint={mainHint}>
-        <div className="seg" role="radiogroup" aria-label="Распознавать по частям">
-          <button
-            type="button"
-            role="radio"
-            aria-checked={!chunking.enabled}
-            className={!chunking.enabled ? 'on' : ''}
-            disabled={busy || old}
-            onClick={() => {
-              if (chunking.enabled) void commit({ enabled: false }, setError);
-            }}
-          >
-            Выкл
-          </button>
-          <button
-            type="button"
-            role="radio"
-            aria-checked={chunking.enabled}
-            className={chunking.enabled ? 'on' : ''}
-            disabled={busy || old}
-            onClick={() => {
-              if (!chunking.enabled) void commit({ enabled: true }, setError);
-            }}
-          >
-            Вкл
-          </button>
-        </div>
+      <SettingRow
+        label="Распознавать по частям"
+        hint={mainHint}
+        className="has-switch"
+        onToggle={!busy && !old ? () => void commit({ enabled: !chunking.enabled }, setError) : undefined}
+      >
+        <Switch
+          checked={old ? null : chunking.enabled}
+          label="Распознавать по частям"
+          disabled={busy || old}
+          onChange={(next) => void commit({ enabled: next }, setError)}
+        />
       </SettingRow>
       {!old && chunking.enabled && (
         <div className="set-sub">
@@ -897,38 +883,23 @@ export function ChunkingRows() {
                   if (secondsError) setSecondsError(null);
                 }}
               />
-              <button className="btn sm" type="submit" disabled={busy || (!dirty && !secondsError)}>
+              <button className="btn" type="submit" disabled={busy || (!dirty && !secondsError)}>
                 Сохранить
               </button>
             </form>
           </SettingRow>
-          <SettingRow label="Разделять на паузах" hint={pauseHint}>
-            <div className="seg" role="radiogroup" aria-label="Разделять на паузах">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={!chunking.pause_split}
-                className={!chunking.pause_split ? 'on' : ''}
-                disabled={busy}
-                onClick={() => {
-                  if (chunking.pause_split) void commit({ pause_split: false }, setPauseError);
-                }}
-              >
-                Выкл
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={chunking.pause_split}
-                className={chunking.pause_split ? 'on' : ''}
-                disabled={busy}
-                onClick={() => {
-                  if (!chunking.pause_split) void commit({ pause_split: true }, setPauseError);
-                }}
-              >
-                Вкл
-              </button>
-            </div>
+          <SettingRow
+            label="Разделять на паузах"
+            hint={pauseHint}
+            className="has-switch"
+            onToggle={!busy ? () => void commit({ pause_split: !chunking.pause_split }, setPauseError) : undefined}
+          >
+            <Switch
+              checked={chunking.pause_split}
+              label="Разделять на паузах"
+              disabled={busy}
+              onChange={(next) => void commit({ pause_split: next }, setPauseError)}
+            />
           </SettingRow>
         </div>
       )}

@@ -4,8 +4,9 @@
  * device online, the certificate) comes over WS `{type: 'remote'}` into the store. Each action answers the new
  * RemoteStatus → the store; refused → one line for the row that asked (a toast would lie under the modal window).
  */
-import { PAIR_MAX_FAILURES, type DeviceInfo, type PairingInfo, type RemoteCheck, type RemoteCheckState, type RemoteStatus } from '@shared/api';
+import { PAIR_MAX_FAILURES, type DeviceInfo, type DevicePermissions, type PairingInfo, type RemoteCheck, type RemoteCheckState, type RemoteStatus } from '@shared/api';
 import { CERT_STATE_LABEL, REMOTE_CHECK_LABEL } from '@shared/labels';
+import { DEVICE_PERMISSION_LABEL } from '@shared/remote-labels';
 import { ApiError } from '../api';
 import { plural } from '../lib/text';
 import { relTime } from '../lib/time';
@@ -182,4 +183,12 @@ export function deviceLine(d: DeviceInfo, now: number = Date.now()): string {
   }
   const added = day(d.added);
   return [seen, d.push ? 'уведомления' : '', added ? `привязано ${added}` : ''].filter(Boolean).join(' · ');
+}
+
+export const DEVICE_PERMISSION_KEYS: readonly (keyof DevicePermissions)[] = ['board', 'files', 'commands', 'settings'];
+
+/** Short summary of granted device permissions for the collapsed «Права» row (T-370). */
+export function deviceRightsSummary(permissions: DevicePermissions): string {
+  const granted = DEVICE_PERMISSION_KEYS.filter((k) => permissions[k]).map((k) => DEVICE_PERMISSION_LABEL[k]);
+  return granted.length ? granted.join(' · ') : 'Нет прав';
 }

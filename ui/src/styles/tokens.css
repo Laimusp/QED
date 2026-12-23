@@ -80,14 +80,22 @@
   --bg-field: #201e1c;
   --bg-field-hover: #24221f;
   --bg-sunk: rgba(0, 0, 0, 0.14); /* a group inside a window: a model in the limits card, a section of the settings */
-  /* the chat lies on the canvas: there everything is raised — a sunk block is not seen on near-black */
+  /* the chat feed (.chat-scroll) uses flat fills (T-370, D-2026-12-23-T368); depth stays on controls outside the feed */
   --bg-chat: #1f1d1b; /* cards of the chat: agents, Claude's question, a table, the agent's task */
-  --bg-chat-code: #1a1917; /* code and outputs in the chat */
+  --bg-chat-code: #1d1b19; /* code and outputs in the chat: a clear step over bg-0 without relief */
 
   /* translucent fills: sit on any surface and survive a hover step underneath (chips, kbd, code) */
   --fill-1: rgba(255, 255, 255, 0.06);
   --fill-2: rgba(255, 255, 255, 0.1);
   --fill-3: rgba(255, 255, 255, 0.2); /* a step over fill-2: «Остановить» of the chat under the pointer */
+
+  /* quiet switch (T-370, D-2026-12-23-T368): neutral light track + dark thumb when on, dark track + light thumb when off */
+  --switch-on: #cfcac3;
+  --switch-on-hover: #e0dbd4;
+  --switch-on-thumb: #1b1917;
+  --switch-off: rgba(255, 255, 255, 0.1);
+  --switch-off-hover: rgba(255, 255, 255, 0.16);
+  --switch-off-thumb: var(--fg-1);
 
   /* ---- edges: «Лёгкий объём» (T-088, ui/design/volume.md). No light line around a block: what is raised has light on its top
      edge, a dark ring and a short shadow; what is sunk — an inner shadow; a seam is a dark line with light under it ---- */

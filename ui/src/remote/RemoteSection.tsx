@@ -3,6 +3,7 @@ import { DNS_PROVIDERS, type DevicePermissions, type CaaRecord, type DeviceInfo,
 import { DNS_KEY_SOURCE, DNS_PROVIDER_LABEL, DNS_PUBLISH_TIME, REMOTE_CHECK_LABEL } from '@shared/labels';
 import { BOARD_ONLY, DEVICE_PERMISSION_LABEL, REMOTE_MODE_LABEL } from '@shared/remote-labels';
 import { SettingRow } from '../components/Settings';
+import { Switch } from '../components/Switch';
 import { IcCheck, IcChevronDown, IcChevronUp } from '../icons2';
 import { shortDate } from '../lib/time';
 import { addToast, useStore } from '../store';
@@ -13,7 +14,7 @@ import { canChangeSettings, isDevice, setMe, unpairSelf, useAccess } from './acc
 import { copyText } from './browser';
 import { pushSupport, type PushSupport } from './device';
 import { countdown, formatCode, sentence } from './pairing';
-import { certLine, checkStateLine, deviceLine, dnsSetupHint, headline, livePairing, loadRemote, remoteAction, setupSummary } from './pc';
+import { DEVICE_PERMISSION_KEYS, certLine, checkStateLine, deviceLine, deviceRightsSummary, dnsSetupHint, headline, livePairing, loadRemote, remoteAction, setupSummary } from './pc';
 import { PairingDialog } from './PairingDialog';
 import { PairRequests } from './PairRequests';
 import { currentSubscription, disablePush, enablePush, realBrowser, supportText } from './push';
@@ -70,7 +71,7 @@ export function PcAccess() {
   const slow = useNow(true, 30_000);
 
   const retry = readError && (
-    <button className="btn sm" onClick={() => void loadRemote().then(setReadError)}>Повторить</button>
+    <button className="btn" onClick={() => void loadRemote().then(setReadError)}>Повторить</button>
   );
   if (!remote) {
     return (
@@ -119,11 +120,11 @@ function PairingRow({ code, left, onShow }: { code: string; left: string; onShow
   const [busy, setBusy] = useState(false);
   return (
     <SettingRow label={`Идёт привязка · код ${formatCode(code)}`} hint={error ? <Err text={error} /> : `Ещё ${left}`}>
-      <button className="btn sm" onClick={onShow}>
+      <button className="btn" onClick={onShow}>
         Показать
       </button>
       <button
-        className="btn sm"
+        className="btn"
         disabled={busy}
         onClick={async () => {
           setBusy(true);
@@ -183,7 +184,7 @@ function AgentRow({ device, actions, here, now, sub }: { device: DeviceInfo; act
       >
         {a && (
           <button
-            className="btn sm"
+            className="btn"
             disabled={busy}
             onClick={async () => {
               setBusy(true);
@@ -195,7 +196,7 @@ function AgentRow({ device, actions, here, now, sub }: { device: DeviceInfo; act
             {busy ? 'Проверяю…' : 'Проверить связь'}
           </button>
         )}
-        <button className={a ? 'btn sm' : 'btn sm primary'} onClick={() => setOpen(true)}>
+        <button className={a ? 'btn' : 'btn primary'} onClick={() => setOpen(true)}>
           {allowed ? 'Настроить агента' : 'Управление агентом'}
         </button>
       </SettingRow>
@@ -204,35 +205,60 @@ function AgentRow({ device, actions, here, now, sub }: { device: DeviceInfo; act
   );
 }
 
-/** Independent grants, changed on the PC only. The server persists one field at a time. */
-function DeviceRights({ device }: { device: DeviceInfo }) {
+/**
+ * Independent grants, changed on the PC only (T-370, D-2026-12-23-T368): collapsed to one summary row («Права» +
+ * granted list + «Настроить»), opening four quiet switches whose own hit area toggles each permission after
+ * confirmation where needed.
+ */
+export function DeviceRights({ device, initialOpen = false }: { device: DeviceInfo; initialOpen?: boolean }) {
   const permissions = device.permissions ?? BOARD_ONLY;
+  const [open, setOpen] = useState(initialOpen);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const toggle = async (field: keyof DevicePermissions) => {
-    if (busy) return;
-    if (field === 'commands' && !permissions.commands && !window.confirm(`Разрешить доске выполнять команды на «${device.name}»? Для обычных команд отдельного подтверждения не будет.`)) return;
+  const toggle = async (field: keyof DevicePermissions, next: boolean) => {
+    if (busy || next === permissions[field]) return;
+    if (field === 'commands' && next && !window.confirm(`Разрешить доске выполнять команды на «${device.name}»? Для обычных команд отдельного подтверждения не будет.`)) return;
     if (
       field === 'settings' &&
-      !permissions.settings &&
+      next &&
       !window.confirm(`Разрешить «${device.name}» менять настройки программы и запускать обновления QED? Привязка устройств и выключение сервера останутся только на этом ПК.`)
     )
       return;
     setBusy(true);
-    setError(await remoteAction(() => remoteRest.permissions(device.id, { [field]: !permissions[field] })));
+    setError(await remoteAction(() => remoteRest.permissions(device.id, { [field]: next })));
     setBusy(false);
   };
   return (
-    <SettingRow label="Права устройства" hint={error ? <Err text={error} /> : undefined} wide>
-      <div className="remote-key" role="group" aria-label={`Права устройства «${device.name}»`}>
-        {(['board', 'files', 'commands', 'settings'] as const).map((field) => (
-          <button key={field} className="btn sm" aria-pressed={permissions[field]} disabled={busy} onClick={() => void toggle(field)}>
-            {permissions[field] && <IcCheck size={16} className="st-ok" />}
-            {DEVICE_PERMISSION_LABEL[field]}
-          </button>
-        ))}
-      </div>
-    </SettingRow>
+    <>
+      <SettingRow
+        className="dev-rights-row"
+        label="Права"
+        hint={error && !open ? <Err text={error} /> : deviceRightsSummary(permissions)}
+      >
+        <button type="button" className="btn" aria-expanded={open} aria-label={`Настроить права устройства «${device.name}»`} onClick={() => setOpen((v) => !v)}>
+          {open ? 'Свернуть' : 'Настроить'}
+        </button>
+      </SettingRow>
+      {open && (
+        <div className="set-sub dev-rights-sub" role="group" aria-label={`Права устройства «${device.name}»`}>
+          {error && (
+            <div className="set-row" role="alert">
+              <span className="set-hint set-err">{sentence(error)}</span>
+            </div>
+          )}
+          {DEVICE_PERMISSION_KEYS.map((field) => (
+            <SettingRow key={field} label={DEVICE_PERMISSION_LABEL[field]} className="has-switch">
+              <Switch
+                checked={permissions[field]}
+                label={`${DEVICE_PERMISSION_LABEL[field]} — ${device.name}`}
+                disabled={busy}
+                onChange={(next) => void toggle(field, next)}
+              />
+            </SettingRow>
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -265,7 +291,7 @@ function DeviceList({ devices, now }: { devices: DeviceInfo[]; now: number }) {
           }
           hint={errors[d.id] ? <Err text={errors[d.id]} /> : deviceLine(d, now)}
         >
-          <button className="btn sm danger framed" disabled={busy === d.id} onClick={() => void revoke(d)}>
+          <button className="btn danger framed" disabled={busy === d.id} onClick={() => void revoke(d)}>
             {busy === d.id ? 'Отзываю…' : 'Отозвать'}
           </button>
         </SettingRow>,
@@ -288,7 +314,7 @@ function CopyButton({ text, label = 'Скопировать' }: { text: string; 
   );
   return (
     <button
-      className="btn sm"
+      className="btn"
       onClick={async () => {
         setState((await copyText(text)) ? 'ok' : 'fail');
         if (timer.current) clearTimeout(timer.current);
@@ -324,7 +350,7 @@ function RemoteSetup({ remote }: { remote: RemoteStatus }) {
         }
         hint={sum.hint}
       >
-        <button className="btn sm" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <button className="btn" aria-expanded={open} onClick={() => setOpen(!open)}>
           {open ? 'Свернуть' : 'Подробнее'}
           {open ? <IcChevronUp size={16} /> : <IcChevronDown size={16} />}
         </button>
@@ -387,7 +413,7 @@ function RecheckRow() {
   return (
     <SettingRow label="Проверить ещё раз" hint={error ? <Err text={error} /> : undefined}>
       <button
-        className="btn sm"
+        className="btn"
         disabled={busy}
         onClick={async () => {
           setBusy(true);
@@ -455,10 +481,10 @@ function DnsKeyRow({ has }: { has: boolean }) {
   if (has && !editing) {
     return (
       <SettingRow label={`Ключ ${saved ? DNS_PROVIDER_LABEL[saved] : 'службы DNS'}`} hint={error ? <Err text={error} /> : 'Без него сертификат не продлится'}>
-        <button className="btn sm" disabled={!!busy} onClick={() => setEditing(true)}>
+        <button className="btn" disabled={!!busy} onClick={() => setEditing(true)}>
           Заменить
         </button>
-        <button className="btn sm danger framed" disabled={!!busy} onClick={() => void forget()}>
+        <button className="btn danger framed" disabled={!!busy} onClick={() => void forget()}>
           {busy === 'forget' ? 'Удаляю…' : 'Удалить'}
         </button>
       </SettingRow>
@@ -549,7 +575,7 @@ function CaaRows({ records }: { records: CaaRecord[] }) {
       ))}
       <SettingRow label="Записи добавлены?" hint={error ? <Err text={error} /> : provider ? `${where} публикует записи ${DNS_PUBLISH_TIME[provider]}.` : undefined}>
         <button
-          className="btn sm"
+          className="btn"
           disabled={busy}
           onClick={async () => {
             setBusy(true);
@@ -573,7 +599,7 @@ function CertRow({ cert, hasKey, manual }: { cert: RemoteStatus['cert']; hasKey:
   return (
     <SettingRow label="Сертификат" hint={hint}>
       <button
-        className="btn sm"
+        className="btn"
         disabled={busy || running || !canIssue}
         onClick={async () => {
           setBusy(true);
@@ -619,7 +645,7 @@ export function DeviceAccess() {
   const me = useAccess((a) => a.me);
   const device = me?.where === 'device' ? me.device : null;
   const [push, setPush] = useState<PushView | null>(null);
-  const [pushBusy, setPushBusy] = useState(false);
+  const [pushBusy, setPushBusy] = useState<'on' | 'off' | null>(null);
   const [pushError, setPushError] = useState<string | null>(null);
   const [unpairBusy, setUnpairBusy] = useState(false);
   const [unpairError, setUnpairError] = useState<string | null>(null);
@@ -659,10 +685,10 @@ export function DeviceAccess() {
 
   const toggle = async (on: boolean) => {
     if (pushBusy || !push || push.on === on) return;
-    setPushBusy(true);
+    setPushBusy(on ? 'on' : 'off');
     setPushError(null);
     const why = on ? await enablePush() : await disablePush();
-    setPushBusy(false);
+    setPushBusy(null);
     setPushError(why);
     if (!why) addToast('info', on ? 'Уведомления включены.' : 'Уведомления выключены.');
     await refresh();
@@ -686,23 +712,21 @@ export function DeviceAccess() {
   ) : cannot ? (
     cannot
   ) : pushBusy ? (
-    'Включаю…'
+    pushBusy === 'on' ? 'Включаю…' : 'Выключаю…'
   ) : (
     undefined
   );
-  const segDisabled = !push || pushBusy || (push.support !== 'ready' && !push.on);
+  const switchDisabled = !push || !!pushBusy || (push.support !== 'ready' && !push.on);
   return (
     <>
       <SettingRow label="Это устройство" hint={device ? `${device.name}${device.added ? ` · привязано ${shortDate(device.added)}` : ''}` : 'Читаю…'} />
-      <SettingRow label="Уведомления, когда сессия ждёт" hint={pushHint}>
-        <div className={`seg${segDisabled ? ' remote-seg-off' : ''}`} role="radiogroup" aria-label="Уведомления">
-          <button role="radio" aria-checked={!push?.on} className={!push?.on ? 'on' : ''} disabled={segDisabled} onClick={() => void toggle(false)}>
-            Выкл
-          </button>
-          <button role="radio" aria-checked={!!push?.on} className={push?.on ? 'on' : ''} disabled={segDisabled} onClick={() => void toggle(true)}>
-            Вкл
-          </button>
-        </div>
+      <SettingRow label="Уведомления, когда сессия ждёт" hint={pushHint} className="has-switch">
+        <Switch
+          checked={push ? push.on : null}
+          label="Уведомления, когда сессия ждёт"
+          disabled={switchDisabled}
+          onChange={(next) => void toggle(next)}
+        />
       </SettingRow>
       {device && <AgentRow device={device} actions={SELF_AGENT} here now={now} />}
       <SettingRow label="Отвязать устройство" hint={unpairError ? <Err text={unpairError} /> : undefined}>

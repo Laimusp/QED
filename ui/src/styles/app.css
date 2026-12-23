@@ -4459,6 +4459,10 @@ body.card-drag.card-drag-no * {
   border-radius: var(--r-lg);
   box-shadow: var(--sink);
 }
+/* Uniform 36 px control height in settings rows and forms on PC (T-370) */
+.set-list .input {
+  height: var(--ctl);
+}
 /* one setting: text on the left, control on the right; a control that does not fit goes under the text */
 .set-row {
   display: flex;
@@ -4468,6 +4472,32 @@ body.card-drag.card-drag-no * {
   gap: 8px 24px;
   min-height: var(--ctl-xl);
   padding: 12px 16px;
+}
+/* Rows with a quiet switch never wrap the switch underneath the text, including on narrow phones (T-370) */
+.set-row.has-switch {
+  flex-wrap: nowrap;
+  gap: 8px 16px;
+}
+.set-row.has-switch > .set-text {
+  flex: 1 1 0;
+}
+.set-row.clickable {
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease);
+}
+.set-list > .set-row.clickable:first-child {
+  border-top-left-radius: var(--r-lg);
+  border-top-right-radius: var(--r-lg);
+}
+.set-list > .set-row.clickable:last-child,
+.set-list > .set-sub:last-child > .set-row.clickable:last-child {
+  border-bottom-left-radius: var(--r-lg);
+  border-bottom-right-radius: var(--r-lg);
+}
+@media (hover: hover) {
+  .set-row.clickable:hover {
+    background: var(--fill-1);
+  }
 }
 .set-row + .set-row {
   border-top: 1px solid var(--line);
@@ -4522,6 +4552,9 @@ body.card-drag.card-drag-no * {
 }
 .set-sub > .set-row {
   padding-left: 32px;
+}
+.set-sub > .set-row.lc-sub-row {
+  padding-left: 16px;
 }
 
 /* ---------- the settings window as a column of themes (T-188, ui/design/settings.md) ---------------------------------
@@ -4596,6 +4629,10 @@ body.card-drag.card-drag-no * {
 }
 .set-nav-item:focus-visible {
   outline-offset: -2px;
+}
+/* Keep right edge of settings rows aligned across short and scrollable themes (T-370) */
+.set-page {
+  scrollbar-gutter: stable;
 }
 /* the theme's heading opens its page: the size of a panel's title, 12 to its first list */
 .set-page-title {
@@ -4792,15 +4829,25 @@ body.card-drag.card-drag-no * {
   background: var(--warn);
 }
 .prof-head {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px 12px;
+  align-items: end;
 }
-.prof-head .input {
-  flex: 1 1 240px;
-  width: auto;
+.prof-head .role-field .select {
+  width: 100%;
+  min-width: 0;
+}
+.prof-head .role-field .select select {
+  max-width: none;
+  width: 100%;
+}
+.prof-prompt-wrap {
+  position: relative;
 }
 .edit-text.prof-prompt {
+  display: block;
+  width: 100%;
   font: var(--fs-mono) / 1.5 var(--mono);
   max-height: 45vh;
 }
@@ -4813,39 +4860,17 @@ body.card-drag.card-drag-no * {
 .prof-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+}
+.form-dirty {
+  color: var(--warn);
+  font-size: var(--fs-13);
+  line-height: var(--lh-tight);
 }
 /* T-147: «Выбрать файл…» fills the instructions — at the field's right edge, apart from saving; narrow — a line of its own */
 .prof-actions .prof-file {
   margin-left: auto;
-}
-/* «Профили» (T-134): the thinking level of a profile next to its model — a word before the choice */
-.prof-level {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--fg-1);
-  font-size: var(--fs-13);
-}
-/* «Профили» (T-321): how instructions reach the agent — segmented switch above the instructions field */
-.prof-mode {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.prof-mode-label {
-  color: var(--fg-1);
-  font-size: var(--fs-13);
-}
-.prof-mode .seg {
-  max-width: 100%;
-  flex-wrap: wrap;
-  height: auto;
-  min-height: var(--ctl);
-}
-.prof-mode .seg button {
-  height: calc(var(--ctl) - 6px);
 }
 
 /* ---------- «Провайдеры моделей» (T-134, ui/design/providers.md): a provider's row, its open rows, its models --------------- */
@@ -5062,18 +5087,31 @@ body.card-drag.card-drag-no * {
 .prov-json code {
   overflow-wrap: anywhere;
 }
-/* «Через прокси» inside the «Добавить» form: the words left, the switch right */
+/* Inline switch row inside forms («Требовать прокси», «Смена раскладки», «Если отмеченные не ответят…»): words left, switch right */
 .prov-inline {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px 16px;
+  padding: 4px 8px;
+  margin: 0 -8px;
+  border-radius: var(--r-md);
+}
+.prov-inline.clickable {
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease);
+}
+@media (hover: hover) {
+  .prov-inline.clickable:hover {
+    background: var(--fill-1);
+  }
 }
 .prov-inline-text {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1 1 0;
   min-width: 0;
 }
 /* «Пояснить нейронке» (T-143, ui/design/providers.md §«Пояснить нейронке»): the words in the UI font, 4 lines at least;
@@ -6233,78 +6271,109 @@ body.card-drag.card-drag-no * {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
-.lim-switch {
+/* Quiet neutral toggle switch (T-370, D-2026-12-23-T368): light neutral track with dark thumb on the right when on,
+   dark translucent track with light thumb on the left when off, centered dimmed thumb when unknown. No shadow or visible border. */
+.switch {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-width: 44px;
-  min-height: var(--ctl-sm);
+  min-height: var(--ctl);
   padding: 0 3px;
   border: 0;
   background: transparent;
   cursor: pointer;
   flex: none;
 }
-.lim-switch:disabled {
+/* Align the track flush with the right edge of neighboring buttons when the switch ends the row */
+.set-control > .switch:last-child,
+.prov-inline > .switch:last-child,
+.lc-cfg-agent-head > .switch:last-child,
+.lc-cfg-win-ctl > .switch:last-child {
+  justify-content: flex-end;
+  padding: 0 0 0 6px;
+}
+.switch:disabled {
   opacity: 0.45;
   cursor: default;
 }
-.lim-switch-track {
+.switch-track {
   position: relative;
   display: inline-flex;
   align-items: center;
   width: 38px;
   height: 22px;
-  padding: 2px;
+  padding: 3px;
   border-radius: var(--r-full);
-  border: 1px solid var(--line);
-  background: var(--bg-field);
-  box-shadow: var(--sink);
-  transition:
-    background var(--t-fast) var(--ease),
-    border-color var(--t-fast) var(--ease),
-    box-shadow var(--t-fast) var(--ease);
+  border: 0;
+  background: var(--switch-off);
+  box-shadow: none;
+  transition: background var(--t-fast) var(--ease);
 }
-.lim-switch:hover:not(:disabled) .lim-switch-track {
-  background: var(--bg-field-hover);
-}
-.lim-switch-thumb {
+.switch-thumb {
   width: 16px;
   height: 16px;
   border-radius: var(--r-full);
-  background: var(--fg-2);
+  background: var(--switch-off-thumb);
   transform: translateX(0);
   transition:
     transform var(--t-fast) var(--ease),
-    background var(--t-fast) var(--ease);
+    background var(--t-fast) var(--ease),
+    opacity var(--t-fast) var(--ease);
 }
-.lim-switch:hover:not(:disabled) .lim-switch-thumb {
-  background: var(--fg-1);
+.switch.on .switch-track {
+  background: var(--switch-on);
 }
-.lim-switch.on .lim-switch-track {
-  border-color: transparent;
-  background: var(--accent);
-  box-shadow: var(--raise-solid);
-}
-.lim-switch.on:hover:not(:disabled) .lim-switch-track {
-  background: var(--accent-hover);
-}
-.lim-switch.on .lim-switch-thumb {
-  background: var(--fg-0);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+.switch.on .switch-thumb {
+  background: var(--switch-on-thumb);
   transform: translateX(16px);
 }
-.lim-switch:focus-visible {
+.switch.unknown .switch-track {
+  background: var(--fill-1);
+}
+.switch.unknown .switch-thumb {
+  background: var(--fg-2);
+  transform: translateX(8px);
+  opacity: 0.65;
+}
+@media (hover: hover) {
+  .switch:hover:not(:disabled) .switch-track {
+    background: var(--switch-off-hover);
+  }
+  .switch:hover:not(:disabled) .switch-thumb {
+    background: var(--fg-0);
+  }
+  .switch.on:hover:not(:disabled) .switch-track {
+    background: var(--switch-on-hover);
+  }
+  .switch.on:hover:not(:disabled) .switch-thumb {
+    background: var(--switch-on-thumb);
+  }
+}
+.switch:focus-visible {
   outline: none;
 }
-.lim-switch:focus-visible .lim-switch-track {
+.switch:focus-visible .switch-track {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
 @media (pointer: coarse) {
-  .lim-switch {
+  .switch {
     min-width: 44px;
     min-height: 44px;
+  }
+  .set-list .btn,
+  .set-list .input,
+  .set-list .select select,
+  .set-list .seg {
+    min-height: 44px;
+  }
+  .set-list .input,
+  .set-list .select select {
+    height: 44px;
+  }
+  .set-list .seg button {
+    min-height: 38px;
   }
   .lc-pin {
     width: 44px;

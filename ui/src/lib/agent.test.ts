@@ -372,7 +372,8 @@ describe('T-312: IdleSleepRow settings UI and sleeping session label', () => {
 
     const oldHtml = renderToStaticMarkup(createElement(IdleSleepRow, { on: null, minutes: null, problem: OLD_SERVER, onToggle: noop, onMinutes: noop }));
     expect(oldHtml).toContain(OLD_SERVER);
-    expect((oldHtml.match(/disabled=""/g) ?? []).length).toBe(2);
+    expect(oldHtml).toMatch(/role="switch"[^>]*data-state="unknown"[^>]*disabled=""/);
+    expect((oldHtml.match(/disabled=""/g) ?? []).length).toBe(1);
   });
 
   it('shownLabel formats idle-asleep sessions as «спит после простоя»', () => {

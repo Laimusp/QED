@@ -7,7 +7,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { AgentRole, ChatAgent, ModelProfile } from '@shared/api';
 import { presetRole } from '@shared/roles';
-import { OwnRoles, PresetRoles, RolesContextPreview, parseRoleChoice, roleChoiceOf, roleChoiceValue, roleFieldsOf, roleHint } from './components/RolesSettings';
+import { OwnRoles, PresetRoles, RoleForm, RolesContextPreview, parseRoleChoice, roleChoiceOf, roleChoiceValue, roleFieldsOf, roleHint } from './components/RolesSettings';
 import { AgentListRow } from './components/chat/Agents';
 import { getState, resetStore, setState } from './store';
 import { ApiError, rest } from './api';
@@ -76,15 +76,39 @@ describe('the choice of a role’s model (T-293)', () => {
 });
 
 describe('the theme «Роли агентов» (T-293)', () => {
-  it('the ready-made roles with «Выкл | Вкл» and «Изменить», no conditions under the name (T-300); the own ones with «Удалить» and «Добавить»', () => {
-    const ready = words(renderToStaticMarkup(createElement(PresetRoles)));
+  it('the ready-made and own roles use a quiet switch before «Изменить» with «Удалить» moved inside the edit form (T-370)', () => {
+    const readyHtml = renderToStaticMarkup(createElement(PresetRoles));
+    const ready = words(readyHtml);
     expect(ready).toContain('Дизайнер (UI/UX)');
     expect(ready.join(' ')).not.toContain('Звать:');
     expect(ready).toContain('Архитектор');
     expect(ready.filter((w) => w === 'Изменить')).toHaveLength(2);
     expect(ready).not.toContain('Удалить');
-    const mine = words(renderToStaticMarkup(createElement(OwnRoles)));
-    expect(mine).toEqual(expect.arrayContaining(['Безопасность', 'Выкл', 'Вкл', 'Изменить', 'Удалить', 'Новая роль', 'Добавить']));
+    expect(readyHtml).toMatch(/role="switch" aria-checked="true" aria-label="Роль «Дизайнер \(UI\/UX\)»"/);
+    expect(readyHtml).toMatch(/role="switch" aria-checked="false" aria-label="Роль «Архитектор»"/);
+    expect(readyHtml.indexOf('role="switch"')).toBeLessThan(readyHtml.indexOf('>Изменить<'));
+
+    const mineHtml = renderToStaticMarkup(createElement(OwnRoles));
+    const mine = words(mineHtml);
+    expect(mine).toEqual(expect.arrayContaining(['Безопасность', 'Изменить', 'Новая роль', 'Добавить']));
+    expect(mine).not.toContain('Удалить');
+    expect(mineHtml).toMatch(/role="switch" aria-checked="false" aria-label="Роль «Безопасность»"/);
+
+    // Custom role form has «Удалить» inside the form, top labels, and capitalized segment/select options
+    const { id: _id, preset: _p, ...ownStart } = own;
+    const ownFormHtml = renderToStaticMarkup(createElement(RoleForm, { role: own, start: ownStart, onDone: () => {} }));
+    expect(ownFormHtml).toContain('Удалить');
+    expect(ownFormHtml).not.toContain('Вернуть как было');
+    expect(ownFormHtml).toContain('По теме');
+    expect(ownFormHtml).toContain('Автовызов');
+    expect(ownFormHtml).toContain('Правит файлы');
+    expect(ownFormHtml).toContain('Никогда');
+
+    // Preset role form has «Вернуть как было» and no «Удалить»
+    const { id: _pid, preset: _pp, ...presetStart } = designer;
+    const presetFormHtml = renderToStaticMarkup(createElement(RoleForm, { role: designer, start: presetStart, onDone: () => {} }));
+    expect(presetFormHtml).toContain('Вернуть как было');
+    expect(presetFormHtml).not.toContain('Удалить');
   });
 
   it('what a session of the main agent gets: the count and the roles on its own model left out', () => {

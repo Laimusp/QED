@@ -40,8 +40,10 @@ import { generateRules, loadRoleLog, loadRoles, removeRole, saveRole, type Roles
 import { loadAgyModels, loadCodexModels, loadModels } from '../settings';
 import { useStore } from '../store';
 import { SettingRow } from './Settings';
+import { Switch } from './Switch';
 
 const Err = ({ text }: { text: string }) => <span className="set-err">{text}</span>;
+const cap = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
 
 /** What a role runs on in the form: a profile, an agent's default model, or a model of a list. */
 export type RoleChoice = { kind: 'profile'; id: string } | { kind: 'default'; agent: AgentKind } | { kind: 'model'; choice: ModelChoice };
@@ -153,14 +155,12 @@ function Seg<T extends string>({ label, value, values, words, disabled, onChange
     <div className="seg" role="radiogroup" aria-label={label}>
       {values.map((v) => (
         <button key={v} type="button" role="radio" aria-checked={value === v} className={value === v ? 'on' : ''} disabled={disabled} onClick={() => value !== v && onChange(v)}>
-          {words[v]}
+          {cap(words[v])}
         </button>
       ))}
     </div>
   );
 }
-
-const ON_OFF = { off: 'Выкл', on: 'Вкл' } as const;
 
 /** A labelled field of the form: the words above, the control under them. */
 function Field({ label, wide = false, children }: { label: string; wide?: boolean; children: ReactNode }) {
@@ -205,7 +205,7 @@ function RoleModelSelect({
       }}>
         {!listed && (
           <option value={current} disabled>
-            {value.kind === 'profile' ? 'профиль удалён' : value.kind === 'model' ? value.choice.model : ''}
+            {value.kind === 'profile' ? 'Профиль удалён' : value.kind === 'model' ? value.choice.model : ''}
           </option>
         )}
         <optgroup label="По умолчанию">
@@ -246,7 +246,7 @@ interface FormProps {
   onDone: () => void;
 }
 
-function RoleForm({ role, start, onDone }: FormProps) {
+export function RoleForm({ role, start, onDone }: FormProps) {
   const profiles = useStore((s) => s.profiles)?.profiles ?? [];
   const models = useStore((s) => s.models)?.models ?? [];
   const providers = useStore((s) => s.providers)?.providers;
@@ -256,7 +256,7 @@ function RoleForm({ role, start, onDone }: FormProps) {
   const [choice, setChoice] = useState<RoleChoice>(() => roleChoiceOf(start));
   const [about, setAbout] = useState('');
   const [examples, setExamples] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<'save' | 'reset' | 'drop' | null>(null);
   const [gen, setGen] = useState<{ busy: boolean; note: string; error: boolean }>({ busy: false, note: '', error: false });
   const [error, setError] = useState<string | null>(null);
   const set = <K extends keyof RoleSave>(k: K, v: RoleSave[K]) => setD((x) => ({ ...x, [k]: v }));
@@ -271,10 +271,10 @@ function RoleForm({ role, start, onDone }: FormProps) {
   const save = async (e: FormEvent) => {
     e.preventDefault();
     if (!ready) return;
-    setBusy(true);
+    setBusy('save');
     setError(null);
     const why = await saveRole(role?.id ?? null, { ...d, name: d.name.trim(), ...roleFieldsOf(choice, profiles), effort: levels.empty ? null : d.effort });
-    setBusy(false);
+    setBusy(null);
     if (why) setError(why);
     else onDone();
   };
@@ -295,9 +295,18 @@ function RoleForm({ role, start, onDone }: FormProps) {
   };
   const reset = async () => {
     if (!role?.preset || busy || !window.confirm(`Вернуть роль «${role.name}» как была? Твои правки пропадут, роль выключится.`)) return;
-    setBusy(true);
+    setBusy('reset');
     const why = await removeRole(role.id);
-    setBusy(false);
+    setBusy(null);
+    if (why) setError(why);
+    else onDone();
+  };
+  const drop = async () => {
+    if (!role || role.preset || busy || !window.confirm(`Удалить роль «${role.name}»?`)) return;
+    setBusy('drop');
+    setError(null);
+    const why = await removeRole(role.id);
+    setBusy(null);
     if (why) setError(why);
     else onDone();
   };
@@ -313,56 +322,59 @@ function RoleForm({ role, start, onDone }: FormProps) {
           <div className="role-templates">
             <span className="set-hint">Из шаблона:</span>
             {TEMPLATES.map((t) => (
-              <button key={t.id} type="button" className="btn sm" disabled={busy} onClick={() => fromTemplate(t)}>
+              <button key={t.id} type="button" className="btn" disabled={!!busy} onClick={() => fromTemplate(t)}>
                 {t.label}
               </button>
             ))}
           </div>
         )}
         <div className="prof-head">
-          <input
-            className="input"
-            type="text"
-            autoFocus
-            maxLength={ROLE_NAME_MAX}
-            placeholder="Название, например «Дизайнер»"
-            aria-label="Название роли"
-            value={d.name}
-            disabled={busy}
-            onChange={(e) => set('name', e.currentTarget.value)}
-          />
-          <RoleModelSelect value={choice} profiles={profiles} models={models} providers={providers ?? []} codexModels={codexModels} agyModels={agyModels} disabled={busy} onChange={pick} />
-          <label className="prof-level">
-            Размышления
+          <Field label="Название">
+            <input
+              className="input"
+              type="text"
+              autoFocus
+              maxLength={ROLE_NAME_MAX}
+              placeholder="Например, «Дизайнер»"
+              aria-label="Название роли"
+              value={d.name}
+              disabled={!!busy}
+              onChange={(e) => set('name', e.currentTarget.value)}
+            />
+          </Field>
+          <Field label="Модель или профиль">
+            <RoleModelSelect value={choice} profiles={profiles} models={models} providers={providers ?? []} codexModels={codexModels} agyModels={agyModels} disabled={!!busy} onChange={pick} />
+          </Field>
+          <Field label="Размышления">
             <span className={`select${busy || levels.empty ? ' disabled' : ''}`}>
-              <select value={d.effort ?? ''} disabled={busy || levels.empty} aria-label="Глубина размышлений роли" onChange={(e) => set('effort', (e.currentTarget.value || null) as ProfileLevel | null)}>
-                <option value="">{levels.none}</option>
+              <select value={d.effort ?? ''} disabled={!!busy || levels.empty} aria-label="Глубина размышлений роли" onChange={(e) => set('effort', (e.currentTarget.value || null) as ProfileLevel | null)}>
+                <option value="">{cap(levels.none)}</option>
                 {levels.levels.map((l) => (
                   <option key={l} value={l}>
-                    {profileLevelLabel(l)}
+                    {cap(profileLevelLabel(l))}
                   </option>
                 ))}
               </select>
               <IcChevronDown size={16} />
             </span>
-          </label>
+          </Field>
         </div>
         <div className="role-grid">
           <Field label="Когда срабатывает" wide>
-            <Seg label="Когда срабатывает роль" value={d.trigger} values={ROLE_TRIGGERS} words={ROLE_TRIGGER_LABEL} disabled={busy} onChange={(v: RoleTrigger) => set('trigger', v)} />
+            <Seg label="Когда срабатывает роль" value={d.trigger} values={ROLE_TRIGGERS} words={ROLE_TRIGGER_LABEL} disabled={!!busy} onChange={(v: RoleTrigger) => set('trigger', v)} />
           </Field>
           <Field label="Как звать">
-            <Seg label="Как звать роль" value={d.call} values={ROLE_CALLS} words={ROLE_CALL_LABEL} disabled={busy} onChange={(v: RoleCall) => set('call', v)} />
+            <Seg label="Как звать роль" value={d.call} values={ROLE_CALLS} words={ROLE_CALL_LABEL} disabled={!!busy} onChange={(v: RoleCall) => set('call', v)} />
           </Field>
           <Field label="Права">
-            <Seg label="Права роли" value={d.access} values={ROLE_ACCESS} words={ROLE_ACCESS_LABEL} disabled={busy} onChange={(v: RoleAccess) => set('access', v)} />
+            <Seg label="Права роли" value={d.access} values={ROLE_ACCESS} words={ROLE_ACCESS_LABEL} disabled={!!busy} onChange={(v: RoleAccess) => set('access', v)} />
           </Field>
           <Field label="Уступить при лимите">
             <span className={`select${busy ? ' disabled' : ''}`}>
-              <select value={d.quota ?? ''} disabled={busy} aria-label="Уступить при лимите" onChange={(e) => set('quota', e.currentTarget.value ? Number(e.currentTarget.value) : null)}>
+              <select value={d.quota ?? ''} disabled={!!busy} aria-label="Уступить при лимите" onChange={(e) => set('quota', e.currentTarget.value ? Number(e.currentTarget.value) : null)}>
                 {QUOTAS.map((q) => (
                   <option key={q ?? 'none'} value={q ?? ''}>
-                    {q === null ? 'никогда' : `${q} %`}
+                    {q === null ? 'Никогда' : `${q} %`}
                   </option>
                 ))}
               </select>
@@ -372,43 +384,48 @@ function RoleForm({ role, start, onDone }: FormProps) {
         </div>
         <div className="role-gen">
           <div className="role-gen-fields">
-            <textarea className="edit-text role-text" rows={2} placeholder="Коротко: для чего роль" aria-label="Для чего роль" value={about} disabled={busy || gen.busy} onChange={(e) => setAbout(e.currentTarget.value)} />
+            <textarea className="edit-text role-text" rows={2} placeholder="Коротко: для чего роль" aria-label="Для чего роль" value={about} disabled={!!busy || gen.busy} onChange={(e) => setAbout(e.currentTarget.value)} />
             <textarea
               className="edit-text role-text"
               rows={2}
               placeholder="1–2 примера задачи, по строке: где её звать или не звать"
               aria-label="Примеры задач"
               value={examples}
-              disabled={busy || gen.busy}
+              disabled={!!busy || gen.busy}
               onChange={(e) => setExamples(e.currentTarget.value)}
             />
           </div>
           <div className="role-gen-bar">
-            <button type="button" className="btn sm" disabled={busy || gen.busy} onClick={() => void generate()}>
+            <button type="button" className="btn" disabled={!!busy || gen.busy} onClick={() => void generate()}>
               {gen.busy ? 'Пишу условия…' : 'Сгенерировать условия'}
             </button>
             {gen.note && <span className={gen.error ? 'set-err' : 'set-hint'}>{gen.note}</span>}
           </div>
         </div>
         <Field label="Когда звать">
-          <textarea className="edit-text role-text" rows={2} aria-label="Когда звать" value={d.when} disabled={busy} onChange={(e) => set('when', e.currentTarget.value)} />
+          <textarea className="edit-text role-text" rows={2} aria-label="Когда звать" value={d.when} disabled={!!busy} onChange={(e) => set('when', e.currentTarget.value)} />
         </Field>
         <Field label="Когда не звать">
-          <textarea className="edit-text role-text" rows={2} aria-label="Когда не звать" value={d.not} disabled={busy} onChange={(e) => set('not', e.currentTarget.value)} />
+          <textarea className="edit-text role-text" rows={2} aria-label="Когда не звать" value={d.not} disabled={!!busy} onChange={(e) => set('not', e.currentTarget.value)} />
         </Field>
         <Field label="Что передать роли">
-          <textarea className="edit-text role-text" rows={2} aria-label="Что передать роли" value={d.handoff} disabled={busy} onChange={(e) => set('handoff', e.currentTarget.value)} />
+          <textarea className="edit-text role-text" rows={2} aria-label="Что передать роли" value={d.handoff} disabled={!!busy} onChange={(e) => set('handoff', e.currentTarget.value)} />
         </Field>
         <div className="prof-actions">
           <button className="btn primary" type="submit" disabled={!ready}>
-            {busy ? 'Сохраняю…' : 'Сохранить'}
+            {busy === 'save' ? 'Сохраняю…' : 'Сохранить'}
           </button>
-          <button className="btn ghost" type="button" disabled={busy} onClick={onDone}>
+          <button className="btn ghost" type="button" disabled={!!busy} onClick={onDone}>
             Отмена
           </button>
           {role?.preset && (
-            <button className="btn prof-file" type="button" disabled={busy} onClick={() => void reset()}>
-              Вернуть как было
+            <button className="btn prof-file" type="button" disabled={!!busy} onClick={() => void reset()}>
+              {busy === 'reset' ? 'Возвращаю…' : 'Вернуть как было'}
+            </button>
+          )}
+          {role && !role.preset && (
+            <button className="btn danger framed prof-file" type="button" disabled={!!busy} onClick={() => void drop()}>
+              {busy === 'drop' ? 'Удаляю…' : 'Удалить'}
             </button>
           )}
         </div>
@@ -439,26 +456,13 @@ function RoleRow({ r, onEdit }: { r: AgentRole; onEdit: () => void }) {
     setBusy(false);
     if (why) setError(why);
   };
-  const drop = async () => {
-    if (busy || !window.confirm(`Удалить роль «${r.name}»?`)) return;
-    setBusy(true);
-    setError(null);
-    const why = await removeRole(r.id);
-    setBusy(false);
-    if (why) setError(why);
-  };
   const hint = error ? <Err text={error} /> : roleHint(r, profiles, providers);
   return (
-    <SettingRow label={r.name} hint={hint} className={r.enabled ? 'role-row on' : 'role-row'}>
-      <Seg label={`Роль «${r.name}»`} value={r.enabled ? 'on' : 'off'} values={['off', 'on'] as const} words={ON_OFF} disabled={busy} onChange={(v) => void toggle(v === 'on')} />
-      <button className="btn sm" disabled={busy} onClick={onEdit}>
+    <SettingRow label={r.name} hint={hint} className={r.enabled ? 'role-row has-switch on' : 'role-row has-switch'}>
+      <Switch checked={r.enabled} label={`Роль «${r.name}»`} disabled={busy} onChange={(next) => void toggle(next)} />
+      <button type="button" className="btn" disabled={busy} onClick={onEdit}>
         Изменить
       </button>
-      {!r.preset && (
-        <button className="btn sm danger framed" disabled={busy} onClick={() => void drop()}>
-          Удалить
-        </button>
-      )}
     </SettingRow>
   );
 }
@@ -490,7 +494,7 @@ export function RolesAvailability({ children }: { children: ReactNode }) {
       {error && (
         <div className="set-list">
           <SettingRow label={<span className="set-err" role="alert">{unsupported ? 'Роли недоступны на этом сервере' : 'Не удалось загрузить роли'}</span>}>
-            <button className="btn sm" disabled={busy} onClick={() => void read()}>Повторить</button>
+            <button className="btn" disabled={busy} onClick={() => void read()}>Повторить</button>
           </SettingRow>
         </div>
       )}
@@ -568,7 +572,7 @@ export function RolesContextPreview() {
     <SettingRow label={label} hint={on && ctx.skipped.length ? 'Роли на модели сессии пропускаются' : undefined} wide>
       {ctx.text && (
         <>
-          <button className="btn sm" onClick={() => setShown((v) => !v)}>
+          <button className="btn" onClick={() => setShown((v) => !v)}>
             {shown ? 'Скрыть' : 'Показать'}
           </button>
           {shown && <pre className="role-preview">{ctx.text}</pre>}
@@ -597,7 +601,7 @@ export function RoleCallLog() {
   return (
     <>
       <SettingRow label={failed ? <span className="set-err" role="alert">Не удалось прочитать журнал</span> : log?.entries.length ? 'Последние вызовы' : 'Вызовов пока нет'} hint={log?.file}>
-        <button className="btn sm" disabled={busy} onClick={() => void read()}>
+        <button className="btn" disabled={busy} onClick={() => void read()}>
           {busy ? 'Читаю…' : 'Обновить'}
         </button>
       </SettingRow>

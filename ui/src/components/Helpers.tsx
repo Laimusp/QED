@@ -159,13 +159,13 @@ function HelperCard({ h, props }: { h: HelperInfo; props: HelperRowsProps }) {
             {view.fixes.length > 0 && (
               <span className="hl-fixes">
                 {view.fixes.map((a) => (
-                  <button key={a} className="btn sm" disabled={wait} onClick={() => onAction(h.id, a)}>
+                  <button key={a} className="btn" disabled={wait} onClick={() => onAction(h.id, a)}>
                     {BUTTON[a]}
                   </button>
                 ))}
                 {/* with fixes, «Отключить» ends their row (on the right): one row of buttons, not two on a phone */}
                 {inline && (
-                  <button className="btn sm hl-off" disabled={wait} onClick={() => onAction(h.id, 'disconnect')}>
+                  <button className="btn hl-off" disabled={wait} onClick={() => onAction(h.id, 'disconnect')}>
                     {BUTTON.disconnect}
                   </button>
                 )}

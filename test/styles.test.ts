@@ -74,4 +74,27 @@ describe('стили доски', () => {
     expect(word).toMatch(/white-space:\s*nowrap;/);
     expect(time).toMatch(/white-space:\s*nowrap;/);
   });
+
+  it('плоская лента чата не ломает полосу ожидания и не перекрашивает рамку .cu-cmd (T-370)', () => {
+    const chat = rules(fs.readFileSync(path.join(styles, 'chat.css'), 'utf8'));
+    const scroll = chat.find((r) => r.selector === '.chat-scroll')?.body ?? '';
+    // `0 0 transparent` keeps composite `box-shadow: inset 3px 0 0 var(--warn), var(--raise)` valid
+    expect(scroll).toMatch(/--raise:\s*0 0 transparent;/);
+    expect(scroll).toMatch(/--raise-hover:\s*0 0 transparent;/);
+    expect(scroll).toMatch(/--raise-solid:\s*0 0 transparent;/);
+    expect(scroll).toMatch(/--press:\s*0 0 transparent;/);
+    expect(scroll).not.toMatch(/--line\s*:/);
+  });
+
+  it('тихий тумблер без тени и рамки, страница темы держит правый край через scrollbar-gutter (T-370)', () => {
+    const app = rules(fs.readFileSync(path.join(styles, 'app.css'), 'utf8'));
+    const page = app.find((r) => r.selector === '.set-page')?.body ?? '';
+    expect(page).toMatch(/scrollbar-gutter:\s*stable;/);
+    const track = app.find((r) => r.selector === '.switch-track')?.body ?? '';
+    expect(track).toMatch(/border:\s*0;/);
+    expect(track).toMatch(/box-shadow:\s*none;/);
+    expect(track).toMatch(/background:\s*var\(--switch-off\);/);
+    const trackOn = app.find((r) => r.selector === '.switch.on .switch-track')?.body ?? '';
+    expect(trackOn).toMatch(/background:\s*var\(--switch-on\);/);
+  });
 });

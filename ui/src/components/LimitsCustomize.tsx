@@ -32,6 +32,7 @@ import { useCanSettings } from '../remote/RemoteSection';
 import { useStore } from '../store';
 import { useHelperLimitsShown } from './HelperLimits';
 import { useClock } from './LimitBar';
+import { Switch } from './Switch';
 import { useMedia } from './useMedia';
 
 const HEADER_MODE_STEPS: ReadonlyArray<{ value: boolean; label: string }> = [
@@ -39,33 +40,19 @@ const HEADER_MODE_STEPS: ReadonlyArray<{ value: boolean; label: string }> = [
   { value: false, label: 'Один агент' },
 ];
 
-/** Accessible tactile switch (`role="switch"`, target >= 32 px on desktop, >= 44 px on touch). */
+/** Quiet neutral switch (T-370, D-2026-12-23-T368): shared between limits cards and settings. */
 export function LimitsSwitch({
   checked,
   label,
   disabled,
   onChange,
 }: {
-  checked: boolean;
+  checked: boolean | null;
   label: string;
   disabled?: boolean;
   onChange: (next: boolean) => void;
 }) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      className={`lim-switch${checked ? ' on' : ''}`}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-    >
-      <span className="lim-switch-track" aria-hidden="true">
-        <span className="lim-switch-thumb" />
-      </span>
-    </button>
-  );
+  return <Switch checked={checked} label={label} disabled={disabled} onChange={onChange} />;
 }
 
 export interface LimitsCustomizeViewProps {
@@ -162,7 +149,7 @@ export function LimitsCustomizeView({
           <div className="lc-cfg-bar">
             <button
               type="button"
-              className="btn sm lc-reset"
+              className="btn lc-reset"
               disabled={disabled}
               onClick={onReset}
               title="Показать все агенты и окна"
@@ -190,7 +177,7 @@ export function LimitsCustomizeView({
                   {!entry.visible && <span className="lc-cfg-off-note">скрыт</span>}
                 </div>
                 <LimitsSwitch
-                  checked={entry.visible}
+                  checked={disabled ? null : entry.visible}
                   label={`Показывать лимиты ${AGENT_LABEL[entry.agent]}`}
                   disabled={disabled}
                   onChange={(next) => onToggleAgent(entry.agent, next)}
@@ -219,7 +206,7 @@ export function LimitsCustomizeView({
                             <IcPin size={16} filled={w.pinned} />
                           </button>
                           <LimitsSwitch
-                            checked={w.visible}
+                            checked={disabled ? null : w.visible}
                             label={`Показывать окно ${w.label}`}
                             disabled={disabled}
                             onChange={(next) => onToggleWindow(entry.agent, w.key, next)}

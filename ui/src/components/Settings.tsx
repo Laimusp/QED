@@ -80,6 +80,9 @@ import { setBoardOnSwitch, setDockPlace, setGraphVisible, setSettingsOpen, setSe
 import { OtherModels, useOtherModelsShown } from './Helpers';
 import { AgyPickRows, AgySessions } from './AgySettings';
 import { LimitsCustomize } from './LimitsCustomize';
+import { Switch, canTriggerRowToggle } from './Switch';
+import { limitsSummary, limitsVisibilityOf } from '../lib/limits';
+import { noLimitsVisibility } from '../settings';
 import { agyModelGone, agyModelsProblem } from '../lib/agy';
 import { ModelSelect } from './ModelSelect';
 import { ProfilesSettings } from './ProfilesSettings';
@@ -195,14 +198,8 @@ export function GraphRow({ on, onChange }: { on: boolean; onChange: (on: boolean
 
 function DisplaySwitch({ label, on, onChange }: { label: string; on: boolean; onChange: (on: boolean) => void }) {
   return (
-    <SettingRow label={label}>
-      <div className="seg" role="radiogroup" aria-label={label}>
-        {ON_OFF_STEPS.map((p) => (
-          <button key={String(p.value)} role="radio" aria-checked={on === p.value} className={on === p.value ? 'on' : ''} onClick={() => onChange(p.value)}>
-            {p.label}
-          </button>
-        ))}
-      </div>
+    <SettingRow label={label} className="has-switch" onToggle={() => onChange(!on)}>
+      <Switch checked={on} label={label} onChange={onChange} />
     </SettingRow>
   );
 }
@@ -370,13 +367,17 @@ export function HeaderLimitsRow({ dynamic, agent, problem, onDynamic, onAgent }:
 function HeaderLimitsSetting() {
   const settings = useStore((s) => s.settings);
   const error = useStore((s) => s.settingsError);
-  const refused = saveError(
-    useStore((s) => s.settingsSaveError),
-    ['limits_dynamic', 'limits_agent'],
-  );
+  const saveErr = useStore((s) => s.settingsSaveError);
+  const refused = saveError(saveErr, ['limits_dynamic', 'limits_agent']);
+  const visRefused = saveError(saveErr, ['limits_hidden_agents', 'limits_hidden_windows', 'limits_header_windows']);
+  const [open, setOpen] = useState(false);
   const old = !!settings && noHeaderLimits(settings);
+  const oldVis = !!settings && noLimitsVisibility(settings);
   const ready = !!settings && !error && !old;
   const fixed = ready && isAgentKind(settings.settings.limits_agent) ? settings.settings.limits_agent : mainAgentOf(settings);
+  const visibility = limitsVisibilityOf(settings);
+  const visProblem = error ?? (oldVis ? OLD_SERVER : visRefused);
+  const summary = visProblem && !open ? <span className="set-err">{visProblem}</span> : limitsSummary(visibility);
   return (
     <>
       <HeaderLimitsRow
@@ -387,9 +388,28 @@ function HeaderLimitsSetting() {
         onAgent={setLimitsAgent}
       />
       {!old && (
-        <SettingRow label="Агенты и окна в лимитах" wide>
-          <LimitsCustomize showHeaderMode={false} />
-        </SettingRow>
+        <>
+          <SettingRow label="Агенты и окна в лимитах" hint={summary}>
+            <button
+              type="button"
+              className="btn"
+              aria-expanded={open}
+              aria-label="Настроить агентов и окна в лимитах"
+              onClick={() => setOpen((v) => !v)}
+            >
+              {open ? 'Свернуть' : 'Настроить'}
+            </button>
+          </SettingRow>
+          {open && (
+            <div className="set-sub">
+              <div className="set-row wide lc-sub-row">
+                <div className="set-control">
+                  <LimitsCustomize showHeaderMode={false} />
+                </div>
+              </div>
+            </div>
+          )}
+        </>
       )}
     </>
   );
@@ -598,22 +618,16 @@ export interface LimitSleepRowProps {
  */
 export function LimitSleepRow({ on, problem, onChange }: LimitSleepRowProps) {
   return (
-    <SettingRow label="Сон у лимита" hint={problem ? <span className="set-err">{problem}</span> : 'Сессии ждут сброса и продолжают сами'}>
-      <div className="seg" role="radiogroup" aria-label="Сон у лимита">
-        {ON_OFF_STEPS.map((p) => (
-          <button key={String(p.value)} role="radio" aria-checked={on === p.value} className={on === p.value ? 'on' : ''} disabled={on === null || !!problem} onClick={() => onChange(p.value)}>
-            {p.label}
-          </button>
-        ))}
-      </div>
+    <SettingRow
+      label="Сон у лимита"
+      hint={problem ? <span className="set-err">{problem}</span> : 'Сессии ждут сброса и продолжают сами'}
+      className="has-switch"
+      onToggle={on !== null ? () => onChange(!on) : undefined}
+    >
+      <Switch checked={on} label="Сон у лимита" onChange={onChange} />
     </SettingRow>
   );
 }
-
-const ON_OFF_STEPS: ReadonlyArray<{ value: boolean; label: string }> = [
-  { value: false, label: 'Выкл' },
-  { value: true, label: 'Вкл' },
-];
 
 /** «Лимиты в шапке» (T-261, T-300): the value is `limits_dynamic` — «По сессии» (on, the default) · «Один агент» (off). */
 const HEADER_LIMITS_STEPS: ReadonlyArray<{ value: boolean; label: string }> = [
@@ -629,7 +643,7 @@ function LimitSleepSetting() {
     ['limit_sleep'],
   );
   const old = !!settings && noLimitSleep(settings);
-  return <LimitSleepRow on={settings && !old ? settings.settings.limit_sleep : null} problem={error ?? (old ? OLD_SERVER : refused)} onChange={setLimitSleep} />;
+  return <LimitSleepRow on={settings && !error && !old ? settings.settings.limit_sleep : null} problem={error ?? (old ? OLD_SERVER : refused)} onChange={setLimitSleep} />;
 }
 
 /** Ordered steps of «Время бездействия» for StepSlider (T-312): 6 presets matching MANY_STEPS. */
@@ -653,14 +667,13 @@ export function IdleSleepRow({ on, minutes, problem, onToggle, onMinutes }: Idle
   const customHint = minutes !== null && !preset ? `Сейчас: ${idleSleepDuration(minutes)}` : undefined;
   return (
     <>
-      <SettingRow label="Сон при простое" hint={problem ? <span className="set-err">{problem}</span> : 'Усыпляет свободные сессии без работы и расписания'}>
-        <div className="seg" role="radiogroup" aria-label="Сон при простое">
-          {ON_OFF_STEPS.map((p) => (
-            <button key={String(p.value)} role="radio" aria-checked={on === p.value} className={on === p.value ? 'on' : ''} disabled={on === null || !!problem} onClick={() => onToggle(p.value)}>
-              {p.label}
-            </button>
-          ))}
-        </div>
+      <SettingRow
+        label="Сон при простое"
+        hint={problem ? <span className="set-err">{problem}</span> : 'Усыпляет свободные сессии без работы и расписания'}
+        className="has-switch"
+        onToggle={on !== null ? () => onToggle(!on) : undefined}
+      >
+        <Switch checked={on} label="Сон при простое" onChange={onToggle} />
       </SettingRow>
       {on && (
         <SettingRow label="Время бездействия" hint={customHint} wide>
@@ -669,7 +682,7 @@ export function IdleSleepRow({ on, minutes, problem, onToggle, onMinutes }: Idle
             value={preset}
             onChange={(v) => onMinutes(Number(v))}
             label="Время бездействия"
-            disabled={minutes === null || !!problem}
+            disabled={minutes === null}
           />
         </SettingRow>
       )}
@@ -687,8 +700,8 @@ function IdleSleepSetting() {
   const old = !!settings && noIdleSleep(settings);
   return (
     <IdleSleepRow
-      on={settings && !old ? settings.settings.idle_sleep : null}
-      minutes={settings && !old ? settings.settings.idle_sleep_minutes : null}
+      on={settings && !error && !old ? settings.settings.idle_sleep : null}
+      minutes={settings && !error && !old ? settings.settings.idle_sleep_minutes : null}
       problem={error ?? (old ? OLD_SERVER : refused)}
       onToggle={setIdleSleep}
       onMinutes={setIdleSleepMinutes}
@@ -702,14 +715,13 @@ function IdleSleepSetting() {
  */
 export function DraftSyncRow({ on, problem, onChange }: LimitSleepRowProps) {
   return (
-    <SettingRow label="Черновик на всех устройствах" hint={problem ? <span className="set-err">{problem}</span> : undefined}>
-      <div className="seg" role="radiogroup" aria-label="Черновик на всех устройствах">
-        {ON_OFF_STEPS.map((p) => (
-          <button key={String(p.value)} role="radio" aria-checked={on === p.value} className={on === p.value ? 'on' : ''} disabled={on === null || !!problem} onClick={() => onChange(p.value)}>
-            {p.label}
-          </button>
-        ))}
-      </div>
+    <SettingRow
+      label="Черновик на всех устройствах"
+      hint={problem ? <span className="set-err">{problem}</span> : undefined}
+      className="has-switch"
+      onToggle={on !== null ? () => onChange(!on) : undefined}
+    >
+      <Switch checked={on} label="Черновик на всех устройствах" onChange={onChange} />
     </SettingRow>
   );
 }
@@ -722,7 +734,7 @@ function DraftSyncSetting() {
     ['draft_sync'],
   );
   const old = !!settings && noDraftSync(settings);
-  return <DraftSyncRow on={settings && !old ? settings.settings.draft_sync : null} problem={error ?? (old ? OLD_SERVER : refused)} onChange={setDraftSync} />;
+  return <DraftSyncRow on={settings && !error && !old ? settings.settings.draft_sync : null} problem={error ?? (old ? OLD_SERVER : refused)} onChange={setDraftSync} />;
 }
 
 /** «Новый чат по Ctrl+Q и «+»» (T-214): the value is `chat_loose` — «В проекте» (off, the default) · «Без проекта» (on). */
@@ -742,7 +754,7 @@ export function ChatLooseRow({ on, problem, onChange }: LimitSleepRowProps) {
     <SettingRow label="Новый чат по Ctrl+Q и «+»" hint={problem ? <span className="set-err">{problem}</span> : undefined}>
       <div className="seg" role="radiogroup" aria-label="Новый чат по Ctrl+Q и «+»">
         {CHAT_PLACE_STEPS.map((p) => (
-          <button key={String(p.value)} role="radio" aria-checked={on === p.value} className={on === p.value ? 'on' : ''} disabled={on === null || !!problem} onClick={() => onChange(p.value)}>
+          <button key={String(p.value)} role="radio" aria-checked={on === p.value} className={on === p.value ? 'on' : ''} disabled={on === null} onClick={() => onChange(p.value)}>
             {p.label}
           </button>
         ))}
@@ -759,7 +771,7 @@ function ChatLooseSetting() {
     ['chat_loose'],
   );
   const old = !!settings && noChatLoose(settings);
-  return <ChatLooseRow on={settings && !old ? settings.settings.chat_loose : null} problem={error ?? (old ? OLD_SERVER : refused)} onChange={setChatLoose} />;
+  return <ChatLooseRow on={settings && !error && !old ? settings.settings.chat_loose : null} problem={error ?? (old ? OLD_SERVER : refused)} onChange={setChatLoose} />;
 }
 
 /**
@@ -769,14 +781,13 @@ function ChatLooseSetting() {
  */
 export function ClaudeNotifyRow({ on, problem, onChange }: LimitSleepRowProps) {
   return (
-    <SettingRow label="Сообщения агента на телефон" hint={problem ? <span className="set-err">{problem}</span> : undefined}>
-      <div className="seg" role="radiogroup" aria-label="Сообщения агента на телефон">
-        {ON_OFF_STEPS.map((p) => (
-          <button key={String(p.value)} role="radio" aria-checked={on === p.value} className={on === p.value ? 'on' : ''} disabled={on === null || !!problem} onClick={() => onChange(p.value)}>
-            {p.label}
-          </button>
-        ))}
-      </div>
+    <SettingRow
+      label="Сообщения агента на телефон"
+      hint={problem ? <span className="set-err">{problem}</span> : undefined}
+      className="has-switch"
+      onToggle={on !== null ? () => onChange(!on) : undefined}
+    >
+      <Switch checked={on} label="Сообщения агента на телефон" onChange={onChange} />
     </SettingRow>
   );
 }
@@ -789,7 +800,7 @@ function ClaudeNotifySetting() {
     ['claude_notify'],
   );
   const old = !!settings && noClaudeNotify(settings);
-  return <ClaudeNotifyRow on={settings && !old ? settings.settings.claude_notify : null} problem={error ?? (old ? OLD_SERVER : refused)} onChange={setClaudeNotify} />;
+  return <ClaudeNotifyRow on={settings && !error && !old ? settings.settings.claude_notify : null} problem={error ?? (old ? OLD_SERVER : refused)} onChange={setClaudeNotify} />;
 }
 
 /** What «Названия и связи задач» draws from: the store in the app, samples on local state in the showcase. */
@@ -1202,21 +1213,21 @@ function PreferenceText({ field, label, hint, placeholder }: { field: TextPrefer
 }
 
 type SwitchPreference = 'git_skip_hooks' | 'git_trust_directories' | 'updates_enabled' | 'agent_permissions';
-function PreferenceSwitch({ field, label, hint }: { field: SwitchPreference; label: string; hint?: string }) {
+function PreferenceSwitch({ field, label, hint, rowToggle = false }: { field: SwitchPreference; label: string; hint?: string; rowToggle?: boolean }) {
   const saved = useStore((s) => s.settings?.settings[field]);
-  const error = saveError(useStore((s) => s.settingsSaveError), [field]);
+  const settingsError = useStore((s) => s.settingsError);
+  const error = settingsError ?? saveError(useStore((s) => s.settingsSaveError), [field]);
   if (saved === undefined) return null;
-  const on = saved === true || saved === 'full';
+  const on = settingsError ? null : saved === true || saved === 'full';
+  const apply = (next: boolean) => choose(field === 'agent_permissions' ? { agent_permissions: next ? 'full' : 'safe' } : { [field]: next });
   return (
-    <SettingRow label={label} hint={error ? <span className="set-err">{error}</span> : hint}>
-      <div className="seg" role="radiogroup" aria-label={label}>
-        {ON_OFF_STEPS.map(({ value, label: caption }) => (
-          <button key={caption} role="radio" aria-checked={on === value} className={on === value ? 'on' : ''}
-            onClick={() => choose(field === 'agent_permissions' ? { agent_permissions: value ? 'full' : 'safe' } : { [field]: value })}>
-            {caption}
-          </button>
-        ))}
-      </div>
+    <SettingRow
+      label={label}
+      hint={error ? <span className="set-err">{error}</span> : hint}
+      className="has-switch"
+      onToggle={rowToggle && on !== null ? () => apply(!on) : undefined}
+    >
+      <Switch checked={on} label={label} onChange={apply} />
     </SettingRow>
   );
 }
@@ -1244,7 +1255,7 @@ function NetworkRows() {
       {proxy && <ProxyRow />}
       {canSettings && (
         <>
-          <PreferenceSwitch field="updates_enabled" label="Проверять обновления QED на GitHub" />
+          <PreferenceSwitch field="updates_enabled" label="Проверять обновления QED на GitHub" rowToggle />
           <PreferenceText field="update_source" label="Источник обновлений" hint="Укажи доверенный проект GitHub. По умолчанию используется источник установленной копии" placeholder="владелец/проект" />
           <PreferenceSwitch field="git_trust_directories" label="Доверять папкам других владельцев" hint="Добавляет такие проекты в доверенные для всех программ, работающих с git" />
           <PreferenceSwitch field="git_skip_hooks" label="Пропускать проверки git" hint="При записи изменений QED пропускает проверки проекта перед коммитом" />
@@ -1357,11 +1368,23 @@ function useShownThemes(themes: readonly SettingsTheme[]): SettingsTheme[] {
  * `wide` — a control that needs the width (a slider): always under the text, across the row. The hint describes the
  * group, so a screen reader reads it — an error in it too — on the way into the control.
  */
-export function SettingRow({ label, hint, wide = false, className, children }: { label: ReactNode; hint?: ReactNode; wide?: boolean; className?: string; children?: ReactNode }) {
+export function SettingRow({ label, hint, wide = false, className, onToggle, children }: { label: ReactNode; hint?: ReactNode; wide?: boolean; className?: string; onToggle?: () => void; children?: ReactNode }) {
   const id = useId();
   const hintId = useId();
   return (
-    <div className={`set-row${wide ? ' wide' : ''}${className ? ` ${className}` : ''}`} role="group" aria-labelledby={id} aria-describedby={hint ? hintId : undefined}>
+    <div
+      className={`set-row${wide ? ' wide' : ''}${onToggle ? ' clickable' : ''}${className ? ` ${className}` : ''}`}
+      role="group"
+      aria-labelledby={id}
+      aria-describedby={hint ? hintId : undefined}
+      onClick={
+        onToggle
+          ? (e) => {
+              if (canTriggerRowToggle(e)) onToggle();
+            }
+          : undefined
+      }
+    >
       <div className="set-text">
         <span className="set-label" id={id}>
           {label}

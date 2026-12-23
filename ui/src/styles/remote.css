@@ -80,6 +80,16 @@
   padding-left: 16px;
   color: var(--fg-1);
 }
+/* T-370: collapsed device rights row aligns both its label and granted summary under the device above */
+.set-row.dev-rights-row {
+  padding-left: 32px;
+}
+.set-row.dev-rights-row .set-label {
+  color: var(--fg-1);
+}
+.set-sub.dev-rights-sub > .set-row {
+  padding-left: 44px;
+}
 .modal-body.agent-body {
   gap: 12px;
 }
