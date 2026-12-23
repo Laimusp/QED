@@ -83,4 +83,24 @@ describe('task panel', () => {
     setState({ tasks: [{ ...task, status: 'done', body: `${task.body}\n## ${ANSWER_SECTION}\nТема сохранена` }] });
     expect(render()).toContain('Тема сохранена');
   });
+
+  it('adds a width handle and narrow mode only in session mode (T-361)', () => {
+    setState({ selected: task.id, tasks: [task], view: 'board', sessPanelWidth: 200 });
+    const board = render(false);
+    expect(board).not.toContain('panel-resizer');
+    expect(board).not.toContain('--sess-panel-w');
+    expect(board).not.toContain('panel narrow');
+
+    setState({ view: 'sessions', sessPanelWidth: 200 });
+    const narrow = render(true);
+    expect(narrow).toContain('panel-resizer');
+    expect(narrow).toContain('--sess-panel-w:200px');
+    expect(narrow).toContain('panel narrow');
+
+    setState({ view: 'sessions', sessPanelWidth: 400 });
+    const usual = render(true);
+    expect(usual).toContain('panel-resizer');
+    expect(usual).toContain('--sess-panel-w:400px');
+    expect(usual).not.toContain('panel narrow');
+  });
 });

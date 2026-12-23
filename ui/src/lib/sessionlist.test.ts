@@ -5,7 +5,24 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { AwaySession, ReviewRun, SessionInfo, SessionState } from '@shared/api';
-import { SESS_W_DEFAULT, SESS_W_MAX, SESS_W_MIN, clampSessListWidth, groupOf, movableRow, moveWaitText, parseSessionsOrder, sessionBlocks, startSessListWidth, type SessionListInput } from './sessionlist';
+import {
+  SESS_PANEL_W_DEFAULT,
+  SESS_PANEL_W_MAX,
+  SESS_PANEL_W_MIN,
+  SESS_W_DEFAULT,
+  SESS_W_MAX,
+  SESS_W_MIN,
+  clampSessListWidth,
+  clampSessPanelWidth,
+  groupOf,
+  movableRow,
+  moveWaitText,
+  parseSessionsOrder,
+  sessionBlocks,
+  startSessListWidth,
+  startSessPanelWidth,
+  type SessionListInput,
+} from './sessionlist';
 import { ageText, callsPerson, reviewOf, reviewWho, shownLabel, shownSince, shownState } from './sessionstate';
 
 const LIVE: readonly SessionState[] = ['starting', 'running', 'waiting', 'background', 'limit', 'needs_input'];
@@ -310,5 +327,22 @@ describe('порядок и ширина списка', () => {
     expect(clampSessListWidth(520, 1440)).toBe(480);
     expect(clampSessListWidth(520, 1920)).toBe(SESS_W_MAX);
     expect(clampSessListWidth(300, 1100)).toBe(SESS_W_MIN);
+  });
+
+  it('ширина правой колонки: 200…520, по умолчанию 400; узкое окно оставляет место списку и сессии', () => {
+    expect(startSessPanelWidth(null)).toBe(SESS_PANEL_W_DEFAULT);
+    expect(startSessPanelWidth('220')).toBe(220);
+    expect(startSessPanelWidth('100')).toBe(SESS_PANEL_W_DEFAULT);
+    expect(startSessPanelWidth('900')).toBe(SESS_PANEL_W_DEFAULT);
+    expect(startSessPanelWidth('abc')).toBe(SESS_PANEL_W_DEFAULT);
+    expect(clampSessPanelWidth(100, 1920, 300)).toBe(SESS_PANEL_W_MIN);
+    expect(clampSessPanelWidth(900, 1920, 300)).toBe(SESS_PANEL_W_MAX);
+    expect(clampSessPanelWidth(520, 1280, 300)).toBe(420);
+    expect(clampSessPanelWidth(520, 1440, 480)).toBe(400);
+    expect(clampSessPanelWidth(520, 1440, 300)).toBe(SESS_PANEL_W_MAX);
+    expect(clampSessPanelWidth(400, 1100, 300)).toBe(300);
+    // below 1100 px the panel floats over the session, keeping its saved width up to the window edge
+    expect(clampSessPanelWidth(400, 1000, 300)).toBe(400);
+    expect(clampSessPanelWidth(200, 1000, 300)).toBe(SESS_PANEL_W_MIN);
   });
 });

@@ -25,11 +25,21 @@ export const SESS_W_MIN = 240;
 export const SESS_W_MAX = 520;
 /** …and as it was until dragged. */
 export const SESS_W_DEFAULT = 300;
+/** The task panel's width in «Сессии» (px), dragged by its left edge: half of its usual 400… */
+export const SESS_PANEL_W_MIN = 200;
+/** …at most wider than usual (same ceiling as the left list)… */
+export const SESS_PANEL_W_MAX = 520;
+/** …and as wide as the board's panel until dragged. */
+export const SESS_PANEL_W_DEFAULT = 400;
+/** What the session in the middle keeps beside both columns: the chat before its narrow mode (560, as on a phone). */
+const SESS_CENTER_MIN = 560;
+/** Below this window width the panel floats over the session (app.css), so it does not squeeze the middle. */
+const SESS_PANEL_FLOAT_BELOW = 1100;
 /**
  * What the session in the middle and the task's panel keep beside the list: the chat before its narrow mode (560, as on
  * a phone) and the panel of 400 — 1440 px lets the list grow to 480, 1920 to 520.
  */
-const BESIDE_MIN = 560 + 400;
+const BESIDE_MIN = SESS_CENTER_MIN + SESS_PANEL_W_DEFAULT;
 
 /** The widest the list gets in this window: never so wide the session and its task's panel get squeezed. */
 export function sessListWidthMax(windowWidth: number): number {
@@ -45,6 +55,24 @@ export function clampSessListWidth(width: number, windowWidth: number): number {
 export function startSessListWidth(saved: string | null): number {
   const w = saved === null ? NaN : Number(saved);
   return Number.isFinite(w) && w >= SESS_W_MIN && w <= SESS_W_MAX ? Math.round(w) : SESS_W_DEFAULT;
+}
+
+/** The widest the task panel gets in «Сессии»: leaves the list and the session in the middle their room. */
+export function sessPanelWidthMax(windowWidth: number, listWidth = SESS_W_DEFAULT): number {
+  if (windowWidth < SESS_PANEL_FLOAT_BELOW) return Math.max(SESS_PANEL_W_MIN, Math.min(SESS_PANEL_W_MAX, Math.floor(windowWidth - 24)));
+  const left = clampSessListWidth(listWidth, windowWidth);
+  return Math.max(SESS_PANEL_W_MIN, Math.min(SESS_PANEL_W_MAX, Math.floor(windowWidth - left - SESS_CENTER_MIN)));
+}
+
+/** A task panel width within this window's bounds. */
+export function clampSessPanelWidth(width: number, windowWidth: number, listWidth = SESS_W_DEFAULT): number {
+  return Math.min(sessPanelWidthMax(windowWidth, listWidth), Math.max(SESS_PANEL_W_MIN, Math.round(width)));
+}
+
+/** The task panel width the person dragged (`saved`); none or broken — the default. The window clamps it when drawn. */
+export function startSessPanelWidth(saved: string | null): number {
+  const w = saved === null ? NaN : Number(saved);
+  return Number.isFinite(w) && w >= SESS_PANEL_W_MIN && w <= SESS_PANEL_W_MAX ? Math.round(w) : SESS_PANEL_W_DEFAULT;
 }
 
 /** A row of the list: a tab of the open project or a live session of another one («все проекты»). */

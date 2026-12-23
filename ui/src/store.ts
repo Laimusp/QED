@@ -47,7 +47,7 @@ import { PHONE_QUERY, matches, parseBoardTab, type BoardTab } from './lib/mobile
 import { parseOrders, type ColumnOrder, type ColumnOrders } from './lib/order';
 import { nextTabAfterClose } from './lib/phonesessions';
 import { NO_PREFS, orderProjects, prefsOf, projectKey, sameRoot } from './lib/projects';
-import { parseSessionsOrder, startSessListWidth } from './lib/sessionlist';
+import { parseSessionsOrder, startSessListWidth, startSessPanelWidth } from './lib/sessionlist';
 import { NO_SESSION_ORDER, orderListFor, orderTabs, sessionOrderOf, sortByOrder } from './lib/sessionorder';
 import { share, shareMap, shareSet } from './lib/share';
 import { crossingsOf, fixingOf } from './lib/plans';
@@ -194,6 +194,8 @@ export interface UiState {
   sessionsOrder: SessionsOrder;
   /** the width of the list of «Сессии» as dragged (T-180; the window clamps it when drawn); kept by the browser */
   sessListWidth: number;
+  /** the width of the task panel in «Сессии» as dragged (T-361; the window clamps it when drawn); kept by the browser */
+  sessPanelWidth: number;
   /**
    * «Смена проекта ведёт на доску» (T-127): another project chosen in the header's menu while «Сессии» is shown opens
    * the board; this PC's choice, off by default, kept by the browser
@@ -320,6 +322,7 @@ const LS = {
   sessionsAll: 'qed.sessionsAll',
   sessionsOrder: 'qed.sessionsOrder',
   sessListWidth: 'qed.sessListWidth',
+  sessPanelWidth: 'qed.sessPanelWidth',
   boardOnSwitch: 'qed.boardOnSwitch',
 };
 
@@ -415,6 +418,7 @@ function initial(): UiState {
     sessionsAll: lsGet(LS.sessionsAll) === '1',
     sessionsOrder: parseSessionsOrder(lsGet(LS.sessionsOrder)),
     sessListWidth: startSessListWidth(lsGet(LS.sessListWidth)),
+    sessPanelWidth: startSessPanelWidth(lsGet(LS.sessPanelWidth)),
     boardOnSwitch: lsGet(LS.boardOnSwitch) === '1',
     search: '',
     order: parseOrders(lsGet(LS.order)),
@@ -1268,6 +1272,7 @@ if (typeof window !== 'undefined') {
     if (e.key === LS.sessionsAll || e.key === null) setState({ sessionsAll: lsGet(LS.sessionsAll) === '1' });
     if (e.key === LS.sessionsOrder || e.key === null) setState({ sessionsOrder: parseSessionsOrder(lsGet(LS.sessionsOrder)) });
     if (e.key === LS.sessListWidth || e.key === null) setState({ sessListWidth: startSessListWidth(lsGet(LS.sessListWidth)) });
+    if (e.key === LS.sessPanelWidth || e.key === null) setState({ sessPanelWidth: startSessPanelWidth(lsGet(LS.sessPanelWidth)) });
     if (e.key === LS.boardOnSwitch || e.key === null) setState({ boardOnSwitch: lsGet(LS.boardOnSwitch) === '1' });
   });
 }
@@ -1466,6 +1471,12 @@ export function setSessListWidth(width: number): void {
   const w = Math.round(width);
   lsSet(LS.sessListWidth, String(w));
   setState((s) => (s.sessListWidth === w ? {} : { sessListWidth: w }));
+}
+/** The task panel in «Сессии» as wide as dragged (T-361; the caller clamps it to the window); the browser keeps it. */
+export function setSessPanelWidth(width: number): void {
+  const w = Math.round(width);
+  lsSet(LS.sessPanelWidth, String(w));
+  setState((s) => (s.sessPanelWidth === w ? {} : { sessPanelWidth: w }));
 }
 /** «Смена проекта ведёт на доску» (T-127): this PC's choice, as «все проекты»; the browser keeps it. */
 export function setBoardOnSwitch(on: boolean): void {

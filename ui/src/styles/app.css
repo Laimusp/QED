@@ -3357,9 +3357,74 @@ body.card-drag.card-drag-no * {
 .app.dock-right .dock-body {
   flex: 1 1 auto;
 }
-/* the panel beside the session is the window high; a narrow window floats it over the session (as over the board) */
+/* the panel beside the session is the window high and as wide as dragged (T-361, 200…520); a narrow window floats it over the session (as over the board) */
 .app.dock-sessions .dock > .panel {
+  position: relative;
+  width: var(--sess-panel-w, var(--panel-w));
+  max-width: calc(100% - 24px);
   min-height: 0;
+}
+/* the task panel's left edge in «Сессии» (T-361): as `.sess-resizer` on the left list */
+.panel-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  width: 8px;
+  cursor: col-resize;
+  z-index: 3;
+}
+.panel-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background var(--t-fast) var(--ease);
+}
+.panel-resizer:hover::after,
+.panel-resizer.active::after {
+  background: var(--accent);
+}
+@media (max-width: 1099px) {
+  .app.dock-sessions .dock > .panel {
+    position: absolute;
+  }
+  .app.dock-sessions .dock > .panel .panel-resizer {
+    left: 0;
+  }
+}
+/* narrowed below 320 px in «Сессии» (T-361): tighter padding keeps tags, buttons and rows legible down to 200 px */
+.panel.narrow .panel-head {
+  padding: 10px 8px 10px 12px;
+  gap: 6px;
+}
+.panel.narrow .panel-head .head-tags {
+  gap: 6px 8px;
+}
+.panel.narrow .panel-body {
+  padding: 12px;
+  gap: 14px;
+}
+.panel.narrow .task-version {
+  padding: 0 12px;
+}
+.panel.narrow .task-source {
+  padding: 0 8px 8px 20px;
+}
+.panel.narrow .panel-actions {
+  padding: 10px 12px;
+}
+.panel.narrow .panel-actions .btn.lg {
+  padding: 0 10px;
+  font-size: var(--fs-14);
+  gap: 6px;
+}
+.panel.narrow .reason,
+.panel.narrow .review-line {
+  flex-wrap: wrap;
 }
 .dock-resizer {
   position: absolute;

@@ -1,4 +1,4 @@
-import { Activity, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Activity, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type { RecordSummary, Task, TaskStatus } from '@shared/api';
 import {
   ANSWER_SECTION,
@@ -32,9 +32,10 @@ import { agentWho, glyphTitle, linkAgentOf, taskAgent, taskLaunchAgent } from '.
 import { PHONE_QUERY } from '../lib/mobile';
 import { type LinkGroup, type LinkRow, linkGroups, recordRelations, standingOn } from '../lib/links';
 import { splitSection, taskDescription } from '../lib/markdown';
+import { clampSessPanelWidth } from '../lib/sessionlist';
 import { plural } from '../lib/text';
 import { relTime, shortDate } from '../lib/time';
-import { beginBusy, clearDeleteAsk, clearDropAsk, endBusy, isLive, openRecord, recordsByTask, selectTask, sessionsByTask, setEditing, shownSession, tasksById, useStore } from '../store';
+import { beginBusy, clearDeleteAsk, clearDropAsk, endBusy, getState, isLive, openRecord, recordsByTask, selectTask, sessionsByTask, setEditing, setSessPanelWidth, shownSession, tasksById, useStore } from '../store';
 import { useNow } from './Board';
 import { sessionTitle, startingHint, startingTooLong } from './Card';
 import { KindChip, kindOf, kindSwitch } from './Kind';
@@ -46,7 +47,7 @@ import { TaskPictures } from './TaskPictures';
 import { TaskSummary, usePreview } from './TaskSummary';
 import { RecordView } from './RecordView';
 import { CANCEL_ORDER_TITLE, ReviewStatus } from './Review';
-import { useMedia } from './useMedia';
+import { useMedia, useWindowWidth } from './useMedia';
 import { useTaskBody } from './useTaskBody';
 
 const STATUS_CLS: Record<TaskStatus, string> = { backlog: '', doing: 'accent', done: 'ok', dropped: '' };
@@ -84,9 +85,44 @@ function useStrayClickGuard(): (e: React.MouseEvent) => void {
   };
 }
 
+/** Below this width in «Сессии» the panel tightens padding so actions and tags still fit comfortably. */
+const SESS_PANEL_NARROW = 320;
+
+/** The panel's left edge in «Сессии» (T-361): dragged, the panel is 200…520 wide (`clampSessPanelWidth`). */
+function PanelWidthHandle({ width }: { width: number }) {
+  const [active, setActive] = useState(false);
+  const stopDrag = useRef<(() => void) | null>(null);
+  useEffect(() => () => stopDrag.current?.(), []);
+  const onDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault(); // no text selection while dragging
+    stopDrag.current?.();
+    const at = e.clientX;
+    const shown = e.currentTarget.parentElement?.getBoundingClientRect().width;
+    const from = shown ? Math.min(width, shown) : width;
+    setActive(true);
+    const move = (ev: PointerEvent) => setSessPanelWidth(clampSessPanelWidth(from + (at - ev.clientX), window.innerWidth, getState().sessListWidth));
+    const cleanup = () => {
+      stopDrag.current = null;
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+    };
+    const up = () => {
+      cleanup();
+      setActive(false);
+    };
+    stopDrag.current = cleanup;
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  };
+  return <div className={`panel-resizer${active ? ' active' : ''}`} onPointerDown={onDown} title="Потяни, чтобы изменить ширину" aria-hidden="true" />;
+}
+
 /**
  * `fixed` — the panel of «Сессии» (T-220): the task of the session shown beside it, with no «закрыть» — the section has no
- * layer to close; another session brings its own task.
+ * layer to close; another session brings its own task. Its left edge drags its width (T-361).
  */
 export function Panel({ fixed = false }: { fixed?: boolean }) {
   const selected = useStore((s) => s.selected);
@@ -94,13 +130,20 @@ export function Panel({ fixed = false }: { fixed?: boolean }) {
   const tasks = useStore((s) => s.tasks);
   const graph = useStore((s) => s.view === 'graph' && !s.panelInstant);
   const context = useStore((s) => fixed ? s.dock.active : s.repo?.root);
+  const savedWidth = useStore((s) => s.sessPanelWidth);
+  const listWidth = useStore((s) => s.sessListWidth);
+  const windowWidth = useWindowWidth();
   /** opened from the number over a phone's session (T-135): no entrance — fading in, it would show the board through */
   const instant = useStore((s) => s.panelInstant);
   const guard = useStrayClickGuard();
   const task = selected ? tasksById(tasks).get(selected) : undefined;
   if (!task) return null;
+  const width = fixed ? (windowWidth ? clampSessPanelWidth(savedWidth, windowWidth, listWidth) : savedWidth) : null;
+  const narrow = width !== null && width < SESS_PANEL_NARROW;
+  const style = width !== null ? ({ '--sess-panel-w': `${width}px` } as CSSProperties) : undefined;
   return (
-    <aside className={`panel${instant ? ' instant' : ''}`} aria-label="Задача" onClickCapture={guard}>
+    <aside className={`panel${instant ? ' instant' : ''}${narrow ? ' narrow' : ''}`} style={style} aria-label="Задача" onClickCapture={guard}>
+      {width !== null && <PanelWidthHandle width={width} />}
       {panelRecord && (
         <>
           <PanelHead task={task} back fixed={fixed} />
