@@ -44,13 +44,14 @@ export function approvalPolicyOf(sandbox: CodexSandbox): 'never' | 'on-request' 
   return sandbox === 'danger-full-access' ? 'never' : 'on-request';
 }
 
-/** Turn/thread `sandboxPolicy` payload sent to Codex for a given sandbox mode. */
-export function sandboxPolicyOf(sandbox: CodexSandbox): Record<string, unknown> {
+/** Turn/thread `sandboxPolicy` payload sent to Codex for a given sandbox mode (T-348, T-376: adds `writableRoots` such as `artifactsDir` in `workspace-write`). */
+export function sandboxPolicyOf(sandbox: CodexSandbox, writableRoots: readonly string[] = []): Record<string, unknown> {
   if (sandbox === 'danger-full-access') return { type: 'dangerFullAccess' };
   if (sandbox === 'read-only') return { type: 'readOnly', networkAccess: false };
+  const roots = [...new Set(writableRoots.map((r) => r.trim()).filter(Boolean))];
   return {
     type: 'workspaceWrite',
-    writableRoots: [],
+    writableRoots: roots,
     networkAccess: false,
     excludeTmpdirEnvVar: true,
     excludeSlashTmp: true,

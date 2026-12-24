@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { QED_BOARD_SUBAGENT_RULE, QED_MCP_SERVER_NAME, QED_MCP_TOOLS, SUBAGENT_DEPTH_MAX, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
+import { storageRoutingRule, type ResolvedStorageDirs } from '../../shared/homeguard.js';
 import { selfCommand } from '../../shared/self.js';
 import { writeFileAtomic } from '../../shared/store.js';
 import { agentNetworkEnv, type AgentNetwork } from '../providers/agent-network.js';
@@ -224,6 +225,11 @@ export function hostEnv(
 export const CODEX_PROFILE_SUBAGENT_RULE =
   'QED: текущий профиль использует смену раскладки и/или отправку сообщений через файл. Не запускай встроенных субагентов Codex (`spawnAgent`) — для делегирования задач используй только живых субагентов QED через MCP `qed` (`call_agent`, `start_agent`, `wait_agent`) или команду `qed agent`, чтобы субагент унаследовал профиль и получил задание в нужном формате.';
 
+export interface CodexStorageInstructionOptions {
+  dirs: Pick<ResolvedStorageDirs, 'home' | 'projectsDir' | 'reportsDir' | 'scratchDir'>;
+  protectHomeRoot: boolean;
+}
+
 /**
  * The thread of a session: its folder, model (of a QED provider — with that provider, T-231), the style's
  * instructions, profile instructions (T-283), CLAUDE.md read as AGENTS.md where there is none.
@@ -238,6 +244,7 @@ export function threadParams(
   disabledSkills?: readonly OptionalSkillName[],
   customDelivery = false,
   boardSubagents = true,
+  storage?: CodexStorageInstructionOptions,
 ): ThreadParams {
   // live child subagents return detailed technical answers to their parent rather than owner-facing answer styles
   const canSubagent = sandbox !== 'read-only' && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
@@ -248,6 +255,7 @@ export function threadParams(
         : undefined
       : qedSubagentRule(boardSubagents),
     customDelivery && canSubagent ? CODEX_PROFILE_SUBAGENT_RULE : undefined,
+    storage && sandbox !== 'read-only' ? storageRoutingRule(storage.dirs, storage.protectHomeRoot) : undefined,
     info.parent_session ? undefined : stylePrompt(info.answer_style, home, disabledSkills),
     profilePrompt?.trim() ? `Дополнительные инструкции профиля (QED):\n${profilePrompt.trim()}` : undefined,
     // the agent roles (T-293): in the thread's instructions they live through Codex's compaction

@@ -42,6 +42,7 @@ import { CascadeEngine, serverReady } from './cascade.js';
 import { CascadeRoute } from './cascade-route.js';
 import { agyBridgeToken } from '../providers/agy.js';
 import { qedHome } from '../../shared/settings.js';
+import { QED_OWNER_HOME_ENV, realUserHome } from '../../shared/homeguard.js';
 import { writeFileAtomic } from '../../shared/store.js';
 import { dropServerProfile, prepareTerminalHome } from './profile.js';
 
@@ -352,8 +353,13 @@ export class AgyHost {
       id => this.cascade?.owns(id) === true);
     const cloud = await this.route.listen();
     if (this.exiting) { this.route.close(); return; }
+    const ownerHome = realUserHome(process.env);
     const env: NodeJS.ProcessEnv = {
-      ...process.env, QED_HOME: qedHome(), USERPROFILE: server.home, CLOUD_CODE_URL: cloud,
+      ...process.env,
+      QED_HOME: qedHome(),
+      [QED_OWNER_HOME_ENV]: ownerHome,
+      USERPROFILE: server.home,
+      CLOUD_CODE_URL: cloud,
       ...(process.platform !== 'win32' ? { HOME: server.home } : {}),
       AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
     };

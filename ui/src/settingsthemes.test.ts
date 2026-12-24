@@ -467,6 +467,81 @@ describe('the themes of the app (T-102 → T-188)', () => {
     setState({ settings: { settings: { agent_permissions: 'safe' } } as unknown as SettingsResponse });
     expect(html({ themes: sessionsOnly, current: 'claude' })).not.toContain('Субагенты через доску QED');
   });
+
+  it('T-376: «Сессии» renders «Защита корня домашней папки», «Папка проектов» and «Папка отчётов и черновиков» with auto-detected paths', () => {
+    const sessionsOnly = SETTINGS_THEMES.filter((t) => t.id === 'claude');
+    setState({
+      settings: {
+        settings: {
+          agent_permissions: 'safe',
+          board_subagents: true,
+          protect_home_root: true,
+          projects_dir: null,
+          artifacts_dir: null,
+          blocked_mcps: [],
+          time_zone: null,
+          agy_bridge_family: null,
+        },
+        effective_projects_dir: 'C:\\Users\\dev\\VSCode',
+        effective_artifacts_dir: 'C:\\Users\\dev\\qed-files',
+      } as unknown as SettingsResponse,
+    });
+    const onHtml = html({ themes: sessionsOnly, current: 'claude' });
+    expect(onHtml).toContain('Защита корня домашней папки');
+    expect(onHtml).toMatch(/role="switch" aria-checked="true" aria-label="Защита корня домашней папки" data-state="on"/);
+    expect(onHtml).toContain('Папка проектов');
+    expect(onHtml).toContain('Автовыбор: C:\\Users\\dev\\VSCode');
+    expect(onHtml).toContain('Папка отчётов и черновиков');
+    expect(onHtml).toContain('По умолчанию: C:\\Users\\dev\\qed-files (reports/ и scratch/)');
+
+    // Off state
+    setState({
+      settings: {
+        settings: {
+          agent_permissions: 'safe',
+          protect_home_root: false,
+          projects_dir: '~/MyProjects',
+          artifacts_dir: '~/my-artifacts',
+        },
+        effective_projects_dir: 'C:\\Users\\dev\\MyProjects',
+        effective_artifacts_dir: 'C:\\Users\\dev\\my-artifacts',
+      } as unknown as SettingsResponse,
+    });
+    const offHtml = html({ themes: sessionsOnly, current: 'claude' });
+    expect(offHtml).toMatch(/role="switch" aria-checked="false" aria-label="Защита корня домашней папки" data-state="off"/);
+    expect(offHtml).toContain('value="~/MyProjects"');
+    expect(offHtml).toContain('value="~/my-artifacts"');
+
+    // Paired device without settings right hides all three
+    resetAccess({
+      phase: 'board',
+      me: {
+        where: 'device',
+        remote_url: 'https://board.example.org',
+        device: {
+          id: 'phone',
+          name: 'Телефон',
+          added: '',
+          last_seen: null,
+          online: true,
+          push: false,
+          permissions: { board: true, files: false, commands: false, settings: false },
+        },
+      },
+    });
+    const denied = html({ themes: sessionsOnly, current: 'claude' });
+    expect(denied).not.toContain('Защита корня домашней папки');
+    expect(denied).not.toContain('Папка проектов');
+    expect(denied).not.toContain('Папка отчётов и черновиков');
+
+    // Old server omits rows cleanly
+    resetAccess();
+    setState({ settings: { settings: { agent_permissions: 'safe' } } as unknown as SettingsResponse });
+    const oldHtml = html({ themes: sessionsOnly, current: 'claude' });
+    expect(oldHtml).not.toContain('Защита корня домашней папки');
+    expect(oldHtml).not.toContain('Папка проектов');
+    expect(oldHtml).not.toContain('Папка отчётов и черновиков');
+  });
 });
 
 describe('the store: the open theme', () => {

@@ -20,6 +20,8 @@ import {
   BOARD_CHAT_START_RULE,
   FILE_RULE,
   fileRule,
+  storageContextOf,
+  storageRule,
   LOOSE_TASK_RULE,
   CANDIDATES_RESERVE_CHARS,
   HINT_MAX_TASKS,
@@ -92,7 +94,8 @@ async function freePort(): Promise<number> {
 describe('hook session-start', () => {
   it('writes the session file and answers with card + related within the limit', async () => {
     const root = fixtureRepo();
-    const r = await runHook('session-start', hookPayload('session-start', { cwd: root }), env({ QED_TASK: 'T-002' }));
+    const hookEnv = env({ QED_TASK: 'T-002' });
+    const r = await runHook('session-start', hookPayload('session-start', { cwd: root }), hookEnv);
     expect(r.stderr).toBe('');
     const out = JSON.parse(r.stdout);
     expect(out.hookSpecificOutput.hookEventName).toBe('SessionStart');
@@ -101,7 +104,7 @@ describe('hook session-start', () => {
     expect(ctx).toContain('# Карточка T-002');
     expect(ctx).toContain('название: Кэш ответов API\nвид: реализация\nстатус: в работе\n');
     expect(ctx).not.toContain('Вид «анализ»'); // the rule of an analysis only on an analysis card
-    expect(ctx).toContain(`слияние ветки: —\n${consentRule('task')}\n${ASK_RULE}\n${FILE_RULE}\n\n## Задача\n`); // the consent, «Тебе:» and «приложи в чат» rules on every card
+    expect(ctx).toContain(`слияние ветки: —\n${consentRule('task')}\n${ASK_RULE}\n${FILE_RULE}\n${storageRule(storageContextOf(hookEnv))}\n\n## Задача\n`); // the consent, «Тебе:», «приложи в чат» and storage rules on every card
     expect(ctx).toContain('решения: D-2026-10-18-T002 «Map с TTL внутри процесса вместо Redis»');
     expect(ctx).toContain('## Задача');
     // the old English line of the fixture card is shown in the new form, with the title and its reason
@@ -135,10 +138,12 @@ describe('hook session-start', () => {
     expect(s.ended).toBeUndefined();
   });
 
-  it('gives the 8-line hint when the task is unknown: the facts, the table of contents, work outside tasks, then the consent, «Тебе:» and «приложи в чат» rules', async () => {
+  it('gives the 9-line hint when the task is unknown: the facts, the table of contents, work outside tasks, then the consent, «Тебе:», «приложи в чат» and storage rules', async () => {
     const root = fixtureRepo();
-    const r = await runHook('session-start', hookPayload('session-start', { cwd: root }), env());
+    const hookEnv = env();
+    const r = await runHook('session-start', hookPayload('session-start', { cwd: root }), hookEnv);
     const ctx: string = JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+    const expectedStorage = storageRule(storageContextOf(hookEnv));
     expect(ctx.split('\n')).toEqual([
       'QED: проект repo.',
       'В работе: T-002 «Кэш ответов API».',
@@ -148,11 +153,16 @@ describe('hook session-start', () => {
       consentRule(),
       ASK_RULE,
       FILE_RULE,
+      expectedStorage,
     ]);
     expect(OUTSIDE_TASKS_RULE).toContain('qed log "');
     expect(claimsDone(OUTSIDE_TASKS_RULE)).toBe(false);
     expect(claimsDone(ASK_RULE)).toBe(false);
     expect(claimsDone(FILE_RULE)).toBe(false);
+    expect(claimsDone(expectedStorage)).toBe(false);
+    expect(expectedStorage).toContain('reports');
+    expect(expectedStorage).toContain('scratch');
+    expect(expectedStorage).toContain('≥ 3 связанных файлов');
     // T-242 / T-350: «приложи в чат» goes straight to MCP `attach_file` (or SendUserFile in Claude Code), else the path on a line;
     // «сделай артефакт» stays a link; distinguish «прикрепил» vs «создан»
     expect(FILE_RULE).toContain('`attach_file` MCP `qed`');
@@ -221,9 +231,11 @@ describe('hook session-start', () => {
     ensureLooseRoot(loose);
     ensureLooseRoot(loose); // again: what is there stays
     expect(isLooseRoot(loose)).toBe(true);
-    const r = await runHook('session-start', hookPayload('session-start', { cwd: loose }), env());
+    const hookEnv = env();
+    const r = await runHook('session-start', hookPayload('session-start', { cwd: loose }), hookEnv);
     const ctx: string = JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
-    expect(ctx).toBe(looseChatHint(loose));
+    const expectedStorage = storageRule(storageContextOf(hookEnv));
+    expect(ctx).toBe(looseChatHint(loose, false, undefined, false, storageContextOf(hookEnv)));
     expect(ctx.split('\n')).toEqual([
       `QED: чат без проекта — ты работаешь в папке ${loose}: задач, записей решений и git здесь нет.`,
       'Нужен проект — человек перетащит строку этого чата в «Сессиях» доски на нужный проект: разговор продолжится в его папке.',
@@ -231,6 +243,7 @@ describe('hook session-start', () => {
       consentRule(),
       ASK_RULE,
       FILE_RULE,
+      expectedStorage,
     ]);
     // T-225: a project's task is made and opened with --repo, its work goes on in its own session
     expect(LOOSE_TASK_RULE).toContain('qed new --repo <папка проекта>, затем qed open T-NNN --repo <папка проекта>');
@@ -397,13 +410,14 @@ describe('hook: the task kind, an analysis, what the task builds on (T-025)', ()
     const root = fixtureRepo();
     setKind(root, 'analysis');
     writeUp(root, '# T-002 «Кэш ответов API» — разбор\n\n## Суть\n- **Выбор:** кэш в памяти процесса\n- второй вывод\n\n## Факты из кода\nэтого в контексте нет\n');
-    const r = await runHook('session-start', hookPayload('session-start', { cwd: root }), env({ QED_TASK: 'T-002' }));
+    const hookEnv = env({ QED_TASK: 'T-002' });
+    const r = await runHook('session-start', hookPayload('session-start', { cwd: root }), hookEnv);
     expect(r.stderr).toBe('');
     const ctx = ctxOf(r);
     expect(ctx).toContain('название: Кэш ответов API\nвид: анализ\nстатус: в работе\n');
     expect(ctx).toContain(
       'слияние ветки: —\nВид «анализ»: код проекта не меняют; выводы — сразу в .qed/analysis/T-002.md, первым разделом «## Суть»; ' +
-        `в конце — предложить задачи реализации и завести их после согласия пользователя (навык qed-task, «Как заводить задачи»).\n${consentRule('analysis')}\n${ASK_RULE}\n${FILE_RULE}\n\n## Задача\n`,
+        `в конце — предложить задачи реализации и завести их после согласия пользователя (навык qed-task, «Как заводить задачи»).\n${consentRule('analysis')}\n${ASK_RULE}\n${FILE_RULE}\n${storageRule(storageContextOf(hookEnv))}\n\n## Задача\n`,
     );
     expect(ctx).toContain('## Заметки\n\n# Разбор .qed/analysis/T-002.md — Суть\n- **Выбор:** кэш в памяти процесса\n- второй вывод\n\n# Может касаться задачи');
     expect(ctx).not.toContain('этого в контексте нет');
@@ -500,7 +514,7 @@ describe('hook: the task kind, an analysis, what the task builds on (T-025)', ()
     const root = fixtureRepo();
     analysisRecord(root, 'D-2026-10-20-T001');
     const t = readTask(root, 'T-002');
-    const notes = Array.from({ length: 98 }, (_, i) => `23.10.2026 12:${String(i % 60).padStart(2, '0')} — заметка номер ${i + 1} о ходе работы над кэшем`).join('\n\n');
+    const notes = Array.from({ length: 87 }, (_, i) => `23.10.2026 12:${String(i % 60).padStart(2, '0')} — заметка номер ${i + 1} о ходе работы над кэшем`).join('\n\n');
     writeTask(root, { ...t, builds_on: [{ decision: 'D-2026-10-20-T001', reason: 'формат уже выбран' }], body: t.body.replace('## Заметки\n', `## Заметки\n${notes}\n`) });
     const titleOf = titleLookup(listTasks(root), listRecords(root));
     const whole = renderCard(readTask(root, 'T-002'), titleOf);
@@ -515,7 +529,7 @@ describe('hook: the task kind, an analysis, what the task builds on (T-025)', ()
     // the notes: their start, cut from the end with « …»
     expect(ctx).toContain('## Заметки\n23.10.2026 12:00 — заметка номер 1 о ходе работы над кэшем\n');
     const lastNote = (c: string): number => Math.max(...[...c.matchAll(/заметка номер (\d+) /g)].map((m) => Number(m[1])));
-    expect(lastNote(ctx)).toBeLessThan(98);
+    expect(lastNote(ctx)).toBeLessThan(87);
     expect(ctx).toMatch(/над кэшем …\n\n# Опоры — записи, на которые задача опирается\n/);
     // the footing — whole, and the candidate after it
     expect(ctx).toContain('  почему опирается: формат уже выбран\n  запись: .qed/decisions/D-2026-10-20-T001.md · разбор: .qed/analysis/T-001.md\n');

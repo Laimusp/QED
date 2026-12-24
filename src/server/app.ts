@@ -95,6 +95,14 @@ import {
   type TrustResponse,
 } from '../shared/api.js';
 import { isDeferredTrusted } from '../shared/deferred-trust.js';
+import {
+  buildHomeGuardContext,
+  checkClaudeToolWrite,
+  isHomeGuardEnabled,
+  resolveStorageDirs,
+  type HomeGuardContext,
+  type ResolvedStorageDirs,
+} from '../shared/homeguard.js';
 import { isRepo, refusedRepo, trustArgs, trustableRepo } from '../shared/git.js';
 import { acquireMergeLock } from '../shared/mainlock.js';
 import { claudeHomeDir, syncClaudeSkills } from '../shared/skills.js';
@@ -4129,6 +4137,55 @@ export class App extends EventEmitter {
     return null;
   }
 
+  /** Resolved effective storage directories (`projects_dir`, `artifacts_dir`, `reports/`, `scratch/`) for this board (T-376). */
+  storageDirs(settings: BoardSettings = readSettings(this.settingsFile)): ResolvedStorageDirs {
+    return resolveStorageDirs(settings, {
+      qedHomeDir: path.dirname(this.settingsFile),
+      projectsFile: this.projects.file,
+      recentFile: this.recentFile,
+    });
+  }
+
+  /** Active home-root/system write guard context, or `null` when disabled via setting or `QED_ALLOW_HOME_WRITE=1` (T-376). */
+  homeGuardContext(cwd?: string, settings: BoardSettings = readSettings(this.settingsFile)): HomeGuardContext | null {
+    if (!isHomeGuardEnabled(settings, process.env)) return null;
+    return buildHomeGuardContext(settings, {
+      qedHomeDir: path.dirname(this.settingsFile),
+      projectsFile: this.projects.file,
+      recentFile: this.recentFile,
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+
+  /**
+   * `POST /hook/guard` synchronous Claude Code PreToolUse write guard (T-376): blocks stray writes to home root (~),
+   * new 1st-level folders in ~, nonexistent 1st-level subfolders in ~, drive roots and OS system folders.
+   */
+  homeGuardHookDecision(header: string | undefined, body: unknown): HookAnswer | null {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const b = body as Record<string, unknown>;
+    const event = typeof b.hook_event_name === 'string' ? b.hook_event_name : 'PreToolUse';
+    if (event !== 'PreToolUse') return null;
+    const tool = typeof b.tool_name === 'string' ? b.tool_name.trim() : '';
+    if (!tool) return null;
+    let sessionCwd: string | undefined;
+    for (const raw of [header, claudeSessionOf(body)]) {
+      if (!raw) continue;
+      const owner = this.sessions.resolve(raw);
+      const found = this.sessions.get(owner);
+      if (found?.cwd) {
+        sessionCwd = found.cwd;
+        break;
+      }
+    }
+    const payloadCwd = typeof b.cwd === 'string' && b.cwd.trim() ? b.cwd.trim() : undefined;
+    const ctx = this.homeGuardContext(payloadCwd ?? sessionCwd);
+    if (!ctx) return null;
+    const verdict = checkClaudeToolWrite(tool, b.tool_input, ctx);
+    if (verdict.allow) return null;
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: verdict.reason } };
+  }
+
   /**
    * `POST /hook/ask` guard for top-level and child Claude Code sessions (T-373): denies ordinary `Agent`/`Task`
    * PreToolUse calls when `board_subagents` is enabled, even if `~/.claude/settings.json` lacks `qed hook agent-call`.
@@ -4242,6 +4299,8 @@ export class App extends EventEmitter {
       onPolicyChanged: (id) => {
         if (this.pty.isLive(id)) this.pty.setMeta?.(id, this.ptyMeta(id));
       },
+      writableRoots: () => [this.storageDirs().artifactsDir],
+      homeGuard: (cwd) => this.homeGuardContext(cwd),
       threadParams: (info) => {
         const readOnly = !!info.parent_session && this.subagents.isReadOnly(info.session_id);
         const settings = readSettings(this.settingsFile);
@@ -4256,6 +4315,7 @@ export class App extends EventEmitter {
           settings.disabled_skills,
           this.profileUsesCustomDelivery(info),
           settings.board_subagents !== false,
+          { dirs: this.storageDirs(settings), protectHomeRoot: settings.protect_home_root !== false },
         );
       },
       skillRoots: () => {

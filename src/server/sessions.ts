@@ -142,8 +142,15 @@ export function subagentClaudeSettings(port: number | undefined, readOnly: boole
         ? ['EnterPlanMode', 'mcp__.*', 'Agent', 'Task', 'WebFetch', 'WebSearch', ...CLAUDE_READONLY_SHELL_TOOLS, ...CLAUDE_READONLY_DENY_TOOLS]
         : ['EnterPlanMode'];
       const existing = hooks.PreToolUse as Array<Record<string, unknown>>;
-      const seen = new Set(existing.map((e) => (typeof e?.matcher === 'string' ? e.matcher : '')));
-      const added = extraMatchers.filter((m) => !seen.has(m)).map((matcher) => ({ matcher, hooks: [askHook] }));
+      const hasAsk = new Set(
+        existing
+          .filter((e) => {
+            const list = Array.isArray(e?.hooks) ? (e.hooks as Array<Record<string, unknown>>) : [];
+            return typeof e?.matcher === 'string' && list.some((h) => h?.url === askHook.url);
+          })
+          .map((e) => e.matcher as string),
+      );
+      const added = extraMatchers.filter((m) => !hasAsk.has(m)).map((matcher) => ({ matcher, hooks: [askHook] }));
       const withMatcher = existing.filter((e) => typeof e?.matcher === 'string' && e.matcher);
       const catchAll = existing.filter((e) => !e?.matcher);
       hooks.PreToolUse = [...withMatcher, ...added, ...catchAll];

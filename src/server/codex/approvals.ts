@@ -10,6 +10,7 @@
  * external resolution (`resolved_elsewhere`), and single-use approval (`approved`).
  */
 import type { SessionPermission } from '../../shared/api.js';
+import { checkCodexApprovalWrite, type HomeGuardContext, type HomeGuardResult } from '../../shared/homeguard.js';
 import { shorten } from '../../shared/labels.js';
 import { TITLE_MAX, clip, relPath, toolTitle } from '../chat/parse.js';
 import { isReadOnlyCodexCommand } from '../readonly-policy.js';
@@ -161,6 +162,22 @@ export function sanitizeGrantedPermissions(raw: unknown): { granted: Record<stri
   const fs = sanitizeFileSystemPermissions(p.fileSystem);
   if (fs) granted.fileSystem = fs;
   return { granted, empty: Object.keys(granted).length === 0 };
+}
+
+/**
+ * Checks a Codex approval request against QED's home-root/OS-system write guard (T-376).
+ * Returns `{ allow: true }` when homeguard is disabled or the target is allowed; otherwise `{ allow: false, ... }`
+ * so `CodexSession` can immediately settle the approval as `policy_denied`.
+ */
+export function checkCodexApprovalHomeGuard(
+  method: CodexApprovalMethod,
+  params: unknown,
+  cachedFiles: readonly CachedFileChange[] | undefined,
+  cwd: string,
+  homeGuard: HomeGuardContext | null | undefined,
+): HomeGuardResult {
+  if (!homeGuard) return { allow: true };
+  return checkCodexApprovalWrite(method, params, cachedFiles, { ...homeGuard, cwd });
 }
 
 /**

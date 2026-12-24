@@ -1213,7 +1213,56 @@ function PreferenceText({ field, label, hint, placeholder }: { field: TextPrefer
   );
 }
 
-type SwitchPreference = 'git_skip_hooks' | 'git_trust_directories' | 'updates_enabled' | 'agent_permissions' | 'board_subagents';
+type StorageDirPreference = 'projects_dir' | 'artifacts_dir';
+
+function StorageDirInput({ field, effectiveField, label, defaultHint }: { field: StorageDirPreference; effectiveField: 'effective_projects_dir' | 'effective_artifacts_dir'; label: string; defaultHint: string }) {
+  const saved = useStore((s) => s.settings?.settings[field]);
+  const effective = useStore((s) => s.settings?.[effectiveField]);
+  const error = saveError(useStore((s) => s.settingsSaveError), [field]);
+  const [draft, setDraft] = useState<string | null>(null);
+  if (saved === undefined) return null;
+  const value = saved ?? '';
+  const suffix = field === 'artifacts_dir' ? ' (reports/ и scratch/)' : '';
+  const hint = error ? (
+    <span className="set-err">{error}</span>
+  ) : !value && effective ? (
+    `${defaultHint}: ${effective}${suffix}`
+  ) : effective && effective !== value ? (
+    `Сейчас: ${effective}${suffix}. Пустое поле возвращает автовыбор`
+  ) : (
+    `Пустое поле возвращает автовыбор${suffix ? `; внутри reports/ и scratch/` : ''}`
+  );
+  return (
+    <SettingRow label={label} wide hint={hint}>
+      <form className="remote-key" onSubmit={(event) => {
+        event.preventDefault();
+        if (draft === null) return;
+        const next = draft.trim();
+        choose({ [field]: next || null });
+        setDraft(null);
+      }}>
+        <input
+          aria-label={label}
+          className="input"
+          placeholder={effective ?? 'Автовыбор'}
+          autoComplete="off"
+          spellCheck={false}
+          value={draft ?? value}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && draft !== null) {
+              e.stopPropagation();
+              setDraft(null);
+            }
+          }}
+        />
+        <button className="btn" type="submit" disabled={draft === null || draft.trim() === value}>Сохранить</button>
+      </form>
+    </SettingRow>
+  );
+}
+
+type SwitchPreference = 'git_skip_hooks' | 'git_trust_directories' | 'updates_enabled' | 'agent_permissions' | 'board_subagents' | 'protect_home_root';
 function PreferenceSwitch({ field, label, hint, rowToggle = false }: { field: SwitchPreference; label: string; hint?: string; rowToggle?: boolean }) {
   const saved = useStore((s) => s.settings?.settings[field]);
   const settingsError = useStore((s) => s.settingsError);
@@ -1245,6 +1294,14 @@ function SessionPolicy() {
         hint="Обычные субагенты всех сред идут в живые чаты доски, спец-инструменты остаются встроенными"
         rowToggle
       />
+      <PreferenceSwitch
+        field="protect_home_root"
+        label="Защита корня домашней папки"
+        hint="Запрещает агентам писать файлы и новые папки в корень ~ и системные папки ОС"
+        rowToggle
+      />
+      <StorageDirInput field="projects_dir" effectiveField="effective_projects_dir" label="Папка проектов" defaultHint="Автовыбор" />
+      <StorageDirInput field="artifacts_dir" effectiveField="effective_artifacts_dir" label="Папка отчётов и черновиков" defaultHint="По умолчанию" />
       <PreferenceText field="blocked_mcps" label="Отключённые серверы MCP" hint="Укажи имена через запятую. Пустое поле оставляет все серверы включёнными" />
       <PreferenceText field="time_zone" label="Часовой пояс задач" hint="Укажи город в формате IANA или оставь пустым для времени компьютера" placeholder="Например, Asia/Tokyo" />
       <PreferenceText field="agy_bridge_family" label="Семейство моделей Antigravity" hint="Для подключения сторонних моделей через Antigravity" placeholder="По умолчанию" />

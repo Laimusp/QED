@@ -4,6 +4,7 @@
  * code app.ts and sessions.ts ran for `agent === 'codex'` before, with no change of behaviour.
  */
 import { SUBAGENT_DEPTH_MAX, isCodexEffort, profileAgent, profileCodexEffort, profileLayoutSwitch, profileSendMode, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
+import { resolveStorageDirs } from '../../shared/homeguard.js';
 import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
 import type { SessionFile } from '../../shared/schema.js';
 import { selfCommand } from '../../shared/self.js';
@@ -185,7 +186,18 @@ export class CodexDriver implements AgentDriver {
     const boardSubagents = chosen.board_subagents !== false;
     const opening = this.sessions.start(
       id,
-      threadParams(info, undefined, sandbox, profilePrompt, app.rolesPromptOf(info), undefined, chosen.disabled_skills, customDelivery, boardSubagents),
+      threadParams(
+        info,
+        undefined,
+        sandbox,
+        profilePrompt,
+        app.rolesPromptOf(info),
+        undefined,
+        chosen.disabled_skills,
+        customDelivery,
+        boardSubagents,
+        { dirs: typeof app.storageDirs === 'function' ? app.storageDirs(chosen) : resolveStorageDirs(chosen), protectHomeRoot: chosen.protect_home_root !== false },
+      ),
       { thread, prompt: out?.text, onPromptFailed: out?.rollback },
     ).catch((e: unknown) => {
       const why = (e as Error).message;

@@ -11,7 +11,7 @@ import { chatEffortEnv, chatModelEnv, inheritedEffort, parseSettingsUpdate, read
 import { parseAgyModelList } from './agy/models.js';
 import { networkFile, networkFromRaw } from './voice/network.js';
 
-const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], board_subagents: true, git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
+const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], board_subagents: true, protect_home_root: true, projects_dir: null, artifacts_dir: null, git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
 
 describe('board settings file (~/.qed/settings.json)', () => {
   let dir: string;
@@ -310,15 +310,47 @@ describe('T-251: the model and the level of Antigravity', () => {
 
 describe('what the server says and logs', () => {
   it('link_inherited: config.yaml of the open project — link_* first, then model / effort; an effort it does not know → null', () => {
-    expect(settingsResponse(NONE, DEFAULT_CONFIG.ai, { CLAUDE_CODE_EFFORT_LEVEL: 'max' })).toEqual({
+    const resp = settingsResponse(NONE, DEFAULT_CONFIG.ai, { CLAUDE_CODE_EFFORT_LEVEL: 'max' });
+    expect(resp).toMatchObject({
       settings: NONE,
       system_time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       inherited_effort: 'max',
       link_inherited: { model: 'opus', effort: 'medium' },
     });
+    expect(typeof resp.effective_projects_dir).toBe('string');
+    expect(typeof resp.effective_artifacts_dir).toBe('string');
     const ai = { ...DEFAULT_CONFIG.ai, model: 'haiku', effort: 'auto', link_model: '', link_effort: '' };
     expect(settingsResponse(NONE, ai, {}).link_inherited).toEqual({ model: 'haiku', effort: null });
     expect(settingsResponse(NONE, { ...ai, model: '' }, {}).link_inherited).toEqual({ model: '', effort: null });
+  });
+
+  it('T-376: protect_home_root, projects_dir and artifacts_dir default safely, validate, persist and log', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-settings-t376-'));
+    const home = path.join(dir, 'home');
+    const qedHome = path.join(home, '.qed');
+    const file = path.join(qedHome, 'settings.json');
+    fs.mkdirSync(qedHome, { recursive: true });
+    try {
+      expect(readSettings(file)).toMatchObject({ protect_home_root: true, projects_dir: null, artifacts_dir: null });
+      expect(parseSettingsUpdate({ protect_home_root: false }, null, undefined, null, undefined, null, undefined, { home, qedHomeDir: qedHome })).toEqual({ protect_home_root: false });
+      expect(parseSettingsUpdate({ protect_home_root: 'yes' }, null, undefined, null, undefined, null, undefined, { home, qedHomeDir: qedHome })).toBeTypeOf('string');
+      expect(parseSettingsUpdate({ projects_dir: '~/MyProjects', artifacts_dir: '~/my-files' }, null, undefined, null, undefined, null, undefined, { home, qedHomeDir: qedHome })).toEqual({
+        projects_dir: '~/MyProjects',
+        artifacts_dir: '~/my-files',
+      });
+      expect(parseSettingsUpdate({ projects_dir: '~' }, null, undefined, null, undefined, null, undefined, { home, qedHomeDir: qedHome })).toBeTypeOf('string');
+      expect(parseSettingsUpdate({ artifacts_dir: path.join(qedHome, 'files') }, null, undefined, null, undefined, null, undefined, { home, qedHomeDir: qedHome })).toBeTypeOf('string');
+      const saved = writeSettings({ protect_home_root: false, projects_dir: '~/MyProjects', artifacts_dir: '~/my-files' }, file);
+      expect(saved).toMatchObject({ protect_home_root: false, projects_dir: '~/MyProjects', artifacts_dir: '~/my-files' });
+      const logs = settingsLog({ protect_home_root: false, projects_dir: '~/MyProjects', artifacts_dir: '~/my-files' }, saved);
+      expect(logs).toHaveLength(3);
+      for (const line of logs) expect(claimsDone(line)).toBe(false);
+      const resp = settingsResponse(saved, DEFAULT_CONFIG.ai, {}, { home, qedHomeDir: qedHome });
+      expect(resp.effective_projects_dir).toBe(path.join(home, 'MyProjects'));
+      expect(resp.effective_artifacts_dir).toBe(path.join(home, 'my-files'));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('T-101: the sleep at the limit — true or false only, off unless the file says true', () => {

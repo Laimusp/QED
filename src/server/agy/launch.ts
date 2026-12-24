@@ -6,7 +6,8 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { QED_BOARD_SUBAGENT_RULE, QED_MCP_SERVER_NAME, SUBAGENT_DEPTH_MAX, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
+import { QED_MCP_SERVER_NAME, QED_BOARD_SUBAGENT_RULE, SUBAGENT_DEPTH_MAX, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
+import { QED_OWNER_HOME_ENV, realUserHome } from '../../shared/homeguard.js';
 import { AGY_APP_DATA_DIR, agyMainGeminiDir, agyMainHome } from '../../shared/agypaths.js';
 import { selfCommand } from '../../shared/self.js';
 import { qedHome } from '../../shared/settings.js';
@@ -184,9 +185,11 @@ export function hostEnv(
 ): NodeJS.ProcessEnv {
   const env = agyRunEnv(scrubEnv(base), undefined, network);
   const noProxy = [env.NO_PROXY ?? env.no_proxy, '127.0.0.1', 'localhost'].filter(Boolean).join(',');
+  const ownerHome = realUserHome(base);
   return {
     ...env,
     ...sessionEnvFor(info.task, info.session_id, port, info.cwd),
+    [QED_OWNER_HOME_ENV]: ownerHome,
     ...(info.parent_session ? { QED_SUBAGENT: '1', QED_SUBAGENT_DEPTH: String(info.subagent_depth ?? 1) } : {}),
     CLAUDE_CODE_SESSION_ID: info.session_id,
     QED_MODEL: 'antigravity',

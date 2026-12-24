@@ -427,7 +427,7 @@ function mcpConfig(owner: string, opts: AccessOptions): string {
 }
 
 /** agy invokes the command via cmd /c or sh -c. Never resolve node or the hook script from the project. */
-function agyHookArgs(base: 'readonly-hook' | 'delivery-hook', missingError: string): string[] {
+function agyHookArgs(base: 'readonly-hook' | 'delivery-hook' | 'path-guard-hook', missingError: string): string[] {
   const here = fileURLToPath(import.meta.url);
   const dev = here.endsWith('.ts');
   const entry = path.join(path.dirname(here), dev ? `${base}.ts` : `${base}.js`);
@@ -436,6 +436,16 @@ function agyHookArgs(base: 'readonly-hook' | 'delivery-hook', missingError: stri
     if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error(missingError);
   }
   return args;
+}
+
+/** Antigravity tools checked by the QED home-root/system write guard (`qed-path-guard`, T-376). */
+export const AGY_PATH_GUARD_MATCHER =
+  'write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|create_file|run_command';
+
+function failOpenAgyCommand(args: readonly string[]): string {
+  return process.platform === 'win32'
+    ? `@${cmdSafeLine(process.execPath, [...args])} || (echo {} & exit /b 0)`
+    : `${[process.execPath, ...args].map(shellToken).join(' ')} || printf '{}\\n'`;
 }
 
 function readOnlyHooks(): string {
@@ -452,14 +462,50 @@ function readOnlyHooks(): string {
   return JSON.stringify({ 'qed-readonly': { PreToolUse: [{ matcher: '*', hooks }] } }, null, 2) + '\n';
 }
 
+function subagentDeliveryBlock(): Record<string, unknown> {
+  const args = agyHookArgs('delivery-hook', 'Не найден обработчик субагентов Antigravity → переустанови QED');
+  const hooks = [{ type: 'command', command: failOpenAgyCommand(args), timeout: 10 }];
+  return { 'qed-subagent-delivery': { PreToolUse: [{ matcher: 'invoke_subagent|send_message|swarm', hooks }] } };
+}
+
+function pathGuardBlock(): Record<string, unknown> {
+  const args = agyHookArgs('path-guard-hook', 'Не найден обработчик защиты путей Antigravity → переустанови QED');
+  const hooks = [{ type: 'command', command: failOpenAgyCommand(args), timeout: 10 }];
+  return { 'qed-path-guard': { PreToolUse: [{ matcher: AGY_PATH_GUARD_MATCHER, hooks }] } };
+}
+
 /** Fail-open PreToolUse hook for built-in subagent prompt delivery (layout_switch / send_mode=file, T-367). */
 export function subagentDeliveryHooks(): string {
-  const args = agyHookArgs('delivery-hook', 'Не найден обработчик субагентов Antigravity → переустанови QED');
-  const command = process.platform === 'win32'
-    ? `@${cmdSafeLine(process.execPath, args)} || (echo {} & exit /b 0)`
-    : `${[process.execPath, ...args].map(shellToken).join(' ')} || printf '{}\\n'`;
-  const hooks = [{ type: 'command', command, timeout: 10 }];
-  return JSON.stringify({ 'qed-subagent-delivery': { PreToolUse: [{ matcher: 'invoke_subagent|send_message|swarm', hooks }] } }, null, 2) + '\n';
+  return JSON.stringify(subagentDeliveryBlock(), null, 2) + '\n';
+}
+
+/**
+ * Merges QED's managed Antigravity hook blocks (`qed-subagent-delivery`, `qed-path-guard`) on top of the user's
+ * own `~/.gemini/config/hooks.json` without erasing or duplicating custom user blocks (T-376).
+ * Drops any stale `qed-readonly` block in writable profiles.
+ */
+export function mergeAgyHooks(
+  ownerHooks: unknown,
+  qedBlocks: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
+  if (ownerHooks && typeof ownerHooks === 'object' && !Array.isArray(ownerHooks)) {
+    for (const [k, v] of Object.entries(ownerHooks as Record<string, unknown>)) {
+      if (k === 'qed-readonly') continue;
+      merged[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(qedBlocks)) {
+    merged[k] = v;
+  }
+  return merged;
+}
+
+/** Builds merged writable `hooks.json` (user blocks from `ownerGemini/config/hooks.json` + QED delivery & path guard). */
+export function writableAgyHooks(ownerGemini: string): string {
+  const ownerHooks = readJson(path.join(ownerGemini, 'config', 'hooks.json'));
+  const merged = mergeAgyHooks(ownerHooks, { ...subagentDeliveryBlock(), ...pathGuardBlock() });
+  return JSON.stringify(merged, null, 2) + '\n';
 }
 
 /** Verify the complete QED gate in the isolated read-only profile. */
@@ -493,7 +539,7 @@ function prepareProfileFiles(opts: AccessOptions & {
   writeIfChanged(config, JSON.stringify(mainConfig(readJson(config), opts), null, 2) + '\n');
   writeIfChanged(path.join(opts.config, 'mcp_config.json'), mcpConfig(opts.owner, opts));
   if (!opts.readOnly) {
-    step('hooks.json', () => writeIfChanged(path.join(opts.config, 'hooks.json'), subagentDeliveryHooks()));
+    step('hooks.json', () => writeIfChanged(path.join(opts.config, 'hooks.json'), writableAgyHooks(opts.owner)));
   }
   if (opts.cachedSkills) return [...opts.cachedSkills];
   step('onboarding.json', () => {
@@ -602,14 +648,15 @@ export async function prepareServerProfile(id: string, port: number, o: ProfileO
     save(path.join(data, 'cache', 'onboarding.json'), ONBOARDED);
     save(path.join(data, 'settings.json'), mainSettings({}, o.cwd, readJson(path.join(agyMainData(env), 'settings.json')), o));
     save(path.join(config, 'config.json'), mainConfig({}, o));
-    const mcp = JSON.parse(mcpConfig(o.ownerGemini ?? path.join(os.homedir(), '.gemini'), o)) as Record<string, unknown>;
+    const ownerGemini = o.ownerGemini ?? path.join(os.homedir(), '.gemini');
+    const mcp = JSON.parse(mcpConfig(ownerGemini, o)) as Record<string, unknown>;
     const rawServers = mcp.mcpServers && typeof mcp.mcpServers === 'object' && !Array.isArray(mcp.mcpServers)
       ? (mcp.mcpServers as Record<string, unknown>)
       : {};
     const servers = restoreMcpHomeEnv(rawServers, mcpOwnerHomeEnv(env));
     if (port > 0) servers[QED_MCP_SERVER_NAME] = { serverUrl: qedMcpUrl(port, id), timeoutSeconds: AGY_QED_MCP_TIMEOUT_SEC };
     save(path.join(config, 'mcp_config.json'), { ...mcp, mcpServers: servers });
-    writeFileAtomic(path.join(config, 'hooks.json'), subagentDeliveryHooks(), { mode: 0o600 });
+    writeFileAtomic(path.join(config, 'hooks.json'), writableAgyHooks(ownerGemini), { mode: 0o600 });
     return home;
   } catch (e) {
     dropServerProfile(home, env);
@@ -690,10 +737,10 @@ export function prepareSubagentProfile(
     const geminiDir = agySubagentGeminiDir(sessionId, env);
     const dataDir = path.join(geminiDir, AGY_APP_DATA_DIR);
     const configDir = path.join(geminiDir, 'config');
+    const owner = o.ownerGemini ?? path.join(os.homedir(), '.gemini');
     // Mandatory, outside the best-effort profile steps. A cold resume may reuse the same id.
     const hooks = path.join(configDir, 'hooks.json');
-    writeIfChanged(hooks, o.readOnly ? readOnlyHooks() : subagentDeliveryHooks());
-    const owner = o.ownerGemini ?? path.join(os.homedir(), '.gemini');
+    writeIfChanged(hooks, o.readOnly ? readOnlyHooks() : writableAgyHooks(owner));
     const qedSkills = o.qedSkills ?? path.join(PACKAGE_ROOT, 'skills');
     const skills = prepareProfileFiles({
       data: dataDir,

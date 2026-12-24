@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_AGENT, DEFAULT_ANSWER_STYLE, DEFAULT_PROFILE_SEND_MODE, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, IDLE_SLEEP_MINUTES_DEFAULT, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LIMIT_WINDOWS_PER_AGENT_MAX, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isEffortLevel, isModelValue, isOptionalSkill, isProfileLevel, isProfilePromptMode, isProfileSendMode, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, PROFILE_ID_RE, PROFILE_NAME_MAX, PROFILES_MAX, providerModelProfileId, type AgentKind, type AgentRole, type AgyEffort, type BoardSettings, type CodexEffort, type EffortLevel, type LimitsWindowMap, type ModelProfile } from './api.js';
 import { rolesFromRaw } from './roles.js';
+import { validStorageDirInput } from './homeguard.js';
 import { setStartAtTimeZoneReader, validTimeZone } from './startat.js';
 
 // Keep the calendar browser-safe. CLI commands and the server use the local board's current preference.
@@ -130,6 +131,10 @@ export function settingsFromRaw(raw: Record<string, unknown>): BoardSettings {
     disabled_skills: Array.isArray(raw.disabled_skills) ? [...new Set(raw.disabled_skills.filter(isOptionalSkill))] : [],
     // on unless switched off (T-373): ordinary subagents across Claude Code, Codex and Antigravity route to live QED board subagents
     board_subagents: raw.board_subagents !== false,
+    // on unless switched off (T-376): protect home root (~) and OS system folders from stray writes across all 3 engines
+    protect_home_root: raw.protect_home_root !== false,
+    projects_dir: validStorageDirInput(raw.projects_dir) ? raw.projects_dir.trim() : null,
+    artifacts_dir: validStorageDirInput(raw.artifacts_dir) ? raw.artifacts_dir.trim() : null,
     git_skip_hooks: raw.git_skip_hooks === true,
     git_trust_directories: raw.git_trust_directories === true,
     updates_enabled: raw.updates_enabled !== false,

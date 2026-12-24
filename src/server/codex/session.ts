@@ -49,6 +49,7 @@ import {
   approvalWireResponse,
   buildApprovalView,
   canAutoApproveInReadOnly,
+  checkCodexApprovalHomeGuard,
   extractFileChangesFromItem,
   hasAcceptDecision,
   isCodexApprovalMethod,
@@ -57,6 +58,7 @@ import {
   type CodexApprovalMethod,
   type CodexApprovalOutcome,
 } from './approvals.js';
+import { checkCodexFileChanges, type HomeGuardContext } from '../../shared/homeguard.js';
 import { sortTurnsChronologically, type CodexChat, type CodexHistory, type CodexRewindPlan, type CodexThreadSource, type ReloadExpectation } from './chat.js';
 import { hookPayload, type HookOutput, type HookRun } from './hooks.js';
 import { readHostAck } from './host.js';
@@ -435,6 +437,10 @@ export interface CodexApp {
   policyCeiling?(info: SessionInfo): CodexSandbox;
   /** notified whenever the session's trusted sandbox changes or tightens so PtyMeta stays in sync (T-348) */
   onPolicyChanged?(id: string, sandbox: CodexSandbox): void;
+  /** extra writable roots granted in `workspace-write` sandbox mode (e.g. `artifactsDir`, T-376) */
+  writableRoots?(info: SessionInfo): string[];
+  /** active home-root/OS-system write guard context for approval filtering & full-mode watchdog; null when disabled (T-376) */
+  homeGuard?(cwd?: string): HomeGuardContext | null;
   /** override interactive approval wait limit, ms (tests) */
   approvalTimeoutMs?: number;
 }
@@ -792,6 +798,12 @@ export class CodexSession {
     }
   }
 
+  private sandboxWritableRoots(sandbox: CodexSandbox): string[] {
+    if (sandbox !== 'workspace-write') return [];
+    const info = this.app.info(this.id);
+    return info ? (this.app.writableRoots?.(info) ?? []) : [];
+  }
+
   private async pushThreadSettings(): Promise<void> {
     const rpc = this.rpc;
     const thread = this.thread;
@@ -801,7 +813,7 @@ export class CodexSession {
       .request('thread/settings/update', {
         threadId: thread,
         approvalPolicy: approvalPolicyOf(target),
-        sandboxPolicy: sandboxPolicyOf(target),
+        sandboxPolicy: sandboxPolicyOf(target, this.sandboxWritableRoots(target)),
       })
       .catch(() => undefined);
   }
@@ -1402,7 +1414,7 @@ export class CodexSession {
       input,
       ...(clientUserMessageId ? { clientUserMessageId } : {}),
       approvalPolicy: approvalPolicyOf(sandbox),
-      sandboxPolicy: sandboxPolicyOf(sandbox),
+      sandboxPolicy: sandboxPolicyOf(sandbox, this.sandboxWritableRoots(sandbox)),
       ...(info?.codex_model ? { model: info.codex_model } : {}),
       ...(info?.codex_effort ? { effort: info.codex_effort } : {}),
     });
@@ -2645,9 +2657,26 @@ export class CodexSession {
       this.fileChanges.delete(oldest);
     }
     const cwd = this.app.info(this.id)?.cwd ?? process.cwd();
+    const guard = this.app.homeGuard?.(cwd) ?? null;
+    const sandbox = this.effectiveSandbox();
     let updated = false;
-    for (const p of this.heldPerms.values()) {
+    for (const p of [...this.heldPerms.values()]) {
       if (p.method !== 'item/fileChange/requestApproval' || p.itemId !== itemId) continue;
+      if (guard) {
+        const verdict = checkCodexApprovalHomeGuard(p.method, p.req.params, changes, cwd, guard);
+        if (!verdict.allow) {
+          this.heldPerms.delete(p.ask);
+          this.heldPermByKey.delete(p.key);
+          if (p.timer) clearTimeout(p.timer);
+          if (this.rpc) this.sendApprovalWire(this.rpc, p.req.id, p.method, p.req.params, 'policy_denied', sandbox);
+          this.rememberSettled(p.key, 'policy_denied', p.reqIds, false);
+          this.rememberClosedAsk(p.ask, 'policy_denied');
+          this.app.log(`сессия ${this.id}: запрос Codex (${p.method}) запрещён защитой домашней папки (${verdict.target})`);
+          void this.inject(verdict.reason);
+          updated = true;
+          continue;
+        }
+      }
       p.view = buildApprovalView({
         ask: p.ask,
         method: p.method,
@@ -2743,6 +2772,21 @@ export class CodexSession {
     if (method === 'item/permissions/requestApproval' && sanitizeGrantedPermissions(obj(req.params).permissions).empty) {
       this.settleImmediate(rpc, req, method, key, 'unavailable', sandbox);
       return;
+    }
+
+    // 4.5. Enforce QED home-root & OS-system write guard (`policy_denied`, T-376) before auto-approval or board prompt.
+    const itemIdEarly = approvalItemId(req.params);
+    const cachedFilesEarly = itemIdEarly ? this.fileChanges.get(itemIdEarly) : undefined;
+    const cwdEarly = this.app.info(this.id)?.cwd ?? process.cwd();
+    const homeGuard = this.app.homeGuard?.(cwdEarly) ?? null;
+    if (homeGuard) {
+      const guardVerdict = checkCodexApprovalHomeGuard(method, req.params, cachedFilesEarly, cwdEarly, homeGuard);
+      if (!guardVerdict.allow) {
+        this.settleImmediate(rpc, req, method, key, 'policy_denied', sandbox);
+        this.app.log(`сессия ${this.id}: запрос Codex (${method}) запрещён защитой домашней папки (${guardVerdict.target})`);
+        void this.inject(guardVerdict.reason);
+        return;
+      }
     }
 
     // 5. Verified full-access sessions run without interactive prompts.
@@ -2982,10 +3026,11 @@ export class CodexSession {
     }
   }
 
-  /** An edit of Codex applied: its files as it left them, for the rewind's check (`seen`). */
+  /** An edit of Codex applied: its files as it left them, for the rewind's check (`seen`), plus full-mode homeguard watchdog (T-376). */
   private async observe(item: unknown): Promise<void> {
     const cwd = this.app.info(this.id)?.cwd ?? process.cwd();
-    for (const c of itemChanges(item, cwd)) {
+    const changes = itemChanges(item, cwd);
+    for (const c of changes) {
       // what the edit left: its file (none once deleted), or the file at its new place and none at the old one
       const at = c.move && c.move !== c.path ? [c.path, c.move] : [c.path];
       for (const file of at) {
@@ -2995,6 +3040,17 @@ export class CodexSession {
         if (now === undefined) continue;
         this.seen.set(seenKey(c.item, file), now ? now.hash : fileHash(null));
         while (this.seen.size > SEEN_MAX) this.seen.delete(this.seen.keys().next().value!);
+      }
+    }
+    // T-376: in danger-full-access Codex bypasses requestApproval, so watch completed itemChanges live and inject a developerItem
+    if (changes.length && this.effectiveSandbox() === 'danger-full-access') {
+      const guard = this.app.homeGuard?.(cwd) ?? null;
+      if (guard) {
+        const watch = checkCodexFileChanges(changes, guard);
+        if (watch.message) {
+          this.app.log(`сессия ${this.id}: сторож домашней папки Codex — запись вне разрешённых путей: ${watch.violations.map((v) => v.target).join(', ')}`);
+          await this.inject(watch.message);
+        }
       }
     }
   }

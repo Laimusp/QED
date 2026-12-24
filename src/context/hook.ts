@@ -91,6 +91,7 @@ import {
 } from './related.js';
 import { coordBlock, markTold, pendingAlerts, type Pending } from './coord.js';
 import { rolesContext, sessionChoiceFromEnv } from '../shared/roles.js';
+import { resolveStorageDirs, storageRoutingRule, type ResolvedStorageDirs } from '../shared/homeguard.js';
 import { providerNameOf, readProfiles, readProviderModelProfiles, readRoles, readSettings, settingsPath } from '../shared/settings.js';
 
 export const HOOK_EVENTS: readonly HookEvent[] = ['session-start', 'user-prompt-submit', 'stop', 'stop-failure', 'notification', 'session-end'];
@@ -620,7 +621,7 @@ export const FILE_RULE =
   '(Codex, Antigravity, Claude Code; включая `.txt`) или `SendUserFile` (ToolSearch «select:SendUserFile», `files` — полные пути, `status: "normal"`). ' +
   '«Прикрепил» — лишь после ответа инструмента; иначе файл только создан. ' +
   'Инструмента нет — полный путь к файлу отдельной строкой ответа (в обратных кавычках `…`): кнопкой станут только картинка, видео, звук, таблица, документ, pdf и html (не `.txt`). ' +
-  '«Сделай артефакт» — ссылка Artifact; «…и приложи в чат» — файл через `attach_file`/SendUserFile, без публикации; новый — в scratchpad, не в проект. ' +
+  '«Сделай артефакт» — ссылка Artifact; «…и приложи в чат» — файл через `attach_file`/SendUserFile, без публикации; новый временный файл — в папку черновиков `scratch/`, не в проект и не в корень `~`. ' +
   'HTML и отчёт — автономный файл без CDN, `localStorage` и `fetch`, адаптивный UI/UX в тёмной палитре QED под телефон (`viewport-fit=cover`, цели ≥ 44 px, таблицы с прокруткой), ноутбук и ПК; `/qed-visual`.';
 
 const FILE_RULE_VISUAL_SUFFIX_RE = /;\s*(?:для схем и отчётов бери шаблоны\s+)?`\/qed-visual`(?=\.)/;
@@ -628,6 +629,31 @@ const FILE_RULE_VISUAL_SUFFIX_RE = /;\s*(?:для схем и отчётов б�
 /** `FILE_RULE` without `/qed-visual` template references when `qed-visual` is disabled (T-351). */
 export function fileRule(disabledSkills: readonly OptionalSkillName[] = []): string {
   return disabledSkills.includes('qed-visual') ? FILE_RULE.replace(FILE_RULE_VISUAL_SUFFIX_RE, '') : FILE_RULE;
+}
+
+/** Resolved storage paths & guard flag for session-start context rules (T-376). */
+export interface StorageContext {
+  dirs: ResolvedStorageDirs;
+  protectHomeRoot: boolean;
+}
+
+export function storageContextOf(env: NodeJS.ProcessEnv = process.env): StorageContext {
+  try {
+    const file = settingsPath(env.QED_HOME ? env : process.env);
+    const s = readSettings(file);
+    return {
+      dirs: resolveStorageDirs(s, { env, qedHomeDir: path.dirname(file) }),
+      protectHomeRoot: s.protect_home_root !== false,
+    };
+  } catch {
+    return { dirs: resolveStorageDirs({}, { env }), protectHomeRoot: true };
+  }
+}
+
+/** Concrete storage routing line (`reports/`, `scratch/`, `projects_dir`, flat-folder rule & home-root guard, T-376). */
+export function storageRule(storage?: StorageContext): string {
+  const s = storage ?? storageContextOf();
+  return storageRoutingRule(s.dirs, s.protectHomeRoot);
 }
 
 /**
@@ -678,6 +704,8 @@ export interface RenderCardOptions {
   disabledSkills?: readonly OptionalSkillName[];
   /** T-373: true when board subagents priority is active for this session */
   boardSubagents?: boolean;
+  /** T-376: resolved storage paths & guard flag for `storageRule` */
+  storage?: StorageContext;
 }
 
 /**
@@ -710,6 +738,7 @@ export function renderCard(t: Task, titleOf: TitleOf = noTitles, opts: RenderCar
     ...(now ? [now] : []),
     ASK_RULE,
     fileRule(opts.disabledSkills),
+    storageRule(opts.storage),
   ];
   const head = [`# Карточка ${t.id}`, ...fields.map(([k, v]) => `${k}: ${fmt(v)}`), ...rules].join('\n');
   let body = bodyWithLinks(t, titleOf, opts.noteOf, opts.settled).trim();
@@ -829,6 +858,7 @@ export function sessionStartHint(
   board = false,
   disabledSkills?: readonly OptionalSkillName[],
   boardSubagents = false,
+  storage?: StorageContext,
 ): string {
   const doing = tasks.filter((t) => t.status === 'doing');
   const shown = doing.slice(0, HINT_MAX_TASKS).map((t) => taskRef(t.id, t.title));
@@ -842,6 +872,7 @@ export function sessionStartHint(
     consentRule(undefined, boardSubagents),
     ASK_RULE,
     fileRule(disabledSkills),
+    storageRule(storage),
     ...(board ? [BOARD_CHAT_CLOSE_RULE] : []),
   ].join('\n');
 }
@@ -863,6 +894,7 @@ export function looseChatHint(
   board = false,
   disabledSkills?: readonly OptionalSkillName[],
   boardSubagents = false,
+  storage?: StorageContext,
 ): string {
   return [
     `QED: чат без проекта — ты работаешь в папке ${root}: задач, записей решений и git здесь нет.`,
@@ -871,6 +903,7 @@ export function looseChatHint(
     consentRule(undefined, boardSubagents),
     ASK_RULE,
     fileRule(disabledSkills),
+    storageRule(storage),
     ...(board ? [BOARD_CHAT_CLOSE_RULE] : []),
   ].join('\n');
 }
@@ -1040,8 +1073,9 @@ export function sessionStartContext(
   board = false,
   disabledSkills?: readonly OptionalSkillName[],
   boardSubagents = false,
+  storage?: StorageContext,
 ): string {
-  return sessionStart(root, task, out, card, board, 0, disabledSkills, boardSubagents).text;
+  return sessionStart(root, task, out, card, board, 0, disabledSkills, boardSubagents, storage).text;
 }
 
 /** The context of a session start (`sessionStartContext`) and the records its lines «Может касаться» showed. */
@@ -1060,6 +1094,7 @@ export function sessionStart(
   reserve = 0,
   disabledSkills?: readonly OptionalSkillName[],
   boardSubagents = false,
+  storage?: StorageContext,
 ): SessionStartShown {
   let t: Task | null = card ?? null;
   if (card === undefined) {
@@ -1070,8 +1105,8 @@ export function sessionStart(
   if (!t) {
     return {
       text: isLooseRoot(root)
-        ? looseChatHint(root, board, disabledSkills, boardSubagents)
-        : sessionStartHint(root, listTasksSafe(root).tasks, board, disabledSkills, boardSubagents),
+        ? looseChatHint(root, board, disabledSkills, boardSubagents, storage)
+        : sessionStartHint(root, listTasksSafe(root).tasks, board, disabledSkills, boardSubagents, storage),
       candidates: [],
     };
   }
@@ -1122,10 +1157,10 @@ export function sessionStart(
   const noteOf = openAnalysisNote(root);
   // the fullest form of the blocks that fits next to the card cut as far as it goes (the candidates may get no room)
   const sizeOf = ([n, f, d, c]: [string, string, string, string]) => pics.length + gist.length + n.length + f.length + d.length + c.length + footer.length;
-  const [nearby, feet, disputed, coord] = forms.find((v) => renderCard(t, titleOf, { noteOf, settled, disabledSkills, boardSubagents, max: cap - sizeOf(v) }).length + sizeOf(v) <= cap) ?? forms[forms.length - 1];
+  const [nearby, feet, disputed, coord] = forms.find((v) => renderCard(t, titleOf, { noteOf, settled, disabledSkills, boardSubagents, storage, max: cap - sizeOf(v) }).length + sizeOf(v) <= cap) ?? forms[forms.length - 1];
   const fixed = pics.length + gist.length + nearby.length + feet.length + disputed.length + coord.length + footer.length;
   const want = cands.length ? candHead.length + cands.join('\n').length : 0;
-  let text = renderCard(t, titleOf, { noteOf, settled, disabledSkills, boardSubagents, max: cap - fixed - Math.min(want, CANDIDATES_RESERVE_CHARS) });
+  let text = renderCard(t, titleOf, { noteOf, settled, disabledSkills, boardSubagents, storage, max: cap - fixed - Math.min(want, CANDIDATES_RESERVE_CHARS) });
   // поля карточки и «Связи» сами больше лимита — режем хвост карточки, лимит Claude Code (10 000) нарушать нельзя
   if (text.length + fixed > cap) text = `${text.slice(0, Math.max(0, cap - fixed - 2))} …`;
 
@@ -1735,8 +1770,9 @@ export async function runHook(eventName: string, stdinText: string, env: NodeJS.
     const roles = event === 'session-start' ? rolesBlock(env, out) : '';
     const disabledSkills = event === 'session-start' ? disabledSkillsOf(env) : [];
     const boardSubagents = event === 'session-start' ? boardSubagentsOf(env) : false;
+    const storage = event === 'session-start' ? storageContextOf(env) : undefined;
     try {
-      if (event === 'session-start') start = sessionStart(root, task, out, told.card, !!env.QED_SESSION?.trim(), roles ? roles.length + 2 : 0, disabledSkills, boardSubagents);
+      if (event === 'session-start') start = sessionStart(root, task, out, told.card, !!env.QED_SESSION?.trim(), roles ? roles.length + 2 : 0, disabledSkills, boardSubagents, storage);
     } catch (e) {
       out.stderr += `qed hook: контекст старта: ${(e as Error).message}\n`;
     }

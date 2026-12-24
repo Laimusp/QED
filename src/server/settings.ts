@@ -9,6 +9,7 @@ import { AGENT_KINDS, AGY_EFFORTS, ANSWER_STYLES, CODEX_EFFORTS, DISCORD_APP_ID_
 import { AGENT_LABEL, AGY_EFFORT_LABEL, ANSWER_STYLE_LABEL, CODEX_EFFORT_LABEL, EFFORT_LABEL, LAUNCH_AGENT_LABEL, idleSleepDuration } from '../shared/labels.js';
 import { agyChoiceProblem, agySplitChoice } from './agy/models.js';
 import { linkAi } from '../shared/schema.js';
+import { resolveStorageDirs, storageDirProblem, type ResolveStorageOptions } from '../shared/homeguard.js';
 import { helperSettingsFromRaw, readSettings, readSettingsFile, settingsFromRaw, settingsPath, validBridgeFamily, validMcpName, validTimeZone, validUpdateSource, type HelperSettings } from '../shared/settings.js';
 import { writeFileAtomic } from '../shared/store.js';
 
@@ -43,6 +44,7 @@ export function parseSettingsUpdate(
   codexProblem?: (model: string, provider: string | null) => string | null,
   agyModels?: readonly AgyModel[] | null,
   agyProblem?: (model: string, provider: string | null, effort?: AgyEffort | null) => string | null,
+  storageOpts?: ResolveStorageOptions,
 ): SettingsUpdate | string {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return 'тело должно быть JSON-объектом';
   const out: SettingsUpdate = {};
@@ -71,6 +73,20 @@ export function parseSettingsUpdate(
     } else if (k === 'board_subagents') {
       if (typeof v !== 'boolean') return `приоритет субагентов доски ${JSON.stringify(v)} — нужно true или false`;
       out.board_subagents = v;
+    } else if (k === 'protect_home_root') {
+      if (typeof v !== 'boolean') return `защита корня домашней папки ${JSON.stringify(v)} — нужно true или false`;
+      out.protect_home_root = v;
+    } else if (k === 'projects_dir' || k === 'artifacts_dir') {
+      if (v === null || (typeof v === 'string' && !v.trim())) {
+        out[k] = null;
+      } else if (typeof v === 'string') {
+        const trimmed = v.trim();
+        const why = storageDirProblem(trimmed, k === 'projects_dir' ? 'projects' : 'artifacts', storageOpts);
+        if (why) return why;
+        out[k] = trimmed;
+      } else {
+        return `${k === 'projects_dir' ? 'папка проектов' : 'папка отчётов и черновиков'} — нужна строка с путём или null`;
+      }
     } else if (k === 'git_skip_hooks' || k === 'git_trust_directories' || k === 'updates_enabled') {
       if (typeof v !== 'boolean') return 'выбери, включить настройку или выключить';
       out[k] = v;
@@ -313,6 +329,12 @@ export function settingsLog(update: SettingsUpdate, s: BoardSettings, nameOf: (i
     out.push(`отключённые встроенные скиллы: ${s.disabled_skills?.length ? s.disabled_skills.map((n) => `/${n}`).join(', ') : 'нет — все включены'}`);
   if ('board_subagents' in update)
     out.push(`субагенты через доску QED: ${s.board_subagents !== false ? 'включены — обычные субагенты идут в живые чаты доски' : 'выключены — своя модель использует встроенных субагентов'}`);
+  if ('protect_home_root' in update)
+    out.push(`защита корня домашней папки: ${s.protect_home_root !== false ? 'включена — запись в корень ~ и системные папки блокируется' : 'выключена'}`);
+  if ('projects_dir' in update)
+    out.push(`папка проектов: ${s.projects_dir ?? 'автовыбор'}`);
+  if ('artifacts_dir' in update)
+    out.push(`папка отчётов и черновиков: ${s.artifacts_dir ?? 'по умолчанию (~/qed-files)'}`);
   if ('git_skip_hooks' in update) out.push(s.git_skip_hooks ? 'проверки git пропускаются' : 'проверки git включены');
   if ('git_trust_directories' in update) out.push(s.git_trust_directories ? 'включено автоматическое доверие папкам git' : 'автоматическое доверие папкам git отключено');
   if ('updates_enabled' in update) out.push(s.updates_enabled ? 'проверка обновлений включена' : 'проверка обновлений отключена');
@@ -420,12 +442,21 @@ export function inheritedEffort(env: NodeJS.ProcessEnv = process.env): EffortLev
 }
 
 /** `ai` — config of the open project (DEFAULT_CONFIG without one): what linking takes while the board chooses nothing. */
-export function settingsResponse(settings: BoardSettings, ai: QedConfig['ai'], env: NodeJS.ProcessEnv = process.env): SettingsResponse {
+export function settingsResponse(
+  settings: BoardSettings,
+  ai: QedConfig['ai'],
+  env: NodeJS.ProcessEnv = process.env,
+  storageOpts?: ResolveStorageOptions,
+): SettingsResponse {
   const link = linkAi(ai);
+  const dirs = resolveStorageDirs(settings, { env, ...storageOpts });
   return {
-    settings, system_time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    settings,
+    system_time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     inherited_effort: inheritedEffort(env),
     link_inherited: { model: link.model, effort: isEffortLevel(link.effort) ? link.effort : null },
+    effective_projects_dir: dirs.projectsDir,
+    effective_artifacts_dir: dirs.artifactsDir,
   };
 }
 

@@ -116,7 +116,7 @@ describe('qed review --run', { timeout: 90_000 }, () => {
     expect(dumped(b, 'agy-calls')).toBe('2');
     expect(JSON.parse(dumped(b, 'agy-args-2.json'))[1]).toContain('A plan is not an answer');
     expect(run.helpers.find((h) => h.id === 'antigravity')).toMatchObject({ status: 'ok', counts: { minor: 1, nit: 1 } });
-    expect(b.lines).toContain('Codex: ответил за 1 с — ответ без итога');
+    expect(b.lines.some((l) => /^Codex: ответил за \d+ с — ответ без итога$/.test(l))).toBe(true);
   });
 
   it('agy keeps answering with a plan, Codex falls with no network: both fail — the review has no answer, each says why', async () => {

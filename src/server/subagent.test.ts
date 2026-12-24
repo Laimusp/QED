@@ -1108,23 +1108,23 @@ describe('live inter-environment subagents (T-274, T-275)', () => {
       const normalCfg = JSON.parse(subagentClaudeSettings(4242, false)) as {
         skipDangerousModePermissionPrompt?: boolean;
         permissions: { deny: string[] };
-        hooks: { PreToolUse: Array<{ matcher?: string }> };
+        hooks: { PreToolUse: Array<{ matcher?: string; hooks: Array<{ url?: string }> }> };
       };
       expect(normalCfg.skipDangerousModePermissionPrompt).toBeUndefined();
       expect(normalCfg.permissions.deny).toEqual(expect.arrayContaining(['EnterPlanMode', 'ExitPlanMode']));
       expect(normalCfg.permissions.deny).not.toContain('Write');
       expect(normalCfg.hooks.PreToolUse.some((h) => h.matcher === 'EnterPlanMode')).toBe(true);
-      expect(normalCfg.hooks.PreToolUse.some((h) => h.matcher === 'Bash')).toBe(false);
+      expect(normalCfg.hooks.PreToolUse.some((h) => h.matcher === 'Bash' && h.hooks.some((x) => x.url?.endsWith(ROUTES.hookAsk)))).toBe(false);
 
       const roCfg = JSON.parse(subagentClaudeSettings(4242, true)) as {
         permissions: { deny: string[] };
-        hooks: { PreToolUse: Array<{ matcher?: string }> };
+        hooks: { PreToolUse: Array<{ matcher?: string; hooks: Array<{ url?: string }> }> };
       };
       expect(roCfg.permissions.deny).toEqual(
         expect.arrayContaining(['EnterPlanMode', 'ExitPlanMode', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit']),
       );
-      expect(roCfg.hooks.PreToolUse.some((h) => h.matcher === 'Bash')).toBe(true);
-      expect(roCfg.hooks.PreToolUse.some((h) => h.matcher === 'PowerShell')).toBe(true);
+      expect(roCfg.hooks.PreToolUse.some((h) => h.matcher === 'Bash' && h.hooks.some((x) => x.url?.endsWith(ROUTES.hookAsk)))).toBe(true);
+      expect(roCfg.hooks.PreToolUse.some((h) => h.matcher === 'PowerShell' && h.hooks.some((x) => x.url?.endsWith(ROUTES.hookAsk)))).toBe(true);
       expect(roCfg.hooks.PreToolUse.every((h) => !h.matcher || !h.matcher.includes('|'))).toBe(true);
 
       // 2) Spawn normal (default mode omitted), explicit mode:'default', and mode:'plan' Claude subagents

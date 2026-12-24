@@ -86,6 +86,7 @@ export const ROUTES = {
   // ---- the chat of a session (T-053): Claude Code's own http hooks of the board's sessions (`chatHooks`) ----
   hookDisplay: '/hook/display', // POST MessageDisplay input (text while it is printed) → `{}` at once: Claude Code waits for it
   hookAsk: '/hook/ask', // POST PreToolUse input of AskUserQuestion / ExitPlanMode → held until the board answers (`ChatAnswerRequest`); PermissionRequest of ExitPlanMode → the board's decision at once; PermissionRequest of any other tool (T-095) → held until the board answers or the terminal's window does
+  hookGuard: '/hook/guard', // POST PreToolUse input of Write/Edit/MultiEdit/NotebookEdit/Bash/PowerShell → synchronous home-root/system write guard (T-376)
   hookGate: '/hook/gate', // POST PreToolUse (every tool) / UserPromptSubmit input → `{}` at once; while the agents sleep at the limit — held until they wake (T-101)
   hookSubagent: '/hook/subagent', // POST SubagentStart input → the instructions of the session's profile as the subagent's `additionalContext` at once; no profile, no instructions, a fork — `{}` (T-153)
   hookSubagentCall: '/hook/subagent-call', // POST SubagentCallDeliveryRequest → SubagentCallDeliveryResponse: applies active profile layout_switch / send_mode=file to built-in subagent prompts and records originals (T-367)
@@ -1146,6 +1147,12 @@ export interface BoardSettings extends Record<LaunchAgentSetting, AgentKind | nu
   disabled_skills?: OptionalSkillName[];
   /** T-373: route ordinary subagents in Claude Code, Codex and Antigravity through live QED board subagents (MCP `qed`); on by default */
   board_subagents?: boolean;
+  /** T-376: block writing non-dot files/new 1st-level folders in home root (~) and OS system folders across all 3 engines; on by default */
+  protect_home_root?: boolean;
+  /** T-376: root folder for new projects; null — auto-detected from projects.json/recent.json or standard candidates */
+  projects_dir?: string | null;
+  /** T-376: visible folder for agent reports/ and scratch/ outside ~/.qed; null — default ~/qed-files (fallback ~/qed-artifacts) */
+  artifacts_dir?: string | null;
   git_skip_hooks?: boolean;
   git_trust_directories?: boolean;
   updates_enabled?: boolean;
@@ -1573,6 +1580,10 @@ export interface SettingsResponse {
    * set — the server's environment decides (`inherited_effort`).
    */
   link_inherited: { model: string; effort: EffortLevel | null };
+  /** T-376: resolved effective `projects_dir` (including auto-detection when `settings.projects_dir` is null) */
+  effective_projects_dir?: string;
+  /** T-376: resolved effective `artifacts_dir` (including default `~/qed-files` or fallback `~/qed-artifacts`) */
+  effective_artifacts_dir?: string;
 }
 
 /** PATCH /api/settings: only the fields to change; null clears a choice. */
@@ -3946,6 +3957,13 @@ export const GATE_HOOK_TIMEOUT_S = 8 * 86_400;
  */
 export const SUBAGENT_HOOK_TIMEOUT_S = 5;
 /**
+ * The synchronous home-root/system write guard hook (T-376, `POST /hook/guard`): runs only for file-writing and shell
+ * tools and answers immediately without holding.
+ */
+export const GUARD_HOOK_TIMEOUT_S = 10;
+/** Claude Code tools inspected by `POST /hook/guard` (separate matchers, never `|`, T-376). */
+export const CLAUDE_HOME_GUARD_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell'] as const;
+/**
  * Claude Code's cap of a hook's `additionalContext` (https://code.claude.com/docs/en/hooks «capped at 10,000 characters»): a
  * longer one it saves to a file and gives the model the path and a 2 000-character preview, without asking it to read.
  */
@@ -4355,6 +4373,7 @@ export function chatHooks(port: number): Record<string, unknown> {
     MessageDisplay: [{ hooks: [hook(ROUTES.hookDisplay, DISPLAY_HOOK_TIMEOUT_S)] }],
     PreToolUse: [
       ...['AskUserQuestion', 'ExitPlanMode', 'Agent', 'Task'].map((matcher) => ({ matcher, hooks: [hook(ROUTES.hookAsk, ASK_HOOK_TIMEOUT_S)] })),
+      ...CLAUDE_HOME_GUARD_TOOLS.map((matcher) => ({ matcher, hooks: [hook(ROUTES.hookGuard, GUARD_HOOK_TIMEOUT_S)] })),
       // no matcher — every tool
       { hooks: [hook(ROUTES.hookGate, GATE_HOOK_TIMEOUT_S)] },
     ],

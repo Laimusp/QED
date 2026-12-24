@@ -102,6 +102,8 @@ import { usableRecent } from './repos.js';
 export const MAX_BODY_BYTES = 1024 * 1024;
 /** The input of PreToolUse of ExitPlanMode carries the whole plan: more room than other bodies (Claude Code's own, local). */
 export const ASK_BODY_BYTES = 8 * 1024 * 1024;
+/** Safe body ceiling for `POST /hook/guard` (T-376): handles large `Write` payloads and falls back to prefix inspection above it. */
+export const GUARD_BODY_BYTES = 16 * 1024 * 1024;
 /** A message of the chat with its pictures in base64 (4 characters per 3 bytes) and the text: whole MB, so the refusal reads «больше 28 МБ». */
 export const CHAT_BODY_BYTES = Math.ceil((CHAT_IMAGES_BYTES_MAX * 4) / 3 / MAX_BODY_BYTES + 1) * MAX_BODY_BYTES;
 
@@ -518,6 +520,22 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
         : '';
       sendJson(res, 200, { transformed: false, text: fallback });
     }
+    return;
+  }
+  // synchronous home-root / OS-system write guard for Claude Code Write/Edit/MultiEdit/NotebookEdit/Bash/PowerShell (T-376)
+  if (p === ROUTES.hookGuard) {
+    if (device) throw pcOnly();
+    if (method !== 'POST') throw new HttpError(405, { error: 'только POST' });
+    let body: unknown;
+    try {
+      body = await readGuardBody(req, GUARD_BODY_BYTES);
+    } catch (e) {
+      opts.log(`защита путей: тело обработчика не принято: ${(e as Error).message}`);
+      sendJson(res, 200, LET_GO);
+      return;
+    }
+    const decision = app.homeGuardHookDecision(chatSessionHeader(req), body);
+    sendJson(res, 200, decision ?? LET_GO);
     return;
   }
   // the sleep at the limit (T-101): every tool call and turn of a board session passes here
@@ -1009,6 +1027,7 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
       (m, p) => app.codexChoiceProblem(m, p),
       app.agyModels.known(),
       (m, p, e) => app.agyChoiceProblem(m, p, e),
+      { qedHomeDir: path.dirname(app.settingsFile), projectsFile: app.projects.file, recentFile: app.recentFile },
     );
     if (typeof update === 'string') throw new HttpError(400, { error: `настройки: ${update}` });
     // a main agent this server has no driver of (T-249): refused with what to choose instead
@@ -1274,7 +1293,14 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
 }
 
 function boardSettings(app: App, settings: BoardSettings = readSettings(app.settingsFile)): SettingsResponse {
-  return { ...settingsResponse(settings, app.config.ai), session_agents: AGENT_KINDS.filter((a) => app.agents.available(a)) };
+  return {
+    ...settingsResponse(settings, app.config.ai, process.env, {
+      qedHomeDir: path.dirname(app.settingsFile),
+      projectsFile: app.projects.file,
+      recentFile: app.recentFile,
+    }),
+    session_agents: AGENT_KINDS.filter((a) => app.agents.available(a)),
+  };
 }
 
 /**
@@ -1845,6 +1871,85 @@ export function readBytes(req: http.IncomingMessage, limit: number, tooBig = `з
     req.on('error', (e) => {
       if (!rejected) reject(new HttpError(400, { error: `запись не дошла: ${e.message}` }));
     });
+  });
+}
+
+const GUARD_PREFIX_BYTES = 64 * 1024;
+
+function extractJsonStringField(prefix: string, key: string): string | undefined {
+  const m = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(prefix);
+  if (!m) return undefined;
+  try {
+    return JSON.parse(`"${m[1]}"`) as string;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Reads `POST /hook/guard` body up to `limit` bytes (16 MB) for large Claude Code `Write` payloads.
+ * If a payload exceeds `limit`, drains the rest without buffering it all and extracts key metadata
+ * (`tool_name`, `cwd`, `file_path`, `notebook_path`, `path`) from the first 64 KB so path guarding still works.
+ */
+function readGuardBody(req: http.IncomingMessage, limit = GUARD_BODY_BYTES): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    const prefixChunks: Buffer[] = [];
+    let size = 0;
+    let prefixSize = 0;
+    let overflow = false;
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (prefixSize < GUARD_PREFIX_BYTES) {
+        const take = Math.min(c.length, GUARD_PREFIX_BYTES - prefixSize);
+        prefixChunks.push(c.subarray(0, take));
+        prefixSize += take;
+      }
+      if (overflow) return;
+      if (size > limit) {
+        overflow = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (overflow) {
+        const prefix = Buffer.concat(prefixChunks).toString('utf8');
+        const toolName = extractJsonStringField(prefix, 'tool_name');
+        if (!toolName) {
+          resolve({});
+          return;
+        }
+        const toolInput: Record<string, string> = {};
+        for (const k of ['file_path', 'notebook_path', 'path', 'command']) {
+          const val = extractJsonStringField(prefix, k);
+          if (val) toolInput[k] = val;
+        }
+        const cwd = extractJsonStringField(prefix, 'cwd');
+        const sessionId = extractJsonStringField(prefix, 'session_id');
+        const event = extractJsonStringField(prefix, 'hook_event_name');
+        resolve({
+          ...(event ? { hook_event_name: event } : {}),
+          ...(sessionId ? { session_id: sessionId } : {}),
+          ...(cwd ? { cwd } : {}),
+          tool_name: toolName,
+          tool_input: toolInput,
+        });
+        return;
+      }
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      if (!text) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(text));
+      } catch {
+        reject(new HttpError(400, { error: 'тело запроса не читается как JSON' }));
+      }
+    });
+    req.on('error', (e) => reject(new HttpError(400, { error: `тело запроса не прочитано: ${e.message}` })));
   });
 }
 

@@ -161,8 +161,18 @@ describe('the chat of a session over HTTP and WebSocket', () => {
     // the contract's own hooks (shared), on the port this server listens on
     expect(settings.hooks).toEqual(chatHooks(srv.port));
     expect(settings.hooks.MessageDisplay[0].hooks[0]).toMatchObject({ url: `http://127.0.0.1:${srv.port}/hook/display`, headers: { [CHAT_SESSION_HEADER]: '$QED_SESSION' } });
-    // a question and the plan — to the chat; every tool, the agents' too — through the sleep gate (T-101)
-    expect(settings.hooks.PreToolUse.filter((e) => e.matcher).every((e) => e.hooks[0].url === `http://127.0.0.1:${srv.port}/hook/ask`)).toBe(true);
+    // a question, plan and built-in subagents — to /hook/ask; write/shell tools — to /hook/guard (T-376); every tool — through /hook/gate (T-101)
+    const askUrl = `http://127.0.0.1:${srv.port}/hook/ask`;
+    const guardUrl = `http://127.0.0.1:${srv.port}/hook/guard`;
+    expect(settings.hooks.PreToolUse.filter((e) => e.matcher).every((e) => e.hooks[0].url === askUrl || e.hooks[0].url === guardUrl)).toBe(true);
+    expect(settings.hooks.PreToolUse.filter((e) => e.hooks[0].url === guardUrl).map((e) => e.matcher)).toEqual([
+      'Write',
+      'Edit',
+      'MultiEdit',
+      'NotebookEdit',
+      'Bash',
+      'PowerShell',
+    ]);
     expect(settings.hooks.PreToolUse.filter((e) => !e.matcher).map((e) => e.hooks[0].url)).toEqual([`http://127.0.0.1:${srv.port}/hook/gate`]);
     expect(settings.hooks.UserPromptSubmit.map((e) => e.hooks[0].url)).toEqual([`http://127.0.0.1:${srv.port}/hook/gate`]);
     expect(journal.o.file).toBe(path.join(home, 'projects', projectKey(root), `${id}.jsonl`));
