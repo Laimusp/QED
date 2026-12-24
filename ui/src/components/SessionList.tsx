@@ -1,5 +1,6 @@
 import { agentOf } from '@shared/api';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { AGENT_LABEL, SESSION_STATE_LABEL, SESSIONS_ORDER_LABEL, type SessionsOrder } from '@shared/labels';
 import { CHAT_BUSY, closeTabAsking, exclusive, goToSession, moveBusy, moveChat, openChat, updateSessionOrder } from '../actions';
 import { IcCheck, IcClose, IcFolders, IcGroups, IcPlus, IcState } from '../icons2';
@@ -18,6 +19,7 @@ import {
   targetDy,
   type RowRect,
 } from '../lib/draglist';
+import { dropdownMenuPlace } from '../lib/menu';
 import { motionEase, motionMs, parseTranslate, planVerticalFlip, type FlipItemInput } from '../lib/motion';
 import { moveItem, withPins } from '../lib/projects';
 import { SESSIONS_ORDERS, clampSessListWidth, movableRow, moveWaitText, sessionBlocks, type SessBlock, type SessRow } from '../lib/sessionlist';
@@ -217,6 +219,7 @@ export function SessionList() {
         ariaLabel={newChat.label}
         itemLabel={(agent) => AGENT_LABEL[agent]}
         icon={<IcPlus />}
+        portal
         onPick={(agent) => void exclusive(CHAT_BUSY, () => openChat(undefined, undefined, agent))}
         onClose={() => setChatMenu(null)}
       />
@@ -964,23 +967,50 @@ const capital = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
  */
 function SessionsOrderButton({ order }: { order: SessionsOrder }) {
   const [open, setOpen] = useState(false);
+  const [place, setPlace] = useState<ReturnType<typeof dropdownMenuPlace> | null>(null);
   const wrap = useRef<HTMLDivElement>(null);
   const btn = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!open) {
+      setPlace(null);
+      return;
+    }
+    const measure = () => {
+      const b = btn.current;
+      const m = menu.current;
+      if (!b || !m) return;
+      const r = b.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) {
+        setOpen(false);
+        return;
+      }
+      const size = { width: m.offsetWidth, height: m.scrollHeight + m.offsetHeight - m.clientHeight };
+      setPlace(dropdownMenuPlace({ width: window.innerWidth, height: window.innerHeight }, r, size));
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [open]);
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (wrap.current && !wrap.current.contains(e.target as Node)) setOpen(false);
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Node | null;
+      if (t && (wrap.current?.contains(t) || menu.current?.contains(t))) return;
+      setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       // only the menu: the panel of the task beside the session stays — App skips an Esc while a `.menu` is open
+      e.preventDefault();
+      e.stopPropagation();
       setOpen(false);
       btn.current?.focus();
     };
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onDown, true);
     document.addEventListener('keydown', onKey, true);
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('pointerdown', onDown, true);
       document.removeEventListener('keydown', onKey, true);
     };
   }, [open]);
@@ -989,6 +1019,31 @@ function SessionsOrderButton({ order }: { order: SessionsOrder }) {
     btn.current?.focus(); // the item goes with the menu; the keyboard stays on the button
     setSessionsOrder(o);
   };
+  const menuEl = open && (
+    <div
+      ref={menu}
+      className={`menu sm order-menu sess-order-menu${place?.up ? ' up' : ''}`}
+      role="menu"
+      aria-label="Порядок списка"
+      style={{
+        left: place?.left ?? 0,
+        top: place?.top ?? 0,
+        ...(place?.maxH !== undefined ? { maxHeight: place.maxH, overflowY: 'auto' } : {}),
+      }}
+    >
+      <div className="menu-label" aria-hidden="true">
+        Порядок списка
+      </div>
+      {SESSIONS_ORDERS.map((o) => (
+        <button key={o} className={`item${o === order ? ' current' : ''}`} role="menuitemradio" aria-checked={o === order} onClick={() => choose(o)}>
+          <span className="main">
+            <span>{capital(SESSIONS_ORDER_LABEL[o])}</span>
+          </span>
+          {o === order && <IcCheck size={16} className="check" />}
+        </button>
+      ))}
+    </div>
+  );
   return (
     <div className="menu-wrap sess-order" ref={wrap}>
       <button
@@ -1002,21 +1057,7 @@ function SessionsOrderButton({ order }: { order: SessionsOrder }) {
       >
         <IcGroups />
       </button>
-      {open && (
-        <div className="menu sm order-menu" role="menu" aria-label="Порядок списка">
-          <div className="menu-label" aria-hidden="true">
-            Порядок списка
-          </div>
-          {SESSIONS_ORDERS.map((o) => (
-            <button key={o} className={`item${o === order ? ' current' : ''}`} role="menuitemradio" aria-checked={o === order} onClick={() => choose(o)}>
-              <span className="main">
-                <span>{capital(SESSIONS_ORDER_LABEL[o])}</span>
-              </span>
-              {o === order && <IcCheck size={16} className="check" />}
-            </button>
-          ))}
-        </div>
-      )}
+      {menuEl && (typeof document !== 'undefined' ? createPortal(menuEl, document.body) : menuEl)}
     </div>
   );
 }

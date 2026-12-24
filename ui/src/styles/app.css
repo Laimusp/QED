@@ -3729,6 +3729,16 @@ body.card-drag.card-drag-no * {
   top: calc(100% + 6px);
   bottom: auto;
 }
+/* PC «Прошлые чаты» portaled into `document.body` so `.sess-list` isolation cannot clip it (T-381) */
+.menu.past-chats.fixed {
+  position: fixed;
+  top: auto;
+  right: auto;
+  bottom: auto;
+}
+.menu.past-chats.fixed:not(.down) {
+  animation-name: pop-in-up;
+}
 .pc-head {
   flex: none;
   padding: 6px 10px 8px;
@@ -3785,6 +3795,7 @@ body.card-drag.card-drag-no * {
    segment's pill (`.seg button.on`); × at its right end, as on a tab, over the time. As wide as dragged (inline width) */
 .sess-list {
   position: relative;
+  z-index: 1;
   width: 300px;
   flex: none;
   display: flex;
@@ -3963,11 +3974,14 @@ body.card-drag.card-drag-no * {
   border-color: transparent;
   color: var(--fg-0);
 }
-/* its menu opens to the right of the button, over the session — the list is narrow */
-.sess-order .menu {
-  top: calc(100% + 4px);
-  left: 0;
+/* its menu opens to the right of the button, over the session — portaled to body so `.sess-list` isolation cannot clip it (T-381) */
+.menu.sess-order-menu {
+  position: fixed;
   right: auto;
+  bottom: auto;
+}
+.menu.sess-order-menu.up {
+  animation-name: pop-in-up;
 }
 /* the UI just typed into this session («Готово» → закрыть задачу): one background step, as the tab's */
 .sess-row.flash,

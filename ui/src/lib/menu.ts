@@ -163,3 +163,53 @@ export function photoMenuPlace(
   if (btn.bottom + MENU_GAP + menu.height <= floor) return { left, top: btn.bottom + MENU_GAP, up: false };
   return { left, top: Math.max(ceiling, floor - menu.height), up: true };
 }
+
+/**
+ * Where a fixed left-aligned dropdown menu opens on PC (SessionList `SessionsOrderButton`, T-381): left-aligned to
+ * `btn.left`, below `btn` by `MENU_GAP` if it fits, else above (`up: true`); fits on neither side — on the side with
+ * more room and scrolls inside (`maxH`). Clamped horizontally inside `MENU_AIR` of the viewport edges so narrow
+ * columns (`SESS_W_MIN`) and portaled menus stay inside the window.
+ */
+export function dropdownMenuPlace(
+  view: { width: number; height: number },
+  btn: { left: number; top: number; bottom: number },
+  menu: { width: number; height: number },
+): { left: number; top: number; up: boolean; maxH?: number } {
+  const maxLeft = Math.max(MENU_AIR, view.width - MENU_AIR - menu.width);
+  const left = Math.max(MENU_AIR, Math.min(Math.round(btn.left), maxLeft));
+  const below = Math.floor(view.height - btn.bottom - MENU_GAP - MENU_AIR);
+  const above = Math.floor(btn.top - MENU_GAP - MENU_AIR);
+  if (menu.height <= below) return { left, top: Math.round(btn.bottom + MENU_GAP), up: false };
+  if (menu.height <= above) return { left, top: Math.round(btn.top - MENU_GAP - menu.height), up: true };
+  if (above > below) return { left, top: MENU_AIR, up: true, maxH: Math.max(0, above) };
+  return { left, top: Math.round(btn.bottom + MENU_GAP), up: false, maxH: Math.max(0, below) };
+}
+
+/** «Прошлые чаты» PC popup size and viewport clearance (app.css `.menu.past-chats`, PastChats.tsx). */
+export const PAST_CHATS_WIDTH = 420;
+export const PAST_CHATS_MAX_H = 520;
+const PAST_CHATS_EDGE = 12;
+const PAST_CHATS_SIDE = 16;
+const PAST_CHATS_GAP = 6;
+
+/**
+ * Where the PC «Прошлые чаты» popup opens when portaled into `document.body` (PastChats.tsx, T-060, T-381):
+ * left-aligned to its trigger and clamped inside the window so right-side docks never clip it; vertically towards the
+ * larger free side — down from a top bar (`top`), up from a bottom bar (`bottom`, so height changes while loading or
+ * filtering grow upward without shifting the anchor edge).
+ */
+export function pastChatsPlace(
+  view: { width: number; height: number },
+  anchor: { left: number; top: number; bottom: number },
+): { left: number; down: boolean; top?: number; bottom?: number; room: number } {
+  const width = Math.min(PAST_CHATS_WIDTH, Math.max(0, view.width - 2 * PAST_CHATS_SIDE));
+  const maxLeft = Math.max(PAST_CHATS_SIDE, view.width - PAST_CHATS_SIDE - width);
+  const left = Math.max(PAST_CHATS_SIDE, Math.min(Math.round(anchor.left), maxLeft));
+  const above = Math.floor(anchor.top - PAST_CHATS_GAP - PAST_CHATS_EDGE);
+  const below = Math.floor(view.height - anchor.bottom - PAST_CHATS_GAP - PAST_CHATS_EDGE);
+  const down = above < below;
+  const room = Math.max(160, Math.min(PAST_CHATS_MAX_H, down ? below : above));
+  return down
+    ? { left, down: true, top: Math.round(anchor.bottom + PAST_CHATS_GAP), room }
+    : { left, down: false, bottom: Math.round(view.height - anchor.top + PAST_CHATS_GAP), room };
+}

@@ -1,5 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { PHONE_EDGE, anchorMenuPlace, menuPlace, menuWidth, photoMenuPlace, pointMenuPlace, visibleViewport, type ColumnBox } from './menu';
+import {
+  PAST_CHATS_MAX_H,
+  PHONE_EDGE,
+  anchorMenuPlace,
+  dropdownMenuPlace,
+  menuPlace,
+  menuWidth,
+  pastChatsPlace,
+  photoMenuPlace,
+  pointMenuPlace,
+  visibleViewport,
+  type ColumnBox,
+} from './menu';
 
 // numbers of the stand: window 1220×800 with the panel, columns 260 (the box 259 wide, the thin bar 10 px)
 const queue: ColumnBox = { left: 0, top: 161, width: 249, height: 318, bar: 10 }; // scrolls: the bar is there
@@ -174,5 +186,63 @@ describe('anchorMenuPlace preferUp & visualViewport (T-325 phone «+ Чат»)',
       height: 844,
     });
     expect(visibleViewport({ innerWidth: 390, innerHeight: 844 })).toEqual({ left: 0, top: 0, width: 390, height: 844 });
+  });
+});
+
+describe('T-381: portaled PC dropdown menus in «Сессии» and dock', () => {
+  it('dropdownMenuPlace opens below left-aligned across narrow «Сессии» edge and clamps to viewport', () => {
+    const view = { width: 1440, height: 900 };
+    const menu = { width: 224, height: 170 };
+    // narrow 240 px SessionList: button at x=88, menu extends across x=240 into dock-main without clipping
+    expect(dropdownMenuPlace(view, { left: 88, top: 56, bottom: 88 }, menu)).toEqual({ left: 88, top: 92, up: false });
+    // near right edge of viewport: clamped inside MENU_AIR = 4
+    expect(dropdownMenuPlace(view, { left: 1300, top: 56, bottom: 88 }, menu)).toEqual({ left: 1212, top: 92, up: false });
+    // near bottom edge: flips upward above trigger
+    expect(dropdownMenuPlace(view, { left: 88, top: 820, bottom: 852 }, menu)).toEqual({ left: 88, top: 646, up: true });
+    // very short viewport: picks side with more room and scrolls with maxH
+    expect(dropdownMenuPlace({ width: 1440, height: 220 }, { left: 88, top: 56, bottom: 88 }, menu)).toEqual({
+      left: 88,
+      top: 92,
+      up: false,
+      maxH: 124,
+    });
+    expect(dropdownMenuPlace({ width: 1440, height: 220 }, { left: 88, top: 160, bottom: 192 }, menu)).toEqual({
+      left: 88,
+      top: 4,
+      up: true,
+      maxH: 152,
+    });
+  });
+
+  it('pastChatsPlace opens down from «Сессии», up from bottom dock, and clamps left in right dock', () => {
+    const view = { width: 1440, height: 900 };
+    // «Сессии» top header (300 px list): button near right edge at x=260, opens downward over dock-main
+    expect(pastChatsPlace(view, { left: 260, top: 56, bottom: 88 })).toEqual({
+      left: 260,
+      down: true,
+      top: 94,
+      room: PAST_CHATS_MAX_H,
+    });
+    // bottom dock bar: opens upward anchored by bottom so async loading grows up without jumping
+    expect(pastChatsPlace(view, { left: 410, top: 856, bottom: 888 })).toEqual({
+      left: 410,
+      down: false,
+      bottom: 50,
+      room: PAST_CHATS_MAX_H,
+    });
+    // right-side dock near viewport right edge: clamped 16 px inside right edge
+    expect(pastChatsPlace(view, { left: 1120, top: 56, bottom: 88 })).toEqual({
+      left: 1004,
+      down: true,
+      top: 94,
+      room: PAST_CHATS_MAX_H,
+    });
+    // short window: caps room to free height with 160 px floor
+    expect(pastChatsPlace({ width: 1440, height: 400 }, { left: 260, top: 56, bottom: 88 })).toEqual({
+      left: 260,
+      down: true,
+      top: 94,
+      room: 294,
+    });
   });
 });

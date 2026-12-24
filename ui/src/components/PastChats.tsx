@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { PastChat } from '@shared/api';
 import { LOOSE_REF } from '@shared/labels';
 import { ApiError, rest } from '../api';
 import { exclusive, resumeBusy, resumeChat } from '../actions';
 import { IcHistory, IcSearch, IcState } from '../icons2';
+import { PAST_CHATS_MAX_H, pastChatsPlace } from '../lib/menu';
 import { filterPastChats, pastChatName, pastChatsError } from '../lib/text';
 import { clock, relTime } from '../lib/time';
 import { isLive, sessionsById, useStore } from '../store';
@@ -11,9 +13,6 @@ import { glyphTitle } from '../lib/agent';
 
 /** From this many chats the list gets a search field: a shorter one is read at a glance. */
 export const PAST_CHATS_SEARCH_FROM = 8;
-/** The list's height at most (PC), and the air it keeps from the window's edge. */
-const PAST_CHATS_MAX_H = 520;
-const EDGE = 12;
 
 /**
  * «Прошлые чаты» (T-060, ui/design/past-chats.md): a button on the terminals' bar next to «+» and, under it, the chats without a task
@@ -28,8 +27,9 @@ export function PastChats({ phone, words = false }: { phone: boolean; words?: bo
   const [query, setQuery] = useState('');
   /** the list opens towards the larger free side: up from the bar at the bottom, down from it at the top (whole screen);
    *  `room` — the height that side has, the list not taller (a low window, a high dock) */
-  const [place, setPlace] = useState<{ down: boolean; room: number }>({ down: false, room: PAST_CHATS_MAX_H });
+  const [place, setPlace] = useState<ReturnType<typeof pastChatsPlace>>({ left: 0, down: false, bottom: 0, room: PAST_CHATS_MAX_H });
   const wrap = useRef<HTMLDivElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
   const sessions = useStore((s) => s.sessions);
   const root = useStore((s) => s.repo?.root ?? null);
@@ -51,7 +51,9 @@ export function PastChats({ phone, words = false }: { phone: boolean; words?: bo
       .then((r) => alive && setChats(r.chats))
       .catch((e) => alive && setError(pastChatsError(e instanceof ApiError ? e.status : null, String((e as Error)?.message ?? e))));
     const onDown = (e: PointerEvent) => {
-      if (wrap.current && !wrap.current.contains(e.target as Node)) setOpen(false);
+      const t = e.target as Node | null;
+      if (t && (wrap.current?.contains(t) || menu.current?.contains(t))) return;
+      setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -69,12 +71,20 @@ export function PastChats({ phone, words = false }: { phone: boolean; words?: bo
   }, [open]);
 
   useLayoutEffect(() => {
-    if (!open || !wrap.current || phone) return;
-    const r = wrap.current.getBoundingClientRect();
-    const above = r.top - EDGE;
-    const below = window.innerHeight - r.bottom - EDGE;
-    const down = above < below;
-    setPlace({ down, room: Math.max(160, Math.min(PAST_CHATS_MAX_H, down ? below : above)) });
+    if (!open || phone) return;
+    const measure = () => {
+      const el = wrap.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) {
+        setOpen(false);
+        return;
+      }
+      setPlace(pastChatsPlace({ width: window.innerWidth, height: window.innerHeight }, r));
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
   }, [open, phone]);
 
   const byId = useMemo(() => sessionsById(sessions), [sessions]);
@@ -98,6 +108,69 @@ export function PastChats({ phone, words = false }: { phone: boolean; words?: bo
     void exclusive(resumeBusy(c.session_id), () => resumeChat(c.session_id, c.loose === true));
   };
 
+  const popup = open && (
+    <div
+      ref={menu}
+      className={`menu past-chats${phone ? '' : ' fixed'}${place.down ? ' down' : ''}`}
+      style={
+        phone
+          ? undefined
+          : {
+              left: place.left,
+              ...(place.down ? { top: place.top } : { bottom: place.bottom }),
+              maxHeight: place.room,
+            }
+      }
+      role="dialog"
+      aria-label="Прошлые чаты"
+    >
+      {(error || chats?.length !== 0) && <div className="pc-head">Прошлые чаты</div>}
+      {searchable && (
+        <label className="search pc-search">
+          <IcSearch size={18} />
+          <input
+            ref={field}
+            value={query}
+            placeholder="Найти чат"
+            aria-label="Найти чат"
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && rows[0]) pick(rows[0]);
+            }}
+          />
+        </label>
+      )}
+      <div className="pc-list" role="list">
+        {error && <div className="errors pc-error">{error}</div>}
+        {!error && chats === null && <div className="pc-empty">Загружаю…</div>}
+        {!error && chats !== null && chats.length === 0 && <div className="pc-empty">Прошлых чатов нет</div>}
+        {!error && chats !== null && chats.length > 0 && rows.length === 0 && <div className="pc-empty">Чатов со словами «{query.trim()}» нет</div>}
+        {rows.map((c) => {
+          // a live chat is always among the board's sessions (the server lists every live one)
+          const live = isLive(byId.get(c.session_id));
+          const name = pastChatName(c);
+          return (
+            <button
+              key={c.session_id}
+              className="item pc-row"
+              role="listitem"
+              disabled={busy.has(resumeBusy(c.session_id))}
+              title={`${name}${c.loose ? ` · ${LOOSE_REF}` : ''} · начат ${clock(c.started)}${live ? ' · идёт сейчас' : ''}`}
+              onClick={() => pick(c)}
+            >
+              <span className="pc-name">{name}</span>
+              <span className="pc-when">
+                {live && <IcState state={c.state} title={glyphTitle(byId.get(c.session_id), c.state)} />}
+                {/* a chat without a project (T-200): it goes on there, not in the open project */}
+                {c.loose ? `${LOOSE_REF} · ${relTime(c.used)}` : relTime(c.used)}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+
   return (
     <div className={`menu-wrap past-chats-wrap${phone ? ' phone' : ''}`} ref={wrap}>
       {/* `words`: the button of the phone's list of sessions (T-135) — with its words, as «+ Чат» beside it */}
@@ -117,54 +190,7 @@ export function PastChats({ phone, words = false }: { phone: boolean; words?: bo
           <IcHistory />
         </button>
       )}
-      {open && (
-        <div className={`menu past-chats${place.down ? ' down' : ''}`} style={phone ? undefined : { maxHeight: place.room }} role="dialog" aria-label="Прошлые чаты">
-          {(error || chats?.length !== 0) && <div className="pc-head">Прошлые чаты</div>}
-          {searchable && (
-            <label className="search pc-search">
-              <IcSearch size={18} />
-              <input
-                ref={field}
-                value={query}
-                placeholder="Найти чат"
-                aria-label="Найти чат"
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && rows[0]) pick(rows[0]);
-                }}
-              />
-            </label>
-          )}
-          <div className="pc-list" role="list">
-            {error && <div className="errors pc-error">{error}</div>}
-            {!error && chats === null && <div className="pc-empty">Загружаю…</div>}
-            {!error && chats !== null && chats.length === 0 && <div className="pc-empty">Прошлых чатов нет</div>}
-            {!error && chats !== null && chats.length > 0 && rows.length === 0 && <div className="pc-empty">Чатов со словами «{query.trim()}» нет</div>}
-            {rows.map((c) => {
-              // a live chat is always among the board's sessions (the server lists every live one)
-              const live = isLive(byId.get(c.session_id));
-              const name = pastChatName(c);
-              return (
-                <button
-                  key={c.session_id}
-                  className="item pc-row"
-                  role="listitem"
-                  disabled={busy.has(resumeBusy(c.session_id))}
-                  title={`${name}${c.loose ? ` · ${LOOSE_REF}` : ''} · начат ${clock(c.started)}${live ? ' · идёт сейчас' : ''}`}
-                  onClick={() => pick(c)}
-                >
-                  <span className="pc-name">{name}</span>
-                  <span className="pc-when">
-                    {live && <IcState state={c.state} title={glyphTitle(byId.get(c.session_id), c.state)} />}
-                    {/* a chat without a project (T-200): it goes on there, not in the open project */}
-                    {c.loose ? `${LOOSE_REF} · ${relTime(c.used)}` : relTime(c.used)}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
+      {!phone && typeof document !== 'undefined' ? (popup ? createPortal(popup, document.body) : null) : popup}
     </div>
   );
 }

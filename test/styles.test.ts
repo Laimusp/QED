@@ -128,4 +128,33 @@ describe('стили доски', () => {
     expect(raw).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
     expect(raw).toMatch(/\[data-wnmotion='off'\]\s*\.wn-dust\s+i\s*\{\s*top:\s*var\(--still\);/);
   });
+
+  it('меню из списка «Сессии» вынесены поверх окна чата, а изоляция зимнего фона сохранена (T-381)', () => {
+    const app = rules(fs.readFileSync(path.join(styles, 'app.css'), 'utf8'));
+    const winter = rules(fs.readFileSync(path.join(styles, 'winter.css'), 'utf8'));
+    const components = path.resolve(styles, '..', 'components');
+
+    // WinterWorld keeps isolation on `.sess-list` so its z-index: -1 backdrop paints above `.sess-list` background
+    expect(winter.some((r) => r.selector.includes('.sess-list') && /isolation:\s*isolate;/.test(r.body))).toBe(true);
+    // `.sess-list` sits at z-index: 1 inside `.dock` (z-index: 20) so `.sess-resizer` is not covered by `.dock-main`
+    expect(app.find((r) => r.selector === '.sess-list')?.body ?? '').toMatch(/z-index:\s*1;/);
+    expect(app.find((r) => r.selector === '.app.dock-sessions .dock')?.body ?? '').toMatch(/z-index:\s*20;/);
+    expect(app.find((r) => r.selector === '.menu')?.body ?? '').toMatch(/z-index:\s*40;/);
+
+    // All three SessionList popups use fixed positioning when portaled into `document.body`
+    expect(app.find((r) => r.selector === '.menu.ctx-menu')?.body ?? '').toMatch(/position:\s*fixed;/);
+    expect(app.find((r) => r.selector === '.menu.past-chats.fixed')?.body ?? '').toMatch(/position:\s*fixed;/);
+    expect(app.find((r) => r.selector === '.menu.sess-order-menu')?.body ?? '').toMatch(/position:\s*fixed;/);
+
+    // Component wiring: SessionList portals AgentLaunchMenu and SessionsOrderButton; PastChats portals on PC only;
+    // modal NewTask dialog keeps AgentLaunchMenu unportaled (D-2026-11-26-T289)
+    const sessionList = fs.readFileSync(path.join(components, 'SessionList.tsx'), 'utf8');
+    expect(sessionList).toMatch(/<AgentLaunchMenu[\s\S]*?\bportal\b[\s\S]*?\/>/);
+    expect(sessionList).toMatch(/createPortal\(menuEl,\s*document\.body\)/);
+    const pastChats = fs.readFileSync(path.join(components, 'PastChats.tsx'), 'utf8');
+    expect(pastChats).toMatch(/!phone\s*&&\s*typeof document !== 'undefined'\s*\?\s*\(popup \? createPortal\(popup,\s*document\.body\)/);
+    const newTask = fs.readFileSync(path.join(components, 'NewTask.tsx'), 'utf8');
+    const newTaskMenu = newTask.match(/<AgentLaunchMenu[\s\S]*?\/>/)?.[0] ?? '';
+    expect(newTaskMenu).not.toMatch(/\bportal\b/);
+  });
 });
