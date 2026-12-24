@@ -239,6 +239,118 @@ describe('agy server run', () => {
     expect(rows.at(-1)).toMatchObject({ sessionUpdate: 'plan', entries: [{ content: 'go', status: 'completed' }] });
   });
 
+  it('T-382: preserves call_mcp_tool and CORTEX_STEP_TYPE_MCP_TOOL outputs while keeping non-MCP generic outputs out of the journal', () => {
+    const rows: Array<Record<string, unknown>> = [];
+    const j = new StepJournal(r => rows.push(r));
+    const attachArgs = JSON.stringify({ ServerName: 'qed', ToolName: 'attach_file', Arguments: { files: ['/work/report.txt'], caption: 'Отчёт' } });
+    const markerText = 'Прикреплено в чат (1):\n- report.txt (1 КБ) — /work/report.txt\n[qed-attachment:att_11111111-1111-4111-8111-111111111111]';
+
+    // 1) Lazy call_mcp_tool (CORTEX_STEP_TYPE_GENERIC): empty while running, clean text with marker once DONE
+    j.apply(1, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_RUNNING',
+      metadata: { toolCall: { id: 'mcp-1', name: 'call_mcp_tool', argumentsJson: attachArgs } },
+      generic: { result: { result: 'partial should stay hidden' } },
+    }, false);
+    expect(rows.at(-1)).toMatchObject({ sessionUpdate: 'tool_call', toolCallId: 'mcp-1', status: 'in_progress', content: [], rawOutput: { output: '' } });
+
+    j.apply(1, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'mcp-1', name: 'call_mcp_tool', argumentsJson: attachArgs } },
+      generic: {
+        result: {
+          result: `Created At: 2026-12-24T20:00:00.123Z\nCompleted At: 2026-12-24T20:00:00.456Z\nDuration: 333ms\n\n${markerText}`,
+        },
+      },
+    }, false);
+    expect(rows.at(-1)).toMatchObject({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'mcp-1',
+      name: 'call_mcp_tool',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: markerText } }],
+      rawOutput: { output: markerText },
+    });
+
+    // 2) default_api: prefix and other MCP tools (e.g. list_agents / wait_agent) also preserve text
+    j.apply(2, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'mcp-2', name: 'default_api:call_mcp_tool', argumentsJson: '{"ServerName":"qed","ToolName":"list_agents","Arguments":{}}' } },
+      generic: { result: { result: 'Роли: нет' } },
+    }, false);
+    expect(rows.at(-1)).toMatchObject({
+      toolCallId: 'mcp-2',
+      name: 'call_mcp_tool',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'Роли: нет' } }],
+      rawOutput: { output: 'Роли: нет' },
+    });
+
+    // 3) Direct CORTEX_STEP_TYPE_MCP_TOOL step with resultString and resultUri
+    j.apply(3, {
+      type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      mcpTool: {
+        serverName: 'qed',
+        toolCall: { id: 'mcp-3', name: 'attach_file', argumentsJson: '{"files":["/work/report.txt"]}' },
+        resultString: markerText,
+      },
+    }, false);
+    expect(rows.at(-1)).toMatchObject({
+      toolCallId: 'mcp-3',
+      name: 'mcp__qed__attach_file',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: markerText } }],
+      rawOutput: { output: markerText },
+    });
+
+    j.apply(4, {
+      type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'mcp-4', name: 'mcp_qed_wait_agent', argumentsJson: '{}' } },
+      mcpTool: { serverName: 'qed', resultUri: 'file:///tmp/big-output.txt' },
+    }, false);
+    expect(rows.at(-1)).toMatchObject({
+      toolCallId: 'mcp-4',
+      name: 'mcp_qed_wait_agent',
+      status: 'completed',
+      rawOutput: { output: 'The output was large and was saved to: file:///tmp/big-output.txt' },
+    });
+
+    // 4) Failed MCP step reports step.error text with status failed
+    j.apply(5, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_ERROR',
+      metadata: { toolCall: { id: 'mcp-5', name: 'call_mcp_tool', argumentsJson: attachArgs } },
+      error: { shortError: 'файл не найден' },
+      generic: {},
+    }, false);
+    expect(rows.at(-1)).toMatchObject({
+      toolCallId: 'mcp-5',
+      status: 'failed',
+      rawOutput: { output: 'файл не найден' },
+    });
+
+    // 5) Non-MCP generic steps (read_file, invoke_subagent) must NOT dump generic.result.result into the journal
+    j.apply(6, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'read-1', name: 'read_file', argumentsJson: '{"Path":"/work/a.ts"}' } },
+      generic: { result: { result: 'huge file body that should not bloat journal' } },
+    }, false);
+    expect(rows.at(-1)).toMatchObject({ toolCallId: 'read-1', content: [], rawOutput: { output: '' } });
+
+    j.apply(7, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'sub-1', name: 'invoke_subagent', argumentsJson: '{"Prompt":"check"}' } },
+      generic: { result: { result: 'Launched subagent background id' } },
+    }, false);
+    expect(rows.at(-1)).toMatchObject({ toolCallId: 'sub-1', content: [], rawOutput: { output: '' } });
+  });
+
   it('updates the correct indexed text and thought across steering, late edits, self turns and replay', () => {
     const chat = new AgyConversation({ cwd: tmp(), files: () => [] });
     let s = 0;

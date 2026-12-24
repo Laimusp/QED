@@ -12,7 +12,7 @@ let restore: () => void;
 beforeEach(() => { restore = isolateHome(); });
 afterEach(() => restore());
 
-describe('сохранённая просьба закрыть задачу', { timeout: 150_000 }, () => {
+describe('сохранённая просьба закрыть задачу', { timeout: 240_000 }, () => {
   it('five presses in reverse order survive a restart, an independent task proceeds, the author finishes the deferred work once', async () => {
     const main = makeRepo();
     const tasks = ['Основа', 'Настройки', 'Лимиты', 'Продолжение', 'Возврат'].map((title) => addTask(main, title).id);

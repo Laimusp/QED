@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { describe, expect, it } from 'vitest';
-import { CONHOST_CLOSE_DELAY_MS, closeConptyHost, PtyManager, PtySpawnError, ScrollbackRing } from './pty.js';
+import { describe, expect, it, vi } from 'vitest';
+import { CONHOST_CLOSE_DELAY_MS, closeConptyHost, extendConptyConnectionTimeout, PtyManager, PtySpawnError, ScrollbackRing } from './pty.js';
 
 const WIN = process.platform === 'win32';
 const ECHO = WIN ? { file: 'cmd.exe', args: ['/c', 'echo HELLO'] } : { file: 'sh', args: ['-c', 'echo HELLO'] };
@@ -165,6 +165,42 @@ describe('PtyManager', () => {
     expect(calls).toEqual(['worker']);
     expect(() => closeConptyHost(pty({ _inSocket: { destroy: () => calls.push('in') } }))).not.toThrow();
     expect(() => closeConptyHost(pty(undefined))).not.toThrow();
+  });
+
+  it('extendConptyConnectionTimeout replaces node-pty 5 s connect timer and tolerates missing private fields', () => {
+    vi.useFakeTimers();
+    try {
+      const errors: string[] = [];
+      const agent: {
+        _connectionTimeout?: NodeJS.Timeout;
+        _pendingPtyInfo?: { pty: number };
+        _failPtyConnection: (err: Error) => void;
+      } = {
+        _pendingPtyInfo: { pty: 1 },
+        _failPtyConnection(err: Error) {
+          if (!this._pendingPtyInfo) return;
+          this._pendingPtyInfo = undefined;
+          if (this._connectionTimeout) {
+            clearTimeout(this._connectionTimeout);
+            this._connectionTimeout = undefined;
+          }
+          errors.push(err.message);
+        },
+      };
+      agent._connectionTimeout = setTimeout(() => agent._failPtyConnection(new Error('old 5s')), 5_000);
+      const fakePty = { _agent: agent } as unknown as Parameters<typeof extendConptyConnectionTimeout>[0];
+      expect(extendConptyConnectionTimeout(fakePty, 30_000)).toBe(true);
+      vi.advanceTimersByTime(10_000);
+      expect(errors).toEqual([]);
+      vi.advanceTimersByTime(20_000);
+      expect(errors).toEqual(['Timed out waiting for ConPTY output worker']);
+
+      // Tolerates builds without WindowsPtyAgent internals
+      expect(extendConptyConnectionTimeout({} as unknown as Parameters<typeof extendConptyConnectionTimeout>[0], 30_000)).toBe(false);
+      expect(extendConptyConnectionTimeout({ _agent: {} } as unknown as Parameters<typeof extendConptyConnectionTimeout>[0], 30_000)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('refuses a duplicate live id', async () => {

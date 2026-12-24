@@ -56,12 +56,55 @@ export function approval(step: AgyStep): Obj | null {
   return null;
 }
 
+const STEP_OUTPUT_PREFIX_RE = /^(?:(?:Created At|Completed At): \d{4}-\d{2}-\d{2}T\S+\r?\n|Duration: (?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h))+\r?\n)+(?:\r?\n)?/;
+
+function stripStepOutputPrefixes(raw: string): string {
+  const cleaned = raw.replace(STEP_OUTPUT_PREFIX_RE, '');
+  return cleaned || raw;
+}
+
+function stepErrorText(step: AgyStep): string {
+  const err = step.error;
+  if (!err) return '';
+  return str(err.userErrorMessage) || str(err.shortError) || str(err.modelErrorMessage) || str(err.fullError);
+}
+
+/** Extracts text output from agy 1.6 MCP steps (`CORTEX_STEP_TYPE_MCP_TOOL` or `CORTEX_STEP_TYPE_GENERIC` `call_mcp_tool` / `mcp_*`). */
+function mcpStepOutput(step: AgyStep, toolName: string): string {
+  const mcp = step.mcpTool;
+  if (mcp) {
+    const inline = str(mcp.resultString);
+    if (inline) return stripStepOutputPrefixes(inline);
+    const uri = str(mcp.resultUri);
+    if (uri) return `The output was large and was saved to: ${uri}`;
+  }
+  if (toolName !== 'call_mcp_tool' && !toolName.startsWith('mcp_')) return '';
+  const result = step.generic?.result;
+  if (typeof result === 'string' && result) return stripStepOutputPrefixes(result);
+  if (isObj(result)) {
+    const inline = str(result.result);
+    if (inline) return stripStepOutputPrefixes(inline);
+    const uri = str(result.fullOutputUri);
+    if (uri) return `The output was large and was saved to: ${uri}`;
+  }
+  return '';
+}
+
 function tool(step: AgyStep, index: number, status: string): Obj | null {
-  const call = step.metadata?.toolCall;
-  if (!call?.id || !call.name) return null;
+  const baseCall = step.metadata?.toolCall ?? step.mcpTool?.toolCall;
+  const modCall = step.metadata?.modifiedToolCall;
+  const callId = modCall?.id || baseCall?.id;
+  const rawName = modCall?.name || baseCall?.name;
+  const argsJson = modCall?.argumentsJson || baseCall?.argumentsJson;
+  if (!callId || !rawName) return null;
+  const cleanName = rawName.replace(/^default_api:/, '');
+  const name =
+    step.mcpTool?.serverName && cleanName !== 'call_mcp_tool' && !cleanName.startsWith('mcp_')
+      ? `mcp__${step.mcpTool.serverName}__${cleanName}`
+      : cleanName;
   let rawInput: Obj = {};
   try {
-    const args = JSON.parse(call.argumentsJson || '{}');
+    const args = JSON.parse(argsJson || '{}');
     if (isObj(args)) rawInput = args;
   } catch { /* a partial argument */ }
   const questions: Question[] = step.askQuestion?.questions ?? [];
@@ -82,13 +125,19 @@ function tool(step: AgyStep, index: number, status: string): Obj | null {
   }
   const command = step.runCommand;
   const combined = command?.combinedOutput ?? command?.combinedOutputSnapshot;
-  // Persist the command result once, instead of duplicating a growing stdout and argv on every frame.
-  const output = status === 'in_progress' ? '' : clip(str(command?.output) ||
+  // Persist the tool result once, instead of duplicating a growing stdout and argv on every frame.
+  const rawOutputText = status === 'in_progress' ? '' : (
+    str(command?.output) ||
     (isObj(combined) ? str(combined.full) || str(combined.truncated) : str(combined)) ||
-    str(step.generic?.output) || str(step.metadata?.toolCallOutput));
+    mcpStepOutput(step, cleanName) ||
+    str(step.generic?.output) ||
+    str(step.metadata?.toolCallOutput) ||
+    (status === 'failed' ? stepErrorText(step) : '')
+  );
+  const output = rawOutputText ? clip(rawOutputText) : '';
   if (output) content.push({ type: 'content', content: { type: 'text', text: output } });
   return {
-    toolCallId: call.id, name: call.name, rawInput, status, content,
+    toolCallId: callId, name, rawInput, status, content,
     rawOutput: { output, exit_code: command?.exitCode, ...(Object.keys(answers).length ? { answers } : {}) },
   };
 }

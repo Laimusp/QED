@@ -189,9 +189,40 @@ export interface PtyManager {
 }
 
 export const PID_POLL_MS = 25;
-export const PID_POLL_MAX = 400; // 10 s
+export const PID_POLL_MAX = 1_200; // 30 s (matches CONPTY_CONNECT_TIMEOUT_MS)
 /** After the child exits: node-pty flushes the last output for 1 s, then the ConPTY host may go (see closeConptyHost). */
 export const CONHOST_CLOSE_DELAY_MS = 2_000;
+/**
+ * Budget for Windows ConPTY's output worker (`conoutSocketWorker`) to start and connect before aborting the pty.
+ * `@lydell/node-pty` hardcodes 5 s (`WindowsPtyAgent`), which under heavy parallel load on Windows aborts healthy
+ * sessions with exit code -1 while their worker thread is still booting.
+ */
+export const CONPTY_CONNECT_TIMEOUT_MS = 30_000;
+
+/**
+ * Replaces `@lydell/node-pty`'s hardcoded 5 s Windows ConPTY worker-connect timeout (`WindowsPtyAgent._connectionTimeout`)
+ * with `timeoutMs` so heavy CPU/disk contention does not kill a newly spawned session at 5 s with exit code -1.
+ * Private node-pty fields — absent in another build → false (no-op).
+ */
+export function extendConptyConnectionTimeout(p: IPty, timeoutMs = CONPTY_CONNECT_TIMEOUT_MS): boolean {
+  const agent = (p as unknown as {
+    _agent?: {
+      _connectionTimeout?: NodeJS.Timeout;
+      _pendingPtyInfo?: unknown;
+      _failPtyConnection?: (err: Error) => void;
+    };
+  })._agent;
+  if (!agent?._connectionTimeout || !agent._pendingPtyInfo || typeof agent._failPtyConnection !== 'function') {
+    return false;
+  }
+  clearTimeout(agent._connectionTimeout);
+  const timer = setTimeout(() => {
+    agent._failPtyConnection?.(new Error('Timed out waiting for ConPTY output worker'));
+  }, timeoutMs);
+  timer.unref?.();
+  agent._connectionTimeout = timer;
+  return true;
+}
 
 /**
  * node-pty's own word that the process ended: set at the exit itself, ~1 s before `onExit` (its output is flushed
@@ -258,6 +289,7 @@ export class PtyManager extends EventEmitter implements PtyBackend {
     } catch (e) {
       throw new PtySpawnError(spawnErrorText((e as Error).message ?? '', o.file), o.file);
     }
+    if (process.platform === 'win32') extendConptyConnectionTimeout(p);
     let mirror: TerminalMirror | null = null;
     try {
       mirror = new TerminalMirror(o.cols, o.rows);

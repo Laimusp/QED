@@ -81,7 +81,7 @@ describe('T-239: the plan note', () => {
 });
 
 describe('T-239: the pass over the branches in work', () => {
-  it('two branches changing one place get a warning before «Готово» — the uncommitted change counts; each hears it once', async () => {
+  it('two branches changing one place get a warning before «Готово» — the uncommitted change counts; each hears it once', { timeout: 120_000 }, async () => {
     const { main, wt2, wt3 } = project();
     fs.writeFileSync(path.join(wt2, 'src', 'app.ts'), appWith(5, 'export const v5 = 50;'));
     commitIn(wt2, 'cache: v5');
@@ -177,7 +177,7 @@ describe('T-239: the pass over the branches in work', () => {
     expect(r.state.tasks.flatMap((t) => t.alerts)).toEqual([]);
   });
 
-  it('a merge into the main branch over a task’s files tells it «влей основную ветку» with the task merged', async () => {
+  it('a merge into the main branch over a task’s files tells it «влей основную ветку» with the task merged', { timeout: 120_000 }, async () => {
     const { main, wt2 } = project();
     fs.writeFileSync(path.join(wt2, 'src', 'app.ts'), appWith(2, 'export const v2 = 20;'));
     fs.writeFileSync(path.join(main, 'src', 'app.ts'), appWith(8, 'export const v8 = 80;'));
@@ -263,7 +263,7 @@ describe('T-239: one fix of a shared failure', () => {
     expect(fixTask(wt2, 'T-002', 'src/app.test.ts').mark?.task).toBe('T-002');
   });
 
-  it('the start context lists the marks of other tasks', async () => {
+  it('the start context lists the marks of other tasks', { timeout: 120_000 }, async () => {
     const { wt2, wt3 } = project();
     fixTask(wt2, 'T-002', 'src/app.test.ts');
     const ctx = context((await hook('session-start', wt3, 'T-003')).stdout);

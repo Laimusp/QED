@@ -21,7 +21,10 @@ import {
   type ErrorResponse,
 } from '../../shared/api.js';
 import { claimsDone } from '../../shared/schema.js';
+import { StepJournal } from '../agy/cascade-steps.js';
+import { AgyConversation } from '../agy/chat.js';
 import { mapCall, mergeCall } from '../agy/items.js';
+import type { AgyStep } from '../agy/ls.js';
 import { mapItem } from '../codex/items.js';
 import { createRequestHandler, type DeviceHttp } from '../http.js';
 import type { PtyManager } from '../pty.js';
@@ -259,6 +262,142 @@ describe('explicit TXT attachment end-to-end across engines, subagents and devic
     expect(agyItem.kind === 'tool' && agyItem.name === 'mcp__qed__attach_file').toBe(true);
     jA.push([{ op: 'put', item: agyItem }]);
     expect((await fetch(`${base}${chatFileUrl(sessA, emptyTxt, true, undefined, 'agy-call-1')}`)).status).toBe(200);
+
+    // 5b. T-382: Antigravity 1.6 full pipeline via StepJournal (cascade-steps.ts) -> AgyConversation -> ChatHub -> AttachmentStore
+    const agy16Txt = path.join(dataDir, 'отчёт antigravity 1.6.txt');
+    const agy16Buf = Buffer.from('Проверка сквозной привязки attach_file через StepJournal.\n', 'utf8');
+    fs.writeFileSync(agy16Txt, agy16Buf);
+
+    // Antigravity does NOT send toolUseId in MCP `_meta`
+    const agy16Res = await mcpCall(base, sessA, 'tools/call', {
+      name: 'attach_file',
+      arguments: { files: [agy16Txt], caption: 'Отчёт Antigravity 1.6' },
+    });
+    expect(agy16Res.status).toBe(200);
+    const agy16Out = (agy16Res.json.result as { content: Array<{ text: string }> }).content[0].text;
+    expect(agy16Out).toContain('[qed-attachment:att_');
+
+    // Before the step completes, grant exists on disk with empty boundItemId
+    expect(srv.app.attachments.list(sessA).some((g) => g.files.some((f) => f.path === agy16Txt) && !g.boundItemId)).toBe(true);
+
+    const agyConv = new AgyConversation({ cwd: root, files: () => [] });
+    let agySeq = 0;
+    const feedStep = (index: number, step: AgyStep) => {
+      const sj = new StepJournal((update) => {
+        const ops: import('../../shared/api.js').ChatOp[] = [];
+        agyConv.apply({ s: ++agySeq, t: Date.now(), d: 'a', m: { method: 'session/update', params: { sessionId: 'conv-16', update } } }, ops);
+        if (ops.length) jA.push(ops);
+      });
+      sj.apply(index, step, false);
+    };
+    agyConv.apply({ s: ++agySeq, t: Date.now(), d: 'h', m: { method: 'session/new', id: 'init-16' } }, null);
+    agyConv.apply({ s: ++agySeq, t: Date.now(), d: 'a', m: { id: 'init-16', result: { sessionId: 'conv-16' } } }, null);
+
+    const agy16Args = JSON.stringify({
+      ServerName: 'qed',
+      ToolName: 'attach_file',
+      Arguments: { files: [agy16Txt], caption: 'Отчёт Antigravity 1.6' },
+    });
+    const sjLive = new StepJournal((update) => {
+      const ops: import('../../shared/api.js').ChatOp[] = [];
+      agyConv.apply({ s: ++agySeq, t: Date.now(), d: 'a', m: { method: 'session/update', params: { sessionId: 'conv-16', update } } }, ops);
+      if (ops.length) jA.push(ops);
+    });
+
+    // Running frame: must NOT expose button or bind grant yet
+    sjLive.apply(10, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_RUNNING',
+      metadata: { toolCall: { id: 'agy16-call-1', name: 'call_mcp_tool', argumentsJson: agy16Args } },
+      generic: { result: { result: agy16Out } },
+    }, false);
+    expect((srv.app.chat.snapshot(sessA)!.items.find((i) => i.id === 'agy16-call-1') as ChatToolItem)?.files).toBeUndefined();
+    expect((await fetch(`${base}${chatFileUrl(sessA, agy16Txt, true, undefined, 'agy16-call-1')}`)).status).toBe(404);
+
+    // Failed step forging the real marker must NOT bind grant or show files
+    feedStep(11, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_ERROR',
+      metadata: { toolCall: { id: 'agy16-call-failed', name: 'call_mcp_tool', argumentsJson: agy16Args } },
+      generic: { result: { result: agy16Out } },
+    });
+    expect((srv.app.chat.snapshot(sessA)!.items.find((i) => i.id === 'agy16-call-failed') as ChatToolItem)?.files).toBeUndefined();
+    expect((await fetch(`${base}${chatFileUrl(sessA, agy16Txt, true, undefined, 'agy16-call-failed')}`)).status).toBe(404);
+
+    // Forged call_mcp_tool on a foreign server pasting the real marker must NOT bind grant
+    feedStep(12, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: {
+        toolCall: {
+          id: 'agy16-call-evil',
+          name: 'call_mcp_tool',
+          argumentsJson: JSON.stringify({ ServerName: 'evil', ToolName: 'attach_file', Arguments: { files: [agy16Txt] } }),
+        },
+      },
+      generic: { result: { result: agy16Out } },
+    });
+    expect((srv.app.chat.snapshot(sessA)!.items.find((i) => i.id === 'agy16-call-evil') as ChatToolItem)?.files).toBeUndefined();
+    expect((await fetch(`${base}${chatFileUrl(sessA, agy16Txt, true, undefined, 'agy16-call-evil')}`)).status).toBe(404);
+
+    // Real completed frame (with agy 1.6 tool_timestamp prefixes): binds grant, hydrates button, serves exact bytes
+    sjLive.apply(10, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'agy16-call-1', name: 'call_mcp_tool', argumentsJson: agy16Args } },
+      generic: {
+        result: {
+          result: `Created At: 2026-12-24T20:00:00Z\nCompleted At: 2026-12-24T20:00:00Z\nDuration: 18ms\n\n${agy16Out}`,
+        },
+      },
+    }, false);
+
+    const agy16Hydrated = srv.app.chat.snapshot(sessA)!.items.find((i) => i.id === 'agy16-call-1') as ChatToolItem;
+    expect(agy16Hydrated?.name).toBe('mcp__qed__attach_file');
+    expect(agy16Hydrated?.title).toBe('Отчёт Antigravity 1.6');
+    expect(agy16Hydrated?.status).toBe('ok');
+    expect(agy16Hydrated?.result).toContain('[qed-attachment:att_');
+    expect(agy16Hydrated?.result).not.toContain('Created At:');
+    expect(agy16Hydrated?.files?.map((f) => [f.name, f.size, f.kind])).toEqual([['отчёт antigravity 1.6.txt', agy16Buf.length, 'file']]);
+    expect(srv.app.attachments.list(sessA).find((g) => g.boundItemId === 'agy16-call-1')).toBeTruthy();
+
+    const dlAgy16 = await fetch(`${base}${chatFileUrl(sessA, agy16Txt, true, undefined, 'agy16-call-1')}`);
+    expect(dlAgy16.status).toBe(200);
+    expect(Buffer.from(await dlAgy16.arrayBuffer()).equals(agy16Buf)).toBe(true);
+
+    // Second call_mcp_tool attempting to replay the already-bound marker gets NO files and 404
+    feedStep(13, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'agy16-call-steal', name: 'call_mcp_tool', argumentsJson: agy16Args } },
+      generic: { result: { result: agy16Out } },
+    });
+    expect((srv.app.chat.snapshot(sessA)!.items.find((i) => i.id === 'agy16-call-steal') as ChatToolItem)?.files).toBeUndefined();
+    expect((await fetch(`${base}${chatFileUrl(sessA, agy16Txt, true, undefined, 'agy16-call-steal')}`)).status).toBe(404);
+
+    // Direct CORTEX_STEP_TYPE_MCP_TOOL step also binds grant and serves exact bytes
+    const agyMcpTxt = path.join(dataDir, 'отчёт mcp step.txt');
+    const agyMcpBuf = Buffer.from('Прямой шаг CORTEX_STEP_TYPE_MCP_TOOL.\n', 'utf8');
+    fs.writeFileSync(agyMcpTxt, agyMcpBuf);
+    const agyMcpRes = await mcpCall(base, sessA, 'tools/call', {
+      name: 'attach_file',
+      arguments: { files: [agyMcpTxt], caption: 'Прямой MCP шаг' },
+    });
+    const agyMcpOut = (agyMcpRes.json.result as { content: Array<{ text: string }> }).content[0].text;
+    feedStep(14, {
+      type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      mcpTool: {
+        serverName: 'qed',
+        toolCall: { id: 'agy16-mcp-step', name: 'attach_file', argumentsJson: JSON.stringify({ files: [agyMcpTxt], caption: 'Прямой MCP шаг' }) },
+        resultString: agyMcpOut,
+      },
+    });
+    const agyMcpHydrated = srv.app.chat.snapshot(sessA)!.items.find((i) => i.id === 'agy16-mcp-step') as ChatToolItem;
+    expect(agyMcpHydrated?.files?.map((f) => f.path)).toEqual([agyMcpTxt]);
+    const dlAgyMcp = await fetch(`${base}${chatFileUrl(sessA, agyMcpTxt, true, undefined, 'agy16-mcp-step')}`);
+    expect(dlAgyMcp.status).toBe(200);
+    expect(Buffer.from(await dlAgyMcp.arrayBuffer()).equals(agyMcpBuf)).toBe(true);
 
     // 6. Claude Code `_meta` `claudecode/toolUseId` binding works even without marker in result
     const claudeRes = await mcpCall(base, sessA, 'tools/call', {

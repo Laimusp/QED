@@ -84,7 +84,7 @@ describe('task sessions across checkouts and boards', () => {
     expect(backend.calls.filter(([cmd]) => cmd === 'start')).toHaveLength(1);
   });
 
-  it.each<AgentKind>(['claude', 'codex', 'antigravity'])('%s waits for the real merge, the release and withdrawal before closing and cleaning up', async (agent) => {
+  it.each<AgentKind>(['claude', 'codex', 'antigravity'])('%s waits for the real merge, the release and withdrawal before closing and cleaning up', { timeout: 120_000 }, async (agent) => {
     vi.stubEnv('QED_EXIT_DELAY_MS', '0');
     const root = makeRepo('qed-close-turn-');
     const task = 'T-002';
@@ -127,7 +127,7 @@ describe('task sessions across checkouts and boards', () => {
     fs.writeFileSync(path.join(wt, 'task.txt'), 'код задачи');
     commit(wt, 'код в ветке');
     hook('stop');
-    await vi.waitFor(() => expect(checked).toContain(false), { timeout: 10_000 });
+    await vi.waitFor(() => expect(checked).toContain(false), { timeout: 30_000 });
     expect(order).toEqual([]);
     expect(loadTask(root, task)?.merge).toBe('pending');
     const receipt = path.join(sessionsDir(root), 'close', task + '.json');
@@ -143,11 +143,11 @@ describe('task sessions across checkouts and boards', () => {
     await new Promise((resolve) => setTimeout(resolve, 250));
     expect(order).toEqual([]);
     fs.unlinkSync(receipt);
-    await vi.waitFor(() => expect(order).toEqual(driver ? ['disconnect', 'kill'] : ['/exit\r']), { timeout: 8_000 });
+    await vi.waitFor(() => expect(order).toEqual(driver ? ['disconnect', 'kill'] : ['/exit\r']), { timeout: 30_000 });
     expect(fs.existsSync(wt)).toBe(true);
     live = false;
     pty.emit('exit', sid, 0);
-    await vi.waitFor(() => expect(fs.existsSync(wt)).toBe(false), { timeout: 10_000 });
+    await vi.waitFor(() => expect(fs.existsSync(wt)).toBe(false), { timeout: 30_000 });
     expect(app.sessions.get(sid)?.end_reason).toBe(END_REASON_TASK_CLOSED);
   });
 

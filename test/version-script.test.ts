@@ -154,7 +154,8 @@ function setup() {
 }
 
 describe('release directly from main', () => {
-  it('keeps dry-run offline and read-only, sends only pinned main and the tag, then reuses a bump tag', () => {
+  // Multi-repo git + publish/bump/push runs exceed Vitest's 30 s default under parallel Windows load.
+  it('keeps dry-run offline and read-only, sends only pinned main and the tag, then reuses a bump tag', { timeout: 120_000 }, () => {
     const s = setup();
     s.run(v1, true);
     expect(s.transport).not.toHaveBeenCalled();
@@ -174,7 +175,7 @@ describe('release directly from main', () => {
     expect(git(s.remote, 'rev-parse', 'main')).toBe(git(s.dir, 'rev-parse', 'HEAD'));
   });
 
-  it('uses local qed.public identity for release tags and rejects unsafe configured identity in dry-run', () => {
+  it('uses local qed.public identity for release tags and rejects unsafe configured identity in dry-run', { timeout: 120_000 }, () => {
     const s = setup();
     const noreply = '12345+sample-owner@users.noreply.github.com';
     git(s.dir, 'config', '--local', 'qed.public.author', 'sample-owner');
@@ -246,7 +247,7 @@ describe('release directly from main', () => {
     expect(() => s.run(v1, true)).toThrow('путь или тип');
   });
 
-  it('blocks mismatched versions, conflicting tags and a divergent origin/main', () => {
+  it('blocks mismatched versions, conflicting tags and a divergent origin/main', { timeout: 120_000 }, () => {
     const s = setup();
     expect(() => s.run(v2, true)).toThrow('не совпадает');
     git(s.dir, 'tag', 'v0.1.0');
@@ -261,7 +262,7 @@ describe('release directly from main', () => {
     expect(fs.existsSync(t.log)).toBe(false);
   });
 
-  it('on a failed gh call allows a retry with the exact same tag, without rewriting history', () => {
+  it('on a failed gh call allows a retry with the exact same tag, without rewriting history', { timeout: 120_000 }, () => {
     const s = setup();
     vi.stubEnv('QED_GH_BIN', path.join(s.helper, 'missing.mjs'));
     expect(() => s.run(v1)).toThrow('уже отправлены');

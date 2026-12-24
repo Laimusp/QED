@@ -30,7 +30,8 @@ function identity(s: AgyStep): string {
     if (!parts.length) return '';
     return 'u:' + (s.userInput.clientMessageId || JSON.stringify(parts));
   }
-  if (s.metadata?.toolCall?.id) return 't:' + s.metadata.toolCall.id;
+  const toolId = s.metadata?.toolCall?.id || s.mcpTool?.toolCall?.id;
+  if (toolId) return 't:' + toolId;
   if (s.plannerResponse) return 'planner';
   // The stream can publish an empty slot before the user/tool payload.
   return '';
