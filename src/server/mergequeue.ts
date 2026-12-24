@@ -46,10 +46,10 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { SKILL_DONE, type MergeWait } from '../shared/api.js';
+import { SKILL_DONE, type ActiveMergeEntry, type MergeWait } from '../shared/api.js';
 import { git, headHash } from '../shared/git.js';
 import { MERGE_LABEL, MERGE_WAIT_LABEL, MERGE_WAIT_OTHER, shorten, taskRef } from '../shared/labels.js';
-import { MERGE_CHECK_TIMEOUT_SEC, type MergeState, type SessionFile, type Task } from '../shared/schema.js';
+import { MERGE_CHECK_TIMEOUT_SEC, nowIso, type MergeState, type SessionFile, type Task } from '../shared/schema.js';
 import { sessionsDir, writeFileAtomic } from '../shared/store.js';
 import type { PushNotice } from './review/service.js';
 import { KeyedOrder, outputLines, parseJsonOut, type Runner } from './runner.js';
@@ -103,6 +103,10 @@ export interface MergeQueueHost {
   trustChanged?(root: string): void;
   /** why the branches of `root` wait changed (T-193, `waitsOf`): the boards' state changes */
   waitsChanged?(root: string): void;
+  /** awaits async `copyLanded` check so post-merge `task()` does not flash transient `merge: 'pending'` (T-378) */
+  settleTask?(root: string, id: string): Promise<unknown>;
+  /** active merges in `root` changed (`activeIn(root)`, T-378) */
+  mergingChanged?(root: string): void;
   /** a call for attention to the phone (T-193: the branches wait for a reason that needs a person) */
   notice?(n: PushNotice): void;
   /**
@@ -342,6 +346,8 @@ export class MergeQueue {
   private again = false;
   /** the release after a merge this server ran, by project: the project's next branch waits for it (T-162) */
   private readonly releasing = new Map<string, Promise<void>>();
+  /** tasks actively being merged by this queue (`batch`/`retry`), held until `startRelease` takes over (T-378) */
+  private readonly active = new Map<string, ActiveMergeEntry & { root: string }>();
   /**
    * A `conflict`/`failed` card seen without a live session and not yet handed on for its current state: confirmed one
    * pass later before opening a session (guards against racing `settled` or a session that just finished `qed done`).
@@ -728,6 +734,30 @@ export class MergeQueue {
     return [...this.why.values()].filter((w) => rootKey(w.root) === key).map(({ task, reason, message }) => ({ task, reason, message }));
   }
 
+  /** Tasks of `root` actively being merged by this queue right now (T-378). */
+  activeIn(root: string): ActiveMergeEntry[] {
+    const key = rootKey(root);
+    return [...this.active.values()].filter((a) => rootKey(a.root) === key).map(({ task, started }) => ({ task, started }));
+  }
+
+  private beginActive(root: string, ids: readonly string[]): void {
+    const started = nowIso();
+    let changed = false;
+    for (const id of ids) {
+      const k = taskKey(root, id);
+      if (this.active.has(k)) continue;
+      this.active.set(k, { root, task: id, started });
+      changed = true;
+    }
+    if (changed) this.host.mergingChanged?.(root);
+  }
+
+  private endActive(root: string, ids: readonly string[]): void {
+    let changed = false;
+    for (const id of ids) if (this.active.delete(taskKey(root, id))) changed = true;
+    if (changed) this.host.mergingChanged?.(root);
+  }
+
   /** Branch/worktree HEAD of a stray card (T-292): changes when the session commits a fix or resolution. */
   private branchHead(root: string, id: string): string {
     if (this.host.branchHead) return this.host.branchHead(root, id) ?? '';
@@ -870,56 +900,76 @@ export class MergeQueue {
 
   /** `qed merge` of the waiting branches; the ids that go one by one afterwards ([] — none, or wait for the next pass). */
   private async batch(root: string, ids: string[]): Promise<string[]> {
-    const r = await this.host.merging(root, ids, () =>
-      this.host.runner.run(['merge', ...ids, '--keep-lock', '--json', '--repo', root], {
+    const r = await this.host.merging(root, ids, () => {
+      this.beginActive(root, ids);
+      return this.host.runner.run(['merge', ...ids, '--keep-lock', '--json', '--repo', root], {
         cwd: root,
         timeoutMs: DONE_TIMEOUT_MS,
         env: { QED_MERGE_LOCK_WAIT_MS: String(RETRY_LOCK_WAIT_MS) },
-      }),
-    );
-    const out = parseJsonOut(r) as BatchOut | null;
-    for (const id of ids) {
-      const t = this.host.task(root, id);
-      if (t) this.host.broadcastTask(root, t);
+      });
+    });
+    try {
+      const out = parseJsonOut(r) as BatchOut | null;
+      const where = rootKey(root);
+      const say = (line: string) => this.logOnce(`${where}\u0000batch`, `слияние пачкой (${where}): ${line}`);
+      if (r.code !== 0 || !out || typeof out !== 'object') {
+        this.endActive(root, ids);
+        for (const id of ids) {
+          const t = this.host.task(root, id);
+          if (t) this.host.broadcastTask(root, t);
+        }
+        // the batch did not answer as it should: the old way, one by one, keeps the queue going
+        say(`не прошло — ${outputLines(r)[0] ?? `код выхода ${r.code}`}; ветки — по одной`);
+        return ids;
+      }
+      const holds = Array.isArray(out.left) ? out.left.filter((l) => l?.reason === 'base' && typeof l.id === 'string') : [];
+      for (const h of holds) this.waitFor(root, [h.id], 'base', String(h.message));
+      const eligible = ids.filter((id) => !holds.some((h) => h.id === id));
+      const left = idsOf(out.left, 'id').filter((id) => eligible.includes(id));
+      if (out.ok === true) {
+        this.logged.delete(`${where}\u0000batch`);
+        const merged = idsOf(out.merged, 'id');
+        // Settle git ancestry and hand off to `startRelease` BEFORE clearing `active` and broadcasting tasks so the
+        // board transitions atomically `идёт слияние` → `идёт выкладка` / `выкладка завершена` without flashing `pending` (T-378).
+        if (this.host.settleTask && merged.length) await Promise.all(merged.map((id) => this.host.settleTask!(root, id)));
+        this.drop(root, merged);
+        const refs = merged.map((id) => taskRef(id, this.host.task(root, id)?.title)).join(', ');
+        this.host.log(`слияние пачкой (${where}): влиты ${merged.join(', ')}${left.length ? `; по одной — ${left.join(', ')}` : ''}`);
+        if (merged.length) this.host.toast('info', this.host.projectRef(root, `${refs}: ${merged.length > 1 ? 'ветки влиты пачкой' : 'ветка влита'} — дождались очереди`));
+        const from = releaseFromOut(out);
+        if (from && merged.length) this.startRelease(root, merged[0], from, merged.slice(1));
+        this.endActive(root, ids);
+        for (const id of ids) {
+          const t = this.host.task(root, id);
+          if (t) this.host.broadcastTask(root, t);
+        }
+        return ids.filter((id) => left.includes(id));
+      }
+      this.endActive(root, ids);
+      for (const id of ids) {
+        const t = this.host.task(root, id);
+        if (t) this.host.broadcastTask(root, t);
+      }
+      const reason = typeof out.reason === 'string' ? out.reason : '';
+      // no branch is to blame, all wait for the next pass: the main checkout taken or its changes in the way; its packages
+      // broken (T-162); the checks of config.yaml not allowed — the person's «Разрешить» (T-185)
+      if (reason === 'busy' || reason === 'dirty' || reason === 'deps' || reason === 'trust') {
+        this.waitFor(root, ids, reason, waitWords(reason, out.message));
+        return [];
+      }
+      // checks failing on the batch find the guilty branch one by one; any other answer — a reason this server may not know:
+      // one by one as well, where each branch's own `qed done` says why it waits (T-193)
+      const message = waitWords(reason, out.message);
+      say(`${reason === 'checks' ? 'проверка не прошла' : 'не влилась'} — ${message}; ветки — по одной`);
+      return eligible;
+    } finally {
+      this.endActive(root, ids);
     }
-    const where = rootKey(root);
-    const say = (line: string) => this.logOnce(`${where}\u0000batch`, `слияние пачкой (${where}): ${line}`);
-    if (r.code !== 0 || !out || typeof out !== 'object') {
-      // the batch did not answer as it should: the old way, one by one, keeps the queue going
-      say(`не прошло — ${outputLines(r)[0] ?? `код выхода ${r.code}`}; ветки — по одной`);
-      return ids;
-    }
-    const holds = Array.isArray(out.left) ? out.left.filter((l) => l?.reason === 'base' && typeof l.id === 'string') : [];
-    for (const h of holds) this.waitFor(root, [h.id], 'base', String(h.message));
-    const eligible = ids.filter((id) => !holds.some((h) => h.id === id));
-    const left = idsOf(out.left, 'id').filter((id) => eligible.includes(id));
-    if (out.ok === true) {
-      this.logged.delete(`${where}\u0000batch`);
-      const merged = idsOf(out.merged, 'id');
-      this.drop(root, merged);
-      const refs = merged.map((id) => taskRef(id, this.host.task(root, id)?.title)).join(', ');
-      this.host.log(`слияние пачкой (${where}): влиты ${merged.join(', ')}${left.length ? `; по одной — ${left.join(', ')}` : ''}`);
-      if (merged.length) this.host.toast('info', this.host.projectRef(root, `${refs}: ${merged.length > 1 ? 'ветки влиты пачкой' : 'ветка влита'} — дождались очереди`));
-      const from = releaseFromOut(out);
-      if (from && merged.length) this.startRelease(root, merged[0], from, merged.slice(1));
-      return ids.filter((id) => left.includes(id));
-    }
-    const reason = typeof out.reason === 'string' ? out.reason : '';
-    // no branch is to blame, all wait for the next pass: the main checkout taken or its changes in the way; its packages
-    // broken (T-162); the checks of config.yaml not allowed — the person's «Разрешить» (T-185)
-    if (reason === 'busy' || reason === 'dirty' || reason === 'deps' || reason === 'trust') {
-      this.waitFor(root, ids, reason, waitWords(reason, out.message));
-      return [];
-    }
-    // checks failing on the batch find the guilty branch one by one; any other answer — a reason this server may not know:
-    // one by one as well, where each branch's own `qed done` says why it waits (T-193)
-    const message = waitWords(reason, out.message);
-    say(`${reason === 'checks' ? 'проверка не прошла' : 'не влилась'} — ${message}; ветки — по одной`);
-    return eligible;
   }
 
   private async retry(root: string, id: string, token?: string): Promise<void> {
     const r = await this.host.merging(root, [id], () => {
+      this.beginActive(root, [id]);
       const cwd = this.host.taskCwd(root, id);
       return this.host.runner.run(['done', id, '--defer-release', '--keep-lock', ...(token ? ['--request-token', token] : []), '--json', '--repo', cwd], {
         cwd,
@@ -928,33 +978,44 @@ export class MergeQueue {
         env: { QED_MERGE_LOCK_WAIT_MS: String(RETRY_LOCK_WAIT_MS), QED_MERGE_JOIN: '0' },
       });
     });
-    const out = parseJsonOut(r);
-    const t = this.host.task(root, id);
-    if (t) this.host.broadcastTask(root, t);
-    const source = taskKey(root, id);
-    if (r.code !== 0) {
-      const line = outputLines(r)[0] ?? `код выхода ${r.code}`;
-      this.logOnce(source, `слияние ${id} (${rootKey(root)}): повтор не прошёл — ${line}`);
-      // the card still waits: it says why the queue cannot merge it (T-193)
-      if (waits(t)) this.waitFor(root, [id], EXIT, waitWords(EXIT, line));
-      return;
+    try {
+      const out = parseJsonOut(r);
+      const merge = r.code === 0 ? (out as { merge?: MergeOut } | null)?.merge : undefined;
+      if (r.code === 0 && (merge?.mode === 'ff' || merge?.mode === 'no-ff' || merge?.mode === 'none') && this.host.settleTask) {
+        await this.host.settleTask(root, id);
+      }
+      const t = this.host.task(root, id);
+      const source = taskKey(root, id);
+      if (r.code !== 0) {
+        this.endActive(root, [id]);
+        if (t) this.host.broadcastTask(root, t);
+        const line = outputLines(r)[0] ?? `код выхода ${r.code}`;
+        this.logOnce(source, `слияние ${id} (${rootKey(root)}): повтор не прошёл — ${line}`);
+        // the card still waits: it says why the queue cannot merge it (T-193)
+        if (waits(t)) this.waitFor(root, [id], EXIT, waitWords(EXIT, line));
+        return;
+      }
+      this.logged.delete(source);
+      if (merge?.mode === 'ff' || merge?.mode === 'no-ff') {
+        this.drop(root, [id]);
+        this.host.toast('info', this.host.projectRef(root, `${taskRef(id, t?.title)}: ветка влита — дождалась очереди`));
+      } else if (merge?.mode === 'none') {
+        this.drop(root, [id]);
+      } else if (waits(t)) {
+        // the card itself says it waits: why — the command's reason and words, a reason this server does not know too (T-193)
+        const reason = typeof merge?.reason === 'string' ? merge.reason : '';
+        this.waitFor(root, [id], reason, waitWords(reason, merge?.message, merge?.files), merge?.edited);
+      } else {
+        this.drop(root, [id]);
+        this.leftOut(root, id, t, merge);
+      }
+      // Start release BEFORE clearing `active` and broadcasting the landed task so the UI transitions atomically (T-378).
+      this.settled(root, id, out);
+      this.endActive(root, [id]);
+      if (t) this.host.broadcastTask(root, t);
+    } finally {
+      this.endActive(root, [id]);
     }
-    this.logged.delete(source);
-    const merge = (out as { merge?: MergeOut } | null)?.merge;
-    if (merge?.mode === 'ff' || merge?.mode === 'no-ff') {
-      this.drop(root, [id]);
-      this.host.toast('info', this.host.projectRef(root, `${taskRef(id, t?.title)}: ветка влита — дождалась очереди`));
-    } else if (merge?.mode === 'none') {
-      this.drop(root, [id]);
-    } else if (waits(t)) {
-      // the card itself says it waits: why — the command's reason and words, a reason this server does not know too (T-193)
-      const reason = typeof merge?.reason === 'string' ? merge.reason : '';
-      this.waitFor(root, [id], reason, waitWords(reason, merge?.message, merge?.files), merge?.edited);
-    } else {
-      this.drop(root, [id]);
-      this.leftOut(root, id, t, merge);
-    }
-    this.settled(root, id, out);
   }
 
   /**

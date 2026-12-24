@@ -110,6 +110,8 @@ export interface NotifierArgs {
     sessionTask?(info: { session_id: string; task: string | null }): { status: string; merge: string } | null;
     sessionMergeWait?(info: { session_id: string; task: string | null }): { reason: string } | null;
     sessionRelease?(info: { session_id: string; task: string | null }): { status: 'running' | 'ok' | 'failed' | 'skipped' } | null;
+    sessionMerging?(info: { session_id: string; task: string | null }): boolean;
+    sessionReleaseMode?(info: { session_id: string; task: string | null }): 'unset' | 'merge' | 'command' | null;
   };
   targets: {
     pushTargets(): Array<{ id: string; sub: PushSubscriptionJson; name?: string; key?: string }>;

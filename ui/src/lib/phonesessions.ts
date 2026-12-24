@@ -3,26 +3,36 @@
  * the board and the list of sessions show. Pure: the components pass the store's data in.
  */
 import type { AwaySession, ReviewRun, SessionInfo, SessionOrder } from '@shared/api';
-import { waitsForMerge, waitsForRelease, waitsForReview } from '@shared/asks';
 import { taskRef } from '@shared/labels';
 import { awayGroups, homeAt, type AwayGroup } from './projects';
-import { taskHoldOf, type BoardHolds, type TaskHold } from './sessionstate';
+import { shownState, taskHoldOf, type BoardHolds, type TaskHold } from './sessionstate';
 import { plural, waitingRows } from './text';
 
 /** A dot of the strip: the colour of the session's state, as its glyph (`IcState`) has it. */
-export type DotTone = 'ok' | 'warn' | 'err' | 'dim' | 'accent' | 'merge';
+export type DotTone = 'ok' | 'warn' | 'err' | 'dim' | 'accent' | 'merge' | 'release';
 
 /**
- * The colour of a session's dot: the class of its glyph — running and background green, waiting yellow, the limit and a
- * crash red; waiting only for its second opinion or active release — accent (T-180, T-365); automatic merge queue — lilac.
+ * The colour of a session's dot: matches its glyph (`IcState`) — running, background and pre-close done green; waiting
+ * yellow; limit and crash red; review accent; merge queue / active merge lilac; active release turquoise (T-180, T-365, T-378).
  */
-export function dotTone(s: Pick<SessionInfo, 'state' | 'last_ask'> | undefined, run?: ReviewRun | null, hold?: TaskHold | null): DotTone {
-  if (s && waitsForRelease(s, hold?.task, hold?.release)) return 'accent';
-  if (s && waitsForMerge(s, hold?.task, hold?.mergeWait)) return 'merge';
-  if (s && waitsForReview(s, run)) return 'accent';
-  switch (s?.state) {
+export function dotTone(
+  s: (Pick<SessionInfo, 'state' | 'last_ask'> & Partial<Pick<SessionInfo, 'asleep' | 'closing'>>) | undefined,
+  run?: ReviewRun | null,
+  hold?: TaskHold | null,
+): DotTone {
+  if (!s) return 'dim';
+  switch (shownState(s, run, hold)) {
+    case 'release':
+      return 'release';
+    case 'merge':
+    case 'merging':
+      return 'merge';
+    case 'review':
+      return 'accent';
     case 'running':
     case 'background':
+    case 'released':
+    case 'closed':
       return 'ok';
     case 'waiting':
     case 'needs_input':

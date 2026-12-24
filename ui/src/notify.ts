@@ -3,7 +3,7 @@
  * (WebAudio, no files). N and the number count the sessions of every project (T-030): the open one's and the others'.
  */
 import { waitingCount } from './lib/text';
-import { getState, subscribe, tasksById } from './store';
+import { getState, holdsOf, subscribe } from './store';
 
 let ctx: AudioContext | null = null;
 
@@ -71,7 +71,7 @@ export function startNotifications(): () => void {
     prevCount = n;
     // the N of «Ждут тебя · N»: every session where Claude waits for the user, looked at or not, of every project — not
     // one that waits only for review (T-180), automatic merge queue or active release (T-365)
-    badge(s.serverStopped ? 0 : waitingCount(s.sessions, s.away, s.reviews, { tasks: tasksById(s.tasks), mergeWaits: s.mergeWaits, releases: s.releases }));
+    badge(s.serverStopped ? 0 : waitingCount(s.sessions, s.away, s.reviews, holdsOf(s)));
   };
   apply();
   return subscribe(apply);

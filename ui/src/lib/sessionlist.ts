@@ -4,7 +4,7 @@
  * projects (each project's name over its rows, always) or in one run; and how wide the list is. Ctrl+1..9 go by the
  * tabs whatever the order (`SessRow.tab`). Pure: the component passes the store's data in.
  */
-import type { AwaySession, MergeWait, ReleaseRun, ReviewRun, SessionInfo, SessionOrder, Task } from '@shared/api';
+import type { AwaySession, MergeWait, ReleaseMode, ReleaseRun, ReviewRun, SessionInfo, SessionOrder, Task } from '@shared/api';
 import { LOOSE_HEAD, LOOSE_REF, SESSIONS_GROUP_LABEL, SESSIONS_ORDER_LABEL, type SessionsGroup, type SessionsOrder } from '@shared/labels';
 import { awayGroups, homeAt, projectKey } from './projects';
 import { orderListFor, sortByOrder } from './sessionorder';
@@ -136,6 +136,8 @@ export interface SessionListInput {
   reviews: ReadonlyMap<string, ReviewRun>;
   mergeWaits?: ReadonlyMap<string, MergeWait>;
   releases?: ReadonlyMap<string, ReleaseRun>;
+  merging?: ReadonlyMap<string, string>;
+  releaseMode?: ReleaseMode | null;
   away: readonly AwaySession[];
   /** the order of the projects (`withPins` over «Открытые») */
   projects: readonly string[];
@@ -165,7 +167,10 @@ export function groupOf(shown: ShownState | null): SessionsGroup {
     case 'running':
     case 'background':
     case 'merge':
+    case 'merging':
     case 'release':
+    case 'released':
+    case 'closed':
       return 'work';
     default:
       // stopped at the limit or asleep till its reset, ended, crashed, no session
@@ -180,7 +185,9 @@ function tabRow(id: string, tab: number, i: SessionListInput): SessRow {
   const t = s?.task ? i.tasks.get(s.task) : undefined;
   const live = !!s && i.isLive(s);
   const review = s ? reviewOf(s, i.reviews) : undefined;
-  const hold = s ? taskHoldOf(s, { tasks: i.tasks, mergeWaits: i.mergeWaits, releases: i.releases }) : undefined;
+  const hold = s
+    ? taskHoldOf(s, { tasks: i.tasks, mergeWaits: i.mergeWaits, releases: i.releases, merging: i.merging, releaseMode: i.releaseMode })
+    : undefined;
   const shown = !s ? null : live ? shownState(s, review, hold) : s.state === 'crashed' ? 'crashed' : s.state === 'ended' ? 'ended' : null;
   const loose = s?.loose === true;
   return {

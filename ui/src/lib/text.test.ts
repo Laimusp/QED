@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionInfo } from '@shared/api';
-import { MERGE_WAIT_SESSION_LABEL, RELEASE_WAIT_SESSION_LABEL, REVIEW_WAIT_LABEL, SESSION_STATE_LABEL } from '@shared/labels';
+import {
+  MERGE_ACTIVE_SESSION_LABEL,
+  MERGE_WAIT_SESSION_LABEL,
+  RELEASE_DONE_SESSION_LABEL,
+  RELEASE_WAIT_SESSION_LABEL,
+  REVIEW_WAIT_LABEL,
+  SESSION_STATE_LABEL,
+  TASK_CLOSED_SESSION_LABEL,
+} from '@shared/labels';
 import { NO_SESSION_LABEL, STATE_GLYPH_LABEL } from '../icons2/state';
 import { PAST_CHATS_OLD_SERVER, askText, chatTitle, filterPastChats, isChat, oneLine, pastChatName, pastChatsError, refParts, refusalText, toastParts, waitingCount, waitingRows } from './text';
 
@@ -262,12 +270,15 @@ describe('chat without a task', () => {
 });
 
 describe('IcState tooltips', () => {
-  it('are SESSION_STATE_LABEL plus review, merge and release labels word for word (icons2 keeps a copy to stay dependency-free)', () => {
+  it('are SESSION_STATE_LABEL plus review, merge, merging, release, released and closed labels word for word (icons2 keeps a copy to stay dependency-free)', () => {
     expect(STATE_GLYPH_LABEL).toEqual({
       ...SESSION_STATE_LABEL,
       review: REVIEW_WAIT_LABEL,
       merge: MERGE_WAIT_SESSION_LABEL,
+      merging: MERGE_ACTIVE_SESSION_LABEL,
       release: RELEASE_WAIT_SESSION_LABEL,
+      released: RELEASE_DONE_SESSION_LABEL,
+      closed: TASK_CLOSED_SESSION_LABEL,
     });
     expect(NO_SESSION_LABEL).toBe('нет сессии');
   });

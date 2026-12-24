@@ -953,38 +953,82 @@ export function loadTasks(root: string, wtRoots: string[] = worktreeRoots(root),
 interface BranchCheck {
   main: GitHeadCache;
   own: GitHeadCache;
+  ownDir: string;
   pair?: string;
   landed?: boolean;
+  landedTip?: string;
+  pending?: Promise<boolean>;
   changed?: () => void;
 }
-const branchChecks = new WeakMap<Task, BranchCheck>();
+const branchChecks = new Map<string, BranchCheck>();
+const BRANCH_CHECKS_MAX = 500;
+
+function branchCheckKey(root: string, id: string): string {
+  return `${rootKey(root)}|${id}`;
+}
 
 /** The worktree may retain later commits even when both cards say done. Check once per pair of tips, off the event loop. */
 function copyLanded(t: Task, root: string, own: string, changed?: () => void): boolean {
-  let check = branchChecks.get(t);
-  if (!check) {
+  const key = branchCheckKey(root, t.id);
+  let check = branchChecks.get(key);
+  if (!check || check.ownDir !== own) {
+    if (branchChecks.size >= BRANCH_CHECKS_MAX) {
+      const oldest = branchChecks.keys().next().value;
+      if (oldest !== undefined) branchChecks.delete(oldest);
+    }
     const options = { onChange: () => check?.changed?.() };
-    check = { main: new GitHeadCache(root, options), own: new GitHeadCache(own, options) };
-    branchChecks.set(t, check);
+    check = { main: new GitHeadCache(root, options), own: new GitHeadCache(own, options), ownDir: own };
+    branchChecks.set(key, check);
   }
   if (changed) check.changed = changed;
   const head = check.main.get().head;
   const tip = check.own.get();
   if (!head || !tip.head || tip.branch !== `qed/${t.id}`) return false;
-  const pair = `${tip.head}/${head}`;
+  const tipHead = tip.head;
+  const pair = `${tipHead}/${head}`;
   if (check.pair !== pair) {
     check.pair = pair;
-    check.landed = false;
-    const ancestry = head === tip.head ? { code: 0 } : gitAsync(['merge-base', '--is-ancestor', tip.head, head], root);
-    void Promise.all([ancestry, gitAsync(['show', `${head}:./.qed/tasks/${t.id}.md`], root)]).then(([r, card]) => {
-      if (check.pair !== pair) return;
-      try { check.landed = r.code === 0 && card.code === 0 && parseTaskText(card.stdout).status === 'done'; }
-      catch { check.landed = false; }
-      if (check.landed) check.changed?.();
-      if ((r.code !== 0 && r.code !== 1) || card.code < 0) check.pair = undefined;
+    // Preserve `landed = true` while `tip.head` is unchanged and `main` moved forward so later merges never flash `pending` (T-378).
+    if (check.landedTip !== tipHead) check.landed = false;
+    const prevLanded = !!check.landed;
+    const ancestry = head === tipHead ? Promise.resolve({ code: 0 }) : gitAsync(['merge-base', '--is-ancestor', tipHead, head], root);
+    const p = Promise.all([ancestry, gitAsync(['show', `${head}:./.qed/tasks/${t.id}.md`], root)]).then(([r, card]) => {
+      if (check!.pair !== pair) return !!check!.landed;
+      let next = false;
+      try { next = r.code === 0 && card.code === 0 && parseTaskText(card.stdout).status === 'done'; }
+      catch { next = false; }
+      check!.landed = next;
+      if (next) check!.landedTip = tipHead;
+      else if (check!.landedTip === tipHead) check!.landedTip = undefined;
+      if ((r.code !== 0 && r.code !== 1) || card.code < 0) check!.pair = undefined;
+      if (check!.pending === p) check!.pending = undefined;
+      if (next !== prevLanded) check!.changed?.();
+      return next;
     });
+    check.pending = p;
   }
   return !!check.landed;
+}
+
+/** True while an async `copyLanded` git check for `(root, id)` is currently in flight (T-378). */
+export function isLandedCheckPending(root: string, id: string): boolean {
+  return !!branchChecks.get(branchCheckKey(root, id))?.pending;
+}
+
+/**
+ * Refreshes and awaits the async `copyLanded` git check for `(root, id)` (~15-30 ms) so callers after a merge do not
+ * broadcast transient `merge: 'pending'` before `git merge-base` finishes (T-378).
+ */
+export async function settleTaskLanded(root: string, id: string): Promise<boolean> {
+  loadTask(root, id);
+  const key = branchCheckKey(root, id);
+  for (let i = 0; i < 3; i++) {
+    const check = branchChecks.get(key);
+    const pending = check?.pending;
+    if (!pending) return !!check?.landed;
+    await pending;
+  }
+  return !!branchChecks.get(key)?.landed;
 }
 
 function taskCopy(t: Task, main: Task | null | undefined, root: string, own?: string, changed?: () => void): Task {

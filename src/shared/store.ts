@@ -489,6 +489,60 @@ export function listReleases(root: string): ReleaseRun[] {
   return out;
 }
 
+// ---------- active merge marker (T-378: `.qed/sessions/close/merging.json`, not in git) ----------
+
+export interface ActiveMergeFile {
+  tasks: string[];
+  pid: number;
+  started: string;
+}
+
+export const ACTIVE_MERGE_FILE = 'merging.json';
+export const activeMergePath = (root: string) => path.join(sessionsDir(root), 'close', ACTIVE_MERGE_FILE);
+
+/** Currently running CLI merge / merge-check in `root` (verified via `pidAlive`); null — none or stale. */
+export function readActiveMerge(root: string): ActiveMergeFile | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(activeMergePath(root), 'utf8')) as Partial<ActiveMergeFile>;
+    if (!Array.isArray(raw.tasks) || typeof raw.pid !== 'number' || !Number.isInteger(raw.pid) || raw.pid <= 0) return null;
+    if (!pidAlive(raw.pid)) return null;
+    const tasks = raw.tasks.filter((t): t is string => typeof t === 'string' && TASK_ID_RE.test(t));
+    if (!tasks.length) return null;
+    const started = typeof raw.started === 'string' && raw.started ? raw.started : nowIso();
+    return { tasks, pid: raw.pid, started };
+  } catch {
+    return null;
+  }
+}
+
+export function writeActiveMerge(root: string, tasks: readonly string[], started: string = nowIso()): ActiveMergeFile | null {
+  const ids = [...new Set(tasks.filter((t) => TASK_ID_RE.test(t)))];
+  if (!ids.length) return null;
+  const file: ActiveMergeFile = { tasks: ids, pid: process.pid, started };
+  try {
+    writeFileAtomic(activeMergePath(root), JSON.stringify(file));
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+/** Clears `merging.json` if owned by `pid` (default `process.pid`) or if its owner process is dead. */
+export function clearActiveMerge(root: string, pid: number = process.pid): void {
+  const p = activeMergePath(root);
+  try {
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as Partial<ActiveMergeFile>;
+    if (typeof raw.pid === 'number' && raw.pid !== pid && pidAlive(raw.pid)) return;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
+  }
+  try {
+    fs.rmSync(p, { force: true });
+  } catch {
+    /* best effort */
+  }
+}
+
 // ---------- second opinion state (T-072, SPEC §«Раскладка»: `.qed/review/`, not in git) -----------------------
 
 export const REVIEW_DIR = 'review';

@@ -399,6 +399,78 @@ describe('«ждёт второе мнение» (sessionstate)', () => {
     const a = away('s9', 'waiting', 'C:\\b', { task_status: 'done', merge: 'waiting' });
     expect(taskHoldOf(a)).toEqual({ task: { status: 'done', merge: 'waiting' }, mergeWait: undefined, release: undefined });
   });
+
+  it('T-378: активное слияние, фоновый/синхронный qed done, зелёная галочка финала, подписи починки и таймер фазы', () => {
+    const doneMerged = { status: 'done' as const, merge: 'none' as const };
+    const bgClosing = s('s1', 'background', { background_kinds: ['shell'], closing: 'bg', state_since: '2026-11-03T20:01:00.000Z' });
+    const runClosing = s('s1', 'running', { agent: 'antigravity', closing: 'turn', state_since: '2026-11-03T20:01:00.000Z' });
+    const waitClosing = s('s1', 'waiting', { closing: 'turn', state_since: '2026-11-03T20:01:00.000Z' });
+
+    // Background and synchronous merging → `merging` («идёт слияние») + phase age reset
+    const activeMergeHold = { task: { status: 'done' as const, merge: 'waiting' as const }, merging: true, mergeStarted: '2026-11-03T20:06:00.000Z' };
+    expect(shownState(bgClosing, undefined, activeMergeHold)).toBe('merging');
+    expect(shownLabel(bgClosing, undefined, activeMergeHold)).toBe('идёт слияние');
+    expect(shownState(runClosing, undefined, activeMergeHold)).toBe('merging');
+    expect(shownLabel(runClosing, undefined, activeMergeHold)).toBe('идёт слияние');
+    expect(shownSince(bgClosing, 'merging', undefined, activeMergeHold)).toBe(Date.parse('2026-11-03T20:06:00.000Z'));
+    expect(callsPerson(waitClosing, undefined, activeMergeHold)).toBe(false);
+    expect(groupOf('merging')).toBe('work');
+
+    // Background qed done before merging.json arrives still shows «идёт слияние», NOT «ждёт фоновую команду»
+    expect(shownState(bgClosing, undefined, { task: { status: 'doing', merge: 'none' } })).toBe('merging');
+    expect(shownLabel(bgClosing, undefined, { task: { status: 'doing', merge: 'none' } })).toBe('идёт слияние');
+
+    // Release during background / synchronous running overrides both
+    const relRun = { task: doneMerged, release: { task: 'T-001', status: 'running' as const, started: '2026-11-03T20:08:00.000Z', base: 'a', head: 'b' } };
+    expect(shownState(bgClosing, undefined, relRun)).toBe('release');
+    expect(shownLabel(bgClosing, undefined, relRun)).toBe('идёт выкладка');
+    expect(shownState(runClosing, undefined, relRun)).toBe('release');
+    expect(shownLabel(runClosing, undefined, relRun)).toBe('идёт выкладка');
+
+    // Final pre-close checkmark (`released` / `closed`), resets age to release.ended, no call, stays in `work`
+    const relOk = { task: doneMerged, release: { task: 'T-001', status: 'ok' as const, started: '2026-11-03T20:08:00.000Z', ended: '2026-11-03T20:09:30.000Z', base: 'a', head: 'b' } };
+    expect(shownState(waitClosing, undefined, relOk)).toBe('released');
+    expect(shownLabel(waitClosing, undefined, relOk)).toBe('выкладка завершена');
+    expect(callsPerson(waitClosing, undefined, relOk)).toBe(false);
+    expect(shownSince(waitClosing, 'released', undefined, relOk)).toBe(Date.parse('2026-11-03T20:09:30.000Z'));
+    expect(groupOf('released')).toBe('work');
+
+    const relSkipped = { task: doneMerged, release: { task: 'T-001', status: 'skipped' as const, started: '2026-11-03T20:08:00.000Z', ended: '2026-11-03T20:08:05.000Z', base: 'a', head: 'b' } };
+    expect(shownState(waitClosing, undefined, relSkipped)).toBe('closed');
+    expect(shownLabel(waitClosing, undefined, relSkipped)).toBe('задача закрыта');
+    expect(callsPerson(waitClosing, undefined, relSkipped)).toBe(false);
+    expect(groupOf('closed')).toBe('work');
+
+    // Manually opened session on already-closed task (no `closing`) still calls as before
+    expect(shownState(s('s2', 'waiting'), undefined, relOk)).toBe('waiting');
+    expect(callsPerson(s('s2', 'waiting'), undefined, relOk)).toBe(true);
+
+    // Repair labels during active `running`
+    const runAgy = s('s3', 'running', { agent: 'antigravity' });
+    expect(shownState(runAgy, undefined, { task: { status: 'done', merge: 'conflict' } })).toBe('running');
+    expect(shownLabel(runAgy, undefined, { task: { status: 'done', merge: 'conflict' } })).toBe('чинит конфликт');
+    expect(shownLabel(runAgy, undefined, { task: { status: 'done', merge: 'failed' } })).toBe('чинит проверку слияния');
+    expect(shownLabel(runAgy, undefined, { task: doneMerged, release: { task: 'T-001', status: 'failed', started: '', base: 'a', head: 'b' } })).toBe('чинит выкладку');
+
+    // Away session carries active merge, merging_since, release_mode and failed release
+    const awayMerging = away('s10', 'background', 'C:\\b', {
+      closing: 'bg',
+      task_status: 'done',
+      merge: 'waiting',
+      merging: true,
+      merging_since: '2026-11-03T20:06:00.000Z',
+      release_mode: 'command',
+    });
+    expect(taskHoldOf(awayMerging)).toEqual({
+      task: { status: 'done', merge: 'waiting' },
+      mergeWait: undefined,
+      release: undefined,
+      merging: true,
+      mergeStarted: '2026-11-03T20:06:00.000Z',
+      releaseMode: 'command',
+    });
+    expect(shownState(awayMerging, undefined, taskHoldOf(awayMerging))).toBe('merging');
+  });
 });
 
 describe('порядок и ширина списка', () => {

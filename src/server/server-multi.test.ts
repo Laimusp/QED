@@ -36,6 +36,8 @@ import type {
 import { DRAFT_TEXT_MAX, END_REASON_TASK_CLOSED, PINNED_MAX, TASK_TEXT_MAX, agentOf, chatHooks } from '../shared/api.js';
 import { commit, git, gitOk, initTestRepo, isRepo } from '../shared/git.js';
 import {
+  activeMergePath,
+  clearActiveMerge,
   ensureGitignore,
   ensureLayout,
   listRecordsForTask,
@@ -48,6 +50,7 @@ import {
   setTaskStatus,
   taskPath,
   textSha,
+  writeActiveMerge,
   writeFileAtomic,
   writeRecord,
   writeRelease,
@@ -411,7 +414,7 @@ describe('T-030: one server, several projects', () => {
     expect(m.session.kind).toBe('analysis');
   });
 
-  it('T-365: another project’s session carries effective worktree task_status, merge=waiting and active release across project switches', async () => {
+  it('T-365 / T-378: another project’s session carries effective worktree task_status, merge=waiting, active merging, release (running/ok/failed) and release_mode across switches', async () => {
     const a = makeRepo('qed-очередьСлА-');
     const b = makeRepo('qed-очередьСлБ-');
     modeOf(a, 'worktree');
@@ -423,8 +426,17 @@ describe('T-030: one server, several projects', () => {
     await show(b);
     const st1 = (await api<AppState>(base, 'GET', '/api/state')).body;
     const away1 = st1.away.find((x) => x.session_id === s.session_id);
-    expect(away1).toMatchObject({ task: 'T-002', task_status: 'done', merge: 'waiting' });
+    expect(away1).toMatchObject({ task: 'T-002', task_status: 'done', merge: 'waiting', release_mode: 'unset' });
     expect(away1?.release).toBeUndefined();
+    expect(away1?.merging).toBeUndefined();
+
+    // active merge marker in another project sets `merging: true` + `merging_since`
+    const mergeAt = nowIso();
+    writeActiveMerge(a, ['T-002'], mergeAt);
+    const stM = (await api<AppState>(base, 'GET', '/api/state')).body;
+    const awayM = stM.away.find((x) => x.session_id === s.session_id);
+    expect(awayM).toMatchObject({ task: 'T-002', merging: true, merging_since: mergeAt });
+    clearActiveMerge(a);
 
     // after merge lands in main's HEAD commit and release is actively running, AwaySession settles merge and carries running release
     writeTask(wt, { ...readTask(wt, 'T-002'), status: 'done', merge: 'none' });
@@ -438,11 +450,61 @@ describe('T-030: one server, several projects', () => {
       expect(away2?.merge).toBeUndefined();
     });
 
-    // failed release is NOT carried as a silent hold (so UI/push show the problem)
+    // completed and failed releases are both carried on AwaySession (for «выкладка завершена» / «чинит выкладку» & calls)
+    writeRelease(a, { task: 'T-002', status: 'ok', started: nowIso(), ended: nowIso(), base: 'a', head: 'b' });
+    const stOk = (await api<AppState>(base, 'GET', '/api/state')).body;
+    expect(stOk.away.find((x) => x.session_id === s.session_id)?.release).toMatchObject({ task: 'T-002', status: 'ok' });
+
     writeRelease(a, { task: 'T-002', status: 'failed', started: nowIso(), base: 'a', head: 'b', reason: 'ошибка' });
     const st3 = (await api<AppState>(base, 'GET', '/api/state')).body;
     const away3 = st3.away.find((x) => x.session_id === s.session_id);
-    expect(away3?.release).toBeUndefined();
+    expect(away3?.release).toMatchObject({ task: 'T-002', status: 'failed', reason: 'ошибка' });
+  });
+
+  it('T-378: open project broadcasts WS `merging` for merging.json and emits `closing` on applyHook immediately', async () => {
+    const a = makeRepo('qed-актСлА-');
+    await show(a);
+    const c = await ws();
+    const s = await spawn('T-002');
+    // Hook Stop with background `qed done` sets runtime `closing: 'bg'` BEFORE publishing WS `session`
+    await api(base, 'POST', '/hook', {
+      session_id: s.session_id,
+      event: 'user-prompt-submit',
+      cwd: s.cwd,
+      payload: { prompt: '/qed-done T-002' },
+    });
+    const waitTurn = await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === s.session_id && m.session.state === 'running');
+    expect(waitTurn.session.closing).toBe('turn');
+
+    await api(base, 'POST', '/hook', {
+      session_id: s.session_id,
+      event: 'stop',
+      cwd: s.cwd,
+      payload: { background_tasks: [{ id: 'b1', type: 'shell', status: 'running', command: 'qed done T-002 --json' }] },
+    });
+    const waitBg = await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === s.session_id && m.session.state === 'background');
+    expect(waitBg.session.closing).toBe('bg');
+
+    // `merging.json` appears → AppState.merging includes T-002 and WS `merging` fires on watcher event; cleared → empty
+    const started = nowIso();
+    const watch = (event: 'add' | 'unlink') =>
+      (srv.app as unknown as { onWatch(e: { kind: 'close'; event: 'add' | 'unlink'; path: string; checkout: string }): void }).onWatch({
+        kind: 'close',
+        event,
+        path: activeMergePath(a),
+        checkout: a,
+      });
+    writeActiveMerge(a, ['T-002'], started);
+    watch('add');
+    const mOn = await c.waitFor((m): m is Extract<ServerMessage, { type: 'merging' }> => m.type === 'merging' && m.tasks.some((x) => x.task === 'T-002'));
+    expect(mOn.tasks).toEqual([{ task: 'T-002', started }]);
+    const st = (await api<AppState>(base, 'GET', '/api/state')).body;
+    expect(st.merging).toEqual([{ task: 'T-002', started }]);
+
+    clearActiveMerge(a);
+    watch('unlink');
+    const mOff = await c.waitFor((m): m is Extract<ServerMessage, { type: 'merging' }> => m.type === 'merging' && m.tasks.length === 0);
+    expect(mOff.tasks).toEqual([]);
   });
 
   it('T-196: the card of another project’s task becomes an analysis after the switch — the next state carries «А», no message of the session needed', async () => {

@@ -59,6 +59,8 @@ export function Graph() {
   const reviews = useStore((s) => s.reviews);
   const mergeWaits = useStore((s) => s.mergeWaits);
   const releases = useStore((s) => s.releases);
+  const merging = useStore((s) => s.merging);
+  const releaseMode = useStore((s) => s.repo?.config?.release?.mode);
   const records = useStore((s) => s.records);
   const search = useStore((s) => s.search);
   const selected = useStore((s) => s.selected);
@@ -114,7 +116,17 @@ export function Graph() {
       const t = byTask.get(id);
       const item = t ?? byRecord.get(id)!;
       const session = t && live.get(id);
-      const state = session && isLive(session) ? shownState(session, reviews.get(id), { task: t, mergeWait: mergeWaits.get(id), release: releases.get(id) }) : null;
+      const mergeStarted = merging.get(id);
+      const state =
+        session && isLive(session)
+          ? shownState(session, reviews.get(id), {
+              task: t,
+              mergeWait: mergeWaits.get(id),
+              release: releases.get(id),
+              ...(mergeStarted ? { merging: true, mergeStarted } : {}),
+              ...(releaseMode ? { releaseMode } : {}),
+            })
+          : null;
       const text = nodeTitle({ id, label: item.title, status: item.status, kind: t ? 'task' : 'record', live: state, agent: agentOf(session) });
       return {
         id, title: item.title, detail: text + ' · ' + ties(network.degree[i]), record: !t, status: item.status,
@@ -130,7 +142,7 @@ export function Graph() {
         return { ...task.link_reasons, ...Object.fromEntries([...(task.builds_on ?? []), ...(task.link_conflicts ?? [])].map((x) => [x.decision, x.reason])) };
       }),
     };
-  }, [points, byTask, byRecord, network, focus, matches, live, reviews, mergeWaits, releases, decisions]);
+  }, [points, byTask, byRecord, network, focus, matches, live, reviews, mergeWaits, releases, merging, releaseMode, decisions]);
 
   function choose(id: string | null, touch: boolean) {
     if (phone && touch && id && preview !== id) {
@@ -219,7 +231,16 @@ export function Graph() {
         <div className="graph-pick">
           <button className="btn" onClick={() => choose(pick.id, false)}>
             {session && isLive(session) && (
-              <IcState state={shownState(session, reviews.get(pick.id), { task: byTask.get(pick.id), mergeWait: mergeWaits.get(pick.id), release: releases.get(pick.id) })} size={14} />
+              <IcState
+                state={shownState(session, reviews.get(pick.id), {
+                  task: byTask.get(pick.id),
+                  mergeWait: mergeWaits.get(pick.id),
+                  release: releases.get(pick.id),
+                  ...(merging.has(pick.id) ? { merging: true, mergeStarted: merging.get(pick.id) } : {}),
+                  ...(releaseMode ? { releaseMode } : {}),
+                })}
+                size={14}
+              />
             )}
             <span>{pick.detail}</span><IcChevronRight size={16} />
           </button>

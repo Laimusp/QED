@@ -964,6 +964,35 @@ describe('«ждёт слияния» и «идёт выкладка» без л
     vi.advanceTimersByTime(ATTENTION_DELAY_MS);
     expect(calls()).toEqual(['s1']);
   });
+
+  it('T-378: WS `merging` и финал закрывающего хода (`closing: turn/bg`) ведут через слияние → выкладку → галочку без единого ложного зова', () => {
+    applyState(baseState({ tasks: [taskOf('doing', 'none')], sessions: [{ ...session('running'), closing: 'turn' }] }));
+    openTab('s1');
+
+    // Background qed done starts → merging arrives → task lands → release runs → release ok → waiting with closing='turn'
+    applyServer({ type: 'session', session: { ...session('background'), background_kinds: ['shell'], closing: 'bg' } });
+    applyServer({ type: 'merging', tasks: [{ task: 'T-012', started: '2026-12-24T15:00:00Z' }] });
+    expect(getState().merging.get('T-012')).toBe('2026-12-24T15:00:00Z');
+    applyServer({ type: 'task', task: taskOf('done', 'none') });
+    applyServer({ type: 'release', task: 'T-012', release: relOf('running') });
+    applyServer({ type: 'merging', tasks: [] });
+    expect(getState().merging.size).toBe(0);
+    applyServer({ type: 'release', task: 'T-012', release: relOf('ok') });
+    applyServer({ type: 'session', session: { ...session('running'), closing: 'bg' } });
+    applyServer({ type: 'session', session: { ...session('waiting'), closing: 'turn' } });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS * 5);
+    expect(calls()).toEqual([]);
+
+    // Active merge on a waiting non-closing session silences; clearing `merging` on conflict resumes calling
+    applyServer({ type: 'task', task: taskOf('done', 'conflict') });
+    applyServer({ type: 'session', session: session('waiting') });
+    applyServer({ type: 'merging', tasks: [{ task: 'T-012', started: '2026-12-24T15:05:00Z' }] });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS * 2);
+    expect(calls()).toEqual([]);
+    applyServer({ type: 'merging', tasks: [] });
+    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
+    expect(calls()).toEqual(['s1']);
+  });
 });
 
 describe('a state that says what the board knows keeps the board’s objects (T-208)', () => {

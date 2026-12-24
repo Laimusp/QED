@@ -100,6 +100,8 @@ export function Board() {
   const linking = useStore((s) => s.linking);
   const releases = useStore((s) => s.releases);
   const mergeWaits = useStore((s) => s.mergeWaits);
+  const merging = useStore((s) => s.merging);
+  const releaseMode = useStore((s) => s.repo?.config?.release?.mode);
   const plans = useStore((s) => s.plans);
   const crossings = useStore((s) => s.crossings);
   const fixing = useStore((s) => s.fixing);
@@ -281,6 +283,8 @@ export function Board() {
           linking={linking.has(t.id)}
           release={t.status === 'done' ? (releases.get(t.id) ?? null) : null}
           mergeWait={mergeWaits.get(t.id) ?? null}
+          mergeStarted={merging.get(t.id)}
+          releaseMode={releaseMode}
           {...workBeside(t, plans.get(t.id), crossings.get(t.id), fixing.get(t.id), (id) => byId.get(id)?.title)}
           review={review}
           images={images.get(t.id)?.length ?? 0}

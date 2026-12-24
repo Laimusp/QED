@@ -43,6 +43,7 @@ import {
   type DrivenAgent,
   type ModelProfile,
   isModelValue,
+  type ActiveMergeEntry,
   type AgentsIngest,
   type AgyEffort,
   type AgyModelsResponse,
@@ -84,6 +85,7 @@ import {
   type RecordSummary,
   type ServerMessage,
   type SessionAgyRequest,
+  type SessionClosing,
   type RoleRulesRequest,
   type RoleRulesResponse,
   type SessionInfo,
@@ -103,7 +105,8 @@ import {
   type HomeGuardContext,
   type ResolvedStorageDirs,
 } from '../shared/homeguard.js';
-import { isRepo, refusedRepo, trustArgs, trustableRepo } from '../shared/git.js';
+import { git, headHash, isRepo, refusedRepo, trustArgs, trustableRepo } from '../shared/git.js';
+import { needsRelease } from '../shared/glob.js';
 import { acquireMergeLock } from '../shared/mainlock.js';
 import { claudeHomeDir, syncClaudeSkills } from '../shared/skills.js';
 import { TRUST_STEP, commandWords, projectCommands, trustCommands, untrustedCommands } from '../shared/trust.js';
@@ -126,6 +129,7 @@ import {
   withNotesOf,
   type DecisionRecord,
   type MergeState,
+  type ReleaseMode,
   type ReleaseRun,
   type ReviewRun,
   type QedConfig,
@@ -136,6 +140,7 @@ import {
 } from '../shared/schema.js';
 import { PACKAGE_ROOT } from '../shared/self.js';
 import {
+  ACTIVE_MERGE_FILE,
   addTaskImages,
   configPath,
   ensureLooseRoot,
@@ -146,6 +151,7 @@ import {
   listTaskImages,
   loadConfig,
   looseChatsRoot,
+  readActiveMerge,
   readRelease,
   readReview,
   readSession,
@@ -259,6 +265,7 @@ import {
   END_REASON_RESTART,
   SessionRegistry,
   askText,
+  isLandedCheckPending,
   loadRecord,
   loadRecords,
   loadTask,
@@ -268,6 +275,7 @@ import {
   rootKey,
   sameRoot,
   sessionFileOver,
+  settleTaskLanded,
   worktreeRoots,
   type Problem,
 } from './state.js';
@@ -592,6 +600,20 @@ export class App extends EventEmitter {
   private readonly toldTaskJson = new Map<string, string>();
   /** the summary of each record as the boards were last told it (`broadcastRecord`) */
   private readonly lastRecordJson = new Map<string, string>();
+  /** last broadcast `merging` payload for the open project (T-378) */
+  private lastMergingJson = '';
+  /** active manual merges started via `PATCH /api/tasks/:id` (`action: 'done'`, T-378), keyed by `linkKey(root, id)` */
+  private readonly manualMerges = new Map<string, { root: string; entry: ActiveMergeEntry }>();
+  /**
+   * synthetic `status: 'running'` releases emitted synchronously in `releaseInBackground` once verified that a release
+   * command will actually run (T-378), closing the 1-2 s handoff gap before `qed release run` writes `.qed/release/<id>.json`
+   */
+  private readonly pendingReleases = new Map<string, ReleaseRun>();
+  /** cached `release.mode` by `rootKey` (mtime-validated) for fast `awayOf` and `sessionReleaseMode` lookups (T-378) */
+  private readonly releaseModes = new Map<string, { mtimeMs: number; mode: ReleaseMode }>();
+  /** lightweight poll for away projects with an actively closing/merging/releasing session (T-378) */
+  private awayCloseTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly awayCloseSig = new Map<string, string>();
   private readonly reported = new Set<string>();
   /** running `qed link` jobs, keyed by repo root + task id (ids repeat across repos); an edit holds its key from before its CLI call */
   private readonly linkJobs = new Set<string>();
@@ -1067,6 +1089,8 @@ export class App extends EventEmitter {
           if (sameRoot(root, this.root)) this.scheduleState();
           else this.awayProjectChanged(root);
         },
+        settleTask: (root, id) => settleTaskLanded(root, id),
+        mergingChanged: (root) => this.broadcastMerging(root),
         notice: (n) => this.emit('notice', n),
         // the QED home, as the chats without a project: a test's settings file keeps its calls next to it
         callsFile: path.join(path.dirname(this.settingsFile), MERGE_CALLS_FILE),
@@ -1365,11 +1389,15 @@ export class App extends EventEmitter {
     }
     if (this.applySubagentOverlay(info) && this.sessions.isOwned(id)) this.persistSession(info);
     if (info.state !== 'background' && info.background_kinds) delete info.background_kinds;
+    this.syncClosing(info);
     this.trackNeeds(info);
     if (this.sessions.belongs(id)) this.broadcast({ type: 'session', session: info });
     else if (this.sessions.isOwned(id)) {
       const root = this.sessions.rootOf(id);
-      if (root) this.broadcast({ type: 'away', session: this.awayOf(info, root) });
+      if (root) {
+        this.broadcast({ type: 'away', session: this.awayOf(info, root) });
+        this.ensureAwayClosePoll();
+      }
     }
     if (info.move || this.moveTimers.has(id)) this.pokeMove(id);
     if (this.pendingChatCloses.has(id)) this.pokeChatClose(id);
@@ -1564,12 +1592,104 @@ export class App extends EventEmitter {
     return this.sessions.away().map(({ info, root }) => this.awayOf(info, root));
   }
 
+  /** Runtime-only closing-turn state for `SessionInfo.closing` (T-378); never persisted to disk. */
+  private closingOf(info: Pick<SessionInfo, 'session_id' | 'task' | 'parent_session'>): SessionClosing | undefined {
+    if (info.parent_session || !info.task) return undefined;
+    const id = info.session_id;
+    if (this.closingInBackground.has(id)) return 'bg';
+    if (this.stoppedClosingTurns.has(id)) return 'turn';
+    const start = this.turnStartStatus.get(id);
+    if (start === 'doing' || start === RELEASE_TURN) return 'turn';
+    return undefined;
+  }
+
+  private syncClosing(info: SessionInfo): void {
+    const closing = this.closingOf(info);
+    if (closing) info.closing = closing;
+    else delete info.closing;
+  }
+
+  /** Combined active merges for `root`: external CLI `merging.json` + in-memory `MergeQueue` + manual `patchTask('done')` (T-378). */
+  activeMergesOf(root: string): ActiveMergeEntry[] {
+    const byTask = new Map<string, string>();
+    const add = (task: string, started: string) => {
+      const cur = byTask.get(task);
+      if (!cur || started < cur) byTask.set(task, started);
+    };
+    const file = readActiveMerge(root);
+    if (file) for (const t of file.tasks) add(t, file.started);
+    for (const e of this.merges.activeIn(root)) add(e.task, e.started);
+    const key = rootKey(root);
+    for (const m of this.manualMerges.values()) if (rootKey(m.root) === key) add(m.entry.task, m.entry.started);
+    return [...byTask.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([task, started]) => ({ task, started }));
+  }
+
+  private broadcastMerging(root: string): void {
+    if (this.stopping) return;
+    if (sameRoot(root, this.root)) {
+      const tasks = this.activeMergesOf(root);
+      const json = JSON.stringify(tasks);
+      if (json === this.lastMergingJson) return;
+      this.lastMergingJson = json;
+      this.broadcast({ type: 'merging', tasks });
+    } else {
+      this.awayProjectChanged(root);
+      this.ensureAwayClosePoll();
+    }
+  }
+
+  private setManualMerge(root: string, id: string, active: boolean): void {
+    const key = this.linkKey(root, id);
+    if (active) {
+      if (!this.manualMerges.has(key)) this.manualMerges.set(key, { root, entry: { task: id, started: nowIso() } });
+    } else if (!this.manualMerges.delete(key)) return;
+    this.broadcastMerging(root);
+  }
+
+  /** Latest release for `(root, task)` merging synchronous `pendingReleases` with `.qed/release/<task>.json` (T-378). */
+  private effectiveRelease(root: string, task: string): ReleaseRun | null {
+    const key = this.linkKey(root, task);
+    const pending = this.pendingReleases.get(key);
+    const disk = TASK_ID_RE.test(task) ? readRelease(root, task) : null;
+    if (pending) {
+      if (disk && (disk.status === 'running' || (disk.started && disk.started >= pending.started))) {
+        if (disk.status !== 'running') this.pendingReleases.delete(key);
+        return disk;
+      }
+      return pending;
+    }
+    return disk;
+  }
+
+  /** Cached `release.mode` of `root`'s `.qed/config.yaml` (mtime-validated, T-378). */
+  private releaseModeOf(root: string): ReleaseMode {
+    if (sameRoot(root, this.root)) return this.config.release.mode;
+    const key = rootKey(root);
+    let mtimeMs = -1;
+    try {
+      mtimeMs = fs.statSync(configPath(root)).mtimeMs;
+    } catch {
+      /* missing config → unset */
+    }
+    const cached = this.releaseModes.get(key);
+    if (cached && cached.mtimeMs === mtimeMs) return cached.mode;
+    let mode: ReleaseMode = 'unset';
+    try {
+      mode = loadConfig(root).release.mode;
+    } catch {
+      /* invalid config → unset */
+    }
+    this.releaseModes.set(key, { mtimeMs, mode });
+    return mode;
+  }
+
   /**
-   * A copy of `info` with its project, its task's title, kind, status/merge, queue obstacle, active release and the
-   * second opinion that holds it (T-180, T-365): the App keeps mutating `info` in place. The board knows the tasks,
-   * reviews, merge waits and releases of the open project only (`AppState`).
+   * A copy of `info` with its project, its task's title, kind, status/merge, queue obstacle, active merge, latest
+   * release, release mode and the second opinion that holds it (T-180, T-365, T-378): the App keeps mutating `info` in
+   * place. The board knows the tasks, reviews, merge waits, active merges and releases of the open project only (`AppState`).
    */
   private awayOf(info: SessionInfo, root: string): AwaySession {
+    this.syncClosing(info);
     const card = info.task ? this.cardIn(root, info.task) : null;
     const out: AwaySession = { ...info, repo: root, repo_name: this.projects.name(root), title: card?.title ?? '' };
     if (card?.kind === 'analysis') out.kind = 'analysis';
@@ -1580,8 +1700,14 @@ export class App extends EventEmitter {
       if (review) out.review = review;
       const mergeWait = this.merges.waitsOf(root).find((w) => w.task === info.task);
       if (mergeWait) out.merge_wait = mergeWait;
-      const release = this.holdingRelease(root, info.task);
+      const activeMerge = this.activeMergesOf(root).find((m) => m.task === info.task);
+      if (activeMerge) {
+        out.merging = true;
+        out.merging_since = activeMerge.started;
+      }
+      const release = this.effectiveRelease(root, info.task);
       if (release) out.release = release;
+      out.release_mode = this.releaseModeOf(root);
     }
     return out;
   }
@@ -1592,10 +1718,67 @@ export class App extends EventEmitter {
     return reviewHolds(run) ? run : null;
   }
 
-  /** The active post-merge release of a task in `root` (`status === 'running'`, T-365); null — none. */
-  private holdingRelease(root: string, task: string): ReleaseRun | null {
-    const run = TASK_ID_RE.test(task) ? readRelease(root, task) : null;
-    return run?.status === 'running' ? run : null;
+  /**
+   * Lightweight poll (350 ms) for away projects that have an actively closing/merging/releasing session (T-378), since
+   * chokidar watches only the open project. Stops itself as soon as no away session is in a closing/merge/release phase.
+   */
+  private ensureAwayClosePoll(): void {
+    if (this.stopping || this.awayCloseTimer) return;
+    const watched = this.awayClosingSessions();
+    if (!watched.length) return;
+    this.awayCloseTimer = setInterval(() => {
+      if (this.stopping) {
+        this.stopAwayClosePoll();
+        return;
+      }
+      const cur = this.awayClosingSessions();
+      if (!cur.length) {
+        this.stopAwayClosePoll();
+        return;
+      }
+      const liveIds = new Set<string>();
+      for (const { info, root } of cur) {
+        liveIds.add(info.session_id);
+        const task = info.task!;
+        const card = this.cardIn(root, task);
+        const merge = this.activeMergesOf(root).find((m) => m.task === task);
+        const rel = this.effectiveRelease(root, task);
+        const sig = `${card?.status ?? ''}|${card?.merge ?? ''}|${merge?.started ?? ''}|${rel?.status ?? ''}|${rel?.started ?? ''}|${rel?.ended ?? ''}`;
+        const prev = this.awayCloseSig.get(info.session_id);
+        this.awayCloseSig.set(info.session_id, sig);
+        if (prev !== undefined && prev !== sig) {
+          this.publish(info);
+          if (card?.status === 'done' && (!card.merge || card.merge === 'none') && rel?.status !== 'running' && rel?.status !== 'failed') {
+            this.endClosedSession(info);
+          }
+        }
+      }
+      for (const k of [...this.awayCloseSig.keys()]) if (!liveIds.has(k)) this.awayCloseSig.delete(k);
+    }, 350);
+    this.awayCloseTimer.unref?.();
+  }
+
+  private stopAwayClosePoll(): void {
+    if (this.awayCloseTimer) clearInterval(this.awayCloseTimer);
+    this.awayCloseTimer = null;
+    this.awayCloseSig.clear();
+  }
+
+  private awayClosingSessions(): Array<{ info: SessionInfo; root: string }> {
+    const out: Array<{ info: SessionInfo; root: string }> = [];
+    for (const item of this.sessions.away()) {
+      const { info, root } = item;
+      if (!info.task || !isLiveState(info.state)) continue;
+      if (
+        this.closingOf(info) ||
+        this.activeMergesOf(root).some((m) => m.task === info.task) ||
+        this.effectiveRelease(root, info.task)?.status === 'running' ||
+        this.cardIn(root, info.task).merge === 'waiting'
+      ) {
+        out.push(item);
+      }
+    }
+    return out;
   }
 
   /**
@@ -1815,6 +1998,7 @@ export class App extends EventEmitter {
     this.lastTaskJson.clear();
     this.toldTaskJson.clear();
     this.lastRecordJson.clear();
+    this.lastMergingJson = '';
     this.reported.clear();
     this.sessions.setRoot(root);
     this.sessions.dropUnowned();
@@ -2112,11 +2296,24 @@ export class App extends EventEmitter {
     return this.merges.waitsOf(root).find((w) => w.task === info.task) ?? null;
   }
 
-  /** Latest release for the session's task in its own project (T-365); null — none. */
+  /** Latest release for the session's task in its own project (T-365, T-378); null — none. */
   sessionRelease(info: Pick<SessionInfo, 'session_id' | 'task'>): ReleaseRun | null {
     const root = this.sessions.rootOf(info.session_id);
     if (!info.task || !root || !TASK_ID_RE.test(info.task)) return null;
-    return readRelease(root, info.task);
+    return this.effectiveRelease(root, info.task);
+  }
+
+  /** Whether the session's task is actively merging or running merge checks in its own project (T-378). */
+  sessionMerging(info: Pick<SessionInfo, 'session_id' | 'task'>): boolean {
+    const root = this.sessions.rootOf(info.session_id);
+    if (!info.task || !root || !TASK_ID_RE.test(info.task)) return false;
+    return this.activeMergesOf(root).some((m) => m.task === info.task);
+  }
+
+  /** Configured release mode for the session's own project (T-378); null — unknown. */
+  sessionReleaseMode(info: Pick<SessionInfo, 'session_id' | 'task'>): ReleaseMode | null {
+    const root = this.sessions.rootOf(info.session_id);
+    return root ? this.releaseModeOf(root) : null;
   }
 
   /** The record's copies only (`loadRecord`): a record event of a burst no longer reads every record (T-208). */
@@ -2186,15 +2383,17 @@ export class App extends EventEmitter {
     const projects = this.projects.get();
     const session_order = this.sessionOrder.get();
     const sessions = this.sessions.list();
+    for (const s of sessions) this.syncClosing(s);
     const subagents = this.sessions.subagents().map((s) => this.subagents.sessionView(s));
     const away = this.awayList();
+    if (away.length) this.ensureAwayClosePoll();
     const helpers = this.helpers.list(); // T-072: no network, no process — the rows as the server knows them
     const limit_sleep = this.sleep.current();
     const agentSleeps = this.agentSleepState();
     const update = this.update.state();
     const build = this.build.state();
     if (!this.root)
-      return { state: { repo: null, tasks: [], records: [], sessions, subagents, graph: { nodes: [], edges: [] }, recent, projects, session_order, linking: [], away, releases: [], reviews: [], helpers, limit_sleep, ...agentSleeps, update, merge_waits: [], build }, tasks: [] };
+      return { state: { repo: null, tasks: [], records: [], sessions, subagents, graph: { nodes: [], edges: [] }, recent, projects, session_order, linking: [], away, releases: [], reviews: [], helpers, limit_sleep, ...agentSleeps, update, merge_waits: [], merging: [], build }, tasks: [] };
     const root = this.root;
     const heads = this.heads?.get() ?? { head: null, branch: null }; // read from .git once per state, no git process
     const now = Date.now();
@@ -2233,6 +2432,14 @@ export class App extends EventEmitter {
           sessions,
           withRecords,
         );
+    const merging = this.activeMergesOf(root);
+    this.lastMergingJson = JSON.stringify(merging);
+    const releasesByTask = new Map(disk.releases.map((rel) => [rel.task, rel]));
+    for (const [key, pending] of this.pendingReleases) {
+      if (!key.startsWith(`${rootKey(root)}|`)) continue;
+      const cur = releasesByTask.get(pending.task);
+      if (!cur || (cur.status !== 'running' && (!cur.started || cur.started < pending.started))) releasesByTask.set(pending.task, pending);
+    }
     const state: AppState = {
       repo: { root, name: this.projects.name(root), branch: heads.branch, config: this.config, trust: this.trustState(root) },
       tasks: disk.briefTasks,
@@ -2244,7 +2451,7 @@ export class App extends EventEmitter {
       session_order,
       linking: this.linkingIds(),
       away,
-      releases: disk.releases,
+      releases: [...releasesByTask.values()],
       reviews: disk.reviews,
       images: disk.images,
       helpers,
@@ -2252,6 +2459,7 @@ export class App extends EventEmitter {
       ...agentSleeps,
       update,
       merge_waits: this.merges.waitsOf(root),
+      merging,
       build,
       // T-239: files of the main checkout only — the pass itself runs in the background (`OverlapWatch`)
       plans: disk.plans,
@@ -2570,25 +2778,35 @@ export class App extends EventEmitter {
       if (generation) args.push('--request-generation', generation);
     }
     const r = done
-      ? await this.runMerge(root, [id], () => this.runner.run(args, { cwd, timeoutMs: DONE_TIMEOUT_MS, env: { QED_MERGE_JOIN: '1' } }))
+      ? await this.runMerge(root, [id], () => {
+          this.setManualMerge(root, id, true);
+          return this.runner.run(args, { cwd, timeoutMs: DONE_TIMEOUT_MS, env: { QED_MERGE_JOIN: '1' } });
+        })
       : await this.runForTask(root, id, () => this.runner.run(args, { cwd, timeoutMs: 120_000 }));
-    const messages = outputLines(r);
-    const after = this.effectiveTask(id) ?? task;
-    if (r.code === 0) {
-      this.broadcastTask(after);
-      // the release in the background; a conflict or failed checks — to the task's session (T-117); the branch went to wait
-      // (others wait already — it joined their batch, T-161) — the queue's pass now, not half a minute later
-      if (req.action === 'done') {
-        this.merges.settled(root, id, parseJsonOut(r));
-        if (after.status === 'done' && after.merge === 'waiting') this.merges.kick();
+    try {
+      const messages = outputLines(r);
+      if (done && r.code === 0) await settleTaskLanded(root, id);
+      const after = this.effectiveTask(id) ?? task;
+      if (r.code === 0) {
+        // the release in the background; a conflict or failed checks — to the task's session (T-117); the branch went to wait
+        // (others wait already — it joined their batch, T-161) — the queue's pass now, not half a minute later
+        if (done) {
+          this.merges.settled(root, id, parseJsonOut(r));
+          this.setManualMerge(root, id, false);
+        }
+        this.broadcastTask(after);
+        if (done && after.status === 'done' && after.merge === 'waiting') this.merges.kick();
+        if (after.status === 'done' || after.status === 'dropped') this.dismissIdleSessionsForTask(root, id);
+        return { task: after, messages };
       }
-      if (after.status === 'done' || after.status === 'dropped') this.dismissIdleSessionsForTask(root, id);
-      return { task: after, messages };
+      if (done) this.setManualMerge(root, id, false);
+      const ref = taskRef(after.id, after.title);
+      const action = TASK_ACTION_LABEL[req.action];
+      if (r.code === 1) throw new HttpError(409, { task: after, messages: messages.length ? messages : [`${ref}: отказ (${action}), причина не указана`] } satisfies PatchTaskResponse);
+      throw new HttpError(500, { error: `${ref}: ${action} — ошибка (код выхода ${r.code})`, details: messages });
+    } finally {
+      if (done) this.setManualMerge(root, id, false);
     }
-    const ref = taskRef(after.id, after.title);
-    const action = TASK_ACTION_LABEL[req.action];
-    if (r.code === 1) throw new HttpError(409, { task: after, messages: messages.length ? messages : [`${ref}: отказ (${action}), причина не указана`] } satisfies PatchTaskResponse);
-    throw new HttpError(500, { error: `${ref}: ${action} — ошибка (код выхода ${r.code})`, details: messages });
   }
 
   /**
@@ -2690,6 +2908,51 @@ export class App extends EventEmitter {
   }
 
   /**
+   * Synchronously determines which merged tasks will actually run the release command (fulfilling D-2026-12-23-T365:
+   * never emit a pending `running` release when mode != command, command is untrusted, release was skipped/manual, or
+   * all changed files match `release.skip`, T-378).
+   */
+  private expectedRelease(root: string, ids: readonly string[], from: ReleaseFrom): string[] {
+    let cfg;
+    try {
+      cfg = loadConfig(from.root).release;
+    } catch {
+      return [];
+    }
+    if (cfg.mode !== 'command') return [];
+    if (untrustedCommands(from.root, [{ kind: 'release', command: cfg.command }]).length > 0) return [];
+    const wanting = ids.filter((tid) => {
+      try {
+        const reqPath = path.join(sessionsDir(from.root), 'close', `${tid}.json`);
+        if (fs.existsSync(reqPath)) {
+          const raw = JSON.parse(fs.readFileSync(reqPath, 'utf8')) as { release?: string };
+          if (raw.release === 'skip' || raw.release === 'manual') return false;
+        }
+      } catch {
+        /* ignore unreadable close request */
+      }
+      const prev = readRelease(root, tid);
+      if (prev && ((prev.status === 'skipped' && prev.asked) || (prev.status === 'ok' && prev.manual))) return false;
+      return true;
+    });
+    if (!wanting.length) return [];
+    if (from.base) {
+      const head = headHash(from.root);
+      if (head) {
+        const hasFailedBehind = listReleases(from.root).some((r) => r.status === 'failed' && !!r.ended && !wanting.includes(r.task));
+        if (!hasFailedBehind) {
+          const diff = git(['diff', '--name-only', '--relative', from.base, head], from.root);
+          if (diff.code === 0) {
+            const files = diff.stdout.split(/\r?\n/).map((l) => l.trim().replace(/\\/g, '/')).filter(Boolean);
+            if (!needsRelease(files, cfg.skip)) return [];
+          }
+        }
+      }
+    }
+    return wanting;
+  }
+
+  /**
    * The release after a closing the board ran itself («Закрыть без сессии», «Влить ветку»; `qed done --defer-release`):
    * `qed release run` in the background, outside the project's queue — a script of minutes must not hold the board's
    * other actions. The merge lock goes to it straight from the merge (`--lock`, T-162): no other closing gets in between,
@@ -2713,14 +2976,26 @@ export class App extends EventEmitter {
       ...(from.recover ? ['--recover-close', from.recover] : []),
     ];
     const watchedIds = [id, ...also];
+    // Synchronously mark verified expected releases as `running` BEFORE MergeQueue clears active merge (T-378).
+    const expecting = this.expectedRelease(root, watchedIds, from);
+    if (expecting.length) {
+      const started = nowIso();
+      const head = headHash(from.root) ?? '';
+      for (const tid of expecting) {
+        const pending: ReleaseRun = { task: tid, status: 'running', started, base: from.base, head };
+        this.pendingReleases.set(this.linkKey(root, tid), pending);
+        if (sameRoot(root, this.root)) this.broadcast({ type: 'release', task: tid, release: pending });
+        else this.awayTaskChanged(root, tid);
+      }
+    }
     const awayStatuses = new Map<string, string | undefined>();
-    for (const tid of watchedIds) awayStatuses.set(tid, readRelease(root, tid)?.status);
+    for (const tid of watchedIds) awayStatuses.set(tid, this.effectiveRelease(root, tid)?.status);
     // For projects not open on the board (no chokidar watcher), notice `.qed/release/<id>.json` entering `running` so
     // `AwaySession.release` reflects active release right away without holding a directory watch handle on Windows (T-365).
     const awayPoll = setInterval(() => {
       if (this.stopping || sameRoot(root, this.root)) return;
       for (const tid of watchedIds) {
-        const st = readRelease(root, tid)?.status;
+        const st = this.effectiveRelease(root, tid)?.status;
         if (st === awayStatuses.get(tid)) continue;
         awayStatuses.set(tid, st);
         this.awayTaskChanged(root, tid);
@@ -2739,8 +3014,25 @@ export class App extends EventEmitter {
       // a release of QED itself may have swapped this server's build: the board says so now, not a minute later (T-193)
       .finally(() => {
         clearInterval(awayPoll);
-        if (!this.stopping && !sameRoot(root, this.root)) {
-          for (const tid of watchedIds) this.awayTaskChanged(root, tid);
+        for (const tid of expecting) this.pendingReleases.delete(this.linkKey(root, tid));
+        if (!this.stopping) {
+          if (sameRoot(root, this.root)) {
+            for (const tid of expecting) {
+              const run = readRelease(root, tid);
+              this.broadcast({ type: 'release', task: tid, release: run });
+              if (run && run.status !== 'running' && run.status !== 'failed') {
+                for (const s of this.sessions.list()) if (s.task === tid && (s.state === 'waiting' || s.state === 'background' || s.state === 'limit')) this.endClosedSession(s);
+              }
+            }
+          } else {
+            for (const tid of watchedIds) {
+              this.awayTaskChanged(root, tid);
+              const run = readRelease(root, tid);
+              if (!run || (run.status !== 'running' && run.status !== 'failed')) {
+                for (const s of this.sessions.listAllIn(root)) if (s.task === tid && (s.state === 'waiting' || s.state === 'background' || s.state === 'limit')) this.endClosedSession(s);
+              }
+            }
+          }
         }
         this.build.check();
       });
@@ -3367,7 +3659,7 @@ export class App extends EventEmitter {
     if (info) {
       const copy: SessionInfo = { ...info };
       // the holder's own word (size, process) and what lives only while this server runs
-      for (const k of ['pid', 'exit_code', 'agent_rows', 'permission'] as const) delete copy[k];
+      for (const k of ['pid', 'exit_code', 'agent_rows', 'permission', 'closing'] as const) delete copy[k];
       out.info = copy;
     }
     const transcript = this.chat.transcriptOf(id);
@@ -6014,6 +6306,44 @@ export class App extends EventEmitter {
         (ingest.event === 'session-end' && typeof ingest.payload.reason === 'string' && CONTINUING_END_REASONS.has(ingest.payload.reason));
       if (cancelByHook) this.cancelChatClose(info.session_id, { force: true });
     }
+    // Update closing-turn state BEFORE `this.publish(info)` so WS `session`/`away` carries the fresh `closing` marker
+    // immediately on Stop/prompt transitions (T-378).
+    let tryEndClosed = false;
+    if (!info.parent_session) {
+      if (info.task && ingest.event === 'user-prompt-submit') {
+        this.stoppedClosingTurns.delete(info.session_id);
+        this.withChat('запрос закрытия с перезапуском', () => this.serverRestart?.heard(info.session_id, ingest.payload.prompt));
+        // a closed task whose release is going or failed, or whose branch waits for its session (a conflict, failed checks):
+        // this turn may be the one that merges and releases it — then it ends too
+        const t = this.sessionTask(info);
+        const of = this.sessions.rootOf(info.session_id);
+        const held = t?.status === 'done' && (t.merge !== 'none' || (of && this.closeRequested(of, t.id)) || this.releaseHolds(of, t.id));
+        const taskNotif = isTaskNotification(ingest.payload);
+        // the closing that ran in the background reported back: this turn reads its result — a closing turn as well (T-162)
+        const backFromClosing = this.closingInBackground.has(info.session_id) && taskNotif;
+        if (!taskNotif) this.closingInBackground.delete(info.session_id);
+        this.turnStartStatus.set(info.session_id, held || backFromClosing ? RELEASE_TURN : (t?.status ?? ''));
+      }
+      if (ingest.event === 'stop') {
+        if (closingRunsIn(ingest.payload)) this.closingInBackground.add(info.session_id);
+        else this.closingInBackground.delete(info.session_id);
+      }
+      // a closing turn may end on the limit too: the task is closed all the same
+      if (info.task && (ingest.event === 'stop' || ingest.event === 'stop-failure') && this.sessions.isOwned(info.session_id)) {
+        const start = this.turnStartStatus.get(info.session_id);
+        const of = this.sessions.rootOf(info.session_id);
+        if ((start === 'doing' || start === RELEASE_TURN) && of &&
+          (this.closeRequested(of, info.task) || this.sessionTask(info)?.status === 'done')) {
+          if (!this.stoppedClosingTurns.has(info.session_id)) this.stoppedClosingTurns.set(info.session_id, Symbol());
+          tryEndClosed = true;
+        }
+      }
+      if (ingest.event === 'session-end') {
+        this.stoppedClosingTurns.delete(info.session_id);
+        this.turnStartStatus.delete(info.session_id);
+        this.closingInBackground.delete(info.session_id);
+      }
+    }
     this.publish(info);
     this.presence.onSessionHook({
       info,
@@ -6036,22 +6366,6 @@ export class App extends EventEmitter {
       }
       else if (ingest.event === 'stop' || ingest.event === 'session-start' || ingest.event === 'session-end') this.refreshChatTitle(info);
     }
-    if (info.task && ingest.event === 'user-prompt-submit') {
-      this.stoppedClosingTurns.delete(info.session_id);
-      this.withChat('запрос закрытия с перезапуском', () => this.serverRestart?.heard(info.session_id, ingest.payload.prompt));
-      // a closed task whose release is going or failed, or whose branch waits for its session (a conflict, failed checks):
-      // this turn may be the one that merges and releases it — then it ends too
-      const t = this.sessionTask(info);
-      const of = this.sessions.rootOf(info.session_id);
-      const held = t?.status === 'done' && (t.merge !== 'none' || (of && this.closeRequested(of, t.id)) || this.releaseHolds(of, t.id));
-      // the closing that ran in the background reported back: this turn reads its result — a closing turn as well (T-162)
-      const backFromClosing = this.closingInBackground.has(info.session_id) && isTaskNotification(ingest.payload);
-      this.turnStartStatus.set(info.session_id, held || backFromClosing ? RELEASE_TURN : (t?.status ?? ''));
-    }
-    if (ingest.event === 'stop') {
-      if (closingRunsIn(ingest.payload)) this.closingInBackground.add(info.session_id);
-      else this.closingInBackground.delete(info.session_id);
-    }
     if (
       (ingest.event === 'stop' || ingest.event === 'stop-failure') &&
       info.state !== 'running' &&
@@ -6059,27 +6373,13 @@ export class App extends EventEmitter {
     ) {
       this.withChat('итог закрытия с перезапуском', () => this.serverRestart?.turnEnded(info.session_id));
     }
-    // a closing turn may end on the limit too: the task is closed all the same
-    if (info.task && (ingest.event === 'stop' || ingest.event === 'stop-failure') && this.sessions.isOwned(info.session_id)) {
-      const start = this.turnStartStatus.get(info.session_id);
-      const of = this.sessions.rootOf(info.session_id);
-      if ((start === 'doing' || start === RELEASE_TURN) && of &&
-        (this.closeRequested(of, info.task) || this.sessionTask(info)?.status === 'done')) {
-        if (!this.stoppedClosingTurns.has(info.session_id)) this.stoppedClosingTurns.set(info.session_id, Symbol());
-        this.endClosedSession(info);
-      }
-    }
+    if (tryEndClosed) this.endClosedSession(info);
     // the second opinion ordered while Claude worked starts once it offers to close the task (T-203)
     if (ingest.event === 'stop' && info.task) {
       const of = this.sessions.rootOf(info.session_id) ?? this.root;
       // the whole message: the session keeps its first 300 characters, the offer to close stands at the end
       const said = typeof ingest.payload.last_assistant_message === 'string' ? ingest.payload.last_assistant_message : info.last_message;
       if (of) this.reviews.onTurnEnded(of, info.task, { state: info.state, last_ask: info.last_ask, last_message: said });
-    }
-    if (ingest.event === 'session-end') {
-      this.stoppedClosingTurns.delete(info.session_id);
-      this.turnStartStatus.delete(info.session_id);
-      this.closingInBackground.delete(info.session_id);
     }
     if (info.task && this.sessions.isOwned(info.session_id) &&
       ['user-prompt-submit', 'stop', 'stop-failure', 'session-end'].includes(ingest.event))
@@ -6321,15 +6621,25 @@ export class App extends EventEmitter {
                 });
           const task = found && TASK_ID_RE.test(id) ? found : null;
           if (task) {
-            const was = this.lastTaskJson.get(task.id);
-            this.broadcastTask(task);
-            // closed, paused or cancelled before Claude ended its work: its ordered second opinion goes (T-203)
-            this.reviews.dropOrder(this.root, task.id, task.status);
-            // a closing of a session joined the waiting branches (T-161): the queue merges them now, not half a minute later
-            if (was !== this.lastTaskJson.get(task.id)) {
-              if (task.status === 'done' && task.merge === 'waiting') this.merges.kick();
-              else this.merges.kickRequested(this.root);
-            }
+            const emitTask = (resolved: Task) => {
+              const was = this.lastTaskJson.get(resolved.id);
+              this.broadcastTask(resolved);
+              // closed, paused or cancelled before Claude ended its work: its ordered second opinion goes (T-203)
+              this.reviews.dropOrder(root, resolved.id, resolved.status);
+              // a closing of a session joined the waiting branches (T-161): the queue merges them now, not half a minute later
+              if (was !== this.lastTaskJson.get(resolved.id)) {
+                if (resolved.status === 'done' && resolved.merge === 'waiting') this.merges.kick();
+                else this.merges.kickRequested(root);
+              }
+            };
+            // Avoid flashing transient `merge: 'pending'` while `copyLanded` runs its ~20 ms git ancestry check (T-378).
+            if (task.status === 'done' && task.merge === 'pending' && isLandedCheckPending(root, task.id)) {
+              void settleTaskLanded(root, task.id).then(() => {
+                if (this.stopping || !sameRoot(root, this.root)) return;
+                const fresh = loadTask(root, id, worktreeRoots(root));
+                if (fresh) emitTask(fresh);
+              });
+            } else emitTask(task);
           } else if (e.event === 'unlink') {
             this.lastTaskJson.delete(id);
             this.toldTaskJson.delete(id);
@@ -6392,12 +6702,22 @@ export class App extends EventEmitter {
           return;
         }
         case 'close': {
+          if (path.basename(e.path) === ACTIVE_MERGE_FILE) {
+            this.broadcastMerging(this.root);
+            return;
+          }
           if (e.event === 'unlink') for (const s of this.sessions.list()) if (s.task === id) this.endClosedSession(s);
           return;
         }
         case 'release': {
           if (!TASK_ID_RE.test(id)) return;
-          const run = e.event === 'unlink' ? null : readRelease(this.root, id);
+          const disk = e.event === 'unlink' ? null : readRelease(this.root, id);
+          const key = this.linkKey(this.root, id);
+          const pending = this.pendingReleases.get(key);
+          if (disk && pending && (disk.status === 'running' || (disk.started && disk.started >= pending.started))) {
+            if (disk.status !== 'running') this.pendingReleases.delete(key);
+          }
+          const run = e.event === 'unlink' ? (this.pendingReleases.get(key) ?? null) : this.effectiveRelease(this.root, id);
           this.broadcast({ type: 'release', task: id, release: run });
           // released after the turn's last word (a background command): the session of the closed task ends now
           if (run && run.status !== 'running' && run.status !== 'failed')
@@ -6588,6 +6908,7 @@ export class App extends EventEmitter {
       if (this.subagentHeldBg.has(id)) meta.heldBackground = this.ownBackground.get(id) ?? null;
       this.pty.setMeta?.(id, meta);
     }
+    this.stopAwayClosePoll();
     this.stoppedClosingTurns.clear();
     this.ownBackground.clear();
     this.subagentHeldBg.clear();

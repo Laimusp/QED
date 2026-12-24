@@ -108,7 +108,20 @@ function IconsSheet() {
         <span className="sc-label">Состояния сессии (12 / 14 px)</span>
         {STATE_NAMES.map((n) => {
           const C = I[`Ic${n}` as const] as (p: I.IconProps) => ReactNode;
-          const cls = n === 'StateRunning' || n === 'StateBackground' ? 'st-ok' : n === 'StateWaiting' || n === 'StateNeedsInput' ? 'st-warn' : n === 'StateReview' ? 'st-accent' : n === 'StateMerge' ? 'st-merge' : n === 'StateCrashed' ? 'st-err' : 'st-dim';
+          const cls =
+            n === 'StateRunning' || n === 'StateBackground' || n === 'StateDone'
+              ? 'st-ok'
+              : n === 'StateWaiting' || n === 'StateNeedsInput'
+                ? 'st-warn'
+                : n === 'StateReview'
+                  ? 'st-accent'
+                  : n === 'StateMerge'
+                    ? 'st-merge'
+                    : n === 'StateRelease'
+                      ? 'st-release'
+                      : n === 'StateCrashed'
+                        ? 'st-err'
+                        : 'st-dim';
           return (
             <span key={n} className="sc-row" style={{ gap: 8 }}>
               <C size={12} className={cls + (n === 'StateNeedsInput' ? ' ic-pulse' : '')} />

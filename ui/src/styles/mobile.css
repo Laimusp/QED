@@ -850,9 +850,13 @@
   .ps-dots i.accent {
     background: var(--accent);
   }
-  /* waits in automatic merge queue (T-365): static lilac of its glyph — it calls nobody */
+  /* waits in automatic merge queue or actively merging (T-365, T-378): static lilac of its glyph — calls nobody */
   .ps-dots i.merge {
     background: var(--merge);
+  }
+  /* active post-merge release (T-378): static turquoise of its glyph — calls nobody */
+  .ps-dots i.release {
+    background: var(--release);
   }
   .ps-dots i.on {
     width: 8px;

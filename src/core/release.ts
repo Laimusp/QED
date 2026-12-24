@@ -20,9 +20,9 @@ import { git, headHash, isAncestor, isRepo } from '../shared/git.js';
 import { killChild } from '../shared/kill.js';
 import { RELEASE_MANUAL_LABEL, RELEASE_MODE_LABEL, RELEASE_STATUS_LABEL, oneLine, releaseSummary, shorten, taskRef } from '../shared/labels.js';
 import { CONFIG_FILE, RELEASE_TIMEOUT_SEC, type ReleaseConfig, type ReleaseMode, type ReleaseRun, type ReleaseStatus, nowIso } from '../shared/schema.js';
-import { QED_DIR, ensureReleaseDir, listReleases, loadConfig, mainCheckoutOf, readRelease, readTask, releaseLogPath, taskExists, writeRelease, writeReleaseConfig } from '../shared/store.js';
+import { QED_DIR, clearActiveMerge, ensureReleaseDir, listReleases, loadConfig, mainCheckoutOf, readRelease, readTask, releaseLogPath, taskExists, writeRelease, writeReleaseConfig } from '../shared/store.js';
 import { TRUST_STEP, trustCommands, untrustedCommands, untrustedLine } from '../shared/trust.js';
-import { matcher } from './classify.js';
+import { needsRelease } from '../shared/glob.js';
 import { fileList, refuse } from './common.js';
 import { commitPaths } from './log.js';
 import { LOCK_BUSY, acquireMergeLock, mainBusyReason, mergeLockWaitMs, takeOverMergeLock } from './merge.js';
@@ -43,10 +43,7 @@ const NOTES_MAX = 5;
 export const DEFAULT_STEP = 'команда выкладки';
 
 /** Do these files need a release: any of them outside `skip`. */
-export function needsRelease(files: readonly string[], skip: readonly string[]): boolean {
-  const skipped = matcher([...skip]);
-  return files.some((f) => !skipped(f.replace(/\\/g, '/')));
-}
+export { needsRelease };
 
 /** Files of the merge range `base..head`, relative to the project; null when git does not know them. */
 function rangeFiles(mainRoot: string, base: string, head: string): string[] | null {
@@ -247,9 +244,13 @@ function skippedAsked(mainRoot: string, taskId: string, base: string, why: strin
  * no release anyway (an analysis, documents: the card says nothing then); a project without a release command — one line.
  */
 export function skipRelease(mainRoot: string, taskId: string, base: string, why: string = SKIP_ASKED): ReleaseOutcome {
-  const cfg = loadConfig(mainRoot).release;
-  if (cfg.mode !== 'command') return noRelease(cfg.mode);
-  return notNeeded(mainRoot, taskId, cfg, base) ?? skippedAsked(mainRoot, taskId, base, why, `выкладка: ${RELEASE_STATUS_LABEL.skipped} — ${why}`);
+  try {
+    const cfg = loadConfig(mainRoot).release;
+    if (cfg.mode !== 'command') return noRelease(cfg.mode);
+    return notNeeded(mainRoot, taskId, cfg, base) ?? skippedAsked(mainRoot, taskId, base, why, `выкладка: ${RELEASE_STATUS_LABEL.skipped} — ${why}`);
+  } finally {
+    clearActiveMerge(mainRoot);
+  }
 }
 
 /**
@@ -280,9 +281,13 @@ function releasedByHand(mainRoot: string, taskId: string, base: string, line: st
  * card says nothing, as without the words; a project without a release command — one line.
  */
 export function manualRelease(mainRoot: string, taskId: string, base: string): ReleaseOutcome {
-  const cfg = loadConfig(mainRoot).release;
-  if (cfg.mode !== 'command') return noRelease(cfg.mode);
-  return notNeeded(mainRoot, taskId, cfg, base) ?? releasedByHand(mainRoot, taskId, base, `выкладка: ${MANUAL_SAID}`);
+  try {
+    const cfg = loadConfig(mainRoot).release;
+    if (cfg.mode !== 'command') return noRelease(cfg.mode);
+    return notNeeded(mainRoot, taskId, cfg, base) ?? releasedByHand(mainRoot, taskId, base, `выкладка: ${MANUAL_SAID}`);
+  } finally {
+    clearActiveMerge(mainRoot);
+  }
 }
 
 /**
@@ -326,9 +331,13 @@ export function markManual(mainRoot: string, taskId: string, json: boolean): Rel
  */
 export async function runRelease(mainRoot: string, taskId: string, o: RunReleaseOptions): Promise<ReleaseOutcome> {
   const cfg = loadConfig(mainRoot).release;
-  if (cfg.mode !== 'command') return noRelease(cfg.mode);
+  if (cfg.mode !== 'command') {
+    clearActiveMerge(mainRoot);
+    return noRelease(cfg.mode);
+  }
   const unlock = acquireMergeLock(mainRoot, o.lockWaitMs ?? mergeLockWaitMs(), { holdMs: releaseHoldMs(cfg) });
   if (!unlock) {
+    clearActiveMerge(mainRoot);
     if (o.recover || readClose(mainRoot, taskId)?.move) throw new Error(LOCK_BUSY); // the process that took the hand-off may still be releasing
     const now = nowIso();
     const run: ReleaseRun = { task: taskId, status: 'failed', step: DEFAULT_STEP, reason: LOCK_BUSY, started: now, ended: now, base: o.base, head: headHash(mainRoot) ?? '' };
@@ -337,6 +346,7 @@ export async function runRelease(mainRoot: string, taskId: string, o: RunRelease
   try {
     return await releaseLocked(mainRoot, taskId, o, cfg);
   } finally {
+    clearActiveMerge(mainRoot);
     unlock();
   }
 }
@@ -450,6 +460,7 @@ async function releaseLocked(mainRoot: string, taskId: string, o: RunReleaseOpti
   if (busy) return fail(busy);
   const head = headHash(mainRoot) ?? head0;
   for (const t of wanting) writeRelease(mainRoot, { task: t, status: 'running', started, pid: process.pid, base, head });
+  clearActiveMerge(mainRoot);
   recordReleaseAttempt(mainRoot, wanting, head, base, started);
   o.echo?.(`выкладка: ${releaseSummary(cfg)}`);
   const t0 = Date.now();

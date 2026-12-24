@@ -41,9 +41,9 @@
  * state: it goes to every device with a subscription, looking or not, by the same sending part (`pushSender`).
  */
 import { createHash } from 'node:crypto';
-import type { AwaySession, MergeWait, PushPayload, PushSubscriptionJson, ReleaseRun, ReviewRun, ServerMessage, SessionInfo, SessionState } from '../../shared/api.js';
+import type { AwaySession, MergeWait, PushPayload, PushSubscriptionJson, ReleaseMode, ReleaseRun, ReviewRun, ServerMessage, SessionClosing, SessionInfo, SessionState } from '../../shared/api.js';
 import { CHAT_REF, plural, shorten, taskRef, toolLabel } from '../../shared/labels.js';
-import { asksPerson, waitsForMerge, waitsForRelease, waitsForReview, type MergeHoldTask, type MergeHoldWait, type ReleaseHold } from '../../shared/asks.js';
+import { asksPerson, closedSessionOutcome, isMergingSession, waitsForMerge, waitsForRelease, waitsForReview, type MergeHoldTask, type MergeHoldWait, type ReleaseHold } from '../../shared/asks.js';
 import type { PushNotice } from '../review/service.js';
 import type { PushResult, PushSendOptions, PushService } from './push.js';
 
@@ -82,6 +82,10 @@ export interface PushNotifierOptions {
     sessionMergeWait?(info: Pick<SessionInfo, 'session_id' | 'task'>): MergeHoldWait | null;
     /** latest release for the session's task in its own project (T-365, App.sessionRelease) */
     sessionRelease?(info: Pick<SessionInfo, 'session_id' | 'task'>): ReleaseHold | null;
+    /** active merge / merge-checks for the session's task in its own project (T-378, App.sessionMerging) */
+    sessionMerging?(info: Pick<SessionInfo, 'session_id' | 'task'>): boolean;
+    /** configured release mode for the session's own project (T-378, App.sessionReleaseMode) */
+    sessionReleaseMode?(info: Pick<SessionInfo, 'session_id' | 'task'>): ReleaseMode | null;
     /** calls for attention that are no session's state (T-072: the second opinion's answers wait); returns the unsubscribe */
     onNotice?(listener: (n: PushNotice) => void): () => void;
   };
@@ -137,10 +141,17 @@ interface Track {
   rungAsk: string;
   /** another project's session: its task's second opinion as its message carried it (`AwaySession.review`) */
   review: ReviewBits | null;
-  /** another project's session: its task's status/merge, queue obstacle and active release (T-365) */
+  /** another project's session: its task's status/merge, queue obstacle, active merge, release and mode (T-365, T-378) */
   taskState: MergeHoldTask | null;
   mergeWait: MergeHoldWait | null;
   release: ReleaseHold | null;
+  merging: boolean;
+  releaseMode: ReleaseMode | null;
+  /** runtime closing marker from App (`SessionInfo.closing`, T-378) */
+  closing?: SessionClosing;
+  asleep: string;
+  /** true when the current `background` stretch observed closing/merge/release activity (prevents `background -> running` from resetting `turnStart`, T-378) */
+  sawClosingBg: boolean;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -262,10 +273,12 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
   const tracks = new Map<string, Track>();
   /** the second opinions of the open project's tasks (`AppState.reviews`, `review` messages), by task */
   let reviews = new Map<string, ReviewBits>();
-  /** the open project's cards, merge queue obstacles and releases from `state` / `task` / `release` messages (T-365) */
+  /** the open project's cards, merge queue obstacles, active merges, releases and release mode (T-365, T-378) */
   let tasks = new Map<string, MergeHoldTask>();
   let mergeWaits = new Map<string, MergeHoldWait>();
+  let merging = new Set<string>();
   let releases = new Map<string, ReleaseHold>();
+  let releaseMode: ReleaseMode | null = null;
   let stopped = false;
   const send = pushSender(o, () => stopped);
 
@@ -307,6 +320,22 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
       return null;
     }
   };
+  const liveMergingOf = (id: string, task: string | null): boolean | null => {
+    if (!task || !o.app.sessionMerging) return null;
+    try {
+      return o.app.sessionMerging({ session_id: id, task });
+    } catch {
+      return null;
+    }
+  };
+  const liveReleaseModeOf = (id: string, task: string | null): ReleaseMode | null => {
+    if (!o.app.sessionReleaseMode) return null;
+    try {
+      return o.app.sessionReleaseMode({ session_id: id, task });
+    } catch {
+      return null;
+    }
+  };
   const cardOf = (id: string, t: Track): MergeHoldTask | null => {
     if (!t.task) return null;
     return t.away !== null ? (t.taskState ?? liveCardOf(id, t.task, true)) : (liveCardOf(id, t.task, false) ?? tasks.get(t.task) ?? null);
@@ -319,9 +348,18 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
     if (!t.task) return null;
     return t.away !== null ? (t.release ?? liveReleaseOf(id, t.task)) : (liveReleaseOf(id, t.task) ?? releases.get(t.task) ?? null);
   };
+  const mergingOf = (id: string, t: Track): boolean => {
+    if (!t.task) return false;
+    if (t.away !== null) return t.merging || liveMergingOf(id, t.task) === true;
+    return liveMergingOf(id, t.task) ?? merging.has(t.task);
+  };
+  const releaseModeOf = (id: string, t: Track): ReleaseMode | null => {
+    if (t.away !== null) return t.releaseMode ?? liveReleaseModeOf(id, t.task);
+    return liveReleaseModeOf(id, t.task) ?? releaseMode;
+  };
   /** the turn closed its task (or finished resolving its merge/release), and QED is about to end the session (App.endClosedSession) */
   const closingTurn = (id: string, t: Track): boolean => {
-    if (!t.task || (t.turnStart !== 'doing' && t.turnStart !== 'held')) return false;
+    if (!t.task || (!t.closing && t.turnStart !== 'doing' && t.turnStart !== 'held')) return false;
     if (asksPerson(t.ask)) return false;
     const now = cardOf(id, t);
     if (now?.status !== 'done' || now.merge !== 'none') return false;
@@ -389,6 +427,11 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
         taskState: null,
         mergeWait: null,
         release: null,
+        merging: false,
+        releaseMode: null,
+        closing: undefined,
+        asleep: '',
+        sawClosingBg: false,
         timer: null,
       };
       tracks.set(id, t);
@@ -399,41 +442,63 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
     t.away = away;
     t.ask = typeof info.last_ask === 'string' ? info.last_ask : '';
     t.permission = info.permission ? `${toolLabel(info.permission.tool)}: ${info.permission.title}` : '';
+    t.closing = info.closing;
+    t.asleep = typeof info.asleep === 'string' ? info.asleep : '';
     if (away) {
       const a = info as AwaySession;
       t.review = bitsOf(a.review);
       t.taskState = awayTaskBitsOf(a);
       t.mergeWait = waitBitsOf(a.merge_wait);
       t.release = releaseBitsOf(a.release);
+      t.merging = a.merging === true;
+      t.releaseMode = a.release_mode ?? null;
     } else {
       t.review = null;
       t.taskState = null;
       t.mergeWait = null;
       t.release = null;
+      t.merging = false;
+      t.releaseMode = null;
     }
     if (!t.ask) t.rungAsk = ''; // answered, or no question: the next one rings
     if (st === 'starting') t.opening = true;
     else if (st !== 'waiting') t.opening = false;
-    // a turn begins: a person's message or a background job that came back — not a permission granted mid-turn
+    if (st === 'background') {
+      const card = cardOf(id, t);
+      const rel = releaseOf(id, t);
+      if (t.closing === 'bg' || (card?.status === 'done' && card.merge !== 'none') || rel?.status === 'running' || mergingOf(id, t)) {
+        t.sawClosingBg = true;
+      }
+    } else if (st !== 'running') {
+      t.sawClosingBg = false;
+    }
+    // a turn begins: a person's message or a background job that came back — not a permission granted mid-turn.
+    // Waking from a background closing (`qed done` / active merge / release) stays a closing turn (`held`) instead of
+    // resetting `turnStart` to `'done'` and firing a false push right before auto-close (T-378).
     if (st === 'running' && prev !== 'running' && prev !== 'needs_input') {
       const card = cardOf(id, t);
       const rel = releaseOf(id, t);
       const held = card?.status === 'done' && (card.merge !== 'none' || rel?.status === 'running' || rel?.status === 'failed');
-      t.turnStart = held ? 'held' : (card?.status ?? '');
+      const fromClosingBg = prev === 'background' && (t.sawClosingBg || t.closing === 'bg' || t.closing === 'turn');
+      t.turnStart = held || fromClosingBg ? 'held' : (card?.status ?? '');
+      t.sawClosingBg = false;
     }
     follow(id, t, quiet);
   };
 
-  /** The session waits for the person — not only for review (T-180), automatic merge queue or active release (T-365). */
+  /** The session waits for the person — not for review (T-180), active merge, merge queue, release or closing finish (T-365, T-378). */
   const calling = (id: string, t: Track): boolean => {
     if (!isCalling(t.state)) return false;
     const run = t.away !== null ? t.review : t.task ? reviews.get(t.task) : null;
     if (waitsForReview({ state: t.state, last_ask: t.ask }, run)) return false;
     const card = cardOf(id, t);
     const rel = releaseOf(id, t);
-    if (waitsForRelease({ state: t.state, last_ask: t.ask }, card, rel)) return false;
+    const s = { state: t.state, last_ask: t.ask, asleep: t.asleep || undefined, closing: t.closing };
+    if (waitsForRelease(s, card, rel)) return false;
     const wait = mergeWaitOf(id, t);
-    if (waitsForMerge({ state: t.state, last_ask: t.ask }, card, wait)) return false;
+    if (isMergingSession(s, card, mergingOf(id, t), wait)) return false;
+    if (waitsForMerge(s, card, wait)) return false;
+    if (closedSessionOutcome(s, card, rel, wait, releaseModeOf(id, t))) return false;
     return true;
   };
 
@@ -498,6 +563,7 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
   /** A task card of the open project changed: merge=waiting or conflict/failed/none updates calling right away (T-365). */
   const onTask = (task: { id: string; status: string; merge: string }): void => {
     tasks.set(task.id, { status: task.status, merge: task.merge });
+    for (const t of tracks.values()) if (t.away === null && t.task === task.id && t.state === 'background' && task.status === 'done' && task.merge !== 'none') t.sawClosingBg = true;
     followOpenTask(task.id);
   };
 
@@ -506,7 +572,21 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
     const bits = releaseBitsOf(run);
     if (bits) releases.set(task, bits);
     else releases.delete(task);
+    if (bits?.status === 'running') {
+      for (const t of tracks.values()) if (t.away === null && t.task === task && t.state === 'background') t.sawClosingBg = true;
+    }
     followOpenTask(task);
+  };
+
+  /** Active merges of the open project changed (T-378). */
+  const onMerging = (list: ReadonlyArray<{ task: string }>): void => {
+    const next = new Set(list.map((m) => m.task).filter(Boolean));
+    const touched = new Set<string>([...merging, ...next]);
+    merging = next;
+    for (const task of next) {
+      for (const t of tracks.values()) if (t.away === null && t.task === task && t.state === 'background') t.sawClosingBg = true;
+    }
+    for (const task of touched) followOpenTask(task);
   };
 
   const onState = (sessions: readonly SessionInfo[], away: readonly AwaySession[]): void => {
@@ -538,16 +618,20 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
         tasks.delete(m.id);
         followOpenTask(m.id);
       } else if (m.type === 'release') onRelease(m.task, m.release);
+      else if (m.type === 'merging') onMerging(Array.isArray(m.tasks) ? m.tasks : []);
       else if (m.type === 'state') {
-        // reviews, tasks, merge_waits and releases first: the sessions of the state are judged by them
+        // reviews, tasks, merge_waits, merging, releaseMode and releases first: the sessions of the state are judged by them
         const runs = Array.isArray(m.state?.reviews) ? m.state.reviews : [];
         reviews = new Map(runs.flatMap((r) => (r?.task ? [[r.task, bitsOf(r)!] as const] : [])));
         const taskList = Array.isArray(m.state?.tasks) ? m.state.tasks : [];
         tasks = new Map(taskList.flatMap((t) => (t?.id ? [[t.id, taskBitsOf(t)!] as const] : [])));
         const waitList = Array.isArray(m.state?.merge_waits) ? m.state.merge_waits : [];
         mergeWaits = new Map(waitList.flatMap((w) => (w?.task ? [[w.task, waitBitsOf(w)!] as const] : [])));
+        const mergingList = Array.isArray(m.state?.merging) ? m.state.merging : [];
+        merging = new Set(mergingList.map((x) => x?.task).filter((x): x is string => typeof x === 'string' && !!x));
         const relList = Array.isArray(m.state?.releases) ? m.state.releases : [];
         releases = new Map(relList.flatMap((r) => (r?.task ? [[r.task, releaseBitsOf(r)!] as const] : [])));
+        releaseMode = m.state?.repo?.config?.release?.mode ?? null;
         // if an obstacle arrived in `merge_waits` for an already tracked silent session, let it ring instead of swallowing it as `quiet`
         const previouslySilent = new Set<string>();
         for (const [id, t] of tracks) {

@@ -38,9 +38,13 @@ describe('dotTone / sessionDots: a dot per tab in the colour of its glyph', () =
     expect(dotTone(session('a', 'starting'))).toBe('dim');
     expect(dotTone(session('a', 'ended'))).toBe('dim');
     expect(dotTone(undefined)).toBe('dim');
-    // T-365: merge queue → lilac ('merge'), active release → accent, obstacle/question → warn
+    // T-365 / T-378: merge queue / active merge → lilac ('merge'), active release → turquoise ('release'), pre-close done → ok, obstacle/question → warn
     expect(dotTone(session('a', 'waiting'), undefined, { task: { status: 'done', merge: 'waiting' } })).toBe('merge');
-    expect(dotTone(session('a', 'waiting'), undefined, { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'running', started: '', base: 'a', head: 'b' } })).toBe('accent');
+    expect(dotTone(session('a', 'background', undefined, { closing: 'bg' }), undefined, { task: { status: 'doing', merge: 'none' }, merging: true })).toBe('merge');
+    expect(dotTone(session('a', 'waiting'), undefined, { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'running', started: '', base: 'a', head: 'b' } })).toBe('release');
+    expect(dotTone(session('a', 'background', undefined, { closing: 'bg' }), undefined, { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'running', started: '', base: 'a', head: 'b' } })).toBe('release');
+    expect(dotTone(session('a', 'waiting', undefined, { closing: 'turn' }), undefined, { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'ok', started: '', base: 'a', head: 'b' } })).toBe('ok');
+    expect(dotTone(session('a', 'waiting', undefined, { closing: 'turn' }), undefined, { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'skipped', started: '', base: 'a', head: 'b' } })).toBe('ok');
     expect(
       dotTone(session('a', 'waiting'), undefined, {
         task: { status: 'done', merge: 'waiting' },
@@ -166,11 +170,11 @@ describe('waitingBesides / nextWaiting: the yellow number and where it leads', (
     expect(waitingBesides(sessions, others, null, undefined, holds)).toBe(0);
     expect(nextWaiting(sessions, others, null, undefined, holds)).toBeNull();
     expect(pickGroups(false, [], others, QED, 'qed')).toEqual([{ kind: 'here', name: null }]);
-    // dot strip renders lilac for merge wait and accent for active release
+    // dot strip renders lilac for merge wait and turquoise for active release
     const byId = new Map(sessions.map((x) => [x.session_id, x]));
     expect(sessionDots(['a', 'b'], byId, 'a', undefined, holds)).toEqual([
       { session: 'a', tone: 'merge', on: true },
-      { session: 'b', tone: 'accent', on: false },
+      { session: 'b', tone: 'release', on: false },
     ]);
     // obstacle in another project brings it back into the waiting group and nextWaiting
     const blocked = away('m2', WB, 'waiting', undefined, {

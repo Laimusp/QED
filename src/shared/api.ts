@@ -2,8 +2,8 @@
  * HTTP/WS contract between `qed serve` (src/server) and the UI (ui/). SPEC §«HTTP/WS API».
  * From src/ the UI imports only this file and labels.ts (both at runtime) plus schema types.
  */
-import type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, MergeState, QedConfig, RecordStatus, ReleaseConfig, ReleaseRun, ReviewRun, SessionState, Task, TaskKind, TaskStatus } from './schema.js';
-export type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, MergeState, QedConfig, RecordStatus, ReleaseConfig, ReleaseRun, ReviewRun, SessionState, Task, TaskKind, TaskStatus };
+import type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, MergeState, QedConfig, RecordStatus, ReleaseConfig, ReleaseMode, ReleaseRun, ReviewRun, SessionState, Task, TaskKind, TaskStatus } from './schema.js';
+export type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, MergeState, QedConfig, RecordStatus, ReleaseConfig, ReleaseMode, ReleaseRun, ReviewRun, SessionState, Task, TaskKind, TaskStatus };
 export {
   DEFAULT_VOICE_HOTKEY,
   VOICE_HOTKEY_OFF,
@@ -230,6 +230,19 @@ export interface RecordSummary {
   built_on: string[];
 }
 
+/**
+ * Runtime-only closing-turn marker (T-378): `'bg'` — `qed done`/`qed merge` runs in the background of this session;
+ * `'turn'` — the session is in or just finished a closing turn (before `endClosedSession` closes it).
+ */
+export type SessionClosing = 'turn' | 'bg';
+
+/** A closed task whose branch is actively being merged or running merge checks right now (T-378). */
+export interface ActiveMergeEntry {
+  task: string;
+  /** ISO timestamp when active merging started */
+  started: string;
+}
+
 export interface SessionInfo {
   session_id: string;
   task: string | null;
@@ -352,6 +365,12 @@ export interface SessionInfo {
   subagent_depth?: number;
   /** T-293: the role (`AgentRole.name`) a live child subagent was called by (`qed agent --role`): the badge of its plaque */
   subagent_role?: string;
+  /**
+   * Runtime-only closing-turn marker (T-378): `'bg'` while `qed done`/`qed merge` runs in background, `'turn'` during
+   * or right after a closing turn before auto-close. Keeps merge/release/final checkmark states and silences false calls
+   * without hiding manually opened sessions on already-closed tasks. Not written into the session file.
+   */
+  closing?: SessionClosing;
 }
 
 /**
@@ -396,8 +415,14 @@ export interface AwaySession extends SessionInfo {
   merge?: MergeState;
   /** obstacle in that project's merge queue (`MergeQueue.waitsOf`, T-365): keeps merge obstacles visible */
   merge_wait?: MergeWait;
-  /** active post-merge release in that project (`status === 'running'`, T-365): tells «идёт выкладка» across projects */
+  /** latest post-merge release state in that project (including pending/running/ok/skipped/failed, T-365, T-378) */
   release?: ReleaseRun;
+  /** active merge / merge checks running right now in that project (T-378): tells «идёт слияние» across projects */
+  merging?: boolean;
+  /** ISO time active merging started in that project (T-378) */
+  merging_since?: string;
+  /** release mode of that project (`config.yaml`, T-378): tells final pre-close label across projects */
+  release_mode?: ReleaseMode;
 }
 
 /**
@@ -511,6 +536,8 @@ export interface AppState {
    * reason this server does not know too; a branch that waits only for a busy main checkout — none; absent on older servers
    */
   merge_waits?: MergeWait[];
+  /** tasks of the open project actively merging or running merge checks right now (T-378); absent on older servers */
+  merging?: ActiveMergeEntry[];
   /** the build of QED on disk against the code this server runs (T-193): the board asks to restart it; absent on older servers */
   build?: ServerBuild;
   /**
@@ -4104,6 +4131,8 @@ export type ServerMessage =
   | { type: 'link-result'; task: string; ok: boolean; error?: string }
   /** the release of a task of the open project changed (T-067): `release` null — its state file is gone */
   | { type: 'release'; task: string; release: ReleaseRun | null }
+  /** tasks of the open project actively merging or running merge checks changed (T-378) */
+  | { type: 'merging'; tasks: ActiveMergeEntry[] }
   /** the second opinion of a task of the open project changed (T-072): `review` null — its state file is gone */
   | { type: 'review'; task: string; review: ReviewRun | null }
   /** the pictures of a task of the open project (T-094): its file names in order; [] — none */

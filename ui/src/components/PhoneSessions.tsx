@@ -10,7 +10,7 @@ import { nextWaiting, pickGroups, rowEnd, rowWho, sessionDots, sessionsText, sto
 import { moveItem, withPins } from '../lib/projects';
 import { reviewOf, reviewWho, shownLabel, shownState, taskHoldOf, type TaskHold } from '../lib/sessionstate';
 import { askText, chatTitle, waitingCount } from '../lib/text';
-import { isLive, openTabTask, sessionsById, setDockOpen, setPickerOpen, setSessionsAll, tasksById, useStore } from '../store';
+import { holdsOf, isLive, openTabTask, sessionsById, setDockOpen, setPickerOpen, setSessionsAll, tasksById, useStore } from '../store';
 import { agentWho, glyphTitle } from '../lib/agent';
 import { ANALYSIS_HINT } from './Kind';
 import { PastChats } from './PastChats';
@@ -57,10 +57,12 @@ export function PhoneSessionBar({ sessionId, viewSwitch }: { sessionId: string |
   const reviews = useStore((s) => s.reviews);
   const mergeWaits = useStore((s) => s.mergeWaits);
   const releases = useStore((s) => s.releases);
+  const merging = useStore((s) => s.merging);
+  const releaseMode = useStore((s) => s.repo?.config?.release?.mode);
   const open = useStore((s) => s.pickerOpen);
   const byId = useMemo(() => sessionsById(sessions), [sessions]);
   const tById = tasksById(tasks);
-  const holds = useMemo(() => ({ tasks: tById, mergeWaits, releases }), [tById, mergeWaits, releases]);
+  const holds = useMemo(() => ({ tasks: tById, mergeWaits, releases, merging, releaseMode }), [tById, mergeWaits, releases, merging, releaseMode]);
   const s = sessionId ? byId.get(sessionId) : undefined;
   const t = s?.task ? tById.get(s.task) : undefined;
   const dots = sessionDots(dock.tabs, byId, sessionId, reviews, holds);
@@ -108,7 +110,7 @@ export function PhoneSessionBar({ sessionId, viewSwitch }: { sessionId: string |
         title="Все сессии"
       >
         <span className="ps-line">
-          <IcState state={sState} title={glyphTitle(s, sState)} />
+          <IcState state={sState} title={glyphTitle(s, sState, sHold)} />
           <span className="ps-name">{name}</span>
           {open ? <IcChevronUp size={16} /> : <IcChevronDown size={16} />}
         </span>
@@ -145,7 +147,7 @@ export function PhoneSessionBar({ sessionId, viewSwitch }: { sessionId: string |
  */
 export function PhoneSummaryBar() {
   const tabs = useStore((s) => s.dock.tabs.length);
-  const waiting = useStore((s) => waitingCount(s.sessions, s.away, s.reviews, { tasks: tasksById(s.tasks), mergeWaits: s.mergeWaits, releases: s.releases }));
+  const waiting = useStore((s) => waitingCount(s.sessions, s.away, s.reviews, holdsOf(s)));
   const open = useStore((s) => s.pickerOpen);
   const chatOpening = useStore((s) => s.busy.has(CHAT_BUSY));
   return (
@@ -186,6 +188,7 @@ export function SessionPicker({ top }: { top: boolean }) {
   const reviews = useStore((s) => s.reviews);
   const mergeWaits = useStore((s) => s.mergeWaits);
   const releases = useStore((s) => s.releases);
+  const merging = useStore((s) => s.merging);
   const away = useStore((s) => s.away);
   const all = useStore((s) => s.sessionsAll);
   const repo = useStore((s) => s.repo);
@@ -203,7 +206,10 @@ export function SessionPicker({ top }: { top: boolean }) {
   const groups = useMemo(() => pickGroups(all, order, away, repo?.root ?? null, repo?.name ?? null, sessionOrder), [all, order, away, repo, sessionOrder]);
   const byId = sessionsById(sessions);
   const tById = tasksById(tasks);
-  const holds = useMemo(() => ({ tasks: tById, mergeWaits, releases }), [tById, mergeWaits, releases]);
+  const holds = useMemo(
+    () => ({ tasks: tById, mergeWaits, releases, merging, releaseMode: repo?.config?.release?.mode }),
+    [tById, mergeWaits, releases, merging, repo?.config?.release?.mode],
+  );
 
   // another session on screen, the session folded or opened (a row, «+ Чат», a past chat, a notice): the list has done its job
   const shown = useRef({ active: dock.active, open: dock.open });
@@ -423,7 +429,7 @@ function PickRow({
       }}
     >
       <span className="ps-g">
-        <IcState state={st} title={glyphTitle(s, st)} />
+        <IcState state={st} title={glyphTitle(s, st, hold)} />
       </span>
       <span className="ps-l1">
         {s.task && <span className="ps-id">{s.task}</span>}

@@ -1,6 +1,21 @@
 import type { AgentKind } from '@shared/api';
 import type { EdgeKind } from './layout';
-import { GRAPH_EDGE_LABEL, MERGE_WAIT_SESSION_LABEL, RELATION_LABEL, RECORD_STATUS_LABEL, RELEASE_WAIT_SESSION_LABEL, REVIEW_WAIT_LABEL, SESSION_STATE_LABEL, TASK_STATUS_LABEL, oneLine, sessionStateLabel, taskRef } from '@shared/labels';
+import {
+  GRAPH_EDGE_LABEL,
+  MERGE_ACTIVE_SESSION_LABEL,
+  MERGE_WAIT_SESSION_LABEL,
+  RELATION_LABEL,
+  RECORD_STATUS_LABEL,
+  RELEASE_DONE_SESSION_LABEL,
+  RELEASE_WAIT_SESSION_LABEL,
+  REVIEW_WAIT_LABEL,
+  SESSION_STATE_LABEL,
+  TASK_CLOSED_SESSION_LABEL,
+  TASK_STATUS_LABEL,
+  oneLine,
+  sessionStateLabel,
+  taskRef,
+} from '@shared/labels';
 
 export interface GraphLink {
   from: string;
@@ -88,11 +103,17 @@ export function nodeTitle(n: { id: string; kind: 'task' | 'record'; label: strin
       ? REVIEW_WAIT_LABEL
       : n.live === 'merge'
         ? MERGE_WAIT_SESSION_LABEL
-        : n.live === 'release'
-          ? RELEASE_WAIT_SESSION_LABEL
-          : n.live === 'running'
-            ? sessionStateLabel({ state: 'running', agent: n.agent })
-            : label(SESSION_STATE_LABEL, n.live);
+        : n.live === 'merging'
+          ? MERGE_ACTIVE_SESSION_LABEL
+          : n.live === 'release'
+            ? RELEASE_WAIT_SESSION_LABEL
+            : n.live === 'released'
+              ? RELEASE_DONE_SESSION_LABEL
+              : n.live === 'closed'
+                ? TASK_CLOSED_SESSION_LABEL
+                : n.live === 'running'
+                  ? sessionStateLabel({ state: 'running', agent: n.agent })
+                  : label(SESSION_STATE_LABEL, n.live);
   return `${head} — ${label(TASK_STATUS_LABEL, n.status)}${live ? `, ${live}` : ''}`;
 }
 

@@ -159,7 +159,8 @@
   --warn: #d7a955;
   --err: #d7786d;
   --info: #58a6ff;
-  --merge: #baa5e6; /* automatic merge queue wait glyph (T-365): static lilac, calls nobody */
+  --merge: #baa5e6; /* merge queue / active merge glyph (T-365, T-378): static lilac, calls nobody */
+  --release: #7abfbf; /* active post-merge release glyph (T-378): static turquoise, calls nobody */
   --ok-dim: rgba(105, 187, 148, 0.14);
   --warn-dim: rgba(215, 169, 85, 0.14);
   --err-dim: rgba(215, 120, 109, 0.12);

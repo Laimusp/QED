@@ -21,13 +21,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { type ProjectCommand, untrustedCommands, untrustedLine } from '../shared/trust.js';
 import { checkedMergeCommit, gitCommitOptions, GitError, branchDelete, commit, git, gitOk, isAncestor, mergeBase, unlinkWorktreeLinks, worktreeList, type GitResult } from '../shared/git.js';
-import { SchemaError, TASK_ID_RE, withNotesOf, type SessionFile, type Task } from '../shared/schema.js';
+import { SchemaError, TASK_ID_RE, nowIso, withNotesOf, type SessionFile, type Task } from '../shared/schema.js';
 import {
   GITIGNORE_LINES,
   INDEX_FILE,
   QED_DIR,
   RECORDS_DIR,
   TASKS_DIR,
+  clearActiveMerge,
   guardWorktreesDir,
   listSessions,
   loadConfig,
@@ -39,6 +40,7 @@ import {
   taskPath,
   taskRootFor,
   worktreesDir,
+  writeActiveMerge,
   writeFileAtomic,
   writeTask,
 } from '../shared/store.js';
@@ -343,6 +345,18 @@ function mergeLocked(mainRoot: string, branch: string, owned: string[], message:
   const initialHold = baseHold(mainRoot, id, tip, 'HEAD');
   if (initialHold) return { ok: false, reason: 'base', message: initialHold, files: [], reset: [] };
   if (isAncestor(mainRoot, tip, 'HEAD')) return { ok: true, mode: 'ff', reset: [], warnings: [] }; // nothing new on the branch
+  let keepActive = false;
+  writeActiveMerge(mainRoot, [id], nowIso());
+  try {
+    const out = mergeLockedRun(mainRoot, branch, owned, message, o, tip, id);
+    keepActive = out.ok && !!o.keepLock;
+    return out;
+  } finally {
+    if (!keepActive) clearActiveMerge(mainRoot);
+  }
+}
+
+function mergeLockedRun(mainRoot: string, branch: string, owned: string[], message: string, o: MergeOptions, tip: string, id: string): TaskMergeOutcome {
   const { top, prefix } = topAndPrefix(mainRoot);
   // QED's own files the main checkout left uncommitted where the branch changes them go into git first: the merge then
   // settles them by rule instead of waiting for nobody (T-204)
@@ -492,10 +506,23 @@ export function mergeBatch(mainRoot: string, branches: BatchBranch[], o: { lockW
   }
 }
 
-function batchLocked(mainRoot: string, branches: BatchBranch[], o: { checks?: boolean }): BatchOutcome {
+function batchLocked(mainRoot: string, branches: BatchBranch[], o: { checks?: boolean; keepLock?: boolean }): BatchOutcome {
   undoOwnLeftover(mainRoot);
   const busy = fastMainBusyReason(mainRoot);
   if (busy) return { ok: false, reason: 'busy', message: busy, ids: [], left: [] };
+  const started = nowIso();
+  let keepActive = false;
+  writeActiveMerge(mainRoot, branches.map((b) => b.id), started);
+  try {
+    const out = batchLockedRun(mainRoot, branches, o, started);
+    keepActive = out.ok && !!o.keepLock;
+    return out;
+  } finally {
+    if (!keepActive) clearActiveMerge(mainRoot);
+  }
+}
+
+function batchLockedRun(mainRoot: string, branches: BatchBranch[], o: { checks?: boolean }, started: string): BatchOutcome {
   const { top, prefix } = topAndPrefix(mainRoot);
   const branchTips = new Map<string, string>();
   const tips: string[] = [];
@@ -555,6 +582,7 @@ function batchLocked(mainRoot: string, branches: BatchBranch[], o: { checks?: bo
   }
   const ids = batch.map((b) => b.id);
   if (!batch.length) return { ok: false, reason: 'none', message: 'ни одна ветка не вошла в пачку', ids, left };
+  writeActiveMerge(mainRoot, ids, started);
 
   // A later member can change the code or the tests that established an earlier member's proof.
   for (const b of batch.slice(0, -1)) {

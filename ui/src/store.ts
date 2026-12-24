@@ -130,6 +130,8 @@ export interface UiState {
   releases: ReadonlyMap<string, ReleaseRun>;
   /** task id → why its branch waits in the merge queue (`AppState.merge_waits`, T-193): the card says it */
   mergeWaits: ReadonlyMap<string, MergeWait>;
+  /** task id → ISO start time while actively merging or running merge checks (`AppState.merging`, WS `merging`, T-378) */
+  merging: ReadonlyMap<string, string>;
   /** task id → the plan note of its session (`AppState.plans`, T-239): the card in «В работе» says what it does */
   plans: ReadonlyMap<string, TaskPlan>;
   /** task id → where it and other tasks in work change one place (`AppState.overlaps`, T-239) */
@@ -394,6 +396,7 @@ function initial(): UiState {
     linking: new Set(),
     releases: new Map(),
     mergeWaits: new Map(),
+    merging: new Map(),
     plans: new Map(),
     crossings: new Map(),
     fixing: new Map(),
@@ -807,7 +810,15 @@ export function applyState(app: AppState): void {
       s.mergeWaits,
       new Map((Array.isArray(app.merge_waits) ? app.merge_waits : []).filter((w) => !!w && typeof w.task === 'string').map((w) => [w.task, w])),
     );
-    const nextHolds: BoardHolds = { tasks: tasksById(tasks), mergeWaits, releases };
+    const merging = shareMap(
+      s.merging,
+      new Map(
+        (Array.isArray(app.merging) ? app.merging : [])
+          .filter((m) => !!m && typeof m.task === 'string' && typeof m.started === 'string')
+          .map((m) => [m.task, m.started]),
+      ),
+    );
+    const nextHolds: BoardHolds = { tasks: tasksById(tasks), mergeWaits, releases, merging, releaseMode: app.repo?.config?.release?.mode };
     // a session QED ended with its task closed, killed manually, or ended on the phone loses its tab here too (T-277)
     const sessionOrder = s.sessionOrderHold ? s.sessionOrder : share(s.sessionOrder, sessionOrderOf(app.session_order));
     const byNext = sessionsById(sessions);
@@ -930,6 +941,7 @@ export function applyState(app: AppState): void {
       linking: shareSet(s.linking, new Set(app.linking)),
       releases,
       mergeWaits,
+      merging,
       build: share(s.build, app.build ?? null),
       // a server older than T-239 sends none: no plans, no crossings on the cards
       plans: shareMap(s.plans, new Map((Array.isArray(app.plans) ? app.plans : []).filter((p) => !!p && typeof p.task === 'string' && typeof p.text === 'string').map((p) => [p.task, p]))),
@@ -1032,7 +1044,7 @@ export function applyServer(msg: ServerMessage): void {
       const before = new Map(mine.map((x) => [x.session_id, callKind(x, reviewOf(x, state.reviews), taskHoldOf(x, prevHolds))]));
       setState((s) => {
         const tasks = upsert(s.tasks, msg.task);
-        const nextHolds: BoardHolds = { tasks: tasksById(tasks), mergeWaits: s.mergeWaits, releases: s.releases };
+        const nextHolds: BoardHolds = { tasks: tasksById(tasks), mergeWaits: s.mergeWaits, releases: s.releases, merging: s.merging, releaseMode: s.repo?.config?.release?.mode };
         let attention = s.attention;
         for (const x of s.sessions) if (x.task === msg.task.id) attention = settledAttention(attention, x, reviewOf(x, s.reviews), taskHoldOf(x, nextHolds));
         return { tasks, attention };
@@ -1162,10 +1174,32 @@ export function applyServer(msg: ServerMessage): void {
         const releases = new Map(s.releases);
         if (msg.release) releases.set(msg.task, msg.release);
         else releases.delete(msg.task);
-        const nextHolds: BoardHolds = { tasks: tasksById(s.tasks), mergeWaits: s.mergeWaits, releases };
+        const nextHolds: BoardHolds = { tasks: tasksById(s.tasks), mergeWaits: s.mergeWaits, releases, merging: s.merging, releaseMode: s.repo?.config?.release?.mode };
         let attention = s.attention;
         for (const x of s.sessions) if (x.task === msg.task) attention = settledAttention(attention, x, reviewOf(x, s.reviews), taskHoldOf(x, nextHolds));
         return { releases, attention };
+      });
+      const nextHolds = holdsOf(state);
+      for (const x of mine) followAttention(x.session_id, before.get(x.session_id), callKind(x, reviewOf(x, state.reviews), taskHoldOf(x, nextHolds)));
+      return;
+    }
+    case 'merging': {
+      // active merge / merge-checks transitions silence or resume calls immediately (T-378)
+      const prevHolds = holdsOf(state);
+      const nextMap = new Map(
+        (Array.isArray(msg.tasks) ? msg.tasks : [])
+          .filter((m) => !!m && typeof m.task === 'string' && typeof m.started === 'string')
+          .map((m) => [m.task, m.started]),
+      );
+      const touched = new Set<string>([...state.merging.keys(), ...nextMap.keys()]);
+      const mine = state.sessions.filter((x) => !!x.task && touched.has(x.task));
+      const before = new Map(mine.map((x) => [x.session_id, callKind(x, reviewOf(x, state.reviews), taskHoldOf(x, prevHolds))]));
+      setState((s) => {
+        const merging = shareMap(s.merging, nextMap);
+        const nextHolds: BoardHolds = { tasks: tasksById(s.tasks), mergeWaits: s.mergeWaits, releases: s.releases, merging, releaseMode: s.repo?.config?.release?.mode };
+        let attention = s.attention;
+        for (const x of s.sessions) if (x.task && touched.has(x.task)) attention = settledAttention(attention, x, reviewOf(x, s.reviews), taskHoldOf(x, nextHolds));
+        return { merging, attention };
       });
       const nextHolds = holdsOf(state);
       for (const x of mine) followAttention(x.session_id, before.get(x.session_id), callKind(x, reviewOf(x, state.reviews), taskHoldOf(x, nextHolds)));
@@ -1233,8 +1267,8 @@ export function applyServer(msg: ServerMessage): void {
 export const ATTENTION_DELAY_MS = 2000;
 const attentionTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-function holdsOf(s: Pick<UiState, 'tasks' | 'mergeWaits' | 'releases'>): BoardHolds {
-  return { tasks: tasksById(s.tasks), mergeWaits: s.mergeWaits, releases: s.releases };
+export function holdsOf(s: Pick<UiState, 'tasks' | 'mergeWaits' | 'releases' | 'merging' | 'repo'>): BoardHolds {
+  return { tasks: tasksById(s.tasks), mergeWaits: s.mergeWaits, releases: s.releases, merging: s.merging, releaseMode: s.repo?.config?.release?.mode };
 }
 
 /** How a session calls for the person (`callsPerson`): a question at once, a wait after ATTENTION_DELAY_MS; null — it does not. */

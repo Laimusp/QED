@@ -6,7 +6,9 @@
  * its words as they were.
  */
 import { AGENT_KINDS, agentOf, capsOf, DEFAULT_AGENT, END_REASON_IDLE, isAgentKind, LAUNCH_AGENT_SETTINGS, launchAgent, taskAgentSetting, type AgentCaps, type AgentKind, type SessionInfo, type SessionState, type SettingsResponse, type Task, type TaskKind } from '@shared/api';
-import { AGENT_LABEL, AGENT_WHO, IDLE_ASLEEP_LABEL, agentRunningLabel } from '@shared/labels';
+import { repairSessionKind, type RepairKind } from '@shared/asks';
+import { AGENT_LABEL, AGENT_WHO, IDLE_ASLEEP_LABEL, REPAIR_CONFLICT_LABEL, REPAIR_MERGE_CHECK_LABEL, REPAIR_RELEASE_LABEL, agentRunningLabel } from '@shared/labels';
+import type { TaskHold } from './sessionstate';
 import { sessionOnScreen, type DockPlace } from './dockplace';
 import { isAgentHidden, limitsVisibilityOf } from './limits';
 
@@ -214,15 +216,27 @@ export function agentProgram(kind: AgentKind): string {
   return AGENT_LABEL[kind];
 }
 
+const REPAIR_TITLE: Record<RepairKind, string> = {
+  conflict: REPAIR_CONFLICT_LABEL,
+  checks: REPAIR_MERGE_CHECK_LABEL,
+  release: REPAIR_RELEASE_LABEL,
+};
+
 /**
  * The tooltip of a session's state glyph where it differs from the glyph's own (`STATE_GLYPH_LABEL`, «Claude работает»):
- * a session of another agent at work — «Codex работает», «Antigravity работает»; undefined — the glyph's own words.
+ * active repair on a closed task — «чинит конфликт» / «чинит проверку слияния» / «чинит выкладку»; another agent at
+ * work — «Codex работает», «Antigravity работает»; undefined — the glyph's own words.
  */
 export function glyphTitle(
-  s: (Pick<SessionInfo, 'agent'> & Partial<Pick<SessionInfo, 'end_reason'>>) | null | undefined,
-  shown: SessionState | 'review' | 'merge' | 'release' | null | undefined,
+  s: (Pick<SessionInfo, 'agent'> & Partial<Pick<SessionInfo, 'end_reason' | 'state' | 'asleep'>>) | null | undefined,
+  shown: SessionState | 'review' | 'merge' | 'merging' | 'release' | 'released' | 'closed' | null | undefined,
+  hold?: TaskHold | null,
 ): string | undefined {
   if (shown === 'ended' && s?.end_reason === END_REASON_IDLE) return IDLE_ASLEEP_LABEL;
+  if (shown === 'running') {
+    const repair = repairSessionKind({ state: s?.state ?? 'running', asleep: s?.asleep }, hold?.task, hold?.release);
+    if (repair) return REPAIR_TITLE[repair];
+  }
   const agent = agentOf(s);
   return shown === 'running' && agent !== 'claude' ? agentRunningLabel(agent) : undefined;
 }

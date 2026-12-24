@@ -1683,4 +1683,16 @@ export function startBases(t: { body: string }): string[] {
   return [...new Set([...notesOf(t.body).matchAll(START_BASE_RE)].map((m) => m[1]))];
 }
 
-export { asksPerson, atWork, endsWork, mergeWaitBlocked, reviewHolds, waitsForMerge, waitsForRelease, waitsForReview } from './asks.js';
+export {
+  asksPerson,
+  atWork,
+  closedSessionOutcome,
+  endsWork,
+  isMergingSession,
+  mergeWaitBlocked,
+  repairSessionKind,
+  reviewHolds,
+  waitsForMerge,
+  waitsForRelease,
+  waitsForReview,
+} from './asks.js';

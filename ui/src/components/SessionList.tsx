@@ -57,6 +57,7 @@ export function SessionList() {
   const reviews = useStore((s) => s.reviews);
   const mergeWaits = useStore((s) => s.mergeWaits);
   const releases = useStore((s) => s.releases);
+  const merging = useStore((s) => s.merging);
   const flash = useStore((s) => s.flash);
   const chatOpening = useStore((s) => s.busy.has(CHAT_BUSY));
   const all = useStore((s) => s.sessionsAll);
@@ -93,6 +94,8 @@ export function SessionList() {
         reviews,
         mergeWaits,
         releases,
+        merging,
+        releaseMode: repo?.config?.release?.mode,
         away,
         projects,
         repo: repo ? { root: repo.root, name: repo.name } : null,
@@ -100,7 +103,7 @@ export function SessionList() {
         looseDrop: liftedChat !== null && !liftedChat.loose,
         sessionOrder,
       }),
-    [order, all, dock.tabs, sessions, tasks, reviews, mergeWaits, releases, away, projects, repo, liftedChat, sessionOrder],
+    [order, all, dock.tabs, sessions, tasks, reviews, mergeWaits, releases, merging, away, projects, repo, liftedChat, sessionOrder],
   );
   // signature of real rows (ignores the temporary empty «Без проекта» group mounted during a chat drag)
   const orderSig = list.blocks
@@ -274,7 +277,7 @@ function Row({ r, on, flash, named, now, hint, grab, step, swallowed }: RowProps
   const line = (
     <>
       <span className="sess-line">
-        <IcState state={r.shown} title={glyphTitle ?? agentGlyphTitle(s, r.shown)} />
+        <IcState state={r.shown} title={glyphTitle ?? agentGlyphTitle(s, r.shown, r.hold)} />
         {chat !== null ? (
           <>
             <span className="sess-name">{chat}</span>
@@ -1056,13 +1059,18 @@ export function SessionTitle({ sessionId }: { sessionId: string }) {
   const run = useStore((st) => (s ? reviewOf(s, st.reviews) : undefined));
   const mergeWait = useStore((st) => (s?.task ? st.mergeWaits.get(s.task) : undefined));
   const release = useStore((st) => (s?.task ? st.releases.get(s.task) : undefined));
+  const mergeStarted = useStore((st) => (s?.task ? st.merging.get(s.task) : undefined));
+  const releaseMode = useStore((st) => st.repo?.config?.release?.mode);
   if (!s) return null;
-  const hold = t || mergeWait || release ? { task: t, mergeWait, release } : undefined;
+  const hold =
+    t || mergeWait || release || mergeStarted !== undefined || releaseMode
+      ? { task: t, mergeWait, release, ...(mergeStarted !== undefined ? { merging: true, mergeStarted } : {}), ...(releaseMode ? { releaseMode } : {}) }
+      : undefined;
   const live = isLive(s);
   const st = live ? shownState(s, run, hold) : s.state === 'crashed' ? 'crashed' : 'ended';
   return (
     <span className="sess-now" title={`${s.task ? `${s.task}${t ? ` «${t.title}»` : ''}` : chatTitle(s)} · ${live ? shownLabel(s, run, hold) : SESSION_STATE_LABEL[s.state]}`}>
-      <IcState state={st} title={agentGlyphTitle(s, st)} />
+      <IcState state={st} title={agentGlyphTitle(s, st, hold)} />
       {s.task ? (
         <>
           <span className="id">{s.task}</span>

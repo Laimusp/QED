@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { MergeWait, ReleaseRun, ReviewRun, SessionInfo, Task } from '@shared/api';
+import type { MergeWait, ReleaseMode, ReleaseRun, ReviewRun, SessionInfo, Task } from '@shared/api';
 import { taskAgent, taskLaunchAgent, agentWho, linkAgentOf, sessionCaps, type HasAgent } from '../lib/agent';
 import { agentOf } from '@shared/api';
 import { basisRank } from '@shared/basis';
@@ -29,6 +29,10 @@ export interface CardProps {
   release?: ReleaseRun | null;
   /** why the branch of the closed task waits in the merge queue (T-193; only with `merge: waiting`): a line under the title */
   mergeWait?: MergeWait | null;
+  /** ISO start time while actively merging or running merge checks (T-378) */
+  mergeStarted?: string;
+  /** configured release mode of the open project (T-378) */
+  releaseMode?: ReleaseMode;
   /** «План: …» of its session and the tooltip with the files (T-239, `ui/design/plans.md`; only a task in work) */
   plan?: string;
   planTitle?: string;
@@ -357,9 +361,15 @@ const REVIEW_CHIP = {
   pending: { cls: 'chip warn', text: 'замечания ждут' },
 } as const;
 
-export const Card = memo(function Card({ task, session, decisions, linking, release, mergeWait, plan, planTitle, crossing, crossingTitle, fixingLine, review, images: pictures = 0, linkError, attention, selected, termHidden, now, drag, landed, busy, deps, depsTitle, conflictsTitle, settled, menuOpen }: CardProps) {
-  // asleep at the limit (T-101) — the limit's mark and gauge; waiting only for review/merge/release — its own (T-180, T-365)
-  const hold = { task, mergeWait, release };
+export const Card = memo(function Card({ task, session, decisions, linking, release, mergeWait, mergeStarted, releaseMode, plan, planTitle, crossing, crossingTitle, fixingLine, review, images: pictures = 0, linkError, attention, selected, termHidden, now, drag, landed, busy, deps, depsTitle, conflictsTitle, settled, menuOpen }: CardProps) {
+  // asleep at the limit (T-101) — the limit's mark and gauge; waiting only for review/merge/release/done — its own (T-180, T-365, T-378)
+  const hold = {
+    task,
+    mergeWait,
+    release,
+    ...(mergeStarted ? { merging: true, mergeStarted } : {}),
+    ...(releaseMode ? { releaseMode } : {}),
+  };
   const st = session ? shownState(session, review, hold) : null;
   const live = isLive(session);
   const who = useStore((s) => agentWho(taskAgent(session, taskLaunchAgent(s.settings, task.kind))));
@@ -448,7 +458,13 @@ export const Card = memo(function Card({ task, session, decisions, linking, rele
           <span className="time">{when}</span>
           <IcState
             state={live ? st : st === 'crashed' ? 'crashed' : st === 'ended' ? 'ended' : null}
-            title={st === 'review' && review ? reviewWaitTitle(review, at) : live && session && (st === 'merge' || st === 'release') ? shownLabel(session, review, hold) : sessionTitle(session)}
+            title={
+              st === 'review' && review
+                ? reviewWaitTitle(review, at)
+                : live && session && (st === 'merge' || st === 'merging' || st === 'release' || st === 'released' || st === 'closed' || st === 'running')
+                  ? shownLabel(session, review, hold)
+                  : sessionTitle(session)
+            }
           />
           {(task.status === 'backlog' || task.status === 'doing') && <CardMenu task={task} busy={!!busy} linking={linking} />}
         </span>

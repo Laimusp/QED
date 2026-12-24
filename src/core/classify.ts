@@ -2,7 +2,7 @@
  * core: class detection from the diff (SPEC §«Классы и настройки»).
  * files = diffNames(root) minus `classes.ignore`; triggers = files matching `classes.class1`.
  */
-import picomatch from 'picomatch';
+import { globMatcher } from '../shared/glob.js';
 import { diffNames, isRepo } from '../shared/git.js';
 import type { QedConfig } from '../shared/schema.js';
 import { loadConfig } from '../shared/store.js';
@@ -18,8 +18,7 @@ export interface ClassResult {
 }
 
 export function matcher(globs: string[]): (file: string) => boolean {
-  if (globs.length === 0) return () => false;
-  return picomatch(globs, { dot: true });
+  return globMatcher(globs);
 }
 
 /** Pure part: classify a list of repo-relative paths. */

@@ -451,7 +451,7 @@ export function register(program: Command): void {
       /** the person's words about the release: it does not run after the merge, now or later (T-138, T-192) */
       let said: 'skip' | 'manual' | undefined = opts.release === false ? 'skip' : opts.alreadyReleased ? 'manual' : undefined;
       const root = rootForTask(resolveRoot(program), id);
-      const { mainCheckoutOf, readTask } = await import('../shared/store.js');
+      const { clearActiveMerge, mainCheckoutOf, readTask } = await import('../shared/store.js');
       const { acceptClose, readClose, beginClose, endClose, cancelClose } = await import('./close-request.js');
       const main = mainCheckoutOf(root);
       const card = readTask(root, id);
@@ -504,6 +504,7 @@ export function register(program: Command): void {
         if (!(e as Error).message.includes(lock.LOCK_BUSY)) blocked = (e as Error).message;
         throw e;
       } finally {
+        clearActiveMerge(main);
         lock.letGoKeptMergeLocks();
         if (request) endClose(main, id, request.generation, blocked, session);
       }
@@ -519,15 +520,18 @@ export function register(program: Command): void {
       const m = await import('./done.js');
       const lock = await import('./merge.js');
       const { assertTaskId, emit, resolveRoot } = await import('./common.js');
+      const { clearActiveMerge, mainCheckoutOf } = await import('../shared/store.js');
       const ids = tasks.map(assertTaskId);
+      const main = mainCheckoutOf(resolveRoot(program));
       try {
-        const r = m.mergeWaiting(resolveRoot(program), ids, { keepLock: !!opts.keepLock });
+        const r = m.mergeWaiting(main, ids, { keepLock: !!opts.keepLock });
         const { lines, warnings, releaseFrom, ...rest } = r;
         const { readClose } = await import('./close-request.js');
         const target = releaseFrom && r.merged.map((t) => readClose(releaseFrom.root, t.id)?.move?.commit).find(Boolean);
         const handed = releaseFrom && opts.keepLock ? lock.handOffMergeLock(releaseFrom.root) : null;
         emit({ json: { ...rest, release_from: releaseFrom && { ...releaseFrom, ...(target ? { commit: target } : {}), ...(handed ? { lock: handed } : {}) }, warnings }, lines, warnings }, !!opts.json);
       } finally {
+        clearActiveMerge(main);
         lock.letGoKeptMergeLocks();
       }
     });

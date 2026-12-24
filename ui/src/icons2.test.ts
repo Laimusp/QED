@@ -28,8 +28,14 @@ describe('UI design hygiene & icon registry (T-281)', () => {
     }
   });
 
-  it('T-365: IcStateMerge matches mockup A geometry, is static lilac, and second-line labels stay fg-2 across rest/hover/selected', () => {
+  it('T-365 / T-378: static 12×12 IcStateMerge, IcStateRelease and IcStateDone match mockup geometry and colors, and second-line labels stay fg-2', () => {
     expect(Icons.STATE_NAMES).toContain('StateMerge');
+    expect(Icons.STATE_NAMES).toContain('StateRelease');
+    expect(Icons.STATE_NAMES).toContain('StateDone');
+    for (const name of Icons.STATE_NAMES) {
+      expect(typeof (Icons as Record<string, unknown>)[`Ic${name}`], `Ic${name}`).toBe('function');
+    }
+
     const mergeSvg = renderToStaticMarkup(createElement(Icons.IcState, { state: 'merge' }));
     expect(mergeSvg).toContain('viewBox="0 0 12 12"');
     expect(mergeSvg).toContain('width="12"');
@@ -44,13 +50,39 @@ describe('UI design hygiene & icon registry (T-281)', () => {
     expect(mergeSvg).toContain('<circle cx="2.5" cy="9.75" r="1.75" fill="currentColor" stroke="none"></circle>');
     expect(mergeSvg).toContain('<title>ждёт слияния</title>');
 
+    const mergingSvg = renderToStaticMarkup(createElement(Icons.IcState, { state: 'merging' }));
+    expect(mergingSvg).toContain('st-merge');
+    expect(mergingSvg).not.toContain('ic-pulse');
+    expect(mergingSvg).toContain('d="M2.5 3.5v5M9.5 3.5C9.5 7 2.5 5.2 2.5 8.5"');
+    expect(mergingSvg).toContain('<title>идёт слияние</title>');
+
     const merge14 = renderToStaticMarkup(createElement(Icons.IcState, { state: 'merge', size: 14 }));
     expect(merge14).toContain('width="14"');
     expect(merge14).toContain('height="14"');
 
     const releaseSvg = renderToStaticMarkup(createElement(Icons.IcState, { state: 'release' }));
-    expect(releaseSvg).toContain('st-accent');
+    expect(releaseSvg).toContain('viewBox="0 0 12 12"');
+    expect(releaseSvg).toContain('width="12"');
+    expect(releaseSvg).toContain('height="12"');
+    expect(releaseSvg).toContain('stroke-width="1.5"');
+    expect(releaseSvg).toContain('st-release');
+    expect(releaseSvg).not.toContain('ic-pulse');
+    expect(releaseSvg).toContain('d="M6 7.4V1.6M2.8 4.8 6 1.6l3.2 3.2M1.8 10.2h8.4"');
     expect(releaseSvg).toContain('<title>идёт выкладка</title>');
+
+    const releasedSvg = renderToStaticMarkup(createElement(Icons.IcState, { state: 'released' }));
+    expect(releasedSvg).toContain('viewBox="0 0 12 12"');
+    expect(releasedSvg).toContain('stroke-width="1.5"');
+    expect(releasedSvg).toContain('st-ok');
+    expect(releasedSvg).not.toContain('ic-pulse');
+    expect(releasedSvg).toContain('d="M1.6 6.3 4.7 9.3 10.4 2.8"');
+    expect(releasedSvg).toContain('<title>выкладка завершена</title>');
+
+    const closedSvg = renderToStaticMarkup(createElement(Icons.IcState, { state: 'closed' }));
+    expect(closedSvg).toContain('st-ok');
+    expect(closedSvg).not.toContain('ic-pulse');
+    expect(closedSvg).toContain('d="M1.6 6.3 4.7 9.3 10.4 2.8"');
+    expect(closedSvg).toContain('<title>задача закрыта</title>');
 
     // design tokens & unified fg-2 second-line color rules on desktop and phone
     const stylesDir = path.resolve(import.meta.dirname, 'styles');
@@ -58,20 +90,23 @@ describe('UI design hygiene & icon registry (T-281)', () => {
     const appCss = fs.readFileSync(path.join(stylesDir, 'app.css'), 'utf8');
     const mobileCss = fs.readFileSync(path.join(stylesDir, 'mobile.css'), 'utf8');
     expect(tokens).toMatch(/--merge:\s*#baa5e6\b/i);
+    expect(tokens).toMatch(/--release:\s*#7abfbf\b/i);
     expect(appCss).toMatch(/\.st-merge\s*\{\s*color:\s*var\(--merge\)/);
+    expect(appCss).toMatch(/\.st-release\s*\{\s*color:\s*var\(--release\)/);
     expect(appCss).toMatch(/\.sess-what,\s*\.sess-what\.ask,\s*\.sess-row:hover\s+\.sess-what,\s*\.sess-row\.is-hover\s+\.sess-what,\s*\.sess-row\.on\s+\.sess-what\s*\{[^}]*color:\s*var\(--fg-2\)/);
     expect(appCss).not.toMatch(/\.sess-what[^{]*\{[^}]*color:\s*var\(--fg-1\)/);
     expect(mobileCss).toMatch(/\.ps-dots\s+i\.merge\s*\{\s*background:\s*var\(--merge\)/);
+    expect(mobileCss).toMatch(/\.ps-dots\s+i\.release\s*\{\s*background:\s*var\(--release\)/);
     expect(mobileCss).toMatch(/\.ps-l2\.ask,\s*\.ps-row\.on\s+\.ps-l2,\s*\.ps-row:active\s+\.ps-l2\s*\{[^}]*color:\s*var\(--fg-2\)/);
     expect(mobileCss).not.toMatch(/\.ps-l2[^{]*\{[^}]*color:\s*var\(--fg-1\)/);
   });
 
-  it('T-365: SessionList renders lilac merge glyph + «ждёт слияния», accent «идёт выкладка», and restores orange on real ask/obstacle', () => {
+  it('T-365 / T-378: SessionList renders all closing stages, repair labels and restores orange on real ask/obstacle', () => {
     const repo = { root: 'C:\\demo', name: 'demo', branch: 'main', config: {} } as unknown as RepoInfo;
-    const task = (id: string, title: string, merge: Task['merge']): Task => ({
+    const task = (id: string, title: string, merge: Task['merge'], status: Task['status'] = 'done'): Task => ({
       id,
       title,
-      status: 'done',
+      status,
       created: '2026-12-23T14:00:00Z',
       updated: '2026-12-23T14:00:00Z',
       parent: null,
@@ -86,7 +121,7 @@ describe('UI design hygiene & icon registry (T-281)', () => {
       body: '',
       path: '',
     });
-    const sess = (id: string, taskId: string, last_ask?: string): SessionInfo => ({
+    const sess = (id: string, taskId: string, extra: Partial<SessionInfo> = {}): SessionInfo => ({
       session_id: id,
       task: taskId,
       state: 'waiting',
@@ -96,7 +131,7 @@ describe('UI design hygiene & icon registry (T-281)', () => {
       cols: 120,
       rows: 30,
       worktree: true,
-      ...(last_ask ? { last_ask } : {}),
+      ...extra,
     });
     try {
       resetStore();
@@ -107,22 +142,40 @@ describe('UI design hygiene & icon registry (T-281)', () => {
           task('T-102', 'Выкладка', 'none'),
           task('T-103', 'Вопрос', 'waiting'),
           task('T-104', 'Препятствие', 'waiting'),
+          task('T-105', 'Слияние сейчас', 'waiting'),
+          task('T-106', 'Выложено', 'none'),
+          task('T-107', 'Анализ', 'none'),
+          task('T-108', 'Конфликт', 'conflict'),
+          task('T-109', 'Проверка', 'failed'),
+          task('T-110', 'Сбой выкладки', 'none'),
         ],
         records: [],
         sessions: [
-          sess('s1', 'T-101', 'Тебе: закрыть задачу — кнопка «Готово» на карточке или фраза «закрой задачу».'),
-          sess('s2', 'T-102'),
-          sess('s3', 'T-103', 'Тебе: подтвердить правку?'),
+          sess('s1', 'T-101', { last_ask: 'Тебе: закрыть задачу — кнопка «Готово» на карточке или фраза «закрой задачу».' }),
+          sess('s2', 'T-102', { state: 'background', background_kinds: ['shell'], closing: 'bg' }),
+          sess('s3', 'T-103', { last_ask: 'Тебе: подтвердить правку?' }),
           sess('s4', 'T-104'),
+          sess('s5', 'T-105', { state: 'background', background_kinds: ['shell'], closing: 'bg' }),
+          sess('s6', 'T-106', { closing: 'turn' }),
+          sess('s7', 'T-107', { closing: 'turn' }),
+          sess('s8', 'T-108', { state: 'running', agent: 'antigravity' }),
+          sess('s9', 'T-109', { state: 'running', agent: 'codex' }),
+          sess('s10', 'T-110', { state: 'running', agent: 'antigravity' }),
         ],
-        releases: [{ task: 'T-102', status: 'running', started: '2026-12-23T14:02:00Z', base: 'a', head: 'b' }],
+        merging: [{ task: 'T-105', started: '2026-12-23T14:02:00Z' }],
+        releases: [
+          { task: 'T-102', status: 'running', started: '2026-12-23T14:02:00Z', base: 'a', head: 'b' },
+          { task: 'T-106', status: 'ok', started: '2026-12-23T14:02:00Z', ended: '2026-12-23T14:03:00Z', base: 'a', head: 'b' },
+          { task: 'T-107', status: 'skipped', started: '2026-12-23T14:02:00Z', ended: '2026-12-23T14:02:05Z', base: 'a', head: 'b' },
+          { task: 'T-110', status: 'failed', started: '2026-12-23T14:02:00Z', ended: '2026-12-23T14:02:30Z', base: 'a', head: 'b', reason: 'build failed' },
+        ],
         merge_waits: [{ task: 'T-104', reason: 'dirty', message: 'незакоммиченные правки' }],
         graph: { nodes: [], edges: [] },
         recent: [],
         linking: [],
         away: [],
       });
-      for (const id of ['s1', 's2', 's3', 's4']) openTab(id, false);
+      for (const id of ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8', 's9', 's10']) openTab(id, false);
       const html = renderToStaticMarkup(createElement(SessionList));
       const row = (id: string) => {
         const start = html.indexOf(`data-session="${id}"`);
@@ -135,11 +188,11 @@ describe('UI design hygiene & icon registry (T-281)', () => {
       expect(row('s1')).toContain('M2.5 3.5v5M9.5 3.5C9.5 7 2.5 5.2 2.5 8.5');
       expect(row('s1')).toContain('>ждёт слияния<');
       expect(row('s1')).not.toContain('st-warn');
-      expect(row('s1')).not.toContain('ждёт тебя');
-      // s2: active release — accent + «идёт выкладка»
-      expect(row('s2')).toContain('st-accent');
+      // s2: active release during background qed done — static turquoise arrow + «идёт выкладка»
+      expect(row('s2')).toContain('st-release');
+      expect(row('s2')).toContain('M6 7.4V1.6M2.8 4.8 6 1.6l3.2 3.2M1.8 10.2h8.4');
       expect(row('s2')).toContain('>идёт выкладка<');
-      expect(row('s2')).not.toContain('st-warn');
+      expect(row('s2')).not.toContain('ждёт фоновую команду');
       // s3: real question — orange warn + question on second line
       expect(row('s3')).toContain('st-warn');
       expect(row('s3')).toContain('sess-what ask');
@@ -148,6 +201,28 @@ describe('UI design hygiene & icon registry (T-281)', () => {
       expect(row('s4')).toContain('st-warn');
       expect(row('s4')).toContain('sess-what ask');
       expect(row('s4')).toContain('>ждёт тебя<');
+      // s5: active merge during background qed done — static lilac branch + «идёт слияние»
+      expect(row('s5')).toContain('st-merge');
+      expect(row('s5')).toContain('>идёт слияние<');
+      expect(row('s5')).not.toContain('ждёт фоновую команду');
+      // s6: post-release final checkmark — static green checkmark + «выкладка завершена», NOT warn
+      expect(row('s6')).toContain('st-ok');
+      expect(row('s6')).toContain('M1.6 6.3 4.7 9.3 10.4 2.8');
+      expect(row('s6')).toContain('>выкладка завершена<');
+      expect(row('s6')).not.toContain('st-warn');
+      // s7: skipped release final checkmark — static green checkmark + «задача закрыта», NOT warn
+      expect(row('s7')).toContain('st-ok');
+      expect(row('s7')).toContain('M1.6 6.3 4.7 9.3 10.4 2.8');
+      expect(row('s7')).toContain('>задача закрыта<');
+      expect(row('s7')).not.toContain('st-warn');
+      // s8..s10: repair labels replace «Antigravity работает» / «Codex работает» with plain Russian
+      expect(row('s8')).toContain('st-ok');
+      expect(row('s8')).toContain('>чинит конфликт<');
+      expect(row('s8')).not.toContain('Antigravity работает');
+      expect(row('s9')).toContain('st-ok');
+      expect(row('s9')).toContain('>чинит проверку слияния<');
+      expect(row('s10')).toContain('st-ok');
+      expect(row('s10')).toContain('>чинит выкладку<');
     } finally {
       resetStore();
     }

@@ -34,12 +34,14 @@ export function WaitingMenu({ className = '' }: { className?: string }) {
   const reviews = useStore((s) => s.reviews);
   const mergeWaits = useStore((s) => s.mergeWaits);
   const releases = useStore((s) => s.releases);
+  const merging = useStore((s) => s.merging);
+  const releaseMode = useStore((s) => s.repo?.config?.release?.mode);
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
   const rows = useMemo(() => {
     const byId = tasksById(tasks);
-    return waitingRows(sessions, (id) => byId.get(id)?.title, undefined, away, reviews, { tasks: byId, mergeWaits, releases });
-  }, [sessions, tasks, away, reviews, mergeWaits, releases]);
+    return waitingRows(sessions, (id) => byId.get(id)?.title, undefined, away, reviews, { tasks: byId, mergeWaits, releases, merging, releaseMode });
+  }, [sessions, tasks, away, reviews, mergeWaits, releases, merging, releaseMode]);
   const n = rows.length;
   // the list empties while open (the last session got its answer) → it must not pop up again by itself
   useEffect(() => {
@@ -179,6 +181,7 @@ export function Header() {
   const reviews = useStore((s) => s.reviews);
   const mergeWaits = useStore((s) => s.mergeWaits);
   const releases = useStore((s) => s.releases);
+  const merging = useStore((s) => s.merging);
   const order = useStore((s) => s.projectOrder);
   const prefs = useStore((s) => s.projects);
   const conn = useStore((s) => s.conn);
@@ -195,7 +198,10 @@ export function Header() {
   const [needsInit, setNeedsInit] = useState<string | null>(null);
   const wrap = useRef<HTMLDivElement>(null);
   const live = liveCount(sessions);
-  const holds = useMemo(() => ({ tasks: tasksById(tasks), mergeWaits, releases }), [tasks, mergeWaits, releases]);
+  const holds = useMemo(
+    () => ({ tasks: tasksById(tasks), mergeWaits, releases, merging, releaseMode: repo?.config?.release?.mode }),
+    [tasks, mergeWaits, releases, merging, repo?.config?.release?.mode],
+  );
   /** the sessions that wait for the person, every project's: the number on the phone's «Сессии» */
   const waiting = waitingCount(sessions, away, reviews, holds);
   /** Claude waits for the person in another project: the dot on the project button (no number — «Ждут тебя» has it) */

@@ -965,9 +965,79 @@ describe('ожидание слияния и выкладка (T-365)', () => {
     expect(h.sent).toHaveLength(1);
 
     awayRel = relMsg('failed', 'T-004');
-    h.app.say({ type: 'away', session: awayOf('waiting', { task_status: 'done' }) });
+    h.app.say({ type: 'away', session: awayOf('waiting', { task_status: 'done', release: awayRel }) });
     await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
     expect(h.sent).toHaveLength(2);
+  });
+
+  it('T-378: пробуждение после фонового qed done (background → running → waiting) не шлёт ложный пуш ни по closing, ни по sawClosingBg', async () => {
+    const h = harness({ devices: [{ id: 'phone', sub: subOf('phone') }] });
+    h.app.cards.set('T-034', { status: 'doing', merge: 'none' });
+    h.to('s-1', 'running', { closing: 'turn' });
+    // agent launches `qed done` in background and ends turn → background with closing='bg'
+    h.to('s-1', 'background', { closing: 'bg' });
+    h.app.say({ type: 'merging', tasks: [{ task: 'T-034', started: '2026-12-24T15:00:00Z' }] });
+    h.app.cards.set('T-034', { status: 'done', merge: 'none' });
+    h.app.say({ type: 'merging', tasks: [] });
+    h.app.say({ type: 'release', task: 'T-034', release: relMsg('running') });
+    h.app.say({ type: 'release', task: 'T-034', release: relMsg('ok') });
+    // background command completes → Antigravity self-turn / Claude task-notification wakes `background -> running`
+    h.to('s-1', 'running', { closing: 'bg' });
+    // agent prints 2-line closing summary and stops → `waiting` with `closing: 'turn'` for 10 s before auto-close
+    h.to('s-1', 'waiting', { closing: 'turn' });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(h.sent).toHaveLength(0);
+
+    // Even if `closing` wasn't sent by an older server, seeing active release during `background` preserves `held` across `background -> running`
+    const h2 = harness({ devices: [{ id: 'phone', sub: subOf('phone') }] });
+    h2.app.cards.set('T-034', { status: 'doing', merge: 'none' });
+    h2.to('s-2', 'running');
+    h2.to('s-2', 'background');
+    h2.app.say({ type: 'release', task: 'T-034', release: relMsg('running') });
+    h2.app.cards.set('T-034', { status: 'done', merge: 'none' });
+    h2.app.say({ type: 'release', task: 'T-034', release: relMsg('ok') });
+    h2.to('s-2', 'running');
+    h2.to('s-2', 'waiting');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(h2.sent).toHaveLength(0);
+  });
+
+  it('T-378: волна закрытий (очередь → активное слияние → выкладка → выкладка завершена) молчит, а реальный вопрос и сбой выкладки звонят', async () => {
+    const h = harness({ devices: [{ id: 'phone', sub: subOf('phone') }] });
+    h.app.cards.set('T-034', { status: 'done', merge: 'waiting' });
+    h.to('s-1', 'waiting', { closing: 'turn' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    // MergeQueue begins active merge
+    h.app.say({ type: 'merging', tasks: [{ task: 'T-034', started: '2026-12-24T15:01:00Z' }] });
+    h.app.cards.set('T-034', { status: 'done', merge: 'none' });
+    h.app.say({ type: 'task', task: taskMsg('done', 'none') });
+    // Handoff to release then completion
+    h.app.say({ type: 'release', task: 'T-034', release: relMsg('running') });
+    h.app.say({ type: 'merging', tasks: [] });
+    await vi.advanceTimersByTimeAsync(5_000);
+    h.app.say({ type: 'release', task: 'T-034', release: relMsg('ok') });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.sent).toHaveLength(0);
+
+    // Real question during final pre-close state still rings
+    h.to('s-1', 'waiting', { closing: 'turn', last_ask: 'Тебе: оставить старую ветку?' });
+    await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
+    expect(h.sent).toHaveLength(1);
+  });
+
+  it('T-378: другой проект (away) — активное слияние, выкладка и финал молчат, сбой выкладки звонит', async () => {
+    const h = harness({ devices: [{ id: 'phone', sub: subOf('phone') }] });
+    h.app.say({ type: 'away', session: awayOf('background', { closing: 'bg', task_status: 'doing', merging: true }) });
+    h.app.say({ type: 'away', session: awayOf('background', { closing: 'bg', task_status: 'done', release: relMsg('running', 'T-004') }) });
+    h.app.say({ type: 'away', session: awayOf('running', { closing: 'bg', task_status: 'done', release: relMsg('ok', 'T-004') }) });
+    h.app.say({ type: 'away', session: awayOf('waiting', { closing: 'turn', task_status: 'done', release: relMsg('ok', 'T-004') }) });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(h.sent).toHaveLength(0);
+
+    // Failed release on away rings
+    h.app.say({ type: 'away', session: awayOf('waiting', { closing: 'turn', task_status: 'done', release: relMsg('failed', 'T-004') }) });
+    await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
+    expect(h.sent).toHaveLength(1);
   });
 });
 

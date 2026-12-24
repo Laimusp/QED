@@ -3,7 +3,7 @@
  * session while the models look and until their answers are typed in; a real question and `needs_input` call anyway.
  */
 import { describe, expect, it } from 'vitest';
-import { asksPerson, atWork, endsWork, mergeWaitBlocked, reviewHolds, waitsForMerge, waitsForRelease, waitsForReview } from './asks.js';
+import { asksPerson, atWork, closedSessionOutcome, endsWork, isMergingSession, mergeWaitBlocked, repairSessionKind, reviewHolds, waitsForMerge, waitsForRelease, waitsForReview } from './asks.js';
 import { extractAsk } from './schema.js';
 
 const CLOSE = 'Тебе: закрыть задачу — кнопка «Готово» на карточке или фраза «закрой задачу».';
@@ -140,24 +140,97 @@ describe('mergeWaitBlocked / waitsForMerge / waitsForRelease (T-365)', () => {
     expect(waitsForMerge({ state: 'waiting' }, null)).toBe(false);
   });
 
-  it('waitsForRelease: активная выкладка без вопроса (включая опережение карточки); сбой, вопрос и разрешение не скрываются', () => {
+  it('waitsForRelease: активная выкладка без вопроса (waiting, background, running, опережение карточки); сбой, вопрос, сон и разрешение не скрываются', () => {
     const running = { status: 'running' };
     expect(waitsForRelease({ state: 'waiting' }, doneMerged, running)).toBe(true);
     expect(waitsForRelease({ state: 'waiting', last_ask: CLOSE }, doneMerged, running)).toBe(true);
+    // T-378: background & synchronous running `qed done` / `qed release run` show «идёт выкладка» instead of «ждёт фоновую команду»
+    expect(waitsForRelease({ state: 'background' }, doneMerged, running)).toBe(true);
+    expect(waitsForRelease({ state: 'running' }, doneMerged, running)).toBe(true);
     // out-of-order: release=running arrived before task card updated from waiting/pending or before task arrived
     expect(waitsForRelease({ state: 'waiting' }, doneWaiting, running)).toBe(true);
     expect(waitsForRelease({ state: 'waiting' }, { status: 'done', merge: 'pending' }, running)).toBe(true);
     expect(waitsForRelease({ state: 'waiting' }, null, running)).toBe(true);
 
-    // real ask, permission, non-running release, conflict/failed/dropped do not match
+    // real ask, permission, asleep, limit/ended, non-running release, conflict/failed/dropped do not match
     expect(waitsForRelease({ state: 'waiting', last_ask: 'Тебе: перезапустить сервер?' }, doneMerged, running)).toBe(false);
     expect(waitsForRelease({ state: 'needs_input' }, doneMerged, running)).toBe(false);
-    expect(waitsForRelease({ state: 'running' }, doneMerged, running)).toBe(false);
+    expect(waitsForRelease({ state: 'running', asleep: '2026-12-24T17:00:00Z' }, doneMerged, running)).toBe(false);
+    expect(waitsForRelease({ state: 'limit' }, doneMerged, running)).toBe(false);
+    expect(waitsForRelease({ state: 'ended' }, doneMerged, running)).toBe(false);
     for (const status of ['ok', 'failed', 'skipped']) {
       expect(waitsForRelease({ state: 'waiting' }, doneMerged, { status }), status).toBe(false);
     }
     expect(waitsForRelease({ state: 'waiting' }, { status: 'done', merge: 'conflict' }, running)).toBe(false);
     expect(waitsForRelease({ state: 'waiting' }, { status: 'done', merge: 'failed' }, running)).toBe(false);
     expect(waitsForRelease({ state: 'waiting' }, { status: 'dropped', merge: 'none' }, running)).toBe(false);
+  });
+});
+
+describe('T-378: isMergingSession / closedSessionOutcome / repairSessionKind', () => {
+  const doneWaiting = { status: 'done', merge: 'waiting' };
+  const doneMerged = { status: 'done', merge: 'none' };
+  const doing = { status: 'doing', merge: 'none' };
+
+  it('isMergingSession: активное слияние и фоновый qed done/merge перекрывают background/running; вопросы, препятствия, сон и needs_input не скрываются', () => {
+    expect(isMergingSession({ state: 'waiting' }, doneWaiting, true)).toBe(true);
+    expect(isMergingSession({ state: 'waiting', last_ask: CLOSE }, doneWaiting, true)).toBe(true);
+    expect(isMergingSession({ state: 'running' }, doing, true)).toBe(true);
+    expect(isMergingSession({ state: 'background' }, doneWaiting, true)).toBe(true);
+    // background qed done before merging.json appears still shows «идёт слияние»
+    expect(isMergingSession({ state: 'background', closing: 'bg' }, doing, false)).toBe(true);
+    expect(isMergingSession({ state: 'background', closing: 'bg' }, { status: 'done', merge: 'pending' }, false)).toBe(true);
+    // queued in background without active merge yields to waitsForMerge («ждёт слияния»)
+    expect(isMergingSession({ state: 'background', closing: 'bg' }, doneWaiting, false)).toBe(false);
+    expect(waitsForMerge({ state: 'background', closing: 'bg' }, doneWaiting)).toBe(true);
+    // ordinary background job (closing not 'bg') stays ordinary background
+    expect(isMergingSession({ state: 'background' }, doing, false)).toBe(false);
+    expect(waitsForMerge({ state: 'background' }, doneWaiting)).toBe(false);
+    // already landed without active merge yields to closedSessionOutcome
+    expect(isMergingSession({ state: 'background', closing: 'bg' }, doneMerged, false)).toBe(false);
+
+    // real ask, needs_input, asleep, obstacles, dropped are never hidden
+    expect(isMergingSession({ state: 'waiting', last_ask: 'Тебе: продолжать?' }, doneWaiting, true)).toBe(false);
+    expect(isMergingSession({ state: 'needs_input' }, doneWaiting, true)).toBe(false);
+    expect(isMergingSession({ state: 'running', asleep: '2026-12-24T17:00:00Z' }, doing, true)).toBe(false);
+    expect(isMergingSession({ state: 'waiting' }, doneWaiting, true, { reason: 'dirty' })).toBe(false);
+    expect(isMergingSession({ state: 'waiting' }, { status: 'dropped', merge: 'none' }, true)).toBe(false);
+  });
+
+  it('closedSessionOutcome: финал закрывающего хода без зова — «выкладка завершена» или «задача закрыта», но не для открытой вручную старой задачи', () => {
+    expect(closedSessionOutcome({ state: 'waiting', closing: 'turn' }, doneMerged, { status: 'ok' })).toBe('released');
+    expect(closedSessionOutcome({ state: 'waiting', closing: 'turn', last_ask: CLOSE }, doneMerged, { status: 'ok' })).toBe('released');
+    expect(closedSessionOutcome({ state: 'running', closing: 'turn' }, doneMerged, { status: 'ok' })).toBe('released');
+    expect(closedSessionOutcome({ state: 'background', closing: 'bg' }, doneMerged, { status: 'ok' })).toBe('released');
+    expect(closedSessionOutcome({ state: 'waiting', closing: 'turn' }, doneMerged, { status: 'skipped' })).toBe('closed');
+    expect(closedSessionOutcome({ state: 'waiting', closing: 'turn' }, doneMerged, null, null, 'merge')).toBe('closed');
+    expect(closedSessionOutcome({ state: 'running', closing: 'turn' }, doneMerged, null, null, 'merge')).toBe('closed');
+    // command release mode without receipt yet while still running does not prematurely claim closed
+    expect(closedSessionOutcome({ state: 'running', closing: 'turn' }, doneMerged, null, null, 'command')).toBeNull();
+    // once turn stopped with no receipt, still shows closed instead of flashing «ждёт тебя»
+    expect(closedSessionOutcome({ state: 'waiting', closing: 'turn' }, doneMerged, null, null, 'command')).toBe('closed');
+
+    // without `closing` (manually opened on already-closed task) → null so it calls as before
+    expect(closedSessionOutcome({ state: 'waiting' }, doneMerged, { status: 'ok' })).toBeNull();
+    // failed/running release, unmerged branch, real question, needs_input, obstacle, asleep → null
+    expect(closedSessionOutcome({ state: 'waiting', closing: 'turn' }, doneMerged, { status: 'failed' })).toBeNull();
+    expect(closedSessionOutcome({ state: 'waiting', closing: 'turn' }, doneMerged, { status: 'running' })).toBeNull();
+    expect(closedSessionOutcome({ state: 'waiting', closing: 'turn' }, doneWaiting, { status: 'ok' })).toBeNull();
+    expect(closedSessionOutcome({ state: 'waiting', closing: 'turn', last_ask: 'Тебе: завести задачу?' }, doneMerged, { status: 'ok' })).toBeNull();
+    expect(closedSessionOutcome({ state: 'needs_input', closing: 'turn' }, doneMerged, { status: 'ok' })).toBeNull();
+    expect(closedSessionOutcome({ state: 'waiting', closing: 'turn' }, doneMerged, { status: 'ok' }, { reason: 'dirty' })).toBeNull();
+    expect(closedSessionOutcome({ state: 'running', closing: 'turn', asleep: '2026-12-24T17:00:00Z' }, doneMerged, { status: 'ok' })).toBeNull();
+  });
+
+  it('repairSessionKind: активная починка сбоя на закрытой задаче даёт нужную подпись только при running', () => {
+    expect(repairSessionKind({ state: 'running' }, { status: 'done', merge: 'conflict' }, null)).toBe('conflict');
+    expect(repairSessionKind({ state: 'running' }, { status: 'done', merge: 'failed' }, null)).toBe('checks');
+    expect(repairSessionKind({ state: 'running' }, doneMerged, { status: 'failed' })).toBe('release');
+    // non-running, asleep, non-done, or healthy release → null
+    expect(repairSessionKind({ state: 'waiting' }, { status: 'done', merge: 'conflict' }, null)).toBeNull();
+    expect(repairSessionKind({ state: 'background' }, { status: 'done', merge: 'failed' }, null)).toBeNull();
+    expect(repairSessionKind({ state: 'running', asleep: '2026-12-24T17:00:00Z' }, { status: 'done', merge: 'conflict' }, null)).toBeNull();
+    expect(repairSessionKind({ state: 'running' }, doing, { status: 'failed' })).toBeNull();
+    expect(repairSessionKind({ state: 'running' }, doneMerged, { status: 'ok' })).toBeNull();
   });
 });

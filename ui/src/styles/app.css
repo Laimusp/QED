@@ -102,6 +102,9 @@ code,
 .st-merge {
   color: var(--merge);
 }
+.st-release {
+  color: var(--release);
+}
 /* needs_input: the one status that asks for an action — it pulses (off under reduced motion) */
 .ic-pulse {
   animation: pulse 1.6s ease-in-out infinite;
