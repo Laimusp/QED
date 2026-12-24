@@ -26,21 +26,23 @@ export function put(root: string, file: string, text: string): void {
 
 const pkg = (version: string, node = '>=22', deps: Record<string, string> = {}) =>
   `${JSON.stringify({ name: 'qed', version, engines: { node }, dependencies: deps }, null, 2)}\n`;
-const lock = (version: string, pty = '1.0.0') =>
-  `${JSON.stringify({ name: 'qed', version, lockfileVersion: 3, packages: { '': { name: 'qed', version }, 'node_modules/@lydell/node-pty': { version: pty } } }, null, 2)}\n`;
+const lock = (version: string, pty = '1.0.0', extra: Record<string, { version: string }> = {}) =>
+  `${JSON.stringify({ name: 'qed', version, lockfileVersion: 3, packages: { '': { name: 'qed', version }, 'node_modules/@lydell/node-pty': { version: pty }, ...extra } }, null, 2)}\n`;
 
 export interface ReleaseShape {
   /** engines.node of v0.2.0 */
   node?: string;
   /** node-pty version in v0.2.0's lock */
   pty?: string;
+  /** non-pty dependency version in v0.2.0's lock (v0.1.0 has '1.0.0' when set) */
+  dep?: string;
   /** PTY_HOST_PROTOCOL of v0.2.0 */
   protocol?: number;
 }
 
 /** «GitHub»: v0.1.0, then v0.2.0 on top. */
 export function makeOrigin(shape: ReleaseShape = {}): string {
-  const key = `update-origin:${shape.node ?? '>=22'}:${shape.pty ?? '1.0.0'}:${shape.protocol ?? 1}`;
+  const key = `update-origin:${shape.node ?? '>=22'}:${shape.pty ?? '1.0.0'}:${shape.protocol ?? 1}:${shape.dep ?? ''}`;
   return copyCachedRepo(
     key,
     (dir) => {
@@ -49,7 +51,7 @@ export function makeOrigin(shape: ReleaseShape = {}): string {
       sh(dir, 'config', 'user.email', 'qed@test.local');
       sh(dir, 'config', 'core.autocrlf', 'false');
       put(dir, 'package.json', pkg('0.1.0', '>=22', { '@lydell/node-pty': '^1.0.0' }));
-      put(dir, 'package-lock.json', lock('0.1.0'));
+      put(dir, 'package-lock.json', lock('0.1.0', '1.0.0', shape.dep ? { 'node_modules/ws': { version: '1.0.0' } } : {}));
       put(dir, 'src/server/ptyhost.ts', 'export const PTY_HOST_PROTOCOL = 1;\n');
       put(dir, 'README.md', 'QED\n');
       put(dir, '.gitignore', 'dist/\ndist.tmp-*/\nnode_modules/\nQED.exe\n');
@@ -57,7 +59,7 @@ export function makeOrigin(shape: ReleaseShape = {}): string {
       sh(dir, 'commit', '-q', '-m', 'QED 0.1.0');
       sh(dir, 'tag', 'v0.1.0');
       put(dir, 'package.json', pkg('0.2.0', shape.node ?? '>=22', { '@lydell/node-pty': '^1.0.0' }));
-      put(dir, 'package-lock.json', lock('0.2.0', shape.pty ?? '1.0.0'));
+      put(dir, 'package-lock.json', lock('0.2.0', shape.pty ?? '1.0.0', shape.dep ? { 'node_modules/ws': { version: shape.dep } } : {}));
       put(dir, 'src/server/ptyhost.ts', `export const PTY_HOST_PROTOCOL = ${shape.protocol ?? 1};\n`);
       put(dir, 'NEW.md', 'что нового\n');
       sh(dir, 'add', '-A');

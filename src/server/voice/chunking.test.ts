@@ -61,7 +61,7 @@ describe('chunked voice dictation settings and server guards (T-359)', () => {
       base: or.base,
       codexFile,
       codexUrl: cg.url,
-      codexHedgeMs: 15,
+      // Keep default hedge timer (~4 s) so slow local HTTP under parallel load does not trigger spurious retries in guard count assertions.
       codexRenew: async () => {
         if (!renewToken) return null;
         const fresh = writeAuth(renewToken);

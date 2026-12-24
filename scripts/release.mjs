@@ -103,12 +103,14 @@ function plan() {
   const head = process.env.QED_RELEASE_HEAD || git('rev-parse', 'HEAD');
   const live = readMark();
   const envBase = process.env.QED_RELEASE_BASE || '';
-  const base = !fs.existsSync(DIST) ? '' : isCommit(live) ? live : isCommit(envBase) ? envBase : '';
-  if (!base || CI) return { head, base, all: true, files: [], deps: true, backend: true, ui: true, install: true, server: true };
+  const depsBase = isCommit(live) ? live : isCommit(envBase) ? envBase : '';
+  const base = fs.existsSync(DIST) ? depsBase : '';
+  if (!base || CI) return { head, base, depsBase, all: true, files: [], deps: true, backend: true, ui: true, install: true, server: true };
   const files = git('diff', '--name-only', base, head).split(/\r?\n/).filter(Boolean);
   return {
     head,
     base,
+    depsBase,
     all: false,
     files,
     deps: files.some(DEPS),
@@ -191,16 +193,28 @@ export function installLocked(src, stage, exec = run) {
 }
 
 // Changing just the release number must not reinstall a running server's native modules.
-function dependenciesChanged(src, base) {
-  if (!base) return true;
+export function lockDependenciesChanged(fromText, toText) {
+  if (fromText == null && toText == null) return false;
+  if (fromText == null || toText == null) return true;
   const graph = (text) => {
     const lock = JSON.parse(text);
+    if (!lock || typeof lock !== 'object' || Array.isArray(lock)) throw new Error('invalid lockfile');
     delete lock.version;
-    if (lock.packages?.['']) delete lock.packages[''].version;
+    const root = lock.packages?.[''];
+    if (root && typeof root === 'object' && !Array.isArray(root)) delete root.version;
     return JSON.stringify(lock);
   };
   try {
-    return graph(git('show', `${base}:package-lock.json`)) !== graph(fs.readFileSync(path.join(src, 'package-lock.json'), 'utf8'));
+    return graph(fromText) !== graph(toText);
+  } catch {
+    return true;
+  }
+}
+
+function dependenciesChanged(src, base) {
+  if (!base) return false;
+  try {
+    return lockDependenciesChanged(git('show', `${base}:package-lock.json`), fs.readFileSync(path.join(src, 'package-lock.json'), 'utf8'));
   } catch {
     return true;
   }
@@ -487,7 +501,12 @@ async function main() {
     src = sourceCopy(p.head, ROOT, TAG, false);
     say(`собираю коммит ${p.head.slice(0, 7)} без местных правок`);
     step('Пакеты');
-    const freshDeps = CI || (!CHECK && p.deps && (dependenciesChanged(src, p.base) || !!packagesProblem(src, ROOT)));
+    const existingProblem = CI ? null : packagesProblem(src, ROOT);
+    const freshDeps =
+      CI ||
+      (!CHECK &&
+        p.deps &&
+        (!fs.existsSync(path.join(ROOT, 'node_modules')) || (!!p.depsBase && dependenciesChanged(src, p.depsBase)) || !!existingProblem));
     if (freshDeps) {
       installLocked(src, stage);
       say('пакеты установлены во временную папку по package-lock.json (npm ci)');
@@ -496,7 +515,7 @@ async function main() {
       fs.copyFileSync(path.join(src, 'package.json'), path.join(stage, 'package.json'), fs.constants.COPYFILE_EXCL);
     }
     const packages = freshDeps ? stage : ROOT;
-    const broken = packagesProblem(src, packages);
+    const broken = freshDeps ? packagesProblem(src, packages) : existingProblem;
     if (broken) throw new Failure(`пакеты не сходятся с package-lock.json (${broken}) → повтори сборку с --ci`);
     fs.symlinkSync(path.join(packages, 'node_modules'), path.join(src, 'node_modules'), 'junction');
 

@@ -140,6 +140,10 @@ export interface Inspection {
   target: string;
   /** the release brings another node-pty: its file is held by the running server and the holder — a full stop first */
   nodePty: boolean;
+  /** the release changes package-lock.json outside root version fields */
+  deps: boolean;
+  /** the release requires a full stop before building: another node-pty, or on Windows any dependency change */
+  fullStop: boolean;
   /** the release's terminal holder speaks another protocol: the new server replaces the holder with its sessions */
   protocol: boolean;
 }
@@ -158,12 +162,14 @@ export async function localChanges(git: Git): Promise<string | null> {
   return `В папке QED изменены файлы: ${named}${more} → сохрани правки отдельно или обнови вручную`;
 }
 
-/** What `inspect` compares the release with: the running Node.js and the protocol of the running terminal holder. */
+/** What `inspect` compares the release with: the running Node.js, holder protocol, and platform. */
 export interface Running {
   /** `process.versions.node` */
   node: string;
   /** PTY_HOST_PROTOCOL of the running server (ptyhost.ts) */
   protocol: number;
+  /** `process.platform` (default — this process's platform) */
+  platform?: NodeJS.Platform;
 }
 
 /**
@@ -172,7 +178,8 @@ export interface Running {
  */
 export async function inspect(root: string, git: Git, release: { tag: string; version: string }, running: Running, source?: string): Promise<Inspection> {
   const node = running.node;
-  const out: Inspection = { blocked: [], head: '', target: '', nodePty: false, protocol: false };
+  const platform = running.platform ?? process.platform;
+  const out: Inspection = { blocked: [], head: '', target: '', nodePty: false, deps: false, fullStop: false, protocol: false };
   if (!fs.existsSync(path.join(root, '.git'))) {
     out.blocked.push('Папка QED — не копия git → поставь QED заново по README: кнопка обновляет только копию git');
     return out;
@@ -203,11 +210,54 @@ export async function inspect(root: string, git: Git, release: { tag: string; ve
     out.blocked.push(`Версии ${release.version} нужен Node.js ${need ? `${need} или новее` : range}, у тебя ${node} → поставь новый Node.js с nodejs.org и перезапусти QED`);
   }
 
-  out.nodePty = ptyChanged(root, pkg, json(await show(git, out.target, 'package-lock.json')));
+  const targetLockText = await show(git, out.target, 'package-lock.json');
+  const baseCommit = await releaseBase(root, git, out.head);
+  const baseLockText = baseCommit === out.target ? targetLockText : await show(git, baseCommit, 'package-lock.json');
+  out.nodePty = ptyChanged(root, pkg, json(targetLockText));
+  out.deps = baseCommit !== out.target && lockDepsChanged(baseLockText, targetLockText);
+  out.fullStop = out.nodePty || (platform === 'win32' && out.deps);
   const host = await show(git, out.target, 'src/server/ptyhost.ts');
   const proto = host === null ? null : /PTY_HOST_PROTOCOL\s*=\s*(\d+)/.exec(host);
   out.protocol = !!proto && Number(proto[1]) !== running.protocol;
   return out;
+}
+
+/** Base commit `scripts/release.mjs` compares dependencies against: `dist/.release-commit` when valid, else HEAD. */
+async function releaseBase(root: string, git: Git, head: string): Promise<string> {
+  let mark = '';
+  try {
+    mark = fs.readFileSync(path.join(root, 'dist', '.release-commit'), 'utf8').trim();
+  } catch {
+    return head;
+  }
+  if (!/^[0-9a-f]{4,64}$/i.test(mark) || mark === head) return head;
+  const ok = await git(['cat-file', '-e', `${mark}^{commit}`]);
+  return ok.code === 0 ? mark : head;
+}
+
+/**
+ * Whether two package-lock.json snapshots differ outside root version fields — consistent with `dependenciesChanged`
+ * in `scripts/release.mjs`. On Windows any dependency change causes `release.mjs` to swap `node_modules` as a whole.
+ */
+export function lockDepsChanged(fromText: string | null, toText: string | null): boolean {
+  if (fromText === null && toText === null) return false;
+  if (fromText === null || toText === null) return true;
+  const graph = (text: string): string => {
+    const lock = JSON.parse(text) as Record<string, unknown>;
+    if (!lock || typeof lock !== 'object' || Array.isArray(lock)) throw new Error('invalid lockfile');
+    delete lock.version;
+    const packages = lock.packages;
+    if (packages && typeof packages === 'object' && !Array.isArray(packages)) {
+      const rootPkg = (packages as Record<string, unknown>)[''];
+      if (rootPkg && typeof rootPkg === 'object' && !Array.isArray(rootPkg)) delete (rootPkg as Record<string, unknown>).version;
+    }
+    return JSON.stringify(lock);
+  };
+  try {
+    return graph(fromText) !== graph(toText);
+  } catch {
+    return true;
+  }
 }
 
 /** A file of a commit; null — none there. */

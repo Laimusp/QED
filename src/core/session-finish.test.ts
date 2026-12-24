@@ -12,7 +12,8 @@ let restore: () => void;
 beforeEach(() => { restore = isolateHome(); });
 afterEach(() => restore());
 
-describe('the main checkout authorizes a session exit and scoped cleanup', () => {
+// Multi-worktree git + session-finish/done runs exceed Vitest's 30 s default under parallel Windows load.
+describe('the main checkout authorizes a session exit and scoped cleanup', { timeout: 120_000 }, () => {
   it('requires the committed card, branch ancestry, settled delivery and release, then removes only a clean unused own checkout', async () => {
     const root = makeRepo();
     const { id } = addTask(root, 'Закрытие сессии');

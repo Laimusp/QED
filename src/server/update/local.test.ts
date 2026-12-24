@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { UPDATE_NOTES_MAX, UPDATE_STEPS } from '../../shared/api.js';
 import { UPDATE_STEP_LABEL } from '../../shared/labels.js';
 import { latestRelease, parseRelease } from './github.js';
-import { fetchTag, findOnPath, gitIn, inspect, parseStatus } from './local.js';
+import { fetchTag, findOnPath, gitIn, inspect, lockDepsChanged, parseStatus } from './local.js';
 import { makeFolder, makeOrigin, put, sh, tagAt, tmp } from './testkit.js';
 import { githubRepo, isNewer, nodeFits, nodeNeeded, parseVersion, releaseNotes, tagVersion } from './version.js';
 
@@ -141,7 +141,7 @@ describe('T-184: can the QED folder go to the release', () => {
     expect(before.target).toBe('');
     expect(await fetchTag(git, 'v0.2.0')).toBeNull();
     const after = await inspect(dir, git, rel, running);
-    expect(after).toMatchObject({ blocked: [], target: tagAt(origin, 'v0.2.0'), nodePty: false, protocol: false });
+    expect(after).toMatchObject({ blocked: [], target: tagAt(origin, 'v0.2.0'), nodePty: false, deps: false, fullStop: false, protocol: false });
   });
 
   it('own changes and own commits — refused with what to do; even a lone changed package-lock is preserved', async () => {
@@ -169,7 +169,44 @@ describe('T-184: can the QED folder go to the release', () => {
     const r = await inspect(dir, git, rel, running);
     expect(r.blocked).toEqual(['Версии 0.2.0 нужен Node.js 99 или новее, у тебя 24.21.0 → поставь новый Node.js с nodejs.org и перезапусти QED']);
     expect(r.nodePty).toBe(true);
+    expect(r.deps).toBe(true);
+    expect(r.fullStop).toBe(true);
     expect(r.protocol).toBe(true);
+  });
+
+  it('T-383: any dependency change in package-lock.json requires fullStop on Windows, not on Linux', async () => {
+    const dir = makeFolder(makeOrigin({ dep: '2.0.0' }));
+    const git = gitIn(dir);
+    await fetchTag(git, 'v0.2.0');
+    const win = await inspect(dir, git, rel, { ...running, platform: 'win32' });
+    expect(win).toMatchObject({ blocked: [], nodePty: false, deps: true, fullStop: true, protocol: false });
+    const lin = await inspect(dir, git, rel, { ...running, platform: 'linux' });
+    expect(lin).toMatchObject({ blocked: [], nodePty: false, deps: true, fullStop: false, protocol: false });
+  });
+
+  it('T-383: lockDepsChanged ignores only root version fields and treats missing or invalid lockfiles as changed', () => {
+    const base = JSON.stringify({ name: 'qed', version: '0.1.0', lockfileVersion: 3, packages: { '': { name: 'qed', version: '0.1.0' }, 'node_modules/ws': { version: '8.22.0' } } });
+    const same = JSON.stringify({ name: 'qed', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 'qed', version: '1.0.0' }, 'node_modules/ws': { version: '8.22.0' } } });
+    const diff = JSON.stringify({ name: 'qed', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 'qed', version: '1.0.0' }, 'node_modules/ws': { version: '8.23.0' } } });
+    expect(lockDepsChanged(base, same)).toBe(false);
+    expect(lockDepsChanged(base, diff)).toBe(true);
+    expect(lockDepsChanged(base, '{bad')).toBe(true);
+    expect(lockDepsChanged(null, same)).toBe(true);
+    expect(lockDepsChanged(null, null)).toBe(false);
+  });
+
+  it('T-383: compares dependencies against dist/.release-commit when present and valid', async () => {
+    const origin = makeOrigin({ dep: '2.0.0' });
+    const dir = makeFolder(origin);
+    const git = gitIn(dir);
+    await fetchTag(git, 'v0.2.0');
+    const v1 = tagAt(origin, 'v0.1.0');
+    // Fast-forward HEAD to v0.2.0 while dist/.release-commit still points at v0.1.0.
+    const v2 = tagAt(origin, 'v0.2.0');
+    sh(dir, 'merge', '--ff-only', '--quiet', v2);
+    put(dir, 'dist/.release-commit', `${v1}\n`);
+    const r = await inspect(dir, git, rel, { ...running, platform: 'win32' });
+    expect(r).toMatchObject({ nodePty: false, deps: true, fullStop: true });
   });
 
   it('a folder without .git (a zip) — refused', async () => {

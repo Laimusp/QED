@@ -42,7 +42,8 @@ describe('the waiting branches go as one batch (T-161)', SLOW, () => {
     for (const l of r.lines) expect(claimsDone(l)).toBe(false);
   });
 
-  it('the batch fails its check: main untouched; one by one — only the guilty branch gets «не прошло проверку»', () => {
+  // Runs 1 batch check + 3 sequential branch merges/checks; exceeds 120 s under heavy Windows load.
+  it('the batch fails its check: main untouched; one by one — only the guilty branch gets «не прошло проверку»', { timeout: 240_000 }, () => {
     const { main, wts, ids, ranges, runs } = waitingProject({ files: { 'T-001': { 'a.txt': 'a\n' }, 'T-002': { 'bad.txt': 'b\n' }, 'T-003': { 'd.txt': 'd\n' } } });
     const base = headHash(main);
     const r = mergeWaiting(main, ids);

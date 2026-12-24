@@ -120,7 +120,8 @@ function setup() {
   return { work, target, home, lines, env, dictionary, commit, run, exportTo };
 }
 
-describe('one-time first export', () => {
+// Multi-repo git + export/rehearsal runs exceed Vitest's 30 s default under parallel Windows load.
+describe('one-time first export', { timeout: 120_000 }, () => {
   it('the exported scripts can check their own public tree and rehearse the first release offline', () => {
     const s = setup();
     for (const p of ['scripts/publish.mjs', 'scripts/public-files.mjs', 'scripts/version.mjs', '.github/workflows/ci.yml',

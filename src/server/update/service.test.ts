@@ -7,7 +7,7 @@ import { readUpdateRun, writeUpdateRun } from './file.js';
 import type { LatestRelease } from './github.js';
 import type { UpdateArgs } from './run.js';
 import { UpdateService, type UpdateServiceOptions } from './service.js';
-import { makeFolder, makeOrigin, put, sh, tagAt, tmp } from './testkit.js';
+import { makeFolder, makeOrigin, put, sh, tagAt, tmp, type ReleaseShape } from './testkit.js';
 
 beforeEach(() => {
   vi.stubEnv('QED_UPDATE_CHECK', undefined);
@@ -27,8 +27,8 @@ interface Rig {
   set: { latest: LatestRelease; live: number; keeps: boolean; now: number; alive: boolean };
 }
 
-function rig(o: Partial<UpdateServiceOptions> = {}): Rig {
-  const origin = makeOrigin();
+function rig(o: Partial<UpdateServiceOptions> = {}, shape: ReleaseShape = {}): Rig {
+  const origin = makeOrigin(shape);
   const dir = makeFolder(origin, { github: true });
   const file = path.join(tmp(), 'update.json');
   const r: Rig = { dir, origin, file, told: [], started: [], asked: [], set: { latest: { kind: 'release', release }, live: 2, keeps: true, now: Date.parse('2026-11-04T12:00:00Z'), alive: true } } as unknown as Rig;
@@ -156,6 +156,22 @@ describe('T-184: the server finds a newer release', () => {
     await r.svc.check();
     r.svc.stop();
     expect(r.svc.state().closes).toBe(2);
+  });
+
+  it('T-383: any dependency change in package-lock.json reports closes on Windows and requires consent', async () => {
+    const win = rig({ platform: 'win32' }, { dep: '2.0.0' });
+    await win.svc.check();
+    expect(win.svc.state().closes).toBe(2);
+    expect(await win.svc.begin({ version: '0.2.0' })).toMatchObject({ ok: false, error: 'Обновление закроет сессии: 2 → согласись закрыть их и нажми ещё раз' });
+    expect((await win.svc.begin({ version: '0.2.0', close: true })).ok).toBe(true);
+    win.svc.stop();
+  });
+
+  it('T-383: non-pty dependency change on Linux reports closes=0', async () => {
+    const lin = rig({ platform: 'linux' }, { dep: '2.0.0' });
+    await lin.svc.check();
+    expect(lin.svc.state().closes).toBe(0);
+    lin.svc.stop();
   });
 });
 

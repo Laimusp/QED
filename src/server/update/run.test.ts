@@ -12,6 +12,7 @@ interface World {
   args: UpdateArgs;
   deps: UpdateDeps;
   calls: string[];
+  releaseEnvs: Array<Record<string, string>>;
   runs: UpdateFileRun[];
   /** what /api/health answers, in turn (the last one repeats); null — no server */
   healths: Array<Health | null>;
@@ -23,13 +24,14 @@ function world(shape: ReleaseShape = {}, args: Partial<UpdateArgs> = {}): World 
   const origin = makeOrigin(shape);
   const dir = makeFolder(origin);
   put(dir, 'dist/cli.js', 'old\n');
-  const w: World = { dir, origin, calls: [], runs: [], healths: [], releaseCode: 0 } as unknown as World;
+  const w: World = { dir, origin, calls: [], releaseEnvs: [], runs: [], healths: [], releaseCode: 0 } as unknown as World;
   w.args = { id: '2026-11-04T12:00:00.000Z', root: dir, port: 4242, from: '0.1.0', to: '0.2.0', tag: 'v0.2.0', serverPid: 100, launcherPid: 50, protocol: 1, project: 'C:/proj', keeps: true, close: false, ...args };
   let clock = 0;
   let h = 0;
   w.deps = {
     git: gitIn(dir),
     release: async (env) => {
+      w.releaseEnvs.push({ ...env });
       w.calls.push(`release ${env.QED_RELEASE_HEAD?.slice(0, 7)} ${env.QED_TASK} install=${env.QED_RELEASE_INSTALL}`);
       if (w.releaseCode !== 0) return { code: w.releaseCode, out: '::step Сборка\nсборка упала: tsc' };
       // the release script's swap: the old build to its backup, the new one in place
@@ -79,6 +81,7 @@ const oldServer: Health = { version: '0.1.0', pid: 100, live: 2 };
 describe('T-184: the update of QED, step by step', () => {
   it('goes fast-forward, builds the new version, restarts keeping the sessions', async () => {
     const w = world();
+    const before = head(w.dir);
     w.healths = [oldServer, null, newServer];
     const run = await runUpdate(w.args, w.deps);
     expect(run).toMatchObject({ status: 'updated', from: '0.1.0', to: '0.2.0', step: 3, kept: true });
@@ -86,6 +89,7 @@ describe('T-184: the update of QED, step by step', () => {
     expect(head(w.dir)).toBe(tagAt(w.origin, 'v0.2.0'));
     // the project the board had open is open again before the boards hear «updated»
     expect(w.calls).toEqual([`release ${tagAt(w.origin, 'v0.2.0').slice(0, 7)} update install=1`, 'shutdown keep=true', 'launch', 'open C:/proj']);
+    expect(w.releaseEnvs[0]).toMatchObject({ QED_RELEASE_BASE: before, QED_RELEASE_HEAD: tagAt(w.origin, 'v0.2.0') });
     expect(w.runs.map((r) => `${r.status} ${r.step}`)).toEqual(['running 1', 'running 1', 'running 2', 'running 3', 'updated 3']);
     expect(w.runs[0].pid).toBe(777);
   });
@@ -193,6 +197,36 @@ describe('T-184: the update of QED, step by step', () => {
     const run = await runUpdate(w.args, w.deps);
     expect(run).toMatchObject({ status: 'updated', kept: false });
     expect(w.calls).toEqual(['shutdown keep=false', expect.stringMatching(/^release /), 'launch', 'open C:/proj']);
+  });
+
+  it('T-383: any dependency change on Windows refuses without consent while sessions live', async () => {
+    const refused = world({ dep: '2.0.0' });
+    refused.deps.platform = 'win32';
+    refused.healths = [oldServer];
+    const r1 = await runUpdate(refused.args, refused.deps);
+    expect(r1.status).toBe('failed');
+    expect(r1.error).toBe('Обновление закроет сессии (2) → нажми «Обновить» ещё раз и согласись закрыть их');
+    expect(refused.calls).toEqual([]);
+  });
+
+  it('T-383: any dependency change on Windows stops fully before build with consent and passes QED_RELEASE_BASE', async () => {
+    const agreed = world({ dep: '2.0.0' }, { close: true });
+    const before = head(agreed.dir);
+    agreed.deps.platform = 'win32';
+    agreed.healths = [oldServer, newServer];
+    const r2 = await runUpdate(agreed.args, agreed.deps);
+    expect(r2).toMatchObject({ status: 'updated', kept: false });
+    expect(agreed.calls).toEqual(['shutdown keep=false', expect.stringMatching(/^release /), 'launch', 'open C:/proj']);
+    expect(agreed.releaseEnvs[0]).toMatchObject({ QED_RELEASE_BASE: before });
+  });
+
+  it('T-383: non-pty dependency change on Linux keeps sessions without full stop before build', async () => {
+    const w = world({ dep: '2.0.0' });
+    w.deps.platform = 'linux';
+    w.healths = [oldServer, null, newServer];
+    const run = await runUpdate(w.args, w.deps);
+    expect(run).toMatchObject({ status: 'updated', kept: true });
+    expect(w.calls).toEqual([expect.stringMatching(/^release /), 'shutdown keep=true', 'launch', 'open C:/proj']);
   });
 
   it('another node-pty, download fails before the swap: leave working packages intact and restart the old server', async () => {

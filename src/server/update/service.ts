@@ -53,6 +53,8 @@ export interface UpdateServiceOptions {
   now?: () => number;
   /** is the update's process alive */
   alive?: (pid: number) => boolean;
+  /** `process.platform` (default — this process's platform) */
+  platform?: NodeJS.Platform;
 }
 
 export type UpdateBegin = { ok: true; state: UpdateState } | { ok: false; error: string; details: string[] };
@@ -140,7 +142,7 @@ export class UpdateService {
     const version = this.o.version();
     const available = this.available && this.configured() === this.choice && isNewer(this.available.version, version) ? this.available : null;
     const insp = available ? this.insp : null;
-    const closing = !!insp && (insp.nodePty || insp.protocol || !this.o.keeps());
+    const closing = !!insp && (insp.fullStop || insp.protocol || !this.o.keeps());
     const run = this.run && (this.run.status === 'running' || this.recent(this.run)) ? publicRun(this.run) : null;
     return { version, available, blocked: insp?.blocked ?? [], closes: available && closing ? this.o.live() : 0, run };
   }
@@ -206,7 +208,7 @@ export class UpdateService {
 
   /** The release's tag into the folder (once) and what stands in the way of the update. */
   private async look(rel: UpdateRelease, source: string, current: () => boolean): Promise<Inspection> {
-    const running = { node: process.versions.node, protocol: this.o.running().protocol };
+    const running = { node: process.versions.node, protocol: this.o.running().protocol, platform: this.o.platform };
     let insp = await inspect(this.root, this.git, rel, running, source);
     if (!insp.blocked.length && current()) {
       const why = await fetchTag(this.git, rel.tag, source);

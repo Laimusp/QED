@@ -85,6 +85,8 @@ export interface UpdateDeps {
   write(run: UpdateFileRun): void;
   /** this process's pid, in the file: a run whose process is gone is over */
   pid: number;
+  /** `process.platform` (default — this process's platform) */
+  platform?: NodeJS.Platform;
 }
 
 /** The new server answers with the new version within this long after the restart, or the old one comes back. */
@@ -149,11 +151,11 @@ export async function runUpdate(a: UpdateArgs, d: UpdateDeps): Promise<UpdateRun
     if (dirty) fail(dirty);
     const whyFetch = await fetchTag(d.git, a.tag, a.source);
     if (whyFetch) fail(`Версия ${a.to} не скачалась: ${whyFetch} → проверь интернет и нажми «Обновить» ещё раз`);
-    const insp: Inspection = await inspect(a.root, d.git, { tag: a.tag, version: a.to }, { node: process.versions.node, protocol: a.protocol }, a.source);
+    const insp: Inspection = await inspect(a.root, d.git, { tag: a.tag, version: a.to }, { node: process.versions.node, protocol: a.protocol, platform: d.platform }, a.source);
     if (insp.blocked.length) fail(insp.blocked.join('\n'));
     if (!insp.target) fail(`Тега ${a.tag} нет в скачанном → нажми «Обновить» ещё раз`);
     if (a.expectedTarget && insp.target !== a.expectedTarget) fail('Выпуск изменился после проверки → проверь обновления ещё раз');
-    const fullStop = insp.nodePty;
+    const fullStop = insp.fullStop;
     const closes = fullStop || insp.protocol || !a.keeps;
     const health = await d.health();
     if (closes && !a.close) requireIdle(health);
@@ -171,7 +173,11 @@ export async function runUpdate(a: UpdateArgs, d: UpdateDeps): Promise<UpdateRun
     // ---- 2. Собираю ----
     step(2, 'шаг 2: собираю новую версию');
     if (fullStop) {
-      d.log('новая версия меняет node-pty: сервер выключается до сборки, сессии закрываются');
+      d.log(
+        insp.nodePty
+          ? 'новая версия меняет node-pty: сервер выключается до сборки, сессии закрываются'
+          : 'новая версия меняет зависимости: на Windows сервер выключается до сборки, сессии закрываются',
+      );
       live = Math.max(live, (await stopServer(a, d, false, closes)).live);
       stopped = true;
     }
@@ -181,7 +187,11 @@ export async function runUpdate(a: UpdateArgs, d: UpdateDeps): Promise<UpdateRun
     let rel: Cmd;
     try {
       rel = await d.release({
-        QED_RELEASE_ROOT: a.root, QED_RELEASE_HEAD: insp.target, QED_TASK: 'update', QED_RELEASE_INSTALL: '1',
+        QED_RELEASE_ROOT: a.root,
+        QED_RELEASE_BASE: prev,
+        QED_RELEASE_HEAD: insp.target,
+        QED_TASK: 'update',
+        QED_RELEASE_INSTALL: '1',
         QED_RELEASE_PACKAGES_BACKUP: packagesBackup,
       });
     } finally {
@@ -310,6 +320,7 @@ async function checkCopy(git: Git, expected: string): Promise<string | null> {
  */
 async function rollBack(a: UpdateArgs, d: UpdateDeps, p: Progress): Promise<string> {
   const left: string[] = [];
+  const packages = path.join(a.root, p.packagesBackup);
   if (p.restarted) {
     // the new server (or QED.exe restarting it) may be up: it goes before its files are swapped back
     const h = await d.health();
@@ -317,7 +328,8 @@ async function rollBack(a: UpdateArgs, d: UpdateDeps, p: Progress): Promise<stri
     const at = d.now();
     if (h) {
       if (!a.close && h.live !== 0) return 'Откат приостановлен: на сервере есть открытые сессии';
-      const shutdown = await d.shutdown(true, a.close ? undefined : 'idle');
+      // When rolling back node_modules on Windows, stop the terminal holder too so node-pty DLL is not held.
+      const shutdown = await d.shutdown(!fs.existsSync(packages), a.close ? undefined : 'idle');
       if (!shutdown || (!a.close && shutdown.live !== 0)) return 'Откат приостановлен: сервер не подтвердил безопасное выключение';
       if (!(await waitGone(d, h.pid, SERVER_EXIT_MS))) {
         if (!a.close) return 'Откат приостановлен: сервер остался запущен';
@@ -326,7 +338,6 @@ async function rollBack(a: UpdateArgs, d: UpdateDeps, p: Progress): Promise<stri
     }
   }
   // Only an actual swap leaves this attempt's backup. A failed download leaves node_modules untouched.
-  const packages = path.join(a.root, p.packagesBackup);
   if (fs.existsSync(packages)) {
     const why = restoreDirectory(packages, path.join(a.root, 'node_modules'), d.log);
     if (why) left.push(`прежние пакеты не вернулись из ${p.packagesBackup}: ${why}`);
