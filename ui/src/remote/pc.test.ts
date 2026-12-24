@@ -134,10 +134,10 @@ describe('a device in the PC list', () => {
     expect(deviceLine(dev('d', { last_seen: '2026-10-01T10:00:00Z' }), now)).toMatch(/^было на связи \d\d\.10 · /);
     expect(deviceLine(dev('e'), now)).toMatch(/^ещё не заходило/);
   });
-  it('T-370: deviceRightsSummary joins granted permission labels or falls back to «Нет прав»', () => {
+  it('T-370 / T-385: deviceRightsSummary joins granted permission labels with commas or falls back to «Нет прав»', () => {
     expect(deviceRightsSummary({ board: true, files: false, commands: false, settings: false })).toBe('Доска');
-    expect(deviceRightsSummary({ board: true, files: true, commands: false, settings: false })).toBe('Доска · Приём файлов');
-    expect(deviceRightsSummary({ board: true, files: false, commands: true, settings: true })).toBe('Доска · Выполнение команд · Настройки');
+    expect(deviceRightsSummary({ board: true, files: true, commands: false, settings: false })).toBe('Доска, Приём файлов');
+    expect(deviceRightsSummary({ board: true, files: false, commands: true, settings: true })).toBe('Доска, Выполнение команд, Настройки');
     expect(deviceRightsSummary({ board: false, files: false, commands: false, settings: false })).toBe('Нет прав');
   });
 });

@@ -190,5 +190,5 @@ export const DEVICE_PERMISSION_KEYS: readonly (keyof DevicePermissions)[] = ['bo
 /** Short summary of granted device permissions for the collapsed «Права» row (T-370). */
 export function deviceRightsSummary(permissions: DevicePermissions): string {
   const granted = DEVICE_PERMISSION_KEYS.filter((k) => permissions[k]).map((k) => DEVICE_PERMISSION_LABEL[k]);
-  return granted.length ? granted.join(' · ') : 'Нет прав';
+  return granted.length ? granted.join(', ') : 'Нет прав';
 }

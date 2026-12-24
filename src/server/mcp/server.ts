@@ -102,7 +102,7 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
         agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Среда субагента: claude, codex или antigravity. Если не указывать, берётся среда текущей сессии. Не указывай вместе с role.' },
         model: { type: 'string', description: 'Идентификатор или название модели/профиля из list_agents. Если не указывать, наследуются модель и профиль текущей сессии. Не указывай вместе с role.' },
         provider: { type: 'string', description: 'Идентификатор провайдера QED (когда модель принадлежит провайдеру).' },
-        role: { type: 'string', description: 'Название или id роли из настроек доски («Роли агентов»): сама выбирает среду, модель, глубину и права.' },
+        role: { type: 'string', description: 'Название или id роли из настроек доски («Роли и субагенты»): сама выбирает среду, модель, глубину и права.' },
         desc: { type: 'string', description: 'Короткое описание работы для плашки субагента в чате родителя.' },
         effort: { type: 'string', description: 'Глубина размышлений: low, medium, high, xhigh, max (у Codex и провайдеров ещё none, off, minimal).' },
         mode: {
@@ -132,7 +132,7 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
         agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Среда субагента: claude, codex или antigravity. Если не указывать, берётся среда текущей сессии. Не указывай вместе с role.' },
         model: { type: 'string', description: 'Идентификатор или название модели/профиля из list_agents. Если не указывать, наследуются модель и профиль текущей сессии. Не указывай вместе с role.' },
         provider: { type: 'string', description: 'Идентификатор провайдера QED.' },
-        role: { type: 'string', description: 'Название или id роли из настроек доски («Роли агентов»).' },
+        role: { type: 'string', description: 'Название или id роли из настроек доски («Роли и субагенты»).' },
         desc: { type: 'string', description: 'Короткое описание работы для плашки субагента в чате родителя.' },
         effort: { type: 'string', description: 'Глубина размышлений: low, medium, high, xhigh, max (у Codex и провайдеров ещё none, off, minimal).' },
         mode: {

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useContext, useEffect, useRef, useState, type FormEvent } from 'react';
+import { SettingsNavContext, useExpandOnJump } from '../components/settingsNav';
 import { DNS_PROVIDERS, type DevicePermissions, type CaaRecord, type DeviceInfo, type DnsProviderId, type RemoteCheckState, type RemoteStatus } from '@shared/api';
 import { DNS_KEY_SOURCE, DNS_PROVIDER_LABEL, DNS_PUBLISH_TIME, REMOTE_CHECK_LABEL } from '@shared/labels';
 import { BOARD_ONLY, DEVICE_PERMISSION_LABEL, REMOTE_MODE_LABEL } from '@shared/remote-labels';
@@ -75,40 +76,55 @@ export function PcAccess() {
   );
   if (!remote) {
     return (
-      <SettingRow label={readError ? 'Не прочитано' : 'Читаю…'} hint={readError ? <Err text={readError} /> : undefined}>
-        {retry}
-      </SettingRow>
+      <section className="set-section">
+        <div className="set-list">
+          <SettingRow label={readError ? 'Не прочитано' : 'Читаю…'} hint={readError ? <Err text={readError} /> : undefined}>
+            {retry}
+          </SettingRow>
+        </div>
+      </section>
     );
   }
   const h = headline(remote);
   const live = livePairing(remote, now);
   return (
     <>
-      <SettingRow
-        label={
-          <span className="remote-head">
-            <StateDot state={h.state} />
-            {h.label}
-          </span>
-        }
-        hint={readError ? <Err text={readError} /> : h.hint}
-      >
-        {retry}
-        {remote.configured && (
-          // one accent: while a device waits, it belongs to «Разрешить»
-          <button className={live?.requests.length ? 'btn' : 'btn primary'} onClick={() => setPairOpen(true)}>
-            Привязать устройство
-          </button>
-        )}
-      </SettingRow>
-      {live && !pairOpen && <PairingRow code={live.code} left={countdown(live.expires_at, now)} onShow={() => setPairOpen(true)} />}
-      {live && !pairOpen && live.requests.length > 0 && (
-        <div className="set-row wide">
-          <PairRequests requests={live.requests} className="inline" />
+      <section className="set-section">
+        <div className="set-list">
+          <SettingRow
+            rowKey="pair"
+            label={
+              <span className="remote-head">
+                <StateDot state={h.state} />
+                {h.label}
+              </span>
+            }
+            hint={readError ? <Err text={readError} /> : h.hint}
+          >
+            {retry}
+            {remote.configured && (
+              // one accent: while a device waits, it belongs to «Разрешить»
+              <button className={live?.requests.length ? 'btn' : 'btn primary'} onClick={() => setPairOpen(true)}>
+                Привязать устройство
+              </button>
+            )}
+          </SettingRow>
+          {live && !pairOpen && <PairingRow code={live.code} left={countdown(live.expires_at, now)} onShow={() => setPairOpen(true)} />}
+          {live && !pairOpen && live.requests.length > 0 && (
+            <div className="set-row wide">
+              <PairRequests requests={live.requests} className="inline" />
+            </div>
+          )}
         </div>
-      )}
+      </section>
       {remote.configured && <DeviceList devices={remote.devices} now={slow} />}
-      {remote.configured && <RemoteSetup remote={remote} />}
+      {remote.configured && (
+        <section className="set-section">
+          <div className="set-list">
+            <RemoteSetup remote={remote} />
+          </div>
+        </section>
+      )}
       {pairOpen && <PairingDialog onClose={() => setPairOpen(false)} />}
     </>
   );
@@ -151,7 +167,7 @@ function pcAgentActions(id: string): AgentActions {
  * The mini-agent's row of a device (T-314): its state live, «Проверить связь», «Настроить агента» — the window with the
  * line of the install. `device` — as the server tells it now (the PC: over WS; a device: its /api/me).
  */
-function AgentRow({ device, actions, here, now, sub }: { device: DeviceInfo; actions: AgentActions; here: boolean; now: number; sub?: boolean }) {
+function AgentRow({ device, actions, here, now, sub, rowKey }: { device: DeviceInfo; actions: AgentActions; here: boolean; now: number; sub?: boolean; rowKey?: string }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const a = device.agent ?? null;
@@ -162,6 +178,7 @@ function AgentRow({ device, actions, here, now, sub }: { device: DeviceInfo; act
   if (!fits)
     return (
       <SettingRow
+        rowKey={rowKey}
         label={
           <span className={`remote-head${sub ? ' agent-sub' : ''}`}>
             <StateDot state="off" />
@@ -174,6 +191,7 @@ function AgentRow({ device, actions, here, now, sub }: { device: DeviceInfo; act
   return (
     <>
       <SettingRow
+        rowKey={rowKey}
         label={
           <span className={`remote-head${sub ? ' agent-sub' : ''}`}>
             <StateDot state={a?.online ? 'ok' : 'off'} />
@@ -212,7 +230,12 @@ function AgentRow({ device, actions, here, now, sub }: { device: DeviceInfo; act
  */
 export function DeviceRights({ device, initialOpen = false }: { device: DeviceInfo; initialOpen?: boolean }) {
   const permissions = device.permissions ?? BOARD_ONLY;
-  const [open, setOpen] = useState(initialOpen);
+  const jump = useContext(SettingsNavContext);
+  const [open, setOpen] = useState(() => initialOpen || (jump?.expand?.kind === 'device-rights' && jump.expand.id === device.id));
+  useExpandOnJump(
+    (e) => e.kind === 'device-rights' && e.id === device.id,
+    () => setOpen(true),
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const toggle = async (field: keyof DevicePermissions, next: boolean) => {
@@ -232,8 +255,9 @@ export function DeviceRights({ device, initialOpen = false }: { device: DeviceIn
     <>
       <SettingRow
         className="dev-rights-row"
+        rowKey={`deviceRights:${device.id}`}
         label="Права"
-        hint={error && !open ? <Err text={error} /> : deviceRightsSummary(permissions)}
+        hint={error && !open ? <Err text={error} /> : open ? undefined : deviceRightsSummary(permissions)}
       >
         <button type="button" className="btn" aria-expanded={open} aria-label={`Настроить права устройства «${device.name}»`} onClick={() => setOpen((v) => !v)}>
           {open ? 'Свернуть' : 'Настроить'}
@@ -247,7 +271,7 @@ export function DeviceRights({ device, initialOpen = false }: { device: DeviceIn
             </div>
           )}
           {DEVICE_PERMISSION_KEYS.map((field) => (
-            <SettingRow key={field} label={DEVICE_PERMISSION_LABEL[field]} className="has-switch">
+            <SettingRow key={field} rowKey={`deviceRight:${device.id}:${field}`} label={DEVICE_PERMISSION_LABEL[field]} className="has-switch">
               <Switch
                 checked={permissions[field]}
                 label={`${DEVICE_PERMISSION_LABEL[field]} — ${device.name}`}
@@ -280,24 +304,28 @@ function DeviceList({ devices, now }: { devices: DeviceInfo[]; now: number }) {
   };
   return (
     <>
-      {devices.flatMap((d) => [
-        <SettingRow
-          key={d.id}
-          label={
-            <span className="remote-head">
-              <StateDot state={d.online ? 'ok' : 'off'} />
-              {d.name}
-            </span>
-          }
-          hint={errors[d.id] ? <Err text={errors[d.id]} /> : deviceLine(d, now)}
-        >
-          <button className="btn danger framed" disabled={busy === d.id} onClick={() => void revoke(d)}>
-            {busy === d.id ? 'Отзываю…' : 'Отозвать'}
-          </button>
-        </SettingRow>,
-        <DeviceRights key={`${d.id}:rights`} device={d} />,
-        <AgentRow key={`${d.id}:agent`} device={d} actions={pcAgentActions(d.id)} here={false} now={now} sub />,
-      ])}
+      {devices.map((d) => (
+        <section key={d.id} className="set-section">
+          <div className="set-list">
+            <SettingRow
+              rowKey={`device:${d.id}`}
+              label={
+                <span className="remote-head">
+                  <StateDot state={d.online ? 'ok' : 'off'} />
+                  {d.name}
+                </span>
+              }
+              hint={errors[d.id] ? <Err text={errors[d.id]} /> : deviceLine(d, now)}
+            >
+              <button className="btn danger framed" disabled={busy === d.id} onClick={() => void revoke(d)}>
+                {busy === d.id ? 'Отзываю…' : 'Отозвать'}
+              </button>
+            </SettingRow>
+            <DeviceRights device={d} />
+            <AgentRow device={d} actions={pcAgentActions(d.id)} here={false} now={now} sub rowKey={`deviceAgent:${d.id}`} />
+          </div>
+        </section>
+      ))}
     </>
   );
 }
@@ -335,13 +363,19 @@ function CopyButton({ text, label = 'Скопировать' }: { text: string; 
 function RemoteSetup({ remote }: { remote: RemoteStatus }) {
   const sum = setupSummary(remote);
   const trouble = sum.state !== 'ok';
-  const [open, setOpen] = useState(trouble);
+  const jump = useContext(SettingsNavContext);
+  const [open, setOpen] = useState(() => trouble || jump?.expand?.kind === 'addr-details');
+  useExpandOnJump(
+    (e) => e.kind === 'addr-details',
+    () => setOpen(true),
+  );
   useEffect(() => {
     if (trouble) setOpen(true);
   }, [trouble]);
   return (
     <>
       <SettingRow
+        rowKey="addrDetailsOpen"
         label={
           <span className="remote-head">
             <StateDot state={sum.state} />
@@ -369,9 +403,10 @@ function SetupRows({ remote }: { remote: RemoteStatus }) {
   const caa = remote.checks.find((c) => c.kind === 'caa');
   return (
     <>
-      {remote.checks.map((c) => (
+      {remote.checks.map((c, idx) => (
         <SettingRow
           key={c.kind}
+          rowKey={idx === 0 ? 'addrChecks' : undefined}
           label={
             <span className="remote-head">
               <StateDot state={c.state} />
@@ -597,7 +632,7 @@ function CertRow({ cert, hasKey, manual }: { cert: RemoteStatus['cert']; hasKey:
   const canIssue = hasKey || manual;
   const hint = error ? <Err text={error} /> : canIssue ? certLine(cert, hasKey && !manual) : `${certLine(cert, false)}. Сначала выбери службу DNS и добавь ключ.`;
   return (
-    <SettingRow label="Сертификат" hint={hint}>
+    <SettingRow label="Сертификат" rowKey="addrCert" hint={hint}>
       <button
         className="btn"
         disabled={busy || running || !canIssue}
@@ -719,8 +754,8 @@ export function DeviceAccess() {
   const switchDisabled = !push || !!pushBusy || (push.support !== 'ready' && !push.on);
   return (
     <>
-      <SettingRow label="Это устройство" hint={device ? `${device.name}${device.added ? ` · привязано ${shortDate(device.added)}` : ''}` : 'Читаю…'} />
-      <SettingRow label="Уведомления, когда сессия ждёт" hint={pushHint} className="has-switch">
+      <SettingRow rowKey="thisDevice" label={device?.name ?? 'Это устройство'} hint={device?.added ? `Привязано ${shortDate(device.added)}` : device ? undefined : 'Читаю…'} />
+      <SettingRow rowKey="devicePush" label="Уведомления, когда сессия ждёт" hint={pushHint} className="has-switch">
         <Switch
           checked={push ? push.on : null}
           label="Уведомления, когда сессия ждёт"
@@ -728,8 +763,8 @@ export function DeviceAccess() {
           onChange={(next) => void toggle(next)}
         />
       </SettingRow>
-      {device && <AgentRow device={device} actions={SELF_AGENT} here now={now} />}
-      <SettingRow label="Отвязать устройство" hint={unpairError ? <Err text={unpairError} /> : undefined}>
+      {device && <AgentRow device={device} actions={SELF_AGENT} here now={now} rowKey="selfAgent" />}
+      <SettingRow rowKey="unpairDevice" label="Отвязать устройство" hint={unpairError ? <Err text={unpairError} /> : undefined}>
         <button className="btn danger framed" disabled={unpairBusy} onClick={() => void unpair()}>
           {unpairBusy ? 'Отвязываю…' : 'Отвязать'}
         </button>

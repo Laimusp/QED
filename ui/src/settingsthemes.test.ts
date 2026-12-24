@@ -9,7 +9,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { RemoteStatus, SettingsResponse, VoiceStatus } from '@shared/api';
 import { resetAccess } from './remote/access';
 import { DeviceRights, PcAccess } from './remote/RemoteSection';
-import { SETTINGS_THEMES, SettingRow, ThemesView, type SettingsScope, type SettingsTheme, type ThemesViewProps } from './components/Settings';
+import { SETTINGS_THEMES, SettingRow, ThemesView, scopesFor, type SettingsScope, type SettingsTheme, type ThemesViewProps } from './components/Settings';
 import { getState, resetStore, setSettingsOpen, setSettingsTheme, setState } from './store';
 
 const row =
@@ -30,7 +30,7 @@ const THEMES: SettingsTheme[] = [
   { id: 'view', title: 'Вид и звук', scope: 'local', sections: [{ id: 'view', Body: row('Звук, когда Claude ждёт тебя') }] },
   { id: 'project', title: 'Задачи и выкладка', scope: 'project', sections: [{ id: 'project', Body: row('Выкладка') }] },
 ];
-const TITLES: Record<SettingsScope, string> = { app: 'Вся программа', local: 'Этот компьютер', project: 'Проект qed' };
+const TITLES: Record<SettingsScope, string> = { app: 'Для всех проектов', local: 'Этот компьютер', project: 'Проект «qed»' };
 
 const html = (p: Partial<ThemesViewProps> = {}) => renderToStaticMarkup(createElement(ThemesView, { themes: THEMES, scopeTitles: TITLES, current: null, narrow: false, onSelect: () => {}, ...p }));
 /** The words of the markup in order, one per piece of text. */
@@ -62,13 +62,17 @@ it('shows host policies on the PC and points paired devices to their location un
   const voice: VoiceStatus = { key: 'sk-or-…7f3a', model: null, default_model: 'google/gemini-2.5-flash', proxy: null, engine: 'openrouter', codex: { login: 'none' } as VoiceStatus['codex'] };
   setState({ settings, voice });
   const networkOnly = SETTINGS_THEMES.filter((theme) => theme.id === 'network');
-  const pc = html({ themes: networkOnly, current: 'network' });
-  expect(pc).toContain('Проверять обновления');
-  expect(pc).toContain('sample/board');
-  expect(pc).toContain('Пропускать проверки git');
-  expect(pc).toContain('Выключить сервер');
+  const systemOnly = SETTINGS_THEMES.filter((theme) => theme.id === 'system');
+  const pcNet = html({ themes: networkOnly, current: 'network' });
+  expect(pcNet).toContain('Проверять обновления на GitHub');
+  expect(pcNet).toContain('sample/board');
+  expect(pcNet).toContain('Сервер QED');
+  expect(pcNet).toContain('Выключить');
+  const pcSys = html({ themes: systemOnly, current: 'system' });
+  expect(pcSys).toContain('Пропускать проверки перед коммитом');
+  expect(pcSys).toContain('Полный доступ агентов');
 
-  // Paired device without settings permission: app themes point to PC
+  // Paired device without settings permission: app themes point to PC, no duplicate «Сеть», local/project scopes move above app
   resetAccess({
     phase: 'board',
     me: {
@@ -85,20 +89,23 @@ it('shows host policies on the PC and points paired devices to their location un
       },
     },
   });
+  expect(scopesFor(false)).toEqual(['local', 'project', 'app']);
+  expect(scopesFor(true)).toEqual(['app', 'local', 'project']);
   const blockedNetwork = html({ themes: networkOnly, current: 'network' });
   expect(blockedNetwork).toContain('Открой на компьютере');
   expect(blockedNetwork).not.toContain('sample/board');
-  const blockedSessions = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'claude'), current: 'claude' });
-  expect(blockedSessions).toContain('Открой на компьютере');
-  expect(blockedSessions).not.toContain('Полный доступ агентов');
+  const blockedSystem = html({ themes: systemOnly, current: 'system' });
+  expect(blockedSystem).toContain('Открой на компьютере');
+  expect(blockedSystem).not.toContain('Полный доступ агентов');
 
   // Check visible theme list via a wrapper component calling each theme's useShown hook
   const ShownIds = () => createElement('div', null, SETTINGS_THEMES.filter((t) => (t.useShown ?? (() => true))()).map((t) => t.id).join(','));
-  expect(renderToStaticMarkup(createElement(ShownIds))).toContain(',net,view,device');
-  expect(renderToStaticMarkup(createElement(ShownIds))).not.toContain(',network,');
-  expect(renderToStaticMarkup(createElement(ShownIds))).not.toContain(',devices,');
+  const unpermittedIds = renderToStaticMarkup(createElement(ShownIds));
+  expect(unpermittedIds).toContain(',network,view,device');
+  expect(unpermittedIds).not.toContain(',net,');
+  expect(unpermittedIds).not.toContain(',devices,');
 
-  // Paired device WITH settings permission: sees all app themes (sessions policy, network, models, roles, discord…) except PC «Устройства» and «Выключить сервер»
+  // Paired device WITH settings permission: sees all app themes except PC «Устройства» and «Выключить сервер»
   resetAccess({
     phase: 'board',
     me: {
@@ -120,14 +127,16 @@ it('shows host policies on the PC and points paired devices to their location un
   expect(allowedIds).not.toContain(',net,');
   expect(allowedIds).not.toContain(',devices,');
 
-  const allowedSessions = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'claude'), current: 'claude' });
-  expect(allowedSessions).toContain('Полный доступ агентов');
-  expect(allowedSessions).toContain('Отключённые серверы MCP');
-  expect(allowedSessions).toContain('Часовой пояс задач');
-  expect(allowedSessions).toContain('Семейство моделей Antigravity');
-  expect(allowedSessions).toContain('Лимиты в шапке');
+  const allowedSystem = html({ themes: systemOnly, current: 'system' });
+  expect(allowedSystem).toContain('Полный доступ агентов');
+  expect(allowedSystem).toContain('Пропускать проверки перед коммитом');
+  expect(allowedSystem).toContain('Часовой пояс');
+  const allowedSkills = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'skills'), current: 'skills' });
+  expect(allowedSkills).toContain('Отключённые серверы MCP');
+  const allowedProviders = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'providers'), current: 'providers' });
+  expect(allowedProviders).toContain('Семейство моделей Antigravity');
 
-  // T-364 + T-370: limits customization collapses to a summary row with «Настроить» in «Настройки → Сессии»
+  // T-364 + T-370 + T-385: limits customization collapses to «Агенты и периоды» with «Настроить» in «Настройки → Чаты и лимиты»
   setState({
     settings: {
       ...settings,
@@ -141,24 +150,24 @@ it('shows host policies on the PC and points paired devices to their location un
       },
     } as SettingsResponse,
   });
-  const withLimitsCfg = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'claude'), current: 'claude' });
-  expect(withLimitsCfg).toContain('Агенты и окна в лимитах');
+  const withLimitsCfg = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'chats'), current: 'chats' });
+  expect(withLimitsCfg).toContain('Лимиты в шапке');
+  expect(withLimitsCfg).toContain('Агенты и периоды');
   expect(withLimitsCfg).toContain('Показаны все');
   expect(withLimitsCfg).toContain('Настроить');
   expect(withLimitsCfg).toContain('aria-expanded="false"');
 
   const allowedNetwork = html({ themes: networkOnly, current: 'network' });
-  expect(allowedNetwork).toContain('Проверять обновления');
+  expect(allowedNetwork).toContain('Проверять обновления на GitHub');
   expect(allowedNetwork).toContain('sample/board');
-  expect(allowedNetwork).toContain('Пропускать проверки git');
-  expect(allowedNetwork).toContain('Прокси');
-  expect(allowedNetwork).not.toContain('Выключить сервер');
+  expect(allowedNetwork).toContain('Адрес прокси');
+  expect(allowedNetwork).not.toContain('Сервер QED');
 
   // Even if PC «Устройства» theme were rendered directly on a device with settings, ThemeBody refuses it
   const blockedDevices = html({ themes: SETTINGS_THEMES.filter((t) => t.id === 'devices'), current: 'devices' });
   expect(blockedDevices).toContain('Открой на компьютере');
 
-  // On PC, DeviceRights collapses to a summary row («Права» + granted summary + «Настроить») and expands 4 quiet switches
+  // On PC, DeviceRights collapses to a summary row («Права» + comma-separated summary + «Настроить») and expands 4 quiet switches
   resetAccess({ phase: 'board', me: { where: 'pc', remote_url: 'https://board.example.org' } });
   const remote: RemoteStatus = {
     configured: true,
@@ -186,7 +195,7 @@ it('shows host policies on the PC and points paired devices to their location un
   };
   setState({ remote });
   const pcAccess = renderToStaticMarkup(createElement(PcAccess));
-  expect(pcAccess).toContain('Доска · Настройки');
+  expect(pcAccess).toContain('Доска, Настройки');
   expect(pcAccess).toContain('aria-label="Настроить права устройства «MacBook»"');
   expect(pcAccess).toContain('Отозвать');
 
@@ -203,7 +212,7 @@ it('shows host policies on the PC and points paired devices to their location un
   const another = { ...remote.devices[0]!, id: 'tablet', name: 'Планшет', permissions: { board: true, files: true, commands: false, settings: false } };
   setState({ remote: { ...remote, devices: [...remote.devices, another] } });
   const both = renderToStaticMarkup(createElement(PcAccess));
-  expect(both).toContain('Доска · Приём файлов');
+  expect(both).toContain('Доска, Приём файлов');
   expect(both).toContain('aria-label="Настроить права устройства «Планшет»"');
   expect(both).not.toContain('Не настроен');
   setState({ remote: { ...remote, devices: [] } });
@@ -218,8 +227,8 @@ describe('the PC: a column of themes, one theme on the right', () => {
     const h = html();
     const w = words(h);
     expect(w.slice(0, 1)).toEqual(['Настройки']);
-    const col = w.slice(w.indexOf('Вся программа'), w.indexOf('Задачи и выкладка') + 1);
-    expect(col).toEqual(['Вся программа', 'Сессии Claude', 'Модели', 'Этот компьютер', 'Вид и звук', 'Проект qed', 'Задачи и выкладка']);
+    const col = w.slice(w.indexOf('Для всех проектов'), w.indexOf('Задачи и выкладка') + 1);
+    expect(col).toEqual(['Для всех проектов', 'Сессии Claude', 'Модели', 'Этот компьютер', 'Вид и звук', 'Проект «qed»', 'Задачи и выкладка']);
     // the page: the first theme's title and rows only
     expect(w.slice(col.length + 1)).toEqual(['Сессии Claude', 'Глубина размышлений']);
     expect(h).not.toContain('OpenRouter');
@@ -227,10 +236,10 @@ describe('the PC: a column of themes, one theme on the right', () => {
 
   it('the chosen theme is the one stop of Tab in the column and is marked current', () => {
     const h = html({ current: 'view' });
-    expect(count(h, /class="set-nav-item[^"]*"/g)).toBe(4);
+    expect(count(h, /class="set-nav-item( on)?"/g)).toBe(4);
     expect(count(h, /tabindex="0"/g)).toBe(1);
     expect(count(h, /tabindex="-1"/g)).toBe(3);
-    expect(h).toMatch(/class="set-nav-item on" aria-current="true" tabindex="0" data-id="view"/);
+    expect(h).toMatch(/class="set-nav-item on" aria-current="page" tabindex="0" data-id="view"/);
     expect(words(h).slice(-2)).toEqual(['Вид и звук', 'Звук, когда Claude ждёт тебя']);
   });
 
@@ -241,8 +250,15 @@ describe('the PC: a column of themes, one theme on the right', () => {
   });
 
   it('a group with no theme is not drawn; no theme at all — one line', () => {
-    expect(html({ themes: THEMES.filter((t) => t.scope !== 'project') })).not.toContain('Проект qed');
+    expect(html({ themes: THEMES.filter((t) => t.scope !== 'project') })).not.toContain('Проект «qed»');
     expect(words(html({ themes: [] }))).toEqual(['Настройки', 'Настроек пока нет']);
+  });
+
+  it('scopeOrder moves local and project groups above app on paired device without settings right', () => {
+    const h = html({ scopeOrder: scopesFor(false) });
+    const w = words(h);
+    expect(w.indexOf('Этот компьютер')).toBeLessThan(w.indexOf('Для всех проектов'));
+    expect(w.indexOf('Проект «qed»')).toBeLessThan(w.indexOf('Для всех проектов'));
   });
 });
 
@@ -251,39 +267,52 @@ describe('the phone: a list of themes, a theme over it with «назад»', () 
     const h = html({ narrow: true });
     expect(h).not.toContain('set-nav');
     expect(count(h, /class="set-row set-theme"/g)).toBe(4);
-    expect(words(h)).toEqual(['Настройки', 'Вся программа', 'Сессии Claude', 'Модели', 'Этот компьютер', 'Вид и звук', 'Проект qed', 'Задачи и выкладка']);
+    expect(words(h)).toEqual(['Настройки', 'Для всех проектов', 'Сессии Claude', 'Модели', 'Этот компьютер', 'Вид и звук', 'Проект «qed»', 'Задачи и выкладка']);
   });
 
   it('a theme open — «назад» and its name in the head, its rows under it', () => {
     const h = html({ narrow: true, current: 'view' });
-    expect(h).toContain('aria-label="Назад к темам настроек"');
+    expect(h).toContain('aria-label="Назад к разделам настроек"');
     expect(h).not.toContain('set-theme');
     expect(words(h)).toEqual(['Вид и звук', 'Звук, когда Claude ждёт тебя']);
   });
+
+  it('live search input shows in header on PC and theme list on phone, hidden on phone detail page', () => {
+    const pcSearch = html({ searchIndex: [] });
+    expect(pcSearch).toContain('aria-label="Поиск по настройкам"');
+    const phoneListSearch = html({ narrow: true, searchIndex: [] });
+    expect(phoneListSearch).toContain('aria-label="Поиск по настройкам"');
+    const phoneDetailSearch = html({ narrow: true, current: 'view', searchIndex: [] });
+    expect(phoneDetailSearch).not.toContain('aria-label="Поиск по настройкам"');
+  });
 });
 
-describe('the themes of the app (T-102 → T-188)', () => {
-  it('the column in its order and groups; old names gone', () => {
+describe('the themes of the app (T-102 → T-188 → T-385)', () => {
+  it('the 13 PC themes + device theme in their order and groups; old names and «скиллы» gone', () => {
     expect(SETTINGS_THEMES.map((t) => `${t.scope}:${t.title}`)).toEqual([
-      'app:Сессии',
-      'app:Модели',
-      'app:Роли агентов',
-      'app:Встроенные скиллы',
-      'app:Названия и связи',
+      'app:Агенты и модели',
+      'app:Провайдеры и профили',
+      'app:Чаты и лимиты',
+      'app:Роли и субагенты',
       'app:Второе мнение',
+      'app:Навыки и инструменты',
       'app:Голосовой ввод',
       'app:Статус в Discord',
       'app:Устройства',
+      'app:Права и папки',
       'app:Сервер и сеть',
-      'app:Сеть',
-      'local:Внешний вид',
-      'local:Устройства',
+      'local:Внешний вид и звук',
+      'local:Это устройство',
       'project:Выкладка',
     ]);
-    expect(SETTINGS_THEMES.find((t) => t.id === 'view')?.sections.map((s) => s.title)).toEqual([undefined, 'Панели и звук']);
-    expect(SETTINGS_THEMES.find((t) => t.id === 'models')?.sections.map((s) => s.title)).toEqual(['Провайдеры', 'Профили']);
-    expect(SETTINGS_THEMES.find((t) => t.id === 'roles')?.sections.map((s) => s.title)).toEqual(['Готовые', 'Свои', 'Контекст сессии', 'Журнал вызовов']);
-    expect(SETTINGS_THEMES.find((t) => t.id === 'skills')?.sections.map((s) => s.title)).toEqual(['Дополнительные', 'Базовые']);
+    // Every theme has a 16 px icon for the islands sidebar
+    expect(SETTINGS_THEMES.every((t) => typeof t.icon === 'function')).toBe(true);
+    expect(SETTINGS_THEMES.find((t) => t.id === 'agents')?.sections.map((s) => s.title)).toEqual([undefined, 'Модели и глубина размышлений']);
+    expect(SETTINGS_THEMES.find((t) => t.id === 'providers')?.sections.map((s) => s.title)).toEqual(['Провайдеры', 'Профили', undefined]);
+    expect(SETTINGS_THEMES.find((t) => t.id === 'chats')?.sections.map((s) => s.title)).toEqual([undefined, undefined, undefined]);
+    expect(SETTINGS_THEMES.find((t) => t.id === 'roles')?.sections.map((s) => s.title)).toEqual([undefined, 'Готовые роли', 'Свои роли', undefined]);
+    expect(SETTINGS_THEMES.find((t) => t.id === 'skills')?.sections.map((s) => s.title)).toEqual(['Дополнительные навыки', 'Всегда включены', undefined]);
+    expect(SETTINGS_THEMES.find((t) => t.id === 'view')?.sections.map((s) => s.title)).toEqual([undefined, undefined]);
     // T-300: no line under a list's title anywhere — the titles say it
     expect(SETTINGS_THEMES.every((t) => t.sections.every((s) => !s.note))).toBe(true);
   });
@@ -293,32 +322,36 @@ describe('the themes of the app (T-102 → T-188)', () => {
     setState({ voice });
     const pick = SETTINGS_THEMES.filter((t) => t.id === 'voice' || t.id === 'network');
     const network = words(html({ themes: pick, current: 'network' }));
-    expect(network).toContain('Прокси');
+    expect(network).toContain('Адрес прокси');
     expect(network).toContain('Напрямую');
     expect(network).toContain('Только через прокси');
     expect(network).toContain('Добавить');
     expect(network.join(' ')).not.toMatch(/Не задан|подключается без прокси/);
-    expect(network).toContain('Выключить сервер');
+    expect(network).toContain('Сервер QED');
+    expect(network).toContain('Выключить');
     const voiceRows = words(html({ themes: pick, current: 'voice' }));
     expect(voiceRows).toContain('Ключ OpenRouter');
-    expect(voiceRows).not.toContain('Прокси');
+    expect(voiceRows).not.toContain('Адрес прокси');
   });
 
-  it('T-351 / T-370: «Встроенные скиллы» shows quiet switches for optional skills, static badges for core skills, adapts for phone, paired devices and old server', () => {
+  it('T-351 / T-370 / T-385: «Навыки и инструменты» uses inline /qed-* commands, no «скиллы», quiet switches and MCP input', () => {
     const skillsOnly = SETTINGS_THEMES.filter((t) => t.id === 'skills');
     const settings = {
       settings: {
         disabled_skills: ['qed-visual'],
+        blocked_mcps: ['playwright'],
       },
     } as unknown as SettingsResponse;
     setState({ settings });
 
-    // PC: optional skills have quiet switches (5 switches), core skills keep static «Всегда включён» (4 badges)
+    // PC: optional skills have quiet switches (5 switches), core skills live under «Всегда включены» without repeated badges
     const pc = html({ themes: skillsOnly, current: 'skills' });
-    expect(pc).toContain('Встроенные скиллы');
-    expect(pc).toContain('Дополнительные');
-    expect(pc).toContain('Базовые');
-    expect(pc).toContain('/qed-visual');
+    expect(pc).toContain('Навыки и инструменты');
+    expect(pc).toContain('Дополнительные навыки');
+    expect(pc).toContain('Всегда включены');
+    expect(pc).toContain('Отключённые серверы MCP');
+    expect(pc).not.toMatch(/скилл/i);
+    expect(pc).toContain('<code class="skill-cmd">/qed-visual</code>');
     expect(pc).toContain('/qed-notify');
     expect(pc).toContain('/qed-device');
     expect(pc).toContain('/qed-later');
@@ -329,17 +362,17 @@ describe('the themes of the app (T-102 → T-188)', () => {
     expect(pc).toContain('/qed-release');
     expect(count(pc, /role="switch"/g)).toBe(5);
     expect(count(pc, /role="radiogroup"/g)).toBe(0);
-    expect(count(pc, /Всегда включён/g)).toBe(4);
+    expect(count(pc, /Всегда включён/g)).toBe(0);
     expect(pc).not.toContain('type="range"');
     // qed-visual is off, qed-notify is on
     expect(pc).toMatch(/role="switch" aria-checked="false" aria-label="Макеты и HTML-отчёты" data-state="off"/);
     expect(pc).toMatch(/role="switch" aria-checked="true" aria-label="Уведомления на телефон" data-state="on"/);
 
-    // Phone layout: listed under «Вся программа» and opens under back-header
+    // Phone layout: listed under «Для всех проектов» and opens under back-header
     const phoneList = html({ themes: skillsOnly, narrow: true });
-    expect(words(phoneList)).toEqual(['Настройки', 'Вся программа', 'Встроенные скиллы']);
+    expect(words(phoneList)).toEqual(['Настройки', 'Для всех проектов', 'Навыки и инструменты']);
     const phoneOpen = html({ themes: skillsOnly, narrow: true, current: 'skills' });
-    expect(phoneOpen).toContain('aria-label="Назад к темам настроек"');
+    expect(phoneOpen).toContain('aria-label="Назад к разделам настроек"');
     expect(phoneOpen).toContain('/qed-visual');
 
     // Paired device without settings right: points to PC
@@ -360,7 +393,7 @@ describe('the themes of the app (T-102 → T-188)', () => {
       },
     });
     const denied = html({ themes: skillsOnly, current: 'skills' });
-    expect(denied).toContain('Открой на компьютере «Настройки» → «Встроенные скиллы»');
+    expect(denied).toContain('Открой на компьютере «Настройки» → «Навыки и инструменты»');
     expect(denied).not.toContain('/qed-visual');
 
     // Paired device WITH settings right: full controls available
@@ -393,8 +426,8 @@ describe('the themes of the app (T-102 → T-188)', () => {
     expect(count(oldSrv, /disabled=""/g)).toBe(5);
   });
 
-  it('T-373: «Сессии» renders «Субагенты через доску QED» quiet switch on PC and permitted device, hides it on unpermitted device and old server', () => {
-    const sessionsOnly = SETTINGS_THEMES.filter((t) => t.id === 'claude');
+  it('T-373 / T-385: «Роли и субагенты» renders «Субагенты через доску QED» quiet switch on PC and permitted device, hides it on unpermitted device and old server', () => {
+    const rolesOnly = SETTINGS_THEMES.filter((t) => t.id === 'roles');
     setState({
       settings: {
         settings: {
@@ -406,7 +439,7 @@ describe('the themes of the app (T-102 → T-188)', () => {
         },
       } as unknown as SettingsResponse,
     });
-    const onHtml = html({ themes: sessionsOnly, current: 'claude' });
+    const onHtml = html({ themes: rolesOnly, current: 'roles' });
     expect(onHtml).toContain('Субагенты через доску QED');
     expect(onHtml).toMatch(/role="switch" aria-checked="true" aria-label="Субагенты через доску QED" data-state="on"/);
 
@@ -421,7 +454,7 @@ describe('the themes of the app (T-102 → T-188)', () => {
         },
       } as unknown as SettingsResponse,
     });
-    const offHtml = html({ themes: sessionsOnly, current: 'claude' });
+    const offHtml = html({ themes: rolesOnly, current: 'roles' });
     expect(offHtml).toMatch(/role="switch" aria-checked="false" aria-label="Субагенты через доску QED" data-state="off"/);
 
     // Paired device WITHOUT settings permission does not see the toggle
@@ -441,7 +474,7 @@ describe('the themes of the app (T-102 → T-188)', () => {
         },
       },
     });
-    expect(html({ themes: sessionsOnly, current: 'claude' })).not.toContain('Субагенты через доску QED');
+    expect(html({ themes: rolesOnly, current: 'roles' })).not.toContain('Субагенты через доску QED');
 
     // Paired device WITH settings permission sees the toggle
     resetAccess({
@@ -460,16 +493,16 @@ describe('the themes of the app (T-102 → T-188)', () => {
         },
       },
     });
-    expect(html({ themes: sessionsOnly, current: 'claude' })).toContain('Субагенты через доску QED');
+    expect(html({ themes: rolesOnly, current: 'roles' })).toContain('Субагенты через доску QED');
 
     // Old server without board_subagents omits the row cleanly
     resetAccess();
     setState({ settings: { settings: { agent_permissions: 'safe' } } as unknown as SettingsResponse });
-    expect(html({ themes: sessionsOnly, current: 'claude' })).not.toContain('Субагенты через доску QED');
+    expect(html({ themes: rolesOnly, current: 'roles' })).not.toContain('Субагенты через доску QED');
   });
 
-  it('T-376: «Сессии» renders «Защита корня домашней папки», «Папка проектов» and «Папка отчётов и черновиков» with auto-detected paths', () => {
-    const sessionsOnly = SETTINGS_THEMES.filter((t) => t.id === 'claude');
+  it('T-376 / T-385: «Права и папки» renders «Защита корня домашней папки», «Папка проектов» and «Папка отчётов и черновиков» with auto-detected paths', () => {
+    const systemOnly = SETTINGS_THEMES.filter((t) => t.id === 'system');
     setState({
       settings: {
         settings: {
@@ -486,7 +519,7 @@ describe('the themes of the app (T-102 → T-188)', () => {
         effective_artifacts_dir: 'C:\\Users\\dev\\qed-files',
       } as unknown as SettingsResponse,
     });
-    const onHtml = html({ themes: sessionsOnly, current: 'claude' });
+    const onHtml = html({ themes: systemOnly, current: 'system' });
     expect(onHtml).toContain('Защита корня домашней папки');
     expect(onHtml).toMatch(/role="switch" aria-checked="true" aria-label="Защита корня домашней папки" data-state="on"/);
     expect(onHtml).toContain('Папка проектов');
@@ -507,7 +540,7 @@ describe('the themes of the app (T-102 → T-188)', () => {
         effective_artifacts_dir: 'C:\\Users\\dev\\my-artifacts',
       } as unknown as SettingsResponse,
     });
-    const offHtml = html({ themes: sessionsOnly, current: 'claude' });
+    const offHtml = html({ themes: systemOnly, current: 'system' });
     expect(offHtml).toMatch(/role="switch" aria-checked="false" aria-label="Защита корня домашней папки" data-state="off"/);
     expect(offHtml).toContain('value="~/MyProjects"');
     expect(offHtml).toContain('value="~/my-artifacts"');
@@ -529,7 +562,7 @@ describe('the themes of the app (T-102 → T-188)', () => {
         },
       },
     });
-    const denied = html({ themes: sessionsOnly, current: 'claude' });
+    const denied = html({ themes: systemOnly, current: 'system' });
     expect(denied).not.toContain('Защита корня домашней папки');
     expect(denied).not.toContain('Папка проектов');
     expect(denied).not.toContain('Папка отчётов и черновиков');
@@ -537,7 +570,7 @@ describe('the themes of the app (T-102 → T-188)', () => {
     // Old server omits rows cleanly
     resetAccess();
     setState({ settings: { settings: { agent_permissions: 'safe' } } as unknown as SettingsResponse });
-    const oldHtml = html({ themes: sessionsOnly, current: 'claude' });
+    const oldHtml = html({ themes: systemOnly, current: 'system' });
     expect(oldHtml).not.toContain('Защита корня домашней папки');
     expect(oldHtml).not.toContain('Папка проектов');
     expect(oldHtml).not.toContain('Папка отчётов и черновиков');

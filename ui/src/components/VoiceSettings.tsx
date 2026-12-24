@@ -110,7 +110,7 @@ function KeyRow() {
   };
   if (has && !editing) {
     return (
-      <SettingRow label="Ключ OpenRouter" hint={note ?? status?.key}>
+      <SettingRow label="Ключ OpenRouter" rowKey="voiceRouterKey" hint={note ?? status?.key}>
         <button className="btn" disabled={!!busy} onClick={() => void check()}>
           {busy === 'check' ? 'Проверяю…' : 'Проверить'}
         </button>
@@ -132,7 +132,7 @@ function KeyRow() {
     </>
   );
   return (
-    <SettingRow label="Ключ OpenRouter" hint={hint} wide>
+    <SettingRow label="Ключ OpenRouter" rowKey="voiceRouterKey" hint={hint} wide>
       <form className="remote-key" onSubmit={save}>
         <input
           className="input"
@@ -293,7 +293,7 @@ export function ProxyRow() {
   const proxyHint = result ?? (saved ? proxyLabel(saved) : undefined);
   return (
     <>
-      <SettingRow label="Маршрут" hint={scope === 'split' ? 'Агенты настраиваются отдельно от сервисов и провайдеров QED' : undefined}>
+      <SettingRow label="Маршрут" rowKey="netScope" hint={scope === 'split' ? 'Агенты настраиваются отдельно от сервисов и провайдеров QED' : undefined}>
         <div className="seg" role="radiogroup" aria-label="Маршрут сети">
           {NETWORK_SCOPES.map((s) => (
             <button key={s} type="button" role="radio" aria-checked={scope === s} className={scope === s ? 'on' : ''} disabled={!!busy} onClick={() => void chooseScope(s)}>
@@ -302,7 +302,7 @@ export function ProxyRow() {
           ))}
         </div>
       </SettingRow>
-      <SettingRow label={scope === 'split' ? 'Сервисы и провайдеры' : 'Подключение к сети'} hint={modeHint}>
+      <SettingRow label={scope === 'split' ? 'Сервисы и провайдеры' : 'Подключение'} rowKey="netMode" hint={modeHint}>
         <span className="select">
           <select aria-label="Режим подключения" value={mode} disabled={!!busy} onChange={(e) => void choose(e.target.value as NetworkMode)}>
             {NETWORK_MODES.map((m) => (
@@ -317,7 +317,7 @@ export function ProxyRow() {
       {scope === 'split' && (
         <div className="set-sub">
           {AGENT_KINDS.map((agent) => (
-            <SettingRow key={agent} label={AGENT_LABEL[agent]} hint={agentHint(agent)}>
+            <SettingRow key={agent} label={AGENT_LABEL[agent]} rowKey={`net:${agent}`} hint={agentHint(agent)}>
               <div className="seg" role="radiogroup" aria-label={`Маршрут · ${AGENT_LABEL[agent]}`}>
                 {NETWORK_AGENT_MODES.map((m) => (
                   <button
@@ -338,7 +338,7 @@ export function ProxyRow() {
         </div>
       )}
       {!editing ? (
-        <SettingRow label="Прокси" hint={proxyHint}>
+        <SettingRow label="Адрес прокси" rowKey="proxy" hint={proxyHint}>
           <button className="btn" disabled={!!busy} onClick={() => void check()}>
             {busy === 'check' ? 'Проверяю…' : 'Проверить'}
           </button>
@@ -361,7 +361,8 @@ export function ProxyRow() {
         </SettingRow>
       ) : (
         <SettingRow
-          label="Прокси"
+          label="Адрес прокси"
+          rowKey="proxy"
           hint={result ?? `Проверка через OpenRouter. После сохранения${scope === 'split' ? ' для сервисов' : ''} — «${NETWORK_MODE_LABEL[saveMode]}»`}
           wide
         >
@@ -443,7 +444,7 @@ function ModelRow() {
     if (why) setError(why);
   };
   return (
-    <SettingRow label="Модель" hint={hint}>
+    <SettingRow label="Модель" rowKey="voiceModel" hint={hint}>
       <span className={`select${busy || !models.length ? ' disabled' : ''}`}>
         <select value={value} disabled={busy || !models.length} aria-label="Модель распознавания речи" onChange={(e) => void choose(e.currentTarget.value)}>
           {!listed && (
@@ -488,7 +489,7 @@ function EngineRow() {
     'Запись отправится в OpenRouter. Расходы спишутся с его счёта'
   );
   return (
-    <SettingRow label="Распознаёт" hint={hint}>
+    <SettingRow label="Распознавание речи" rowKey="voiceEngine" hint={hint}>
       <span className="select">
         <select aria-label="Кто распознаёт речь" value={engine} disabled={busy} onChange={(e) => void choose(e.target.value as VoiceEngine)}>
           {VOICE_ENGINES.filter((e) => e !== 'openai' || status.openai).map((e) => (
@@ -532,7 +533,7 @@ function CodexRow() {
   const who = [c.plan ? `ChatGPT ${planLabel(c.plan)}` : 'ChatGPT', c.email].filter(Boolean).join(' · ');
   const hint = note ?? (c.login === 'ready' ? who : <Err text={notReadyWords(status)} />);
   return (
-    <SettingRow label="Вход Codex" hint={hint}>
+    <SettingRow label="Вход Codex" rowKey="voiceLogin" hint={hint}>
       <button className="btn" disabled={busy || c.login !== 'ready'} onClick={() => void check()}>
         {busy ? 'Проверяю…' : 'Проверить'}
       </button>
@@ -577,31 +578,31 @@ function SpeechRows() {
     saved.has_key ? 'Ключ сохранён на ПК. Оставь поле пустым, чтобы сохранить его' : 'Можно оставить пустым, если сервер не требует ключа';
   return (
     <>
-      <SettingRow label="Адрес распознавания" hint="Выбери пример или впиши полный адрес. Для сервиса на этом ПК можно использовать HTTP" wide>
+      <SettingRow label="Адрес распознавания" rowKey="voiceOpenAiUrl" hint="Выбери пример или впиши полный адрес. Для сервиса на этом ПК можно использовать HTTP" wide>
         <div className="remote-key">
           <input className="input" type="url" aria-label="Адрес распознавания" autoComplete="off" spellCheck={false} disabled={busy}
             placeholder="https://api.openai.com/v1/audio/transcriptions" value={url} onChange={(e) => address(e.target.value)} />
         </div>
       </SettingRow>
-      <SettingRow label="Примеры">
+      <SettingRow label="Сервис" rowKey="voicePreset">
         <button className="btn" disabled={busy} onClick={() => address('https://api.openai.com/v1/audio/transcriptions', 'whisper-1')}>OpenAI</button>
         <button className="btn" disabled={busy} onClick={() => address('https://api.groq.com/openai/v1/audio/transcriptions', 'whisper-large-v3-turbo')}>Groq</button>
         <button className="btn" disabled={busy} onClick={() => address('http://127.0.0.1:8000/v1/audio/transcriptions', 'whisper-1')}>На этом ПК</button>
       </SettingRow>
-      <SettingRow label="Модель" wide>
+      <SettingRow label="Модель" rowKey="voiceOpenAiModel" wide>
         <div className="remote-key">
           <input className="input" aria-label="Модель распознавания речи" spellCheck={false} disabled={busy}
             value={model} placeholder="whisper-1" onChange={(e) => { setModel(e.target.value); setNote(null); }} />
         </div>
       </SettingRow>
-      <SettingRow label="Ключ сервиса" hint={hint} wide>
+      <SettingRow label="Ключ сервиса" rowKey="voiceServiceKey" hint={hint} wide>
         <div className="remote-key">
           <input className="input" type="password" autoComplete="off" aria-label="Ключ сервиса" disabled={busy}
             placeholder={saved.has_key && saved.url === url ? 'Вставь новый ключ для замены' : 'Ключ'} value={key} onChange={(e) => { setKey(e.target.value); setNote(null); }} />
           {saved.has_key && !changed && <button className="btn danger framed" disabled={busy} onClick={() => void submit(true)}>Убрать</button>}
         </div>
       </SettingRow>
-      <SettingRow label="Распознавание" hint={note ?? 'Для проверки отправится короткая запись тишины'}>
+      <SettingRow label="Распознавание" rowKey="voiceSpeechCheck" hint={note ?? 'Для проверки отправится короткая запись тишины'}>
         <button className="btn" disabled={busy || changed || !voiceReady(status)} onClick={() => void check()}>Проверить</button>
         <button className="btn" disabled={busy || !changed || !url.trim() || !model.trim()} onClick={() => void submit()}>Сохранить</button>
       </SettingRow>
@@ -725,7 +726,7 @@ export function HotkeyRow() {
   ) : undefined;
 
   return (
-    <SettingRow label="Клавиши записи" hint={hint}>
+    <SettingRow label="Клавиши записи" rowKey="voiceHotkey" hint={hint}>
       <div ref={ctlRef} className="voice-hotkey-ctl">
         {capturing ? (
           <>
@@ -854,6 +855,7 @@ export function ChunkingRows() {
     <>
       <SettingRow
         label="Распознавать по частям"
+        rowKey="voiceChunking"
         hint={mainHint}
         className="has-switch"
         onToggle={!busy && !old ? () => void commit({ enabled: !chunking.enabled }, setError) : undefined}
@@ -867,7 +869,7 @@ export function ChunkingRows() {
       </SettingRow>
       {!old && chunking.enabled && (
         <div className="set-sub">
-          <SettingRow label="Длина части, с" hint={secondsHint}>
+          <SettingRow label="Длина части, с" rowKey="voiceChunkSec" hint={secondsHint}>
             <form className="voice-chunk-len" onSubmit={(e) => void submitSeconds(e)}>
               <input
                 className="input voice-chunk-input"
@@ -890,6 +892,7 @@ export function ChunkingRows() {
           </SettingRow>
           <SettingRow
             label="Разделять на паузах"
+            rowKey="voicePauseSplit"
             hint={pauseHint}
             className="has-switch"
             onToggle={!busy ? () => void commit({ pause_split: !chunking.pause_split }, setPauseError) : undefined}
@@ -907,12 +910,33 @@ export function ChunkingRows() {
   );
 }
 
-export function VoiceSettings() {
+/** Speech recognition provider & engine-specific rows (first card of «Голосовой ввод»). */
+export function VoiceRecognitionRows() {
   const engine = useStore((s) => s.voice?.engine);
   return (
     <>
       <EngineRow />
-      {engine === 'codex' ? <><CodexRow /><ChunkingRows /></> : engine === 'openai' ? <SpeechRows /> : <><KeyRow /><ModelRow /></>}
+      {engine === 'codex' ? (
+        <>
+          <CodexRow />
+          <ChunkingRows />
+        </>
+      ) : engine === 'openai' ? (
+        <SpeechRows />
+      ) : (
+        <>
+          <KeyRow />
+          <ModelRow />
+        </>
+      )}
+    </>
+  );
+}
+
+export function VoiceSettings() {
+  return (
+    <>
+      <VoiceRecognitionRows />
       <HotkeyRow />
     </>
   );

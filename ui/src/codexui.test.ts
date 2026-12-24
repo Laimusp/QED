@@ -8,7 +8,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { AGENT_CAPS, type AgentKind, type AgyModelsResponse, type BoardSettings, type ChatItem, type CodexModelsResponse, type HelperInfo, type ModelsResponse, type SessionInfo, type SettingsResponse } from '@shared/api';
 import type { ChatActions, ChatModel } from './chat/types';
-import { AgentRow, CodexRows, LinkAgentRows, SETTINGS_THEMES, agentOrder } from './components/Settings';
+import { AgentRow, CodexRows, LinkAgentRows, SETTINGS_THEMES, agentOrder, agentSummaryOrder } from './components/Settings';
 import { HelperRows, helperOrder } from './components/Helpers';
 import { CodexMenu, CodexModelPage, codexChipName } from './components/chat/CodexMenu';
 import { codexModelGroups, parseCodexPick } from './lib/codex';
@@ -86,11 +86,10 @@ const words = (h: string) =>
 const noop = () => {};
 
 describe('settings: «Основной агент» and the list «Codex»', () => {
-  it('the theme «Сессии»: the common rows untitled, then «Claude Code» and «Codex»', () => {
-    const t = SETTINGS_THEMES.find((x) => x.id === 'claude');
-    expect(t?.title).toBe('Сессии');
-    // T-243, T-249: one list per agent — the main agent's is drawn first (`agentOrder`)
-    expect(t?.sections.map((s) => s.title)).toEqual([undefined, 'Claude Code', 'Codex', 'Antigravity']);
+  it('the theme «Агенты и модели»: launch agents untitled, then «Модели и глубина размышлений» (T-385)', () => {
+    const t = SETTINGS_THEMES.find((x) => x.id === 'agents');
+    expect(t?.title).toBe('Агенты и модели');
+    expect(t?.sections.map((s) => s.title)).toEqual([undefined, 'Модели и глубина размышлений']);
   });
 
   it('the segment Claude Code · Codex · Antigravity, the chosen one checked; no hint (T-300)', () => {
@@ -406,20 +405,12 @@ describe('the keys under the terminal', () => {
   });
 });
 
-describe('T-243: the settings by the main agent', () => {
-  const shownSections = (main: AgentKind) => {
-    setState({ settings: resp({ chat_agent: main }) });
-    const t = SETTINGS_THEMES.find((x) => x.id === 'claude')!;
-    const Probe = () => createElement('i', null, agentOrder(t.sections, main).filter((s) => (s.useShown ?? (() => true))()).map((s) => s.title ?? '—').join(','));
-    return words(html(createElement(Probe)))[0];
-  };
-
-  it('«Сессии»: the common rows, then the main agent’s list first; the sleep at the limit is a common row', () => {
+describe('T-243 / T-385: the settings by the main agent', () => {
+  it('«Агенты и модели»: collapsed model summaries put the main agent first, others next, and «Названия и связи задач» last', () => {
     resetStore();
-    expect(shownSections('codex')).toBe('—,Codex,Claude Code,Antigravity');
-    expect(shownSections('claude')).toBe('—,Claude Code,Codex,Antigravity');
-    // T-251: Antigravity's own list (its model and level) — first with a main Antigravity, the others keep their order
-    expect(shownSections('antigravity')).toBe('—,Antigravity,Claude Code,Codex');
+    expect(agentSummaryOrder('codex')).toEqual(['codex', 'claude', 'antigravity', 'link']);
+    expect(agentSummaryOrder('claude')).toEqual(['claude', 'codex', 'antigravity', 'link']);
+    expect(agentSummaryOrder('antigravity')).toEqual(['antigravity', 'claude', 'codex', 'link']);
   });
 
   it('T-249: the order of the agents’ lists is the main agent first, then the table’s order', () => {

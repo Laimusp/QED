@@ -4256,7 +4256,7 @@ export const SKILL_DONE = 'qed-done';
 
 /**
  * Built-in QED skills (T-351): core board skills power cards, reviews, closing and releases and can never be disabled;
- * optional skills can be toggled off in Settings → «Встроенные скиллы» without deleting their files in `skills/`.
+ * optional skills can be toggled off in Settings → «Навыки и инструменты» without deleting their files in `skills/`.
  */
 export const CORE_SKILLS = ['qed-task', 'qed-done', 'qed-review', 'qed-release'] as const;
 export type CoreSkillName = (typeof CORE_SKILLS)[number];

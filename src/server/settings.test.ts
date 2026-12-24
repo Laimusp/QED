@@ -695,11 +695,11 @@ describe('what the server says and logs', () => {
       expect(saved.disabled_skills).toEqual(['qed-visual', 'qed-later']);
       expect(readSettings(file)).toEqual({ ...NONE, disabled_skills: ['qed-visual', 'qed-later'] });
       expect(settingsLog({ disabled_skills: ['qed-visual', 'qed-later'] }, saved)).toEqual([
-        'отключённые встроенные скиллы: /qed-visual, /qed-later',
+        'отключённые встроенные навыки: /qed-visual, /qed-later',
       ]);
       const restored = writeSettings({ disabled_skills: [] }, file);
       expect(restored.disabled_skills).toEqual([]);
-      expect(settingsLog({ disabled_skills: [] }, restored)).toEqual(['отключённые встроенные скиллы: нет — все включены']);
+      expect(settingsLog({ disabled_skills: [] }, restored)).toEqual(['отключённые встроенные навыки: нет — все включены']);
       // All skill labels and hints exist and never trigger Stop closing detection
       for (const name of BUILTIN_SKILLS) {
         expect(BUILTIN_SKILL_LABEL[name], name).toBeTruthy();

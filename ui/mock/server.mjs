@@ -217,6 +217,41 @@ const boardSettings = {
   limits_hidden_agents: [],
   limits_hidden_windows: {},
   limits_header_windows: {},
+  // T-251, T-316, T-351, T-373, T-376, T-385: modern board settings defaults
+  agy_model: null,
+  agy_profile: null,
+  agy_effort: null,
+  agy_provider: null,
+  agy_bridge_family: null,
+  link_agent: null,
+  link_codex_model: null,
+  link_codex_profile: null,
+  link_codex_effort: null,
+  link_agy_model: null,
+  link_agy_profile: null,
+  link_agy_effort: null,
+  answer_style: 'default',
+  task_agent: null,
+  analysis_agent: null,
+  project_chat_agent: null,
+  loose_chat_agent: null,
+  agent_permissions: 'safe',
+  board_subagents: true,
+  protect_home_root: true,
+  projects_dir: null,
+  artifacts_dir: null,
+  disabled_skills: [],
+  blocked_mcps: [],
+  git_trust_directories: false,
+  git_skip_hooks: false,
+  time_zone: null,
+  updates_enabled: true,
+  update_source: null,
+  discord_presence: false,
+  discord_app_id: null,
+  discord_project_whitelist: [],
+  discord_games_extra: [],
+  discord_games_ignore: [],
 };
 /** T-229: GET /api/codex/models scenario, and the sessions that run on Codex */
 const CODEX = arg('--codex', 'ok');
@@ -4185,7 +4220,15 @@ const VAPID_PUBLIC = (() => {
 // the device listener (--device): who is paired, the pairing window, the claims
 const DEVICE_COOKIE_MOCK = 'qed-mock-device';
 const mockDevices = new Map(); // secret → device
-const defaultDevice = { id: 'dev-android', name: 'Android · Chrome', added: isoIn(-86_400_000), last_seen: new Date().toISOString(), online: true, push: false };
+const defaultDevice = {
+  id: 'dev-android',
+  name: 'Android · Chrome',
+  added: isoIn(-86_400_000),
+  last_seen: new Date().toISOString(),
+  online: true,
+  push: false,
+  permissions: { board: true, files: false, commands: false, settings: process.argv.includes('--device-settings') },
+};
 let defaultRevoked = DEVICE_MODE !== 'paired';
 const devicePairing = { code: PAIR_CODE, open: true, failures: 0, lastClaim: 0, expires: Date.now() + 10 * 60_000 };
 const claims = new Map(); // request secret → { state, name, device?, secret? }
@@ -4571,6 +4614,8 @@ const server = http.createServer(async (req, res) => {
         settings: { ...boardSettings },
         inherited_effort: INHERITED_EFFORT,
         link_inherited: LINK_INHERITED,
+        effective_projects_dir: '~/Projects',
+        effective_artifacts_dir: '~/qed-files',
         ...(OLD_SERVER ? {} : { session_agents: ['claude', 'codex', 'antigravity'] }),
       };
       if (m === 'PATCH') broadcast({ type: 'settings', settings: resp });

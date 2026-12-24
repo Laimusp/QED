@@ -132,7 +132,7 @@ function HelperCard({ h, props }: { h: HelperInfo; props: HelperRowsProps }) {
   const agyReady = h.id === 'antigravity' && (h.enabled || leveled) && agyList.length > 0;
   return (
     <div className="set-list hl-card" role="group" aria-labelledby={id}>
-      <div className={`set-row hl-row${quiet ? ' quiet' : ''}`} title={helperRowTitle(h) || undefined}>
+      <div className={`set-row hl-row${quiet ? ' quiet' : ''}`} data-row={`rev:${h.id}`} title={helperRowTitle(h) || undefined}>
         <div className="hl-head">
           <span className="hl-identity" id={id}>
             <span className="hl-name">{model}</span>
@@ -204,7 +204,7 @@ function ModelRow({ h, props }: { h: HelperInfo; props: HelperRowsProps }) {
   const wait = !!props.busy?.[h.id];
   const groups = agyModelGroupsOf(families);
   return (
-    <div className="set-row" role="group" aria-labelledby={id}>
+    <div className="set-row" data-row={`rev:${h.id}:model`} role="group" aria-labelledby={id}>
       <div className="set-text">
         <span className="set-label" id={id}>
           Модель
@@ -255,7 +255,7 @@ function ClaudeModelRow({ h, props }: { h: HelperInfo; props: HelperRowsProps })
   const listed = !value || models.some((m) => m.value === value);
   const wait = !!props.busy?.[h.id];
   return (
-    <div className="set-row" role="group" aria-labelledby={id}>
+    <div className="set-row" data-row={`rev:${h.id}:model`} role="group" aria-labelledby={id}>
       <div className="set-text">
         <span className="set-label" id={id}>
           Модель
@@ -284,11 +284,11 @@ function ClaudeModelRow({ h, props }: { h: HelperInfo; props: HelperRowsProps })
 }
 
 /** A row with a slider across it, as `SettingRow wide` draws it (not imported: Settings.tsx imports this file). */
-function SliderRow<T extends string>({ label, aria, hint, steps, value, disabled, onChange }: { label: string; aria: string; hint?: string; steps: ReadonlyArray<{ value: T; label: string }>; value: T | null; disabled: boolean; onChange: (v: T) => void }) {
+function SliderRow<T extends string>({ label, aria, hint, rowKey, steps, value, disabled, onChange }: { label: string; aria: string; hint?: string; rowKey?: string; steps: ReadonlyArray<{ value: T; label: string }>; value: T | null; disabled: boolean; onChange: (v: T) => void }) {
   const id = useId();
   const hintId = useId();
   return (
-    <div className="set-row wide" role="group" aria-labelledby={id} aria-describedby={hint ? hintId : undefined}>
+    <div className="set-row wide" data-row={rowKey} role="group" aria-labelledby={id} aria-describedby={hint ? hintId : undefined}>
       <div className="set-text">
         <span className="set-label" id={id}>
           {label}
@@ -327,6 +327,7 @@ function ClaudeEffortRow({ h, props }: { h: HelperInfo; props: HelperRowsProps }
       label="Глубина размышлений"
       aria={`Глубина размышлений ${HELPER_LABEL[h.id]} для второго мнения`}
       hint={unknown ? undefined : hint}
+      rowKey={`rev:${h.id}:effort`}
       steps={(unknown ? EFFORT_LEVELS : l.levels).map((v) => ({ value: v, label: EFFORT_LABEL[v] }))}
       value={value}
       disabled={!!props.busy?.[h.id] || l.noEffort || !props.onEffort}
@@ -346,7 +347,7 @@ function CodexModelRow({ h, props }: { h: HelperInfo; props: HelperRowsProps }) 
   const listed = !value || models.some((m) => m.value === value);
   const wait = !!props.busy?.[h.id];
   return (
-    <div className="set-row" role="group" aria-labelledby={id}>
+    <div className="set-row" data-row={`rev:${h.id}:model`} role="group" aria-labelledby={id}>
       <div className="set-text">
         <span className="set-label" id={id}>
           Модель
@@ -395,6 +396,7 @@ function AgyEffortRow({ h, props }: { h: HelperInfo; props: HelperRowsProps }) {
       label="Глубина размышлений"
       aria={`Глубина размышлений ${HELPER_LABEL[h.id]} для второго мнения`}
       hint={unknown ? undefined : hint}
+      rowKey={`rev:${h.id}:effort`}
       steps={agyEffortSteps(unknown ? AGY_EFFORTS : l.levels)}
       value={value}
       disabled={!!props.busy?.[h.id] || l.noEffort || !props.onEffort}
@@ -416,6 +418,7 @@ function CodexEffortRow({ h, props }: { h: HelperInfo; props: HelperRowsProps })
       label="Глубина размышлений"
       aria={`Глубина размышлений ${HELPER_LABEL[h.id]} для второго мнения`}
       hint={unknown ? undefined : hint}
+      rowKey={`rev:${h.id}:effort`}
       steps={codexEffortSteps(unknown ? CODEX_EFFORTS : l.levels)}
       value={value}
       disabled={!!props.busy?.[h.id] || l.noEffort || !props.onEffort}
@@ -442,7 +445,7 @@ function AccessRow({ h, props }: { h: HelperInfo; props: HelperRowsProps }) {
   const on = h.full_access === true;
   const wait = !!props.busy?.[h.id];
   return (
-    <div className="set-row" role="group" aria-labelledby={id} aria-describedby={on ? hintId : undefined}>
+    <div className="set-row" data-row="rev:codex:access" role="group" aria-labelledby={id} aria-describedby={on ? hintId : undefined}>
       <div className="set-text">
         <span className="set-label" id={id}>
           Доступ {HELPER_LABEL[h.id]}

@@ -505,7 +505,7 @@ export function originLine(o: SessionOriginResponse | null | undefined): string 
   const what = [d.os ? agentOsLabel(d.os) : '', agent].filter(Boolean).join(', ');
   const how =
     d.agent === 'none'
-      ? 'Мини-агента на нём нет: файлы и команды туда не передать. Мини-агент есть для macOS и Windows — на таком компьютере человек ставит его сам: Настройки → Устройства → «Настроить агента»; на телефон так не передать (навык qed-device).'
+      ? 'Мини-агента на нём нет: файлы и команды туда не передать. Мини-агент есть для macOS и Windows — на таком компьютере человек ставит его сам: Настройки → Это устройство → «Настроить агента»; на телефон так не передать (навык qed-device).'
       : 'Файлы и команды на него — навык qed-device: `qed device put <файлы> --to here`, `qed device run --on here --text "…"`.';
   return `QED: это сообщение пришло с устройства «${d.name}» (${what}): «сюда», «тут», «здесь», «на рабочий стол» — это устройство, не ПК.\n${how}`;
 }

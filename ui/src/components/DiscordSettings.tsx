@@ -94,7 +94,7 @@ function AppIdRow({ value, disabled, error }: { value: string | null; disabled: 
 
   if (value && !editing) {
     return (
-      <SettingRow label="Discord Application ID" hint={problem ? <span className="set-err">{problem}</span> : value}>
+      <SettingRow label="ID приложения" rowKey="discordAppId" hint={problem ? <span className="set-err">{problem}</span> : value}>
         <button
           className="btn"
           disabled={disabled}
@@ -132,7 +132,7 @@ function AppIdRow({ value, disabled, error }: { value: string | null; disabled: 
   );
 
   return (
-    <SettingRow label="Discord Application ID" hint={hint} wide>
+    <SettingRow label="ID приложения" rowKey="discordAppId" hint={hint} wide>
       <form className="remote-key" onSubmit={save}>
         <input
           className="input"
@@ -141,7 +141,7 @@ function AppIdRow({ value, disabled, error }: { value: string | null; disabled: 
           autoComplete="off"
           spellCheck={false}
           placeholder="123456789012345678"
-          aria-label="Discord Application ID"
+          aria-label="ID приложения Discord"
           value={draft}
           disabled={disabled}
           onChange={(e) => {
@@ -199,10 +199,10 @@ export function DiscordIconRow({
     );
 
   return (
-    <SettingRow label="Значок в Discord" hint={hint}>
+    <SettingRow label="Значок" rowKey="discordIcon" hint={hint}>
       <div className="discord-actions">
         <a className="btn" href="/icon-maskable-512.png?v=50f2f225c663" download="qed-icon.png">
-          Скачать значок
+          Скачать
         </a>
         {status !== 'ok' && (
           <a className="btn" href={portalUrl} target="_blank" rel="noreferrer">
@@ -266,7 +266,8 @@ function ProjectWhitelistRow({ list, disabled, error }: { list: readonly string[
   return (
     <SettingRow
       label="Показывать названия проектов"
-      hint={error ? <span className="set-err">{error}</span> : 'По умолчанию названия проектов, задач и чатов скрыты'}
+      rowKey="discordProjects"
+      hint={error ? <span className="set-err">{error}</span> : 'Названия задач и чатов останутся скрыты'}
       wide
     >
       <div className="discord-block">
@@ -330,6 +331,7 @@ function ProjectWhitelistRow({ list, disabled, error }: { list: readonly string[
 
 function ExeListRow({
   label,
+  rowKey,
   hint,
   placeholder,
   ariaAdd,
@@ -339,6 +341,7 @@ function ExeListRow({
   onChange,
 }: {
   label: string;
+  rowKey: string;
   hint: string;
   placeholder: string;
   ariaAdd: string;
@@ -362,7 +365,7 @@ function ExeListRow({
   };
 
   return (
-    <SettingRow label={label} hint={error ? <span className="set-err">{error}</span> : hint} wide>
+    <SettingRow label={label} rowKey={rowKey} hint={error ? <span className="set-err">{error}</span> : hint} wide>
       <div className="discord-block">
         {list.length > 0 && (
           <div className="discord-chips">
@@ -455,52 +458,65 @@ export function DiscordSettings() {
 
   return (
     <>
-      <SettingRow
-        label="Отображать статус в Discord"
-        hint={toggleHint}
-        className="has-switch"
-        onToggle={on !== null && !error && !old ? () => setDiscordPresence(!on) : undefined}
-      >
-        <Switch
-          checked={on}
-          label="Отображать статус в Discord"
-          disabled={!!error || old}
-          onChange={setDiscordPresence}
-        />
-      </SettingRow>
-      {on && settings && (
-        <>
-          <AppIdRow value={settings.settings.discord_app_id} disabled={!ready} error={saveError(saveErr, ['discord_app_id'])} />
-          {settings.settings.discord_app_id && (
-            <DiscordIconRow
-              appId={settings.settings.discord_app_id}
-              status={presence?.discord_icon ?? 'unknown'}
-              checking={checkingIcon}
-              onCheck={checkIcon}
+      <section className="set-section">
+        <div className="set-list">
+          <SettingRow
+            label="Показывать статус работы"
+            rowKey="discordOn"
+            hint={toggleHint}
+            className="has-switch"
+            onToggle={on !== null && !error && !old ? () => setDiscordPresence(!on) : undefined}
+          >
+            <Switch
+              checked={on}
+              label="Показывать статус работы"
+              disabled={!!error || old}
+              onChange={setDiscordPresence}
             />
+          </SettingRow>
+          {on && settings && (
+            <>
+              <AppIdRow value={settings.settings.discord_app_id} disabled={!ready} error={saveError(saveErr, ['discord_app_id'])} />
+              {settings.settings.discord_app_id && (
+                <DiscordIconRow
+                  appId={settings.settings.discord_app_id}
+                  status={presence?.discord_icon ?? 'unknown'}
+                  checking={checkingIcon}
+                  onCheck={checkIcon}
+                />
+              )}
+            </>
           )}
-          <ProjectWhitelistRow list={settings.settings.discord_project_whitelist} disabled={!ready} error={saveError(saveErr, ['discord_project_whitelist'])} />
-          <ExeListRow
-            label="Свои игры"
-            hint="Имена .exe, которые считать игрой на переднем плане"
-            placeholder="mygame.exe"
-            ariaAdd="Добавить игру по имени .exe"
-            list={settings.settings.discord_games_extra}
-            disabled={!ready}
-            error={saveError(saveErr, ['discord_games_extra'])}
-            onChange={setDiscordGamesExtra}
-          />
-          <ExeListRow
-            label="Исключения игр"
-            hint="Имена .exe, которые никогда не считать игрой"
-            placeholder="blender.exe"
-            ariaAdd="Добавить исключение игры по имени .exe"
-            list={settings.settings.discord_games_ignore}
-            disabled={!ready}
-            error={saveError(saveErr, ['discord_games_ignore'])}
-            onChange={setDiscordGamesIgnore}
-          />
-        </>
+        </div>
+      </section>
+      {on && settings && (
+        <section className="set-section">
+          <div className="set-list">
+            <ProjectWhitelistRow list={settings.settings.discord_project_whitelist} disabled={!ready} error={saveError(saveErr, ['discord_project_whitelist'])} />
+            <ExeListRow
+              label="Скрывать статус в играх"
+              rowKey="discordGamesExtra"
+              hint="Имена .exe, при которых статус скрывается"
+              placeholder="mygame.exe"
+              ariaAdd="Добавить игру по имени .exe"
+              list={settings.settings.discord_games_extra}
+              disabled={!ready}
+              error={saveError(saveErr, ['discord_games_extra'])}
+              onChange={setDiscordGamesExtra}
+            />
+            <ExeListRow
+              label="Не считать играми"
+              rowKey="discordGamesIgnore"
+              hint="Имена .exe, которые никогда не считать игрой"
+              placeholder="blender.exe"
+              ariaAdd="Добавить исключение игры по имени .exe"
+              list={settings.settings.discord_games_ignore}
+              disabled={!ready}
+              error={saveError(saveErr, ['discord_games_ignore'])}
+              onChange={setDiscordGamesIgnore}
+            />
+          </div>
+        </section>
       )}
     </>
   );

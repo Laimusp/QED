@@ -700,7 +700,7 @@ function defaultLaunch(app: App, info: SessionInfo, who: string): { args: string
   if (!id) return NO_PROFILE;
   const found = app.providers.findProfile(id);
   const p = found && profileAgent(found) === 'claude' ? found : null;
-  const env = p ? profileEnv(app, p, info.session_id) : { problem: 'её больше нет в настройках → выбери другую в настройках доски, «Сессии»' };
+  const env = p ? profileEnv(app, p, info.session_id) : { problem: 'её больше нет в настройках → выбери другую в настройках доски, «Агенты и модели»' };
   if (!p || (env && 'problem' in env)) {
     const why = env && 'problem' in env ? env.problem : '';
     app.log(`${who}: модель сессий «${p?.name ?? id}» не запустить — ${why}; сессия идёт на модели Claude Code`);

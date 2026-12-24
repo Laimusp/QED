@@ -51,7 +51,7 @@ describe('speech settings', () => {
     expect(network).toContain('Маршрут');
     expect(network).toContain('Общий');
     expect(network).toContain('Раздельный');
-    expect(network).toContain('Подключение к сети');
+    expect(network).toContain('Подключение');
     expect(network).toContain('Только через прокси');
     expect(network).toContain('Сначала через прокси');
     expect(network).toContain('Напрямую');

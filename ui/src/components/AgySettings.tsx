@@ -55,6 +55,8 @@ export interface AgyPickProps {
   onEffort: (level: AgyEffort) => void;
   /** what a screen reader hears of the two controls */
   aria: { model: string; effort: string };
+  /** optional `data-row` keys for live search jumps */
+  rowKeys?: { model?: string; effort?: string };
 }
 
 /**
@@ -62,7 +64,7 @@ export interface AgyPickProps {
  * group; the slider over the chosen family's levels (nothing chosen — agy's default family's). A level the family lacks
  * shows as the one a turn takes (the deepest below it); a family without levels shows only the reason.
  */
-export function AgyPickRows({ ready, value, provider = null, profile = null, profiles, chosen, inherited = null, list, def, problem, onModel, onEffort, aria }: AgyPickProps) {
+export function AgyPickRows({ ready, value, provider = null, profile = null, profiles, chosen, inherited = null, list, def, problem, onModel, onEffort, aria, rowKeys }: AgyPickProps) {
   const prof = profile ? profiles?.find((p) => p.id === profile && profileAgent(p) === 'antigravity') : undefined;
   const effectiveModel = prof ? prof.model : value;
   const effProvider = prof ? (prof.provider ?? null) : provider;
@@ -84,10 +86,10 @@ export function AgyPickRows({ ready, value, provider = null, profile = null, pro
       : undefined;
   return (
     <>
-      <SettingRow label="Модель" hint={modelHint}>
+      <SettingRow label="Модель" rowKey={rowKeys?.model} hint={modelHint}>
         <ModelSelect value={selectValue} groups={agyModelGroups(list, profiles)} shown={shown} unset={AGY_MODEL_UNSET_LABEL} onChange={onModel} label={aria.model} disabled={!ready} />
       </SettingRow>
-      <SettingRow label="Глубина размышлений" hint={effortHint} wide>
+      <SettingRow label="Глубина размышлений" rowKey={rowKeys?.effort} hint={effortHint} wide>
         {!noEffort && <StepSlider steps={agyEffortSteps(levels.noEffort ? AGY_EFFORTS.slice(0, 4) : levels.levels)} value={effort} onChange={onEffort} label={aria.effort} disabled={!ready || levels.noEffort} />}
       </SettingRow>
     </>
@@ -135,6 +137,7 @@ export function AgyRows({ settings, problem, models, modelsError, profiles, onMo
       onModel={onModel}
       onEffort={onEffort}
       aria={{ model: 'Модель Antigravity', effort: 'Глубина размышлений Antigravity' }}
+      rowKeys={{ model: 'agyModel', effort: 'agyEffort' }}
     />
   );
 }

@@ -1459,7 +1459,7 @@ export class SubagentManager {
     const role = findRole(req.role ?? '', roles);
     if (!role) {
       const on = roles.filter((r) => r.enabled).map((r) => `«${r.name}»`);
-      throw new HttpError(400, { error: `роли «${req.role}» нет в настройках → ${on.length ? `включены: ${on.join(', ')}` : 'включи роль в настройках доски («Роли агентов»)'}` });
+      throw new HttpError(400, { error: `роли «${req.role}» нет в настройках → ${on.length ? `включены: ${on.join(', ')}` : 'включи роль в настройках доски («Роли и субагенты»)'}` });
     }
     if (req.agent || req.model || req.provider) throw new HttpError(400, { error: `роль «${role.name}» сама выбирает среду и модель → убери --agent и --model` });
     const mode: 'plan' | 'edit' = role.access === 'advice' ? 'plan' : req.mode === 'plan' ? 'plan' : 'edit';

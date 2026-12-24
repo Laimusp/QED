@@ -2,8 +2,9 @@
  * Winter appearance components and Settings → «Внешний вид» panel (T-377, T-379, ui/design/winter.md).
  * All decorative layers skip rendering completely when disabled so the default look pays zero DOM or paint cost.
  */
-import { memo, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { memo, useContext, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { IcCheck, IcChevronDown, IcChevronLeft, IcChevronRight } from '../icons2';
+import { SettingsNavContext, useExpandOnJump } from './settingsNav';
 import { PHONE_QUERY } from '../lib/mobile';
 import {
   REDUCED_MOTION_QUERY,
@@ -308,7 +309,12 @@ function Preview({ logo }: { logo: boolean }) {
 
 export function WinterAppearance() {
   const { enabled, mask, scene, logo, left, still } = useWinterPrefs();
-  const [expanded, setExpanded] = useState(false);
+  const jump = useContext(SettingsNavContext);
+  const [expanded, setExpanded] = useState(() => jump?.expand?.kind === 'winter');
+  useExpandOnJump(
+    (e) => e.kind === 'winter',
+    () => setExpanded(true),
+  );
   const reduced = useMedia(REDUCED_MOTION_QUERY);
   const phone = useMedia(PHONE_QUERY);
   const short = useMedia(WINTER_SHORT_HEADER_QUERY);
@@ -318,7 +324,7 @@ export function WinterAppearance() {
   return (
     <div className="wf">
       <Preview logo={logo} />
-      <div className="wf-main">
+      <div className="wf-main" data-row="winterOn">
         <button type="button" className="wf-expand" aria-expanded={expanded} aria-controls={panelId} onClick={() => setExpanded((v) => !v)}>
           <span className="wf-flake">
             <Crystal size={21} />
@@ -331,7 +337,7 @@ export function WinterAppearance() {
       <div id={panelId} hidden={!expanded}>
         <fieldset className="wf-details" disabled={!enabled}>
           {WINTER_ITEMS.map((item) => (
-            <div key={item.key} className="wf-entry">
+            <div key={item.key} className="wf-entry" data-row={`winter:${item.key}`}>
               <div className="wf-line">
                 <button type="button" className="wf-label" tabIndex={-1} onClick={() => toggleWinterBit(item.bit)}>
                   <span className="wf-mini" aria-hidden="true">
@@ -348,10 +354,14 @@ export function WinterAppearance() {
                   {narrowHat && !logo && <div className="set-hint">На узком экране шапка переходит на значок.</div>}
                 </div>
               )}
-              {item.key === 'wood' && (mask & item.bit) !== 0 && <ScenePicker value={scene} onChange={setWinterScene} />}
+              {item.key === 'wood' && (mask & item.bit) !== 0 && (
+                <div data-row="winterScene">
+                  <ScenePicker value={scene} onChange={setWinterScene} />
+                </div>
+              )}
             </div>
           ))}
-          <div className="wf-line wf-motion">
+          <div className="wf-line wf-motion" data-row="winterAnim">
             <button type="button" className="wf-label" disabled={reduced} tabIndex={-1} onClick={() => updateWinterPrefs({ still: !still })}>
               Анимация
             </button>

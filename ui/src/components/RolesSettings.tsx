@@ -5,7 +5,8 @@
  * sessions get in their context, and the journal of the calls. A row per role — its name, where and how it runs,
  * «Вкл / Выкл», «Изменить»; «Изменить» and «Добавить» open the form in place.
  */
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { useContext, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { SettingsNavContext, useExpandOnJump } from './settingsNav';
 import {
   ROLE_ACCESS,
   ROLE_CALLS,
@@ -458,7 +459,7 @@ function RoleRow({ r, onEdit }: { r: AgentRole; onEdit: () => void }) {
   };
   const hint = error ? <Err text={error} /> : roleHint(r, profiles, providers);
   return (
-    <SettingRow label={r.name} hint={hint} className={r.enabled ? 'role-row has-switch on' : 'role-row has-switch'}>
+    <SettingRow label={r.name} rowKey={`role:${r.id}`} hint={hint} className={r.enabled ? 'role-row has-switch on' : 'role-row has-switch'}>
       <Switch checked={r.enabled} label={`Роль «${r.name}»`} disabled={busy} onChange={(next) => void toggle(next)} />
       <button type="button" className="btn" disabled={busy} onClick={onEdit}>
         Изменить
@@ -522,7 +523,7 @@ function RoleList({ own }: { own: boolean }) {
         (open && open.id === null ? (
           <RoleForm role={null} start={open.start} onDone={done} />
         ) : (
-          <SettingRow label={roles.length ? 'Новая роль' : 'Своих ролей пока нет'}>
+          <SettingRow label={roles.length ? 'Новая роль' : 'Своих ролей пока нет'} rowKey="ownRoles">
             <button className="btn" disabled={open !== null} onClick={() => setOpen({ id: null, start: BLANK })}>
               Добавить
             </button>
@@ -549,7 +550,12 @@ export function RolesContextPreview() {
   const providers = useStore((s) => s.providers)?.providers;
   const settings = useStore((s) => s.settings?.settings);
   const main = useStore((s) => mainAgentOf(s.settings));
-  const [shown, setShown] = useState(false);
+  const jump = useContext(SettingsNavContext);
+  const [shown, setShown] = useState(() => jump?.expand?.kind === 'role-context');
+  useExpandOnJump(
+    (e) => e.kind === 'role-context',
+    () => setShown(true),
+  );
   const allProfiles = useMemo(() => [...profiles, ...providerModelProfiles(providers ?? [])], [profiles, providers]);
   const ctx = useMemo(
     () =>
@@ -569,7 +575,7 @@ export function RolesContextPreview() {
   // the count is the row itself (T-300); the roles on the session's own model are skipped — the one line that says why fewer
   const label = !on ? 'Ни одна роль не включена' : `${AGENT_LABEL[main]} получит ${ctx.shown.length} из ${on}`;
   return (
-    <SettingRow label={label} hint={on && ctx.skipped.length ? 'Роли на модели сессии пропускаются' : undefined} wide>
+    <SettingRow label={label} rowKey="roleContextOpen" hint={on && ctx.skipped.length ? 'Роли на модели сессии пропускаются' : undefined} wide>
       {ctx.text && (
         <>
           <button className="btn" onClick={() => setShown((v) => !v)}>
@@ -600,7 +606,7 @@ export function RoleCallLog() {
   if (!log && !failed) return <SettingRow label="Читаю…" />;
   return (
     <>
-      <SettingRow label={failed ? <span className="set-err" role="alert">Не удалось прочитать журнал</span> : log?.entries.length ? 'Последние вызовы' : 'Вызовов пока нет'} hint={log?.file}>
+      <SettingRow rowKey="roleLog" label={failed ? <span className="set-err" role="alert">Не удалось прочитать журнал</span> : log?.entries.length ? 'Последние вызовы' : 'Вызовов пока нет'} hint={log?.file}>
         <button className="btn" disabled={busy} onClick={() => void read()}>
           {busy ? 'Читаю…' : 'Обновить'}
         </button>

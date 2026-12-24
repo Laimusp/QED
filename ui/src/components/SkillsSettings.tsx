@@ -1,9 +1,9 @@
 /**
- * «Настройки» → «Встроенные скиллы» (T-351, ui/design/settings.md): temporary toggle for optional built-in QED skills
- * without deleting their source files or templates, plus a protected read-only list of core board skills.
+ * «Настройки» → «Навыки и инструменты» (T-351, T-385, ui/design/settings.md): temporary toggle for optional built-in
+ * QED skills without deleting their source files or templates, plus the always-on list of core board skills.
  */
 import { CORE_SKILLS, OPTIONAL_SKILLS, type OptionalSkillName } from '@shared/api';
-import { BUILTIN_SKILL_HINT, BUILTIN_SKILL_LABEL, CORE_SKILL_BADGE_LABEL } from '@shared/labels';
+import { BUILTIN_SKILL_LABEL } from '@shared/labels';
 import { OLD_SERVER, noDisabledSkills, toggleBuiltinSkill } from '../settings';
 import { useStore, type UiState } from '../store';
 import { SettingRow } from './Settings';
@@ -23,7 +23,7 @@ export interface OptionalSkillsViewProps {
   onToggle: (name: OptionalSkillName, enabled: boolean) => void;
 }
 
-/** Optional built-in skills: one-click quiet switch per skill (T-370, D-2026-12-23-T368). */
+/** Optional built-in skills: one-click quiet switch per skill without redundant paraphrase hints or pill badges. */
 export function OptionalSkillsView({ disabledSkills, problem, blocked, onToggle }: OptionalSkillsViewProps) {
   return (
     <>
@@ -37,13 +37,13 @@ export function OptionalSkillsView({ disabledSkills, problem, blocked, onToggle 
         return (
           <SettingRow
             key={name}
+            rowKey={`skill:${name}`}
             label={
               <span className="skill-name">
                 <span>{BUILTIN_SKILL_LABEL[name]}</span>
-                <span className="chip mono quiet">/{name}</span>
+                <code className="skill-cmd">/{name}</code>
               </span>
             }
-            hint={BUILTIN_SKILL_HINT[name]}
             className="has-switch"
             onToggle={enabled !== null ? () => onToggle(name, !enabled) : undefined}
           >
@@ -78,23 +78,21 @@ export function OptionalSkillsRows() {
   );
 }
 
-/** Core board skills: always enabled, shown with a non-interactive badge instead of a toggle. */
+/** Core board skills under the «Всегда включены» heading (no repeated per-row badge). */
 export function CoreSkillsRows() {
   return (
     <>
       {CORE_SKILLS.map((name) => (
         <SettingRow
           key={name}
+          rowKey={`skill:${name}`}
           label={
             <span className="skill-name">
               <span>{BUILTIN_SKILL_LABEL[name]}</span>
-              <span className="chip mono quiet">/{name}</span>
+              <code className="skill-cmd">/{name}</code>
             </span>
           }
-          hint={BUILTIN_SKILL_HINT[name]}
-        >
-          <span className="chip quiet">{CORE_SKILL_BADGE_LABEL}</span>
-        </SettingRow>
+        />
       ))}
     </>
   );

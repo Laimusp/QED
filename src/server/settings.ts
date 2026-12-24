@@ -57,13 +57,13 @@ export function parseSettingsUpdate(
         return 'укажи до 100 имён MCP из латинских букв, цифр, дефиса и подчёркивания. Встроенный MCP QED отключить нельзя';
       out[k] = [...new Set(v)];
     } else if (k === 'disabled_skills') {
-      if (!Array.isArray(v)) return 'отключённые встроенные скиллы — нужен список имён';
+      if (!Array.isArray(v)) return 'отключённые встроенные навыки — нужен список имён';
       const seen = new Set<OptionalSkillName>();
       const list: OptionalSkillName[] = [];
       for (const item of v) {
-        if (typeof item !== 'string') return 'отключённые встроенные скиллы — каждое имя должно быть строкой';
-        if (isCoreSkill(item)) return `базовый скилл /${item} отключить нельзя — на нём держатся кнопки доски`;
-        if (!isOptionalSkill(item)) return `неизвестный встроенный скилл ${JSON.stringify(item)}`;
+        if (typeof item !== 'string') return 'отключённые встроенные навыки — каждое имя должно быть строкой';
+        if (isCoreSkill(item)) return `базовый навык /${item} отключить нельзя — на нём держатся кнопки доски`;
+        if (!isOptionalSkill(item)) return `неизвестный встроенный навык ${JSON.stringify(item)}`;
         if (!seen.has(item)) {
           seen.add(item);
           list.push(item);
@@ -326,7 +326,7 @@ export function settingsLog(update: SettingsUpdate, s: BoardSettings, nameOf: (i
   if ('agent_permissions' in update) out.push(s.agent_permissions === 'full' ? 'агентам разрешён полный доступ' : 'доступ агентов ограничен');
   if ('blocked_mcps' in update) out.push(`отключено серверов MCP — ${s.blocked_mcps?.length ?? 0}`);
   if ('disabled_skills' in update)
-    out.push(`отключённые встроенные скиллы: ${s.disabled_skills?.length ? s.disabled_skills.map((n) => `/${n}`).join(', ') : 'нет — все включены'}`);
+    out.push(`отключённые встроенные навыки: ${s.disabled_skills?.length ? s.disabled_skills.map((n) => `/${n}`).join(', ') : 'нет — все включены'}`);
   if ('board_subagents' in update)
     out.push(`субагенты через доску QED: ${s.board_subagents !== false ? 'включены — обычные субагенты идут в живые чаты доски' : 'выключены — своя модель использует встроенных субагентов'}`);
   if ('protect_home_root' in update)

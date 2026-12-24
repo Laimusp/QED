@@ -403,8 +403,8 @@ export const LIMIT_SLEEP_TAG = 'limit-sleep';
 export const CODEX_LIMIT_SLEEP_TAG = 'codex-limit-sleep';
 /** …and at Antigravity's (T-249). */
 export const AGY_LIMIT_SLEEP_TAG = 'agy-limit-sleep';
-/** `qed notify` while «Сообщения агента на телефон» is off (T-201, T-300): what to do, for Claude to tell the person. */
-export const NOTIFY_OFF_ERROR = 'сообщения на телефон выключены в настройках → включить: Настройки → Сессии → «Сообщения агента на телефон»';
+/** `qed notify` while «Сообщения агента на телефон» is off (T-201, T-300, T-385): what to do, for Claude to tell the person. */
+export const NOTIFY_OFF_ERROR = 'сообщения на телефон выключены в настройках → включить: Настройки → Чаты и лимиты → «Сообщения агента на телефон»';
 
 /**
  * The title of a message of Claude on the phone (T-201): who sent it, as short as it goes — the body is the message
@@ -1251,7 +1251,7 @@ export class App extends EventEmitter {
       try {
         codexSkillRoots(disabled, { stageDir });
       } catch (e) {
-        this.log(`встроенные скиллы Codex не синхронизированы: ${(e as Error).message}`);
+        this.log(`встроенные навыки Codex не синхронизированы: ${(e as Error).message}`);
       }
     }
     const targetClaudeHome = this.claudeHome ?? (process.env.VITEST ? process.env.QED_CLAUDE_HOME : claudeHomeDir());
@@ -1259,10 +1259,10 @@ export class App extends EventEmitter {
       try {
         const res = syncClaudeSkills({ claudeHome: targetClaudeHome, disabledSkills: disabled, onlyIfInstalled: true });
         if (res.keptFiles.length) {
-          this.log(`встроенные скиллы Claude Code: изменённые вручную файлы оставлены как есть (${res.keptFiles.join(', ')})`);
+          this.log(`встроенные навыки Claude Code: изменённые вручную файлы оставлены как есть (${res.keptFiles.join(', ')})`);
         }
       } catch (e) {
-        this.log(`встроенные скиллы Claude Code не синхронизированы: ${(e as Error).message}`);
+        this.log(`встроенные навыки Claude Code не синхронизированы: ${(e as Error).message}`);
       }
     }
   }

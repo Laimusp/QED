@@ -80,6 +80,13 @@ export { IcMinus } from './minus';
 export { IcDatabase } from './database';
 export { IcArchive } from './archive';
 export { IcSlides } from './slides';
+export { IcModels } from './models';
+export { IcRoles } from './roles';
+export { IcBroadcast } from './broadcast';
+export { IcDevices } from './devices';
+export { IcShield } from './shield';
+export { IcPalette } from './palette';
+export { IcRelease } from './release';
 export { IcStateRunning } from './state-running';
 export { IcStateWaiting } from './state-waiting';
 export { IcStateBackground } from './state-background';
@@ -94,5 +101,5 @@ export { IcStateDone } from './state-done';
 export { IcState, type SessionGlyphState } from './state';
 
 /** Names in sheet order (used by the showcase). */
-export const ICON_NAMES = ['Board', 'Graph', 'Search', 'Plus', 'Terminal', 'Expand', 'Collapse', 'Close', 'Play', 'Pause', 'Check', 'Accept', 'Drop', 'Folder', 'FolderOpen', 'Folders', 'ChevronDown', 'ChevronUp', 'ChevronRight', 'ChevronLeft', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Link', 'Warning', 'Info', 'NoticeOk', 'NoticeInfo', 'NoticeWarn', 'NoticeError', 'Retry', 'History', 'Clock', 'SoundOn', 'SoundOff', 'Kebab', 'More', 'Split', 'Repo', 'Record', 'Stale', 'MergePending', 'Settings', 'Swap', 'Edit', 'Keyboard', 'Enter', 'Backspace', 'Tab', 'TabBack', 'ChevronsUp', 'ChevronsDown', 'Copy', 'Chat', 'Stop', 'Mic', 'File', 'Globe', 'List', 'Plug', 'Tool', 'Gauge', 'Image', 'Video', 'Table', 'Music', 'Download', 'Review', 'Trash', 'Pin', 'Grip', 'Groups', 'Update', 'Minus', 'Database', 'Archive', 'Slides'] as const;
+export const ICON_NAMES = ['Board', 'Graph', 'Search', 'Plus', 'Terminal', 'Expand', 'Collapse', 'Close', 'Play', 'Pause', 'Check', 'Accept', 'Drop', 'Folder', 'FolderOpen', 'Folders', 'ChevronDown', 'ChevronUp', 'ChevronRight', 'ChevronLeft', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Link', 'Warning', 'Info', 'NoticeOk', 'NoticeInfo', 'NoticeWarn', 'NoticeError', 'Retry', 'History', 'Clock', 'SoundOn', 'SoundOff', 'Kebab', 'More', 'Split', 'Repo', 'Record', 'Stale', 'MergePending', 'Settings', 'Swap', 'Edit', 'Keyboard', 'Enter', 'Backspace', 'Tab', 'TabBack', 'ChevronsUp', 'ChevronsDown', 'Copy', 'Chat', 'Stop', 'Mic', 'File', 'Globe', 'List', 'Plug', 'Tool', 'Gauge', 'Image', 'Video', 'Table', 'Music', 'Download', 'Review', 'Trash', 'Pin', 'Grip', 'Groups', 'Update', 'Minus', 'Database', 'Archive', 'Slides', 'Models', 'Roles', 'Broadcast', 'Devices', 'Shield', 'Palette', 'Release'] as const;
 export const STATE_NAMES = ['StateRunning', 'StateWaiting', 'StateBackground', 'StateNeedsInput', 'StateReview', 'StateMerge', 'StateRelease', 'StateDone', 'StateIdle', 'StateCrashed', 'StateStarting'] as const;

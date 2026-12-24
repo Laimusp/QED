@@ -1759,8 +1759,8 @@ const SERVER_STATES: SettingsSection[] = [
   { id: 'server-refused', title: 'Сервер отказал', Body: () => <ServerRows phase="idle" refused={OLD_SERVER_STOP} onStop={() => {}} /> },
 ];
 
-/* ---------- the window as a column of themes (T-188, ui/design/settings.md): the app's own `ThemesView` on local state ---------- */
-const THEME_SCOPES: Record<SettingsScope, string> = { app: 'Вся программа', local: 'Этот компьютер', project: 'Проект qed' };
+/* ---------- the window as a column of themes (T-188, T-385, ui/design/settings.md): the app's own `ThemesView` on local state ---------- */
+const THEME_SCOPES: Record<SettingsScope, string> = { app: 'Для всех проектов', local: 'Этот компьютер', project: 'Проект «qed»' };
 
 function ThemeClaudeRows() {
   return (
@@ -1826,8 +1826,9 @@ function ThemeDeviceRows() {
 }
 const SAMPLE_THEMES: SettingsTheme[] = [
   {
-    id: 'claude',
-    title: 'Сессии',
+    id: 'agents',
+    title: 'Агенты и модели',
+    icon: I.IcTerminal,
     scope: 'app',
     sections: [
       { id: 'claude', title: 'Claude Code', Body: ThemeClaudeRows },
@@ -1835,8 +1836,9 @@ const SAMPLE_THEMES: SettingsTheme[] = [
     ],
   },
   {
-    id: 'models',
-    title: 'Модели',
+    id: 'providers',
+    title: 'Провайдеры и профили',
+    icon: I.IcModels,
     scope: 'app',
     sections: [
       {
@@ -1870,10 +1872,11 @@ const SAMPLE_THEMES: SettingsTheme[] = [
       },
     ],
   },
-  { id: 'link', title: 'Названия и связи', scope: 'app', sections: [{ id: 'link', Body: () => <LinkAiSample /> }] },
+  { id: 'chats', title: 'Чаты и лимиты', icon: I.IcChat, scope: 'app', sections: [{ id: 'link', Body: () => <LinkAiSample /> }] },
   {
     id: 'review',
     title: 'Второе мнение',
+    icon: I.IcReview,
     scope: 'app',
     sections: [
       {
@@ -1882,10 +1885,11 @@ const SAMPLE_THEMES: SettingsTheme[] = [
       },
     ],
   },
-  { id: 'devices', title: 'Устройства', scope: 'app', sections: [{ id: 'devices', Body: ThemeDeviceRows }] },
+  { id: 'devices', title: 'Устройства', icon: I.IcDevices, scope: 'app', sections: [{ id: 'devices', Body: ThemeDeviceRows }] },
   {
     id: 'network',
     title: 'Сервер и сеть',
+    icon: I.IcGlobe,
     scope: 'app',
     sections: [
       {
@@ -1902,10 +1906,11 @@ const SAMPLE_THEMES: SettingsTheme[] = [
       },
     ],
   },
-  { id: 'view', title: 'Внешний вид', scope: 'local', sections: [{ id: 'view', Body: ThemeViewRows }] },
+  { id: 'view', title: 'Внешний вид и звук', icon: I.IcPalette, scope: 'local', sections: [{ id: 'view', Body: ThemeViewRows }] },
   {
-    id: 'project',
+    id: 'release',
     title: 'Выкладка',
+    icon: I.IcRelease,
     scope: 'project',
     sections: [
       {
@@ -1932,7 +1937,7 @@ function ThemesSample({ narrow, initial }: { narrow: boolean; initial: string | 
 function SettingsThemesSheet() {
   return (
     <div className="sc-floating">
-      <ThemesSample narrow={false} initial="claude" />
+      <ThemesSample narrow={false} initial="agents" />
       <ThemesSample narrow={false} initial="devices" />
       <ThemesSample narrow initial={null} />
       <ThemesSample narrow initial="view" />

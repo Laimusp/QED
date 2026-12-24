@@ -11,7 +11,8 @@
  * «Новый провайдер» row or inside a provider; the run goes on the server (its row: how it goes, «Остановить»), its end
  * comes as a notification, and the provider it set shows «Настроила нейросеть» with «Сохранить» / «Вернуть как было».
  */
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { SettingsNavContext, useExpandOnJump } from './settingsNav';
 import {
   AI_SETUP_TEXT_MAX,
   PRICE_CURRENCIES,
@@ -157,7 +158,7 @@ function HeadRow({ p, open, onToggle }: { p: Provider; open: boolean; onToggle: 
   const facts = providerFacts(p);
   const going = useStore((s) => s.aiSetups.some((j) => j.state === 'running' && j.provider === p.id));
   return (
-    <div className={`set-row prov-head${open ? ' open' : ''}`} role="group" aria-labelledby={id}>
+    <div className={`set-row prov-head${open ? ' open' : ''}`} data-row={`provider:${p.id}`} role="group" aria-labelledby={id}>
       <div className="set-text">
         <span className="set-label" id={id}>
           {p.name}
@@ -193,6 +194,7 @@ function DeleteProviderRow({ p }: { p: Provider }) {
   return (
     <ProvRow
       label="Удалить провайдера"
+      rowKey={`provider:${p.id}:delete`}
       hint={error ? <span className="set-hint set-err">Не удалён: {error}</span> : <span className="set-hint">Ключ сотрётся с этого ПК, модели уйдут из списка</span>}
     >
       <button type="button" className="btn danger framed" disabled={busy} onClick={() => void drop()}>
@@ -246,11 +248,12 @@ function ConnectionRow({ p, report, onReport }: { p: Provider; report: string[] 
 }
 
 /** A row of an open provider: as SettingRow, the hint may be several lines (each its own `.set-hint`). */
-function ProvRow({ label, hint, wide = false, className = '', onToggle, children }: { label: ReactNode; hint?: ReactNode; wide?: boolean; className?: string; onToggle?: () => void; children?: ReactNode }) {
+function ProvRow({ label, hint, wide = false, className = '', rowKey, onToggle, children }: { label: ReactNode; hint?: ReactNode; wide?: boolean; className?: string; rowKey?: string; onToggle?: () => void; children?: ReactNode }) {
   const id = useId();
   return (
     <div
       className={`set-row prov-sub${wide ? ' wide' : ''}${onToggle ? ' clickable' : ''}${className ? ` ${className}` : ''}`}
+      data-row={rowKey}
       role="group"
       aria-labelledby={id}
       onClick={
@@ -389,7 +392,7 @@ function ModelRow({ p, m }: { p: Provider; m: ProviderModel }) {
   const c = checkWords(m.check);
   const marks = (fields: readonly ModelField[]) => <Marks m={m} fields={fields} busy={!!busy} onReset={(f) => void reset(f)} />;
   return (
-    <div className="set-row prov-sub prov-model" role="group" aria-labelledby={id}>
+    <div className="set-row prov-sub prov-model" data-row={`provider:${p.id}:model:${m.id}`} role="group" aria-labelledby={id}>
       <div className="set-text">
         <span className="prov-model-head">
           <span className="set-label" id={id}>
@@ -849,6 +852,7 @@ function SwitchRow({
   return (
     <ProvRow
       label={label}
+      rowKey={`provider:${p.id}:${field}`}
       hint={error || hint ? <span className={`set-hint${error ? ' set-err' : ''}`}>{error ? `Не сохранено: ${error}` : hint}</span> : undefined}
       className="has-switch"
       onToggle={!off ? () => void run({ [field]: !on }) : undefined}
@@ -875,7 +879,7 @@ function ExtraRow({ p }: { p: Provider }) {
       </>
     );
     return (
-      <ProvRow label="Свои параметры запроса" hint={hint} className="prov-extra">
+      <ProvRow label="Свои параметры запроса" rowKey={`provider:${p.id}:extra`} hint={hint} className="prov-extra">
         <button
           className="btn"
           onClick={() => {
@@ -937,7 +941,7 @@ function CurrencyRow({ p }: { p: Provider }) {
   const { busy, error, run } = usePatch(p.id);
   const hint = error ? `Не сохранено: ${error}` : 'Цены не пересчитываются';
   return (
-    <ProvRow label="Валюта цен" hint={<span className={`set-hint${error ? ' set-err' : ''}`}>{hint}</span>}>
+    <ProvRow label="Валюта цен" rowKey={`provider:${p.id}:currency`} hint={<span className={`set-hint${error ? ' set-err' : ''}`}>{hint}</span>}>
       <div className="seg" role="radiogroup" aria-label="Валюта цен">
         {PRICE_CURRENCIES.map((c) => (
           <button key={c} type="button" role="radio" aria-checked={p.currency === c} className={p.currency === c ? 'on' : ''} disabled={busy} title={CURRENCY_WORD[c]} onClick={() => p.currency !== c && void run({ currency: c })}>
@@ -964,7 +968,7 @@ function TextRow({ p, kind }: { p: Provider; kind: 'name' | 'key' }) {
         ? `${p.key_hint ?? 'Не задан'}${done ? ' · заменён → проверь подключение' : ''}`
         : '';
     return (
-      <ProvRow label={label} hint={hint ? <span className={`set-hint${error ? ' set-err' : ''}`}>{hint}</span> : undefined}>
+      <ProvRow label={label} rowKey={`provider:${p.id}:${kind}`} hint={hint ? <span className={`set-hint${error ? ' set-err' : ''}`}>{hint}</span> : undefined}>
         <button
           className="btn"
           onClick={() => {
@@ -1070,7 +1074,7 @@ function AddProvider({ count, proxy, onAdded }: { count: number; proxy: string |
   if (!open) {
     const hint = full ? `Уже ${PROVIDERS_MAX} провайдеров → удали ненужного, чтобы добавить другого.` : undefined;
     return (
-      <SettingRow label="Новый провайдер" hint={hint}>
+      <SettingRow label="Новый провайдер" rowKey="newProvider" hint={hint}>
         <button className="btn" disabled={full} onClick={() => setAi(true)}>
           Пояснить нейронке
         </button>
@@ -1404,7 +1408,14 @@ function PendingRow({ p }: { p: Provider }) {
 export function ProvidersSettings({ open: first = null }: { open?: string | null }) {
   const list = useStore((s) => s.providers);
   const error = useStore((s) => s.providersError);
-  const [open, setOpen] = useState<string | null>(first);
+  const jump = useContext(SettingsNavContext);
+  const [open, setOpen] = useState<string | null>(() => (jump?.expand?.kind === 'provider' ? jump.expand.id : first));
+  useExpandOnJump(
+    (e) => e.kind === 'provider',
+    (e) => {
+      if (e.kind === 'provider') setOpen(e.id);
+    },
+  );
   const [reports, setReports] = useState<Reports>({});
   const setups = useStore((s) => s.aiSetups);
   // a run another board started, or one that went while the window was closed

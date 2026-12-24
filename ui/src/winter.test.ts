@@ -269,23 +269,22 @@ describe('winter components SSR markup', () => {
     expect(picked).toMatch(/class="wf-scene on" aria-pressed="true">[\s\S]*?Северное сияние/);
   });
 
-  it('«Внешний вид» renders winter preview above «Панели и звук» on PC and phone', () => {
+  it('«Внешний вид и звук» renders panels and sound above winter preview on PC and phone (T-385)', () => {
     const viewOnly = SETTINGS_THEMES.filter((t) => t.id === 'view');
-    const titles = { app: 'Вся программа', local: 'Этот компьютер', project: 'Проект demo' } as const;
+    const titles = { app: 'Для всех проектов', local: 'Этот компьютер', project: 'Проект «demo»' } as const;
     const pc = renderToStaticMarkup(createElement(ThemesView, { themes: viewOnly, scopeTitles: titles, current: 'view', narrow: false, onSelect: () => {} }));
-    expect(pc).toContain('Внешний вид');
+    expect(pc).toContain('Внешний вид и звук');
     expect(pc).toContain('wf-preview');
     expect(pc).toContain('Зимний режим');
-    expect(pc).toContain('Панели и звук');
     expect(pc).toContain('Панель терминала');
-    expect(pc).toContain('Смена проекта ведёт на доску');
+    expect(pc).toContain('Открывать доску при смене проекта');
     expect(pc).toContain('Вкладка «Граф»');
     expect(pc).toContain('Звук, когда сессия ждёт');
-    expect(pc.indexOf('Зимний режим')).toBeLessThan(pc.indexOf('Панели и звук'));
+    expect(pc.indexOf('Панель терминала')).toBeLessThan(pc.indexOf('Зимний режим'));
 
     const phoneOpen = renderToStaticMarkup(createElement(ThemesView, { themes: viewOnly, scopeTitles: titles, current: 'view', narrow: true, onSelect: () => {} }));
-    expect(phoneOpen).toContain('aria-label="Назад к темам настроек"');
+    expect(phoneOpen).toContain('aria-label="Назад к разделам настроек"');
     expect(phoneOpen).toContain('Зимний режим');
-    expect(phoneOpen).toContain('Панели и звук');
+    expect(phoneOpen).toContain('Звук, когда сессия ждёт');
   });
 });

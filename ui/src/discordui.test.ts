@@ -70,10 +70,10 @@ describe('DiscordSettings UI (T-316)', () => {
   it('renders only the opt-in toggle and dormant hint while off', () => {
     setState({ settings: makeResp({ discord_presence: false }) });
     const html = renderToStaticMarkup(createElement(DiscordSettings));
-    expect(html).toContain('Отображать статус в Discord');
+    expect(html).toContain('Показывать статус работы');
     expect(html).toContain('К Discord не подключается и окна ОС не опрашивает');
-    expect(html).not.toContain('Discord Application ID');
-    expect(html).not.toContain('Свои игры');
+    expect(html).not.toContain('ID приложения');
+    expect(html).not.toContain('Скрывать статус в играх');
   });
 
   it('renders Application ID, privacy project allowlist, custom games and exclusions when enabled', () => {
@@ -88,16 +88,18 @@ describe('DiscordSettings UI (T-316)', () => {
       }),
     });
     const html = renderToStaticMarkup(createElement(DiscordSettings));
-    expect(html).toContain('Discord Application ID');
+    expect(html).toContain('ID приложения');
     expect(html).toContain('123456789012345678');
-    expect(html).toContain('Значок в Discord');
+    expect(html).toContain('Значок');
     expect(html).toMatch(/href="\/icon-maskable-512\.png\?v=[a-f0-9]{12}"/);
     expect(html).toContain('download="qed-icon.png"');
     expect(html).toContain('https://discord.com/developers/applications/123456789012345678/information');
     expect(html).toContain('Показывать названия проектов');
-    expect(html).toContain('По умолчанию названия проектов, задач и чатов скрыты');
+    expect(html).toContain('Названия задач и чатов останутся скрыты');
     expect(html).toContain('qed');
     expect(html).toContain('secret-proj');
+    expect(html).toContain('Скрывать статус в играх');
+    expect(html).toContain('Не считать играми');
     expect(html).toContain('mygame.exe');
     expect(html).toContain('blender.exe');
   });
@@ -108,7 +110,7 @@ describe('DiscordSettings UI (T-316)', () => {
     );
     expect(missing).toContain('В приложении Discord не загружен значок');
     expect(missing).toContain('Открыть в Discord');
-    expect(missing).toContain('Скачать значок');
+    expect(missing).toContain('Скачать');
 
     const ok = renderToStaticMarkup(
       createElement(DiscordIconRow, { appId: '123456789012345678', status: 'ok', checking: false, onCheck: () => {} }),

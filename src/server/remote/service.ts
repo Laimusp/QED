@@ -942,7 +942,7 @@ export class RemoteService extends EventEmitter {
     const p = this.owned('сообщение на телефон');
     if (!this.devices.pushTargets().length)
       throw new HttpError(409, {
-        error: 'ни на одном устройстве не включены уведомления → на телефоне: Настройки → Устройства → «Включить» (привязать телефон — на ПК: Настройки → Устройства)',
+        error: 'ни на одном устройстве не включены уведомления → на телефоне: Настройки → Это устройство → «Включить» (привязать телефон — на ПК: Настройки → Устройства)',
       });
     const { pushToAll, pushTopic, PUSH_BODY_MAX, PUSH_TTL_S } = await import('./notifier.js');
     const body = shorten(payload.body, PUSH_BODY_MAX);

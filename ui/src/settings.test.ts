@@ -664,10 +664,10 @@ describe('T-211: the model of linking and of the sessions — the chat menu’s 
     await tick();
     expect(getState().settings?.settings.disabled_skills).toEqual([]);
 
-    patch.mockRejectedValueOnce(new ApiError(400, 'базовый скилл нельзя выключить'));
+    patch.mockRejectedValueOnce(new ApiError(400, 'базовый навык нельзя выключить'));
     toggleBuiltinSkill('qed-visual', false);
     await tick();
-    expect(getState().toasts.at(-1)?.message).toBe('Настройки встроенных скиллов не сохранены: базовый скилл нельзя выключить');
+    expect(getState().toasts.at(-1)?.message).toBe('Настройки встроенных навыков не сохранены: базовый навык нельзя выключить');
   });
 
   it('T-364: limits visibility/pinning helpers detect old server, preserve absent keys, reset cleanly and apply live WS sync', async () => {

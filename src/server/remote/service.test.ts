@@ -711,7 +711,7 @@ describe('сообщение Claude на телефон (T-201, POST /api/notify
     expect(off.body.settings.claude_notify).toBe(false);
     const r = await pc<ErrorResponse>(s.srv.url, 'POST', '/api/notify', { text: 'тесты прошли' });
     expect(r.status).toBe(409);
-    expect(r.body.error).toMatch(/выключены в настройках → включить: Настройки → Сессии → «Сообщения агента на телефон»/);
+    expect(r.body.error).toMatch(/выключены в настройках → включить: Настройки → Чаты и лимиты → «Сообщения агента на телефон»/);
     expect(c.sent).toHaveLength(0);
     for (const text of ['', '   ', 'х'.repeat(2001)]) expect((await pc(s.srv.url, 'POST', '/api/notify', { text })).status, JSON.stringify(text.slice(0, 5))).toBe(400);
     expect((await pc(s.srv.url, 'GET', '/api/notify')).status).toBe(405);
@@ -728,7 +728,7 @@ describe('сообщение Claude на телефон (T-201, POST /api/notify
     await until(() => s.remote.listenerPort() !== null);
     const r2 = await pc<ErrorResponse>(s.srv.url, 'POST', '/api/notify', { text: 'тесты прошли' });
     expect(r2.status).toBe(409);
-    expect(r2.body.error).toMatch(/ни на одном устройстве не включены уведомления → на телефоне: Настройки → Устройства → «Включить»/);
+    expect(r2.body.error).toMatch(/ни на одном устройстве не включены уведомления → на телефоне: Настройки → Это устройство → «Включить»/);
     await writeDevices(s, ['phone']);
     const r3 = await pc<ErrorResponse>(s.srv.url, 'POST', '/api/notify', { text: 'тесты прошли' });
     expect(r3.status).toBe(502);
@@ -800,7 +800,7 @@ describe('qed notify (T-201, notifyPhone)', () => {
     await pc(s.srv.url, 'PATCH', '/api/settings', { claude_notify: false });
     const off = notifyPhone({ text: 'тесты прошли', port: s.srv.port });
     await expect(off).rejects.toBeInstanceOf(ValidationFailure);
-    await expect(off).rejects.toThrow(/Настройки → Сессии → «Сообщения агента на телефон»/);
+    await expect(off).rejects.toThrow(/Настройки → Чаты и лимиты → «Сообщения агента на телефон»/);
     const port = await freePort();
     await expect(notifyPhone({ text: 'тесты прошли', port })).rejects.toThrow(/^сервер QED не запущен/);
     expect(out).toEqual([]);

@@ -342,13 +342,13 @@ export function noDiscordPresence(s: SettingsResponse): boolean {
   return typeof s.settings.discord_presence !== 'boolean';
 }
 
-/** «Встроенные скиллы» (T-351): sets the full list of disabled optional skills. */
+/** «Навыки и инструменты» (T-351, T-385): sets the full list of disabled optional skills. */
 export function setDisabledSkills(list: OptionalSkillName[]): void {
   const unique = OPTIONAL_SKILLS.filter((name) => list.includes(name));
   choose({ disabled_skills: unique });
 }
 
-/** «Встроенные скиллы» (T-351): toggles one optional skill on (`enabled = true`) or off (`enabled = false`). */
+/** «Навыки и инструменты» (T-351, T-385): toggles one optional skill on (`enabled = true`) or off (`enabled = false`). */
 export function toggleBuiltinSkill(name: OptionalSkillName, enabled: boolean): void {
   const cur = getState().settings?.settings.disabled_skills;
   if (!Array.isArray(cur)) return;
@@ -514,7 +514,7 @@ function whatFailed(u: SettingsUpdate): string {
   if ('answer_style' in u) return 'Стиль ответов не сохранён';
   if ('agent_permissions' in u || 'blocked_mcps' in u) return 'Ограничения агентов не сохранены';
   if ('board_subagents' in u) return 'Приоритет субагентов доски не сохранён';
-  if ('disabled_skills' in u) return 'Настройки встроенных скиллов не сохранены';
+  if ('disabled_skills' in u) return 'Настройки встроенных навыков не сохранены';
   if ('git_skip_hooks' in u || 'git_trust_directories' in u) return 'Настройки git не сохранены';
   if ('updates_enabled' in u || 'update_source' in u) return 'Настройки обновлений не сохранены';
   if ('time_zone' in u) return 'Часовой пояс не сохранён';

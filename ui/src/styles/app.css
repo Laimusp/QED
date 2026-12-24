@@ -4554,18 +4554,32 @@ body.card-drag.card-drag-no * {
 .set-err {
   color: var(--err);
 }
-/* built-in skill row label (T-351): human title with its /command chip inline, wrapping cleanly on narrow screens */
+/* built-in skill row label (T-351, T-385): human title with inline mono /command, wrapping cleanly on narrow screens */
 .skill-name {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   flex-wrap: wrap;
-  gap: 4px 8px;
+  gap: 2px 8px;
 }
-/* rows one step in under the row that opened them («Адрес и сертификат» → «Подробнее», T-188), parted by the same seams */
+.skill-cmd {
+  font-family: var(--mono);
+  font-size: var(--fs-13);
+  color: var(--fg-1);
+}
+/* rows one step in under the row that opened them, parted by the same seams */
 .set-row + .set-sub,
-.set-sub + .set-row {
+.set-sub + .set-row,
+.set-summary-group + .set-summary-group {
   border-top: 1px solid var(--line);
   box-shadow: var(--row-hi);
+}
+.set-sub {
+  background: var(--bg-sunk);
+}
+.set-list > .set-sub:last-child,
+.set-summary-group:last-child > .set-sub:last-child {
+  border-bottom-left-radius: var(--r-lg);
+  border-bottom-right-radius: var(--r-lg);
 }
 .set-sub > .set-row {
   padding-left: 32px;
@@ -4573,17 +4587,98 @@ body.card-drag.card-drag-no * {
 .set-sub > .set-row.lc-sub-row {
   padding-left: 16px;
 }
+.set-row.is-hit,
+.wf-main.is-hit,
+.wf-entry.is-hit,
+.wf-line.is-hit,
+[data-row].is-hit {
+  background-color: var(--accent-faint);
+  transition: background-color var(--t-fast) var(--ease);
+}
+.set-row:not(button):focus,
+[data-row]:not(button):focus {
+  outline: none;
+}
 
-/* ---------- the settings window as a column of themes (T-188, ui/design/settings.md) ---------------------------------
-   920 wide and of one height whatever the theme — the window does not jump from theme to theme. The column on the left
-   is a step darker than the window, its groups headed by what the themes act on; the chosen theme is the pill of a
-   segment (`.seg button.on`). The theme on the right scrolls by itself, the column by itself. */
+/* ---------- the redesigned settings window: islands sidebar, live search & 13 sections (T-385, ui/design/settings.md) ----------
+   920 × 720 fixed desktop shell so switching themes never jumps. Sidebar groups float captions on --bg-1 over sunk
+   islands (--bg-sunk + --sink); active item lifts (--bg-3 + --raise). Container queries gently tighten spacing below
+   700 px height so all 13 sections still fit without a sidebar scrollbar. */
 .modal.settings {
   width: min(920px, calc(100vw - 32px));
   height: min(720px, calc(100vh - 64px));
 }
 .modal.settings .modal-box {
   flex: 1 1 auto;
+  container-type: size;
+}
+.modal.settings .modal-head {
+  min-height: 56px;
+  height: auto;
+  gap: 12px;
+  padding: 0 12px 0 24px;
+}
+.modal.settings .modal-head h2 {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.set-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--ctl);
+  width: min(320px, 50%);
+  padding: 0 2px 0 12px;
+  border-radius: var(--r-md);
+  box-shadow: var(--sink);
+  background: var(--bg-field);
+  color: var(--fg-1);
+  transition: background var(--t-fast) var(--ease);
+}
+.set-search:hover {
+  background: var(--bg-field-hover);
+}
+.set-search:focus-within {
+  outline: 2px solid var(--ring);
+  outline-offset: 0;
+}
+.set-search > .ic {
+  flex: none;
+}
+.set-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  outline: none;
+  color: var(--fg-0);
+  font-size: var(--fs-14);
+}
+.set-search input::placeholder {
+  color: var(--fg-1);
+  opacity: 1;
+}
+.set-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: var(--target);
+  height: var(--target);
+  border-radius: var(--r-sm);
+  color: var(--fg-1);
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.set-search-clear:hover {
+  background: var(--fill-1);
+  color: var(--fg-0);
 }
 .set-split {
   flex: 1;
@@ -4593,39 +4688,46 @@ body.card-drag.card-drag-no * {
   grid-template-rows: minmax(0, 1fr);
 }
 .set-nav {
+  --side: 12px;
+  --interval: 16px;
+  --item: 36px;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  padding: 16px 8px;
+  padding: 16px var(--side);
   background: var(--bg-1);
   border-right: 1px solid var(--line);
   scrollbar-width: thin;
   scrollbar-color: var(--scroll-thumb) transparent;
 }
-.set-nav-group {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+.set-nav-group + .set-nav-group {
+  margin-top: var(--interval);
 }
 .set-nav-cap {
-  padding: 0 10px 6px;
+  font: 600 var(--fs-13) / 18px var(--font);
+  padding: 0 16px;
+  margin: 0 0 8px;
   color: var(--fg-2);
-  font-size: var(--fs-13);
-  font-weight: 600;
-  line-height: var(--lh-tight);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   user-select: none;
 }
+.set-nav-items {
+  border-radius: var(--r-lg);
+  background: var(--bg-sunk);
+  box-shadow: var(--sink);
+  padding: 4px;
+}
 .set-nav-item {
-  min-height: var(--ctl);
-  padding: 7px 10px;
-  border: 1px solid transparent;
-  border-radius: var(--r-md);
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: var(--item);
+  padding: 0 12px;
+  gap: 12px;
+  border: 0;
+  border-radius: var(--r-sm);
   color: var(--fg-1);
   font-weight: 500;
   line-height: var(--lh-tight);
@@ -4633,6 +4735,16 @@ body.card-drag.card-drag-no * {
   transition:
     background var(--t-fast) var(--ease),
     color var(--t-fast) var(--ease);
+}
+.set-nav-item .nav-ic {
+  flex: none;
+  color: var(--fg-2);
+}
+.set-nav-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .set-nav-item:hover,
 .set-nav-item.is-hover {
@@ -4642,14 +4754,35 @@ body.card-drag.card-drag-no * {
 .set-nav-item.on {
   color: var(--fg-0);
   background: var(--bg-3);
-  box-shadow: var(--edge-hi);
+  box-shadow: var(--raise);
+}
+.set-nav-item.on .nav-ic {
+  color: var(--fg-0);
 }
 .set-nav-item:focus-visible {
   outline-offset: -2px;
 }
+@container (height < 700px) {
+  .set-nav {
+    padding-block: 12px;
+    --interval: 12px;
+  }
+  .set-nav-cap {
+    margin-bottom: 4px;
+  }
+}
+@container (height < 664px) {
+  .set-nav {
+    padding-block: 8px;
+    --interval: 8px;
+    --item: 34px;
+  }
+}
 /* Keep right edge of settings rows aligned across short and scrollable themes (T-370) */
 .set-page {
+  padding: 20px 24px 24px;
   scrollbar-gutter: stable;
+  outline: none;
 }
 /* the theme's heading opens its page: the size of a panel's title, 12 to its first list */
 .set-page-title {
@@ -4659,13 +4792,134 @@ body.card-drag.card-drag-no * {
   font-weight: 600;
   line-height: var(--lh-tight);
 }
-/* the phone: a theme of the list is a row of 44 — its name and a chevron; a press is a step of light inside the group */
+.set-section > .section-label {
+  padding-inline: 16px;
+}
+/* collapsible model + effort summary rows in «Агенты и модели» (T-385) */
+.set-row.summary {
+  width: 100%;
+  min-height: 56px;
+  gap: 12px;
+  flex-wrap: nowrap;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease);
+}
+.set-row.summary:hover {
+  background: var(--fill-1);
+}
+.set-row.summary .set-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.set-row.summary .summary-values {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 112px;
+  gap: 16px;
+  text-align: end;
+  width: 58%;
+  align-items: center;
+}
+.set-row.summary .summary-values > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.set-row.summary .summary-effort {
+  font-size: var(--fs-13);
+  color: var(--fg-1);
+}
+.set-row.summary > .ic {
+  flex: none;
+  color: var(--fg-2);
+  transition: transform var(--t-fast) var(--ease);
+}
+.set-row.summary[aria-expanded='true'] .summary-values {
+  display: none;
+}
+.set-row.summary[aria-expanded='true'] > .ic {
+  transform: rotate(90deg);
+}
+.set-summary-group:first-child > .set-row.summary {
+  border-top-left-radius: var(--r-lg);
+  border-top-right-radius: var(--r-lg);
+}
+.set-summary-group:last-child > .set-row.summary:last-child {
+  border-bottom-left-radius: var(--r-lg);
+  border-bottom-right-radius: var(--r-lg);
+}
+.set-row.summary:focus-visible,
+.set-row.set-result:focus-visible {
+  outline-offset: -2px;
+}
+/* live search results list (T-385) */
+.set-row.set-result {
+  width: 100%;
+  min-height: 60px;
+  flex-wrap: nowrap;
+  gap: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease);
+}
+.set-row.set-result:hover,
+.set-row.set-result.sel {
+  background: var(--fill-1);
+}
+.set-row.set-result > .ic {
+  flex: none;
+  color: var(--fg-2);
+}
+.set-row.set-result:first-child {
+  border-top-left-radius: var(--r-lg);
+  border-top-right-radius: var(--r-lg);
+}
+.set-row.set-result:last-child {
+  border-bottom-left-radius: var(--r-lg);
+  border-bottom-right-radius: var(--r-lg);
+}
+/* modal-internal notice for conditional search jumps (sits in the dialog's top layer) */
+.set-toast {
+  position: fixed;
+  inset: auto auto max(24px, env(safe-area-inset-bottom)) 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 32px);
+  padding: 12px 16px;
+  border-radius: var(--r-lg);
+  background: var(--bg-float);
+  box-shadow: var(--shadow-float);
+  color: var(--fg-0);
+  font-size: var(--fs-14);
+  pointer-events: none;
+  z-index: 10;
+}
+/* align launch-agent dropdowns with «Основной агент» segment on wide desktop modals (T-385) */
+@container (min-width: 860px) {
+  .set-row:is([data-row='task_agent'], [data-row='analysis_agent'], [data-row='project_chat_agent'], [data-row='loose_chat_agent']) .select,
+  .set-row[data-row='mainAgent'] .seg {
+    width: 276px;
+  }
+  .set-row:is([data-row='task_agent'], [data-row='analysis_agent'], [data-row='project_chat_agent'], [data-row='loose_chat_agent']) .select select {
+    width: 100%;
+  }
+  .set-row[data-row='mainAgent'] .seg button {
+    flex-grow: 1;
+  }
+}
+/* the phone: a theme of the list is a row of 44 — its icon, name and chevron; a press is a step of light inside the group */
 .set-row.set-theme {
   width: 100%;
   flex-wrap: nowrap;
+  gap: 12px;
   color: var(--fg-0);
   text-align: left;
   transition: background var(--t-fast) var(--ease);
+}
+.set-row.set-theme .set-label {
+  flex: 1;
+  min-width: 0;
 }
 .set-row.set-theme:hover,
 .set-row.set-theme.is-hover {

@@ -444,7 +444,7 @@ function ProfileRow({
   onEdit: () => void;
 }) {
   return (
-    <SettingRow label={p.name} hint={profileHint(p, models, providers, codexModels, agyModels)}>
+    <SettingRow label={p.name} rowKey={`profile:${p.id}`} hint={profileHint(p, models, providers, codexModels, agyModels)}>
       <button type="button" className="btn" onClick={onEdit}>
         Изменить
       </button>
@@ -498,7 +498,7 @@ export function ProfilesSettings() {
       {draft?.id === null ? (
         <ProfileForm draft={draft} models={models} providers={providers} codexModels={codexModels} agyModels={agyModels} dir={list.dir} onDone={done} />
       ) : (
-        <SettingRow label="Новый профиль">
+        <SettingRow label="Новый профиль" rowKey="newProfile">
           <button
             className="btn"
             disabled={draft !== null}
