@@ -1,0 +1,664 @@
+/*
+ * Winter mode decorative layers and Settings → «Внешний вид» panel (T-377, ui/design/winter.md).
+ * Off by default (`data-winter=""`). Every decoration skips pointer events and text selection so clicks, code
+ * selection and input stay unaffected; reduced-motion freezes animations and places static snowflakes in place.
+ */
+:root {
+  --wn-bank: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20176%2018%22%20preserveAspectRatio%3D%22none%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22s%22%20x2%3D%220%22%20y2%3D%221%22%3E%3Cstop%20stop-color%3D%22%23fff%22%2F%3E%3Cstop%20offset%3D%22.5%22%20stop-color%3D%22%23edf6ff%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23a9c5d5%22%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%0A%3Cpath%20fill%3D%22url(%23s)%22%20d%3D%22M0%2017Q2%208%2011%208Q18%206%2029%207Q41%201%2058%204Q68%206%2076%205Q92%202%20103%207Q119%209%20127%207Q136%204%20147%208Q162%207%20176%2011Q150%2011%20141%2012Q133%2013%20116%2011L93%2012Q84%2011%2080%2013Q75%2016%2072%2012Q56%2011%2045%2013Q42%2018%2038%2014Q35%2012%2027%2013Q6%2011%200%2017Z%22%2F%3E%0A%3Cpath%20fill%3D%22%23fff%22%20d%3D%22M7%2010Q19%206%2029%207Q40%201%2058%204Q68%206%2076%205Q92%202%20103%207Q82%205%2077%207Q64%208%2054%206Q43%204%2030%209Q13%208%207%2010Z%22%2F%3E%3C%2Fsvg%3E");
+  --wn-holly: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2053%2022%22%3E%3Cpath%20fill%3D%22%23479878%22%20d%3D%22M29%2017Q21%209%2021%203Q15%206%2011%202Q9%205%201%203Q6%206%204%2011Q12%2011%2013%2016Q20%2013%2029%2017%22%2F%3E%3Cpath%20d%3D%22M6%206Q19%208%2028%2017%22%20stroke%3D%22%231b6658%22%20stroke-width%3D%221.6%22%20fill%3D%22none%22%2F%3E%3Cpath%20fill%3D%22%2338906e%22%20d%3D%22M31%2017Q36%209%2036%205Q41%207%2045%203Q47%206%2053%205Q50%208%2051%2012Q46%2012%2043%2017Q38%2015%2031%2017%22%2F%3E%3Cpath%20d%3D%22M33%2016L48%207%22%20stroke%3D%22%23226052%22%20stroke-width%3D%221.6%22%2F%3E%3Ccircle%20fill%3D%22%23ee604a%22%20r%3D%224.3%22%20cx%3D%2230%22%20cy%3D%2210%22%2F%3E%3Ccircle%20fill%3D%22%23c63835%22%20r%3D%224.3%22%20cx%3D%2234%22%20cy%3D%2216%22%2F%3E%3Ccircle%20fill%3D%22%23f35146%22%20r%3D%224.5%22%20cx%3D%2225%22%20cy%3D%2216%22%2F%3E%3Cpath%20stroke%3D%22%23fff1cd%22%20stroke-linecap%3D%22round%22%20stroke-width%3D%222%22%20d%3D%22M28%209l1-1m-6%207%201-1m8%201%201-1%22%2F%3E%3C%2Fsvg%3E");
+}
+
+.wn-world,
+.wn-land,
+.wn-dust,
+.wn-lights,
+.wn-cap,
+.wn-icon,
+.taskbar .field::after,
+.taskbar .field::before,
+.cmp::after,
+.cmp::before,
+.nt-wrap::before,
+.nt-wrap::after {
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.topbar .brand,
+.taskbar .field,
+.nt-wrap,
+.wn-space,
+.taskbar {
+  position: relative;
+}
+
+/* Snowbanks on task and chat input fields */
+[data-winter~='banks'] :is(.taskbar .field, .cmp:not(.off), .nt-wrap, .wf-field)::before,
+[data-winter~='banks'] :is(.taskbar .field, .cmp:not(.off), .nt-wrap, .wf-field)::after {
+  position: absolute;
+  content: '';
+  top: -11px;
+  left: 1px;
+  width: min(34%, 182px);
+  height: 17px;
+  background: var(--wn-bank) left center / 100% 100% no-repeat;
+  transition: opacity 0.2s, transform 0.2s;
+  transform-origin: left center;
+  filter: drop-shadow(0 1px 1px #0f17215e);
+}
+[data-winter~='banks'] :is(.taskbar .field, .cmp:not(.off), .nt-wrap, .wf-field)::after {
+  inset: -12px 3px auto auto;
+  transform: scaleX(-1);
+  height: 18px;
+  width: min(27%, 125px);
+  transform-origin: center;
+  background:
+    var(--wn-holly) 22px 0 / 26px 11px no-repeat,
+    var(--wn-bank) 0 3px / 100% 15px no-repeat;
+}
+[data-winter~='banks'] :is(.taskbar .field, .cmp, .nt-wrap):focus-within::before {
+  transform: scale(0.62, 0.85);
+  opacity: 0.69;
+}
+[data-winter~='banks'] :is(.taskbar .field, .cmp, .nt-wrap):focus-within::after {
+  opacity: 0.68;
+}
+
+/* Header / task-field / phone garland */
+.wn-space {
+  height: 100%;
+  display: block;
+}
+.wn-lights {
+  position: absolute;
+  top: -1px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(100%, 274px);
+  height: 32px;
+  display: none;
+}
+.wn-lights svg {
+  display: block;
+}
+.wn-lights i {
+  position: absolute;
+  width: 4px;
+  height: 5px;
+  border-radius: 1px;
+  background: #516053;
+  transform-origin: top;
+  animation: wn-glint 5s ease-in-out infinite;
+}
+.wn-lights i::before,
+.wn-lights i::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: -0.5px;
+  width: 5px;
+  height: 8px;
+  background: currentColor;
+  border-radius: 46% 46% 57% 57%;
+  box-shadow:
+    0 0 6px currentColor,
+    0 0 14px currentColor;
+}
+.wn-lights i::after {
+  top: 4px;
+  left: 1px;
+  width: 1.75px;
+  height: 4px;
+  background: #fffbd4;
+  box-shadow: none;
+  opacity: 0.76;
+}
+[data-winter~='bulbs'][data-wnlight='top'] .wn-space .wn-lights,
+[data-winter~='bulbs'][data-wnlight='field'] .taskbar .wn-lights,
+.board.phone .wn-lights {
+  display: block;
+}
+.taskbar .wn-lights,
+.board.phone .wn-lights {
+  height: 11px;
+  width: 202px;
+  z-index: 1;
+  top: -1px;
+}
+.taskbar .wn-lights i,
+.board.phone .wn-lights i {
+  height: 3px;
+}
+.taskbar .wn-lights i::before,
+.board.phone .wn-lights i::before {
+  height: 6px;
+  top: 2px;
+}
+html:not([data-winter~='bulbs']) .board.phone .wn-lights {
+  display: none;
+}
+@keyframes wn-glint {
+  0%,
+  100% {
+    opacity: 0.98;
+  }
+  48% {
+    opacity: 0.66;
+  }
+}
+
+/* Board, SessionList and Chat snowfall & village backdrop */
+.board {
+  isolation: isolate;
+}
+.wn-world {
+  position: absolute;
+  inset: var(--colhead-h) 40px 0 0;
+  z-index: -1;
+  overflow: hidden;
+}
+.wn-land {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: clamp(115px, 19vh, 204px);
+  opacity: 0.92;
+}
+.wn-dust {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  mask-image: linear-gradient(transparent, #000 6%, #000 97%, transparent);
+  -webkit-mask-image: linear-gradient(transparent, #000 6%, #000 97%, transparent);
+}
+.wn-edges {
+  inset: 0 1px 110px;
+  z-index: 1;
+  opacity: 0.84;
+}
+.wn-dust i {
+  position: absolute;
+  display: block;
+  top: -14px;
+  height: calc(100% + 24px);
+  width: 0;
+  animation: wn-drop linear infinite;
+  color: #ebf8ff;
+  line-height: 0;
+}
+.wn-dust b {
+  display: block;
+  animation: wn-drift 5.2s ease-in-out infinite alternate;
+}
+.wn-dust b:empty {
+  border-radius: 100%;
+  background: #dfedf7;
+  box-shadow: 0 0 3px #a5d5ff44;
+}
+@keyframes wn-drop {
+  to {
+    transform: translateY(100%);
+  }
+}
+@keyframes wn-drift {
+  from {
+    transform: translateX(calc(-1 * var(--wind))) rotate(-12deg);
+  }
+  to {
+    transform: translateX(var(--wind)) rotate(90deg);
+  }
+}
+
+html:not([data-winter~='wood']) .wn-land,
+html:not([data-winter~='snow']) .wn-dust {
+  display: none;
+}
+
+/* Motion off (explicit switch or system reduced motion) */
+[data-wnmotion='off'] :is(.wn-dust i, .wn-dust b, .wn-lights i) {
+  animation: none;
+}
+[data-wnmotion='off'] .wn-dust i {
+  top: var(--still);
+}
+[data-wnmotion='off'] :is(.taskbar .field, .cmp, .nt-wrap)::before,
+[data-wnmotion='off'] :is(.taskbar .field, .cmp, .nt-wrap)::after {
+  transition: none !important;
+}
+
+@media (max-height: 835px) and (min-width: 761px) {
+  .wn-land {
+    height: clamp(90px, calc(80vh - 488px), 135px);
+  }
+}
+@media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
+  .wn-world {
+    inset: 0;
+    z-index: auto;
+  }
+  .wn-land {
+    width: 255%;
+    height: min(164px, 21vh);
+  }
+  .wn-dust.wn-edges {
+    opacity: 0.52;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wn-dust i,
+  .wn-dust b,
+  .wn-lights i {
+    animation: none;
+  }
+  .wn-dust i {
+    top: var(--still);
+  }
+  :is(.taskbar .field, .cmp, .nt-wrap)::before,
+  :is(.taskbar .field, .cmp, .nt-wrap)::after {
+    transition: none !important;
+  }
+}
+
+.sess-list > .wn-world {
+  z-index: auto;
+  inset: auto 0 0;
+  height: min(46%, 420px);
+}
+.sess-list .wn-land {
+  width: 288%;
+  height: min(18vh, 162px);
+  opacity: 0.85;
+}
+.sess-list .sess-rows:has(.sess-group > .sess-row:nth-child(n + 7)) {
+  background: var(--bg-1);
+  position: relative;
+}
+
+/* Santa hat anchored to letter D (`1cap` for cross-engine Chrome/WebKit fit) or the brand icon */
+.brand {
+  position: relative;
+}
+.wn-letter {
+  white-space: nowrap;
+  position: relative;
+}
+.wn-origin {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  vertical-align: baseline;
+  position: relative;
+}
+.wn-icon {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 28px;
+  display: block;
+  pointer-events: none;
+}
+.wn-cap {
+  display: none;
+  pointer-events: none;
+  position: absolute;
+  overflow: visible;
+}
+.wn-origin > .wn-cap {
+  font-size: inherit;
+  width: 0.907em;
+  height: 0.731em;
+  right: -0.235em;
+  bottom: 0.465em;
+  bottom: calc(1cap - 0.235em);
+}
+[data-wnside='left'] .wn-origin > .wn-cap {
+  right: 0.055em;
+  transform: scaleX(-1) rotate(-5deg);
+  bottom: 0.49em;
+  bottom: calc(1cap - 0.21em);
+}
+.wn-icon > .wn-cap {
+  width: 74%;
+  height: auto;
+  left: 45%;
+  top: -18%;
+  transform: rotate(8deg);
+}
+[data-wnside='left'] .wn-icon > .wn-cap {
+  left: -19%;
+  transform: scaleX(-1) rotate(8deg);
+}
+[data-winter~='hat'][data-wnhat='letter'] .topbar .wn-origin > .wn-cap,
+[data-winter~='hat'][data-wnhat='logo'] .topbar .wn-icon > .wn-cap,
+[data-winter~='hat'] .wf-preview[data-place='letter'] .wn-origin > .wn-cap,
+[data-winter~='hat'] .wf-preview[data-place='logo'] .wn-icon > .wn-cap {
+  display: block;
+}
+@media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
+  .topbar .wn-icon {
+    width: 24px;
+  }
+}
+
+/* Settings → «Внешний вид» card with live preview */
+.wf {
+  font-size: var(--fs-14);
+  max-width: 100%;
+  border-radius: inherit;
+}
+.wf-preview {
+  height: 126px;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px) 0 0;
+  background: var(--bg-0);
+  box-shadow: inset 0 -1px 0 var(--line);
+  pointer-events: none;
+  user-select: none;
+  container-type: inline-size;
+}
+.wf-preview .wn-land {
+  left: auto;
+  right: 0;
+  width: 710px;
+  height: 135px;
+  mask-image: linear-gradient(90deg, transparent 0%, transparent 42%, black 64%);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, transparent 42%, black 64%);
+  z-index: -1;
+}
+.wf-preview .wn-dust {
+  z-index: -1;
+  opacity: 0.72;
+}
+[data-winter~='bulbs'] .wf-preview > .wn-lights {
+  display: block;
+  width: 32%;
+  left: 58%;
+}
+.wf-sample {
+  position: absolute;
+  left: 22px;
+  top: 15px;
+  display: flex;
+  align-items: center;
+  height: 51px;
+}
+.wf-sample .brand {
+  font-size: 34px;
+  gap: 12px;
+}
+.wf-sample .brand img {
+  width: 48px;
+  height: 48px;
+}
+.wf-sample .wn-icon {
+  height: 48px;
+  width: 48px;
+  top: 50%;
+  bottom: auto;
+  transform: translateY(-50%);
+}
+.wf-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  position: absolute;
+  left: 20px;
+  bottom: 12px;
+  height: 35px;
+  background: var(--bg-field);
+  border-radius: var(--r-lg);
+  box-shadow: var(--sink);
+  color: var(--fg-2);
+  font-size: 13px;
+  width: 40%;
+  padding-left: 12px;
+  white-space: nowrap;
+}
+.wf-preview .wf-field::before {
+  width: min(36%, 105px) !important;
+  height: 14px !important;
+  top: -9px !important;
+}
+.wf-field::after {
+  background-position:
+    12px 0,
+    0 3px !important;
+}
+
+.wf-main,
+.wf-expand,
+.wf-label,
+.wf-line,
+.wf-hat,
+.wf-mini,
+.wf-flake,
+.wf-bottom,
+.wf-try {
+  display: flex;
+  align-items: center;
+}
+.wf-main,
+.wf-line {
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 12px;
+}
+.wf-main {
+  min-height: 56px;
+  border-radius: 0 0 var(--r-lg) var(--r-lg);
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+}
+.wf-main:has(.wf-expand[aria-expanded='true']) {
+  border-radius: 0;
+}
+.wf-main button,
+.wf-details button {
+  min-height: 44px;
+}
+.wf-expand,
+.wf-label {
+  align-self: stretch;
+  flex: auto;
+  background: none;
+  border: 0;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  gap: 12px;
+  padding: 0;
+}
+.wf-expand {
+  font-weight: 550;
+  font-size: 15px;
+  min-height: 54px;
+}
+.wf-expand > .ic {
+  margin: 0 5px 0 auto;
+  color: var(--fg-1);
+  transition: transform 0.15s ease-out;
+}
+.wf-expand[aria-expanded='true'] > .ic {
+  transform: rotate(180deg);
+}
+.wf-flake,
+.wf-mini {
+  width: 28px;
+  justify-content: center;
+  flex: none;
+  color: #c5dfef;
+}
+.wf-details {
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+.wf-details:disabled {
+  opacity: 0.5;
+}
+.wf-details:disabled button {
+  cursor: default;
+}
+.wf-details:disabled .wf-entry button {
+  pointer-events: none;
+}
+.wf-entry,
+.wf-motion,
+.wf-bottom {
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+}
+.wf-mini svg {
+  width: 24px;
+  max-height: 23px;
+}
+.wf-mini .wn-cap {
+  display: block;
+  position: static;
+  width: 21px;
+}
+.wf-line {
+  min-height: 45px;
+  padding-left: 28px;
+}
+.wf-entry:not(:first-child) .wf-line,
+.wf-motion {
+  height: 45px;
+}
+.wf-line:hover,
+.wf-main:hover {
+  background: var(--fill-1);
+}
+.wf-hat {
+  gap: 10px 24px;
+  flex-wrap: wrap;
+  padding: 0 16px 10px 68px;
+}
+.wf-hat .seg {
+  height: 50px;
+}
+.wf-hat .seg button {
+  min-width: 62px;
+  padding: 0 13px;
+}
+.wf-motion {
+  padding-left: 68px;
+}
+.wf-bottom {
+  gap: 12px;
+  justify-content: space-between;
+  padding: 10px 16px;
+}
+.wf-try {
+  border-radius: var(--r-md);
+  background: var(--bg-0);
+  box-shadow: var(--sink);
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 210px;
+}
+.wf-try span {
+  font-size: 13px;
+}
+.wf-try .btn {
+  width: 44px;
+}
+.wf button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.wf-expand:focus-visible,
+.wf-label:focus-visible {
+  border-radius: 8px;
+}
+
+@container (max-width: 470px) {
+  .wf-sample {
+    left: 12px;
+  }
+  .wf-sample .brand {
+    font-size: 29px;
+    gap: 8px;
+  }
+  .wf-sample .brand img,
+  .wf-sample .wn-icon {
+    width: 39px;
+    height: 39px;
+  }
+  .wf-field {
+    left: 12px;
+    width: 163px;
+    gap: 6px;
+    padding-left: 8px;
+    font-size: 13px;
+  }
+  .wf-preview .wn-land {
+    width: 480px;
+    height: 106px;
+    mask-image: linear-gradient(90deg, transparent 0%, transparent 62%, black 81%);
+    -webkit-mask-image: linear-gradient(90deg, transparent 0%, transparent 62%, black 81%);
+  }
+  [data-winter~='bulbs'] .wf-preview > .wn-lights {
+    width: 41%;
+    left: 75%;
+    height: 23px;
+  }
+}
+@media (max-width: 1000px) {
+  .wf-hat {
+    padding-left: 18px;
+    gap: 8px 12px;
+  }
+  .wf-hat .seg {
+    flex: 1;
+  }
+  .wf-hat .seg button {
+    flex: auto;
+    min-width: 50px;
+    padding: 0 8px;
+    white-space: nowrap;
+  }
+}
+@media (max-width: 550px) {
+  .wf-main,
+  .wf-line {
+    padding: 0 9px;
+  }
+  .wf-expand,
+  .wf-label {
+    gap: 8px;
+  }
+  .wf-hat {
+    padding: 0 10px 10px;
+    gap: 6px;
+  }
+  .wf-motion {
+    padding-left: 46px;
+  }
+  .wf-hat .seg button {
+    min-width: 44px;
+    font-size: 13px;
+  }
+  .wf-bottom {
+    padding: 8px;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .wf-bottom > .btn {
+    padding: 0 8px;
+    flex: auto;
+    font-size: 13px;
+  }
+  .wf-try {
+    min-width: 160px;
+    gap: 0;
+    flex: auto;
+  }
+  .wf-try .btn {
+    width: 44px;
+  }
+}

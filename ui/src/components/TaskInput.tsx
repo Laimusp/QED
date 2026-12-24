@@ -11,6 +11,7 @@ import { loadVoice } from '../voice/settings';
 import { AgentLaunchMenu, openAgentMenuFromEvent, type AgentMenuAt } from './AgentLaunchMenu';
 import { MicButton, VoiceBar, VoiceWhy, useVoice } from './chat/Voice';
 import { PhotoButton, PhotoInput, PhotoPopupMenu, Shots, pastedPictures, toBase64, usePhotoAttach, usePhotoMenuMode, type Shot } from './Shots';
+import { WinterLights } from './Winter';
 import { useMedia } from './useMedia';
 
 /** Which way the card goes: into the queue, or into work at once with its terminal (T-107). */
@@ -157,6 +158,7 @@ export function TaskInput() {
   if (recording)
     return (
       <div className="taskbar">
+        <WinterLights />
         <PhotoInput inputRef={photo.inputRef} onChange={photo.onInputChange} />
         <div className="field voicing">
           <VoiceBar v={voice} touch={false} send={false} />
@@ -166,6 +168,7 @@ export function TaskInput() {
     );
   return (
     <div className="taskbar">
+      <WinterLights />
       <PhotoInput inputRef={photo.inputRef} onChange={photo.onInputChange} />
       <div className={`field has-pic${ready ? ' has-go' : ''}${mic ? ' has-mic' : ''}`}>
         <IcPlus />

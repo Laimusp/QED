@@ -39,6 +39,7 @@ import { createDoubleTap, type DoubleTapController } from '../../lib/doubletap';
 import { motionMs } from '../../lib/motion';
 import { getState, openRecord, recordsById, selectTask, setDockOpen, tasksById, useStore } from '../../store';
 import type { RefResolver } from '../Markdown';
+import { WinterDust } from '../Winter';
 import { AgentLayer } from './AgentLayer';
 import { ChatDropOverlay } from './ChatDropOverlay';
 import { LiveAgentLayer } from './LiveAgentLayer';
@@ -775,6 +776,7 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
             onDragLeave={onChatDragLeave}
             onDrop={(e) => void onChatDrop(e)}
           >
+            <WinterDust edges active={visible} />
             <Scroller
               resetKey={sid}
               stickKey={sent}

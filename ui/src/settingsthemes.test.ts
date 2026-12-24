@@ -276,10 +276,11 @@ describe('the themes of the app (T-102 → T-188)', () => {
       'app:Устройства',
       'app:Сервер и сеть',
       'app:Сеть',
-      'local:Вид и звук',
+      'local:Внешний вид',
       'local:Устройства',
       'project:Выкладка',
     ]);
+    expect(SETTINGS_THEMES.find((t) => t.id === 'view')?.sections.map((s) => s.title)).toEqual([undefined, 'Панели и звук']);
     expect(SETTINGS_THEMES.find((t) => t.id === 'models')?.sections.map((s) => s.title)).toEqual(['Провайдеры', 'Профили']);
     expect(SETTINGS_THEMES.find((t) => t.id === 'roles')?.sections.map((s) => s.title)).toEqual(['Готовые', 'Свои', 'Контекст сессии', 'Журнал вызовов']);
     expect(SETTINGS_THEMES.find((t) => t.id === 'skills')?.sections.map((s) => s.title)).toEqual(['Дополнительные', 'Базовые']);

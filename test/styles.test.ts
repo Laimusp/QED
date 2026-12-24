@@ -108,4 +108,18 @@ describe('стили доски', () => {
     expect(agentRow).toMatch(/margin:\s*0 12px 10px;/);
     expect(agentRow).not.toMatch(/38px/);
   });
+
+  it('зимний режим не перехватывает клики и выделение, уважает reduced-motion и крепит шапку к cap-высоте D (T-377)', () => {
+    const raw = fs.readFileSync(path.join(styles, 'winter.css'), 'utf8');
+    const winter = rules(raw);
+    const passthrough = winter.find((r) => r.selector.includes('.wn-world') && r.selector.includes('.wn-dust'))?.body ?? '';
+    expect(passthrough).toMatch(/pointer-events:\s*none;/);
+    expect(passthrough).toMatch(/user-select:\s*none;/);
+    const originCap = winter.find((r) => r.selector === '.wn-origin > .wn-cap')?.body ?? '';
+    expect(originCap).toMatch(/bottom:\s*calc\(1cap - 0\.235em\);/);
+    const leftCap = winter.find((r) => r.selector === "[data-wnside='left'] .wn-origin > .wn-cap")?.body ?? '';
+    expect(leftCap).toMatch(/bottom:\s*calc\(1cap - 0\.21em\);/);
+    expect(raw).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+    expect(raw).toMatch(/\[data-wnmotion='off'\]\s*\.wn-dust\s+i\s*\{\s*top:\s*var\(--still\);/);
+  });
 });

@@ -8,7 +8,7 @@
  * and a theme opens over it with «назад». With no theme it says so in one line.
  *
  * A new setting = a row in a theme here:
- *   { id: 'view', title: 'Вид и звук', scope: 'local', sections: [{ id: 'view', Body: ViewSettings }] }
+ *   { id: 'view', title: 'Внешний вид', scope: 'local', sections: [{ id: 'winter', Body: WinterAppearance }, { id: 'view', title: 'Панели и звук', Body: ViewSettings }] }
  *   function ClaudeSessions() { return <SettingRow label="…">{control}</SettingRow>; }
  * A hint under the label only where the label and the control leave a wrong guess (ui/design/settings.md §«Подсказка под настройкой»).
  */
@@ -93,6 +93,7 @@ import { useMedia } from './useMedia';
 import { ProxyRow, VoiceSettings, useVoiceShown } from './VoiceSettings';
 import { DiscordSettings } from './DiscordSettings';
 import { CoreSkillsRows, OptionalSkillsRows } from './SkillsSettings';
+import { WinterAppearance } from './Winter';
 import { isVoiceHotkeyCapturing } from '../voice/hotkey';
 import { loadVoice, loadVoiceModels } from '../voice/settings';
 
@@ -1343,7 +1344,15 @@ export const SETTINGS_THEMES: SettingsTheme[] = [
   { id: 'devices', title: 'Устройства', scope: 'app', sections: [{ id: 'devices', Body: PcAccess }], useShown: usePcBoard },
   { id: 'network', title: 'Сервер и сеть', scope: 'app', sections: [{ id: 'network', Body: NetworkRows }], useShown: useCanSettings },
   { id: 'net', title: 'Сеть', scope: 'app', sections: [{ id: 'network', Body: NetworkRows }], useShown: useDeviceNetworkShown },
-  { id: 'view', title: 'Вид и звук', scope: 'local', sections: [{ id: 'view', Body: ViewSettings }] },
+  {
+    id: 'view',
+    title: 'Внешний вид',
+    scope: 'local',
+    sections: [
+      { id: 'winter', Body: WinterAppearance },
+      { id: 'view', title: 'Панели и звук', Body: ViewSettings },
+    ],
+  },
   { id: 'device', title: 'Устройства', scope: 'local', sections: [{ id: 'device', Body: DeviceAccess }], useShown: useDeviceShown },
   { id: 'project', title: 'Выкладка', scope: 'project', sections: [{ id: 'project', Body: ProjectRelease }], useShown: useProjectShown },
 ];

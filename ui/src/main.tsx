@@ -3,12 +3,14 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { boot } from './boot';
 import { Brand } from './components/Brand';
+import { WinterRuntime } from './components/Winter';
 import { AccessGate } from './remote/Gate';
 import { RemoteOverlay } from './remote/Overlay';
 import { startRemote } from './remote/start';
 import './styles/tokens.css';
 import './styles/app.css';
 import './styles/chat.css';
+import './styles/winter.css';
 
 const errors: string[] = [];
 (window as unknown as { __qedErrors: string[] }).__qedErrors = errors;
@@ -51,6 +53,7 @@ startRemote(boot);
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>
+      <WinterRuntime />
       <AccessGate>
         <App />
         <RemoteOverlay />

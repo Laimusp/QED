@@ -15,6 +15,7 @@ import { askDrop, beginBusy, endBusy, getState, isLive, recordsByTask, sessionsB
 import { Card } from './Card';
 import { ColumnOrderButton } from './ColumnOrder';
 import { FlipGroup } from './FlipGroup';
+import { WinterWorld } from './Winter';
 import { useBoardSwipe } from './useBoardSwipe';
 import { useCardDrag } from './useCardDrag';
 import { useMedia } from './useMedia';
@@ -383,6 +384,7 @@ export function Board() {
             <ColumnOrderButton status={tab} />
           </div>
           <div className="board-pages">
+            <WinterWorld phone />
             <div className="board-track">
               {COLUMNS.map((c) => {
                 const shownNow = c.status === tab;
@@ -423,10 +425,11 @@ export function Board() {
     );
   }
 
-  if (!tasks.length && !searching) return <FlipGroup ref={flip} className="board">{null}</FlipGroup>;
+  if (!tasks.length && !searching) return <FlipGroup ref={flip} className="board"><WinterWorld /></FlipGroup>;
 
   return (
     <FlipGroup ref={flip} className={`board${drag ? ' dnd' : ''}${showDropped ? ' dropped-open' : ''}`} onPointerDown={onPointerDown} onDragStart={(e) => e.preventDefault()}>
+      <WinterWorld />
       {searchResult && <div className="search-result">{searchResult}</div>}
       {COLUMNS.map((c) => {
         const full = cols[c.status];

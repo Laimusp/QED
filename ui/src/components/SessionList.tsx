@@ -29,6 +29,7 @@ import { AgentLaunchMenu, openAgentMenuFromEvent, type AgentMenuAt } from './Age
 import { useNow } from './Board';
 import { ANALYSIS_HINT } from './Kind';
 import { PastChats } from './PastChats';
+import { WinterWorld } from './Winter';
 import { useWindowWidth } from './useMedia';
 
 /** Empty area of the «Сессии» list (T-304): anywhere in `.sess-rows` except a session row or a group heading. */
@@ -123,6 +124,7 @@ export function SessionList() {
   blocksNow.current = list.blocks;
   return (
     <nav className="sess-list" aria-label="Сессии" style={{ width }}>
+      <WinterWorld sessions />
       <div className="sess-head">
         <span className="sess-title">Сессии</span>
         <span className="spacer" />

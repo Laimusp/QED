@@ -1889,7 +1889,7 @@ const SAMPLE_THEMES: SettingsTheme[] = [
       },
     ],
   },
-  { id: 'view', title: 'Вид и звук', scope: 'local', sections: [{ id: 'view', Body: ThemeViewRows }] },
+  { id: 'view', title: 'Внешний вид', scope: 'local', sections: [{ id: 'view', Body: ThemeViewRows }] },
   {
     id: 'project',
     title: 'Выкладка',

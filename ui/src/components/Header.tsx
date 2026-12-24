@@ -10,6 +10,7 @@ import { HelperLimits } from './HelperLimits';
 import { Limits, LimitsMini } from './Limits';
 import { ProjectMenu } from './ProjectMenu';
 import { UpdateButton } from './UpdateButton';
+import { WinterSpacer } from './Winter';
 import { useMedia } from './useMedia';
 
 const SESSIONS_FORMS: [string, string, string] = ['сессия', 'сессии', 'сессий'];
@@ -355,7 +356,7 @@ export function Header() {
           </button>
         )}
       </label>
-      <span className="spacer" />
+      <WinterSpacer phone={phone} />
       {conn !== 'open' && (
         <span className="conn-off">
           <span className="dot8 warn" />
