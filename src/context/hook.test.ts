@@ -5,6 +5,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { END_REASON_CHAT_CLOSED, END_REASON_IDLE, END_REASON_KILLED, END_REASON_SHUTDOWN, END_REASON_TASK_CLOSED } from '../shared/api.js';
 import { DONE_MARKER_RE, LIMITS, claimsDone, nowIso, type Task } from '../shared/schema.js';
 import { TASK_FIELD_LABEL } from '../shared/labels.js';
 import { addTaskImages, ensureLooseRoot, isLooseRoot, listRecords, listTasks, newTask, readRecord, readSession, readTask, sessionPath, setTaskStatus, writeRecord, writeSession, writeTask } from '../shared/store.js';
@@ -1221,6 +1222,62 @@ describe('hook session state', () => {
     await runHook('stop', hookPayload('stop', { cwd: root }), e);
     await runHook('session-end', hookPayload('session-end', { cwd: root, reason: 'logout' }), e);
     expect(await ask()).toBe(ASK);
+  });
+
+  it('T-375: a late session-end hook never overwrites QED-managed end reasons or crashed on disk', async () => {
+    const root = fixtureRepo();
+    const e = env({ QED_TASK: 'T-002' });
+    const stamp = '2026-12-24T19:41:37.000Z';
+
+    expect(stateFor('session-end', { reason: 'other' }, { state: 'crashed', end_reason: 'exit 1' })).toBe('crashed');
+    expect(stateFor('session-end', { reason: 'other' }, { state: 'ended', end_reason: END_REASON_CHAT_CLOSED })).toBe('ended');
+
+    const protectedCases: Array<{ state: 'ended' | 'crashed'; end_reason: string }> = [
+      { state: 'ended', end_reason: END_REASON_TASK_CLOSED },
+      { state: 'ended', end_reason: END_REASON_CHAT_CLOSED },
+      { state: 'ended', end_reason: END_REASON_IDLE },
+      { state: 'ended', end_reason: END_REASON_KILLED },
+      { state: 'ended', end_reason: END_REASON_SHUTDOWN },
+      { state: 'crashed', end_reason: 'exit 1' },
+    ];
+
+    for (const c of protectedCases) {
+      const written = writeSession(root, {
+        session_id: SID,
+        task: 'T-002',
+        state: c.state,
+        started: stamp,
+        updated: stamp,
+        ended: stamp,
+        end_reason: c.end_reason,
+        cwd: root,
+      });
+      for (const lateReason of ['other', 'prompt_input_exit', 'clear']) {
+        const r = await runHook('session-end', hookPayload('session-end', { cwd: root, reason: lateReason }), e);
+        expect(r.stderr).toBe('');
+        expect(readSession(root, SID)).toMatchObject({
+          state: c.state,
+          end_reason: c.end_reason,
+          ended: stamp,
+          updated: written.updated,
+        });
+      }
+    }
+
+    // Live sessions and non-QED ended reasons still accept session-end updates normally
+    writeSession(root, {
+      session_id: SID,
+      task: 'T-002',
+      state: 'waiting',
+      started: stamp,
+      updated: stamp,
+      cwd: root,
+    });
+    await runHook('session-end', hookPayload('session-end', { cwd: root, reason: 'prompt_input_exit' }), e);
+    expect(readSession(root, SID)).toMatchObject({ state: 'ended', end_reason: 'prompt_input_exit' });
+
+    await runHook('session-end', hookPayload('session-end', { cwd: root, reason: 'logout' }), e);
+    expect(readSession(root, SID)).toMatchObject({ state: 'ended', end_reason: 'logout' });
   });
 
   it('truncates last_message to the limit and keeps the previous one when the field is missing', async () => {

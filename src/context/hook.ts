@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { HookEvent, HookIngest, LinkWaitResponse, OptionalSkillName, SessionOriginResponse } from '../shared/api.js';
-import { DEFAULT_AGENT, LINK_WAIT_MAX_SEC, ROUTES, SKILL_DONE, SKILL_TASK, agentOf, qedSubagentRule, type AgentKind } from '../shared/api.js';
+import { DEFAULT_AGENT, LINK_WAIT_MAX_SEC, MANAGED_END_REASONS, ROUTES, SKILL_DONE, SKILL_TASK, agentOf, qedSubagentRule, type AgentKind } from '../shared/api.js';
 import { answerOnPrompt, answerOnStop, readAnswer, writeAnswer, type AnswerFile } from '../shared/answer.js';
 import { saveChildHook } from '../shared/subagent-hook.js';
 import {
@@ -173,10 +173,17 @@ function startState(payload: Payload, prev: Pick<SessionFile, 'state'> | null | 
  * the same terminal (`startState`). A Stop counts its entries against the ones the last Stop listed
  * (`prev.background_tasks`): a monitor listed longer than Claude's live is a subscription, no wait (T-215).
  */
+/** True when the session file on disk already holds `crashed` or a QED-managed end reason that a late `session-end` hook must not overwrite (T-375). */
+function preservesTerminalEnd(prev: Pick<SessionFile, 'state' | 'end_reason'> | null | undefined): boolean {
+  if (!prev) return false;
+  if (prev.state === 'crashed') return true;
+  return prev.state === 'ended' && typeof prev.end_reason === 'string' && MANAGED_END_REASONS.has(prev.end_reason);
+}
+
 export function stateFor(
   event: HookEvent,
   payload: Payload,
-  prev?: Pick<SessionFile, 'state' | 'background_kinds' | 'background_tasks'> | null,
+  prev?: Pick<SessionFile, 'state' | 'end_reason' | 'background_kinds' | 'background_tasks'> | null,
   switched = false,
 ): SessionState | undefined {
   switch (event) {
@@ -189,7 +196,7 @@ export function stateFor(
     case 'stop-failure':
       return stopFailureState(payload);
     case 'session-end':
-      return 'ended';
+      return preservesTerminalEnd(prev) ? prev!.state : 'ended';
     case 'notification': {
       const t = typeof payload.notification_type === 'string' ? payload.notification_type : '';
       if (NEEDS_INPUT.has(t)) return 'needs_input';
@@ -259,6 +266,9 @@ function updateSession(
   links: LinksTold = {},
   switched = false,
 ): SessionFile {
+  // A late `session-end` hook (e.g. Claude Code firing after forced close or kill) must not overwrite
+  // a server-managed end reason (`task closed`, `chat closed`, `idle`, `killed`, `server shutdown`) or `crashed` (T-375).
+  if (event === 'session-end' && preservesTerminalEnd(prev)) return prev!;
   const now = nowIso();
   // last_ask: the line where Claude waits for the user, set by a Stop; gone once the user answers or the conversation
   // is replaced. Turns started by background work reporting back answer nothing: an open question outlives them, and

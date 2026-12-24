@@ -416,6 +416,18 @@ export const END_REASON_CHAT_CLOSED = 'chat closed';
  * while its tab stays on the board and wakes transparently through resume on the next message or explicit wake.
  */
 export const END_REASON_IDLE = 'idle';
+/** `end_reason` of a session dismissed manually (`DELETE /api/sessions/:id`) so other boards drop its tab across restarts. */
+export const END_REASON_KILLED = 'killed';
+/** `end_reason` of a session stopped cleanly when the QED server shut down. */
+export const END_REASON_SHUTDOWN = 'server shutdown';
+/** Server-managed terminal end reasons that a late `session-end` hook must not overwrite on disk (T-375). */
+export const MANAGED_END_REASONS: ReadonlySet<string> = new Set([
+  END_REASON_TASK_CLOSED,
+  END_REASON_CHAT_CLOSED,
+  END_REASON_IDLE,
+  END_REASON_KILLED,
+  END_REASON_SHUTDOWN,
+]);
 /** true when the session is sleeping after idle timeout and can wake transparently on the next message (T-312). */
 export function isIdleAsleep(s: { state: SessionState; end_reason?: string } | null | undefined): boolean {
   return !!s && s.state === 'ended' && s.end_reason === END_REASON_IDLE;

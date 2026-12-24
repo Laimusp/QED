@@ -3338,7 +3338,8 @@ export class App extends EventEmitter {
     if (info.parent_session) return;
     // being made (T-213): its folder may not be there — a file now would land in the main checkout's `.qed/sessions`
     if (this.starting.has(info.session_id)) return;
-    const checkout = findRepoRoot(info.cwd) ?? info.cwd;
+    const checkout = (info.cwd ? findRepoRoot(info.cwd) : null) ?? (this.sessions.rootOf(info.session_id) || info.cwd);
+    if (!checkout) return;
     try {
       const out = writeSessionFile(checkout, info);
       info.updated = out.updated;
@@ -3713,7 +3714,8 @@ export class App extends EventEmitter {
     this.startingCancels.delete(id);
     this.ownBackground.delete(id);
     this.subagentHeldBg.delete(id);
-    // a session of a driven agent (T-229, T-249): its host went with the pty; its SessionEnd is the server's to run
+    // a session of a driven agent (T-229, T-249, T-375): its host went with the pty — close the driver connection;
+    // `markExit` + `persistSession` below record the exit state and reason directly without running a late `session-end` hook
     for (const d of this.agents.all()) if (d.has(id)) d.ended(id);
     if (this.resuming.delete(id)) {
       this.markUnresumable(id);
@@ -3783,7 +3785,7 @@ export class App extends EventEmitter {
     if (r.error && r.final) this.toast('warn', `Выводы чата ${chat} не записаны: ${shorten(r.error, 160)}`);
   }
 
-  /** DELETE semantics: kill if live, mark ended («killed») unless it already crashed, forget, tell clients. */
+  /** DELETE semantics: kill if live, persist «killed» on disk (preserving crashed state and task/chat close reasons), forget, tell clients. */
   killSession(id: string): SessionInfo {
     const info = this.sessions.get(id);
     if (!info) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
@@ -3815,18 +3817,34 @@ export class App extends EventEmitter {
     this.dropChatClose(id);
     this.turnStartStatus.delete(id);
     this.closingInBackground.delete(id);
+    const wasLive = isLiveState(info.state);
     const wasIdleAsleep = isIdleAsleep(info);
+    const dismissOnDisk = (s: SessionInfo) => {
+      // Keep `crashed` diagnostic `end_reason` intact (R11); for any other ended session without
+      // `task closed`/`chat closed`, stamp `killed` so desktop clients drop the tab across restarts (T-375).
+      if (
+        s.state === 'ended' &&
+        s.end_reason !== END_REASON_TASK_CLOSED &&
+        s.end_reason !== END_REASON_CHAT_CLOSED &&
+        s.end_reason !== END_REASON_KILLED
+      ) {
+        s.end_reason = END_REASON_KILLED;
+        s.updated = nowIso();
+      }
+    };
     if (owned) {
       this.sessions.markExit(id, info.exit_code ?? 0, { killed: true }); // no-op when the exit was already recorded (crashed stays crashed)
-      if (wasIdleAsleep) info.end_reason = END_REASON_KILLED;
+      dismissOnDisk(info);
       this.persistSession(info);
-      // the tab of a chat closed: its conclusions go into project memory (T-176)
-      if (!info.task && !info.parent_session) this.chatNotes.soon();
-    } else if (wasIdleAsleep) {
-      // an idle-asleep session loaded from disk after a server restart: dismissing × marks it killed on disk too (T-312)
-      info.end_reason = END_REASON_KILLED;
+      // the tab of a live or idle-asleep chat closed: its conclusions go into project memory (T-176);
+      // an already-ended chat ran `chatNotes.soon()` when its process exited
+      if ((wasLive || wasIdleAsleep) && !info.task && !info.parent_session) this.chatNotes.soon();
+    } else if (info.state === 'ended') {
+      // an ended or idle-asleep session loaded from disk: dismissing × writes `killed` on disk so
+      // another desktop device does not keep the tab after a server restart (T-312, T-375)
+      dismissOnDisk(info);
       this.persistSession(info);
-      if (!info.task && !info.parent_session) this.chatNotes.soon();
+      if (wasIdleAsleep && !info.task && !info.parent_session) this.chatNotes.soon();
     }
     this.idleSleep.forget(id);
     this.presence.onSessionEnded(id);

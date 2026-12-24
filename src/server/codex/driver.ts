@@ -312,9 +312,6 @@ export class CodexDriver implements AgentDriver {
   }
 
   ended(id: string): void {
-    const s = this.sessions.get(id);
-    if (!s) return;
-    void s.hook('session-end', { reason: 'other' });
     this.sessions.close(id);
   }
 

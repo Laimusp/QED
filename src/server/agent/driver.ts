@@ -151,9 +151,9 @@ export interface AgentDriver {
    * `log` (the App puts who in front).
    */
   adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void; sandbox?: CodexSandbox; onPort?: () => void }): void;
-  /** Its pty exited: SessionEnd (the server's to run), the connection closes. */
+  /** Its pty exited: close the driver session and drop host files (`App.onPtyExit` records the exit state and writes the session file). */
   ended(id: string): void;
-  /** Disconnect intentionally before stopping the host; the exit still runs the normal SessionEnd. */
+  /** Disconnect intentionally before stopping the host; `App.onPtyExit` still records the exit state and reason. */
   prepareClose?(id: string): void;
   /** The sleep at the agent's limit began (`App.registerSleep`): a session whose turn failed on the limit waits for the reset. */
   sleepBegan(): void;

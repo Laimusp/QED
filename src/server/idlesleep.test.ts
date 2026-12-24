@@ -7,7 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  END_REASON_CHAT_CLOSED,
   END_REASON_IDLE,
+  END_REASON_KILLED,
   END_REASON_TASK_CLOSED,
   isIdleAsleep,
   type CreateSessionResponse,
@@ -20,10 +22,13 @@ import { IDLE_ASLEEP_LABEL, idleSleepDuration, sessionStateLabel } from '../shar
 import { hasSessionCrons } from '../shared/schema.js';
 import { readSession, writeSession } from '../shared/store.js';
 import { AgyBackground } from './agy/background.js';
+import type { AgyDriver } from './agy/driver.js';
+import type { CodexDriver } from './codex/driver.js';
 import { journalFile } from './chat/paths.js';
 import { IdleSleepService, type IdleSleepMode } from './idlesleep.js';
 import type { PtyManager } from './pty.js';
 import { startServer, type RunningServer } from './serve.js';
+import { SessionRegistry } from './state.js';
 import {
   FAKE_CLAUDE,
   FakeJournal,
@@ -603,8 +608,175 @@ describe('Idle sleep & transparent wake end-to-end (T-312)', () => {
     // Dismiss sleeping tab
     const del = await api(base, 'DELETE', `/api/sessions/${diskId}`);
     expect(del.status).toBe(200);
-    expect(readSession(root, diskId)?.end_reason).toBe('killed');
+    expect(readSession(root, diskId)?.end_reason).toBe(END_REASON_KILLED);
     expect(isIdleAsleep(srv.app.sessions.get(diskId)!)).toBe(false);
+  });
+
+  it.each(['codex', 'antigravity'] as const)(
+    'T-375: sleeps a %s driven session with real driver.ended and preserves END_REASON_IDLE on disk across restart',
+    async (agent) => {
+      const sid = `55555555-6666-4777-8888-9999999999${agent === 'codex' ? '01' : '02'}`;
+      const stamp = new Date(now).toISOString();
+      const info: SessionInfo = {
+        session_id: sid,
+        task: null,
+        chat: true,
+        agent,
+        cwd: root,
+        cols: 120,
+        rows: 30,
+        worktree: false,
+        state: 'waiting',
+        started: stamp,
+        updated: stamp,
+      };
+      pty.spawn({ id: sid, file: process.execPath, args: [], cwd: root, env: {}, cols: 120, rows: 30 });
+      srv.app.sessions.register(info, root);
+      srv.app.persistSession(info);
+      srv.app.idleSleep.touch(sid, now);
+
+      const driver = srv.app.agents.get(agent)!;
+      const driverSession =
+        agent === 'codex'
+          ? (driver as CodexDriver).sessions.create(sid, 0)
+          : (driver as AgyDriver).sessions.create(sid, 0, { token: 'b'.repeat(64) });
+      expect(driver.has(sid)).toBe(true);
+      const holdsSpy = vi.spyOn(driver, 'holdsIdle').mockReturnValue(false);
+      const endedSpy = vi.spyOn(driver, 'ended');
+      const hookSpy = vi.spyOn(driverSession, 'hook');
+
+      try {
+        now += 241 * 60_000;
+        expect(srv.app.idleSleep.tick()).toEqual([sid]);
+        await waitFor(() => !pty.isLive(sid), 2_000, `${agent} idle sleep`);
+
+        expect(endedSpy).toHaveBeenCalledWith(sid);
+        expect(driver.has(sid)).toBe(false);
+        expect(hookSpy).not.toHaveBeenCalledWith('session-end', expect.anything());
+        expect(isIdleAsleep(srv.app.sessions.get(sid))).toBe(true);
+
+        await sleep(80);
+        const onDisk = readSession(root, sid);
+        expect(onDisk).toMatchObject({ state: 'ended', end_reason: END_REASON_IDLE, agent, chat: true });
+
+        const fresh = new SessionRegistry();
+        fresh.setRoot(root);
+        fresh.applyFile(onDisk!, root, { restart: true });
+        expect(isIdleAsleep(fresh.get(sid))).toBe(true);
+        expect(fresh.get(sid)?.end_reason).toBe(END_REASON_IDLE);
+      } finally {
+        holdsSpy.mockRestore();
+        endedSpy.mockRestore();
+        hookSpy.mockRestore();
+        if (srv.app.sessions.has(sid)) await api(base, 'DELETE', `/api/sessions/${sid}`);
+      }
+    },
+  );
+
+  it('T-375: DELETE /api/sessions/:id writes killed on disk for ended sessions (owned and from disk), preserves crashed and task/chat closed, and skips live unowned', async () => {
+    const notesSpy = vi.spyOn(srv.app.chatNotes, 'soon');
+    try {
+      // 1. Loaded from disk: ended with 'other' -> writes 'killed', no redundant chatNotes
+      const diskEnded = '66666666-1111-4111-8111-111111111101';
+      writeSession(root, {
+        session_id: diskEnded,
+        task: null,
+        chat: true,
+        cwd: root,
+        state: 'ended',
+        started: '2026-12-11T08:00:00.000Z',
+        updated: '2026-12-11T09:00:00.000Z',
+        ended: '2026-12-11T09:00:00.000Z',
+        end_reason: 'other',
+      });
+      srv.app.sessions.applyFile(readSession(root, diskEnded)!, root, { restart: true });
+      notesSpy.mockClear();
+      expect((await api(base, 'DELETE', `/api/sessions/${diskEnded}`)).status).toBe(200);
+      expect(readSession(root, diskEnded)).toMatchObject({ state: 'ended', end_reason: END_REASON_KILLED });
+      expect(notesSpy).not.toHaveBeenCalled();
+
+      // 2. Loaded from disk: crashed with 'exit 2' -> keeps state 'crashed' and diagnostic reason (R11)
+      const diskCrashed = '66666666-1111-4111-8111-111111111102';
+      writeSession(root, {
+        session_id: diskCrashed,
+        task: null,
+        chat: true,
+        cwd: root,
+        state: 'crashed',
+        started: '2026-12-11T08:00:00.000Z',
+        updated: '2026-12-11T09:00:00.000Z',
+        ended: '2026-12-11T09:00:00.000Z',
+        end_reason: 'exit 2',
+      });
+      srv.app.sessions.applyFile(readSession(root, diskCrashed)!, root, { restart: true });
+      expect((await api(base, 'DELETE', `/api/sessions/${diskCrashed}`)).status).toBe(200);
+      expect(readSession(root, diskCrashed)).toMatchObject({ state: 'crashed', end_reason: 'exit 2' });
+
+      // 3. Owned session that already exited normally -> writes 'killed', no redundant chatNotes; crashed keeps reason (R11)
+      const { id: ownedEnded } = await openWaitingChat();
+      pty.exit(ownedEnded, 0);
+      await waitFor(() => !pty.isLive(ownedEnded), 2_000, 'owned exit 0');
+      expect(readSession(root, ownedEnded)?.end_reason).toBe('exit');
+      notesSpy.mockClear();
+      expect((await api(base, 'DELETE', `/api/sessions/${ownedEnded}`)).status).toBe(200);
+      expect(readSession(root, ownedEnded)).toMatchObject({ state: 'ended', end_reason: END_REASON_KILLED });
+      expect(notesSpy).not.toHaveBeenCalled();
+
+      const { id: ownedCrashed } = await openWaitingChat();
+      pty.exit(ownedCrashed, 3);
+      await waitFor(() => !pty.isLive(ownedCrashed), 2_000, 'owned crash');
+      expect(readSession(root, ownedCrashed)).toMatchObject({ state: 'crashed', end_reason: 'exit 3' });
+      notesSpy.mockClear();
+      expect((await api(base, 'DELETE', `/api/sessions/${ownedCrashed}`)).status).toBe(200);
+      expect(readSession(root, ownedCrashed)).toMatchObject({ state: 'crashed', end_reason: 'exit 3' });
+      expect(notesSpy).not.toHaveBeenCalled();
+
+      // 4. Ended sessions with task closed / chat closed keep their specific reason on disk
+      for (const [sid, reason] of [
+        ['66666666-1111-4111-8111-111111111103', END_REASON_TASK_CLOSED],
+        ['66666666-1111-4111-8111-111111111104', END_REASON_CHAT_CLOSED],
+      ] as const) {
+        writeSession(root, {
+          session_id: sid,
+          task: reason === END_REASON_TASK_CLOSED ? 'T-001' : null,
+          ...(reason === END_REASON_CHAT_CLOSED ? { chat: true } : {}),
+          cwd: root,
+          state: 'ended',
+          started: '2026-12-11T08:00:00.000Z',
+          updated: '2026-12-11T09:00:00.000Z',
+          ended: '2026-12-11T09:00:00.000Z',
+          end_reason: reason,
+        });
+        srv.app.sessions.applyFile(readSession(root, sid)!, root, { restart: true });
+        expect((await api(base, 'DELETE', `/api/sessions/${sid}`)).status).toBe(200);
+        expect(readSession(root, sid)?.end_reason).toBe(reason);
+      }
+
+      // 5. Reloading dismissed ended files into a fresh registry after server restart sees END_REASON_KILLED
+      const fresh = new SessionRegistry();
+      fresh.setRoot(root);
+      for (const sid of [diskEnded, ownedEnded]) {
+        fresh.applyFile(readSession(root, sid)!, root, { restart: true });
+        expect(fresh.get(sid)?.end_reason).toBe(END_REASON_KILLED);
+      }
+
+      // 6. Unowned LIVE session removed from board must not be stamped as killed on disk
+      const extLive = '66666666-1111-4111-8111-111111111105';
+      writeSession(root, {
+        session_id: extLive,
+        task: null,
+        cwd: root,
+        state: 'running',
+        started: '2026-12-11T08:00:00.000Z',
+        updated: '2026-12-11T09:00:00.000Z',
+      });
+      srv.app.sessions.applyFile(readSession(root, extLive)!, root);
+      expect((await api(base, 'DELETE', `/api/sessions/${extLive}`)).status).toBe(200);
+      expect(readSession(root, extLive)).toMatchObject({ state: 'running' });
+      expect(readSession(root, extLive)?.end_reason).toBeUndefined();
+    } finally {
+      notesSpy.mockRestore();
+    }
   });
 
   it('PATCH /api/settings updates idle_sleep / idle_sleep_minutes and rejects invalid values', async () => {

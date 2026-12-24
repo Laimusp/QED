@@ -4,7 +4,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { isAgyEffort, isAnswerStyle, isCodexEffort, isIdleAsleep, type HookIngest, type SessionInfo } from '../shared/api.js';
+import { END_REASON_KILLED, END_REASON_SHUTDOWN, isAgyEffort, isAnswerStyle, isCodexEffort, isIdleAsleep, type HookIngest, type SessionInfo } from '../shared/api.js';
 import { apiErrorText, shorten } from '../shared/labels.js';
 import { LIMITS, SESSION_STATES, awaitedWork, isTaskNotification, nowIso, stopAsk, stopFailureState, stopState, type DecisionRecord, type SessionFile, type SessionState, type Task } from '../shared/schema.js';
 import { QED_DIR, findRepoRoot, parseRecordFile, parseRecordText, parseTaskFile, parseTaskText, recordsDir, tasksDir, worktreesDir } from '../shared/store.js';
@@ -15,8 +15,7 @@ import { GitHeadCache } from './gitcache.js';
 import { gitAsync } from './gitasync.js';
 
 export const END_REASON_RESTART = 'server restart';
-export const END_REASON_KILLED = 'killed';
-export const END_REASON_SHUTDOWN = 'server shutdown';
+export { END_REASON_KILLED, END_REASON_SHUTDOWN };
 /** SessionEnd reasons after which the `claude` process keeps running and opens a new session (https://code.claude.com/docs/en/hooks, SessionEnd). */
 export const CONTINUING_END_REASONS: ReadonlySet<string> = new Set(['clear', 'resume']);
 /** Ended sessions kept in `list()` next to the live ones (the files and the registry keep everything). */

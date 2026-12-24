@@ -25,11 +25,14 @@ import { CHAT_TOOL_LABEL, endReasonLabel } from '../shared/labels.js';
 import { claimsDone } from '../shared/schema.js';
 import { looseChatsRoot, readSession } from '../shared/store.js';
 import { ValidationFailure } from '../cli.js';
+import type { AgyDriver } from './agy/driver.js';
 import { closeChat } from './client.js';
+import type { CodexDriver } from './codex/driver.js';
 import { createRequestHandler } from './http.js';
 import type { PtyManager } from './pty.js';
 import { startServer, type RunningServer } from './serve.js';
 import { fakeRunner } from './server-testkit.js';
+import { SessionRegistry } from './state.js';
 import {
   FAKE_CLAUDE,
   FakeJournal,
@@ -261,13 +264,21 @@ describe('Agent self-closing of regular chats (T-335)', () => {
     expect(readSession(looseChatsRoot(home), looseId)?.end_reason).toBe(END_REASON_CHAT_CLOSED);
   });
 
-  it.each(['codex', 'antigravity'] as const)('closes a %s driven chat via driver.prepareClose + pty.kill without /exit or crash', async (agent) => {
+  it.each(['codex', 'antigravity'] as const)('closes a %s driven chat via driver.prepareClose + pty.kill without /exit or crash and preserves END_REASON_CHAT_CLOSED on disk after driver.ended', async (agent) => {
     const sid = `11111111-2222-4333-8444-5555555555${agent === 'codex' ? '01' : '02'}`;
     registerDrivenChat(agent, sid);
     const driver = srv.app.agents.get(agent)!;
+    // Register a real driver session so App.onPtyExit invokes driver.ended(sid) (T-375 regression)
+    const driverSession =
+      agent === 'codex'
+        ? (driver as CodexDriver).sessions.create(sid, 0)
+        : (driver as AgyDriver).sessions.create(sid, 0, { token: 'a'.repeat(64) });
+    expect(driver.has(sid)).toBe(true);
     let busy = true;
     vi.spyOn(driver, 'busy').mockImplementation((id) => (id === sid ? busy : false));
-    const prepareSpy = vi.spyOn(driver, 'prepareClose').mockImplementation(() => undefined);
+    const prepareSpy = vi.spyOn(driver, 'prepareClose');
+    const endedSpy = vi.spyOn(driver, 'ended');
+    const sessionHookSpy = vi.spyOn(driverSession, 'hook');
 
     const call = await mcpPost(base, sid, {
       jsonrpc: '2.0',
@@ -290,10 +301,22 @@ describe('Agent self-closing of regular chats (T-335)', () => {
     await waitFor(() => !pty.isLive(sid), 2_000, `${agent} chat close`);
 
     expect(prepareSpy).toHaveBeenCalledWith(sid);
+    expect(endedSpy).toHaveBeenCalledWith(sid);
+    expect(driver.has(sid)).toBe(false);
+    expect(sessionHookSpy).not.toHaveBeenCalledWith('session-end', expect.anything());
     expect(pty.writes.some((w) => w.id === sid && w.data === '/exit\r')).toBe(false);
     const closed = srv.app.sessions.get(sid)!;
     expect(closed.state).toBe('ended');
     expect(closed.end_reason).toBe(END_REASON_CHAT_CLOSED);
+
+    // Wait briefly to make sure no async hook overwrites the disk file, then verify restart reload
+    await sleep(80);
+    const onDisk = readSession(root, sid);
+    expect(onDisk).toMatchObject({ state: 'ended', end_reason: END_REASON_CHAT_CLOSED, agent });
+    const fresh = new SessionRegistry();
+    fresh.setRoot(root);
+    fresh.applyFile(onDisk!, root, { restart: true });
+    expect(fresh.get(sid)).toMatchObject({ state: 'ended', end_reason: END_REASON_CHAT_CLOSED, agent });
   });
 
   it('CLI closeChat (`qed close-chat`) schedules close and enforces env guardrails', async () => {
