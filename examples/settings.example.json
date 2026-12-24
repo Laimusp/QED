@@ -1,6 +1,7 @@
 {
   "chat_agent": "claude",
   "agent_permissions": "safe",
+  "board_subagents": true,
   "answer_style": "default",
   "time_zone": null,
   "claude_notify": false,

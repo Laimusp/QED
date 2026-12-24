@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseSettingsUpdate } from '../settings.js';
-import { QED_SUBAGENT_RULE } from '../../shared/api.js';
+import { QED_BOARD_SUBAGENT_RULE, QED_SUBAGENT_RULE } from '../../shared/api.js';
 import { settingsFromRaw } from '../../shared/settings.js';
 import { codexCommands, CODEX_CHAT_COMMANDS } from './commands.js';
 import { hookPayload, parseHookOutput } from './hooks.js';
@@ -180,6 +180,12 @@ describe('the style of answers as instructions of Codex', () => {
     expect(threadParams({ cwd: 'C:/r', codex_model: 'gpt-x', answer_style: 'default' }, home)).toEqual({
       cwd: 'C:/r',
       model: 'gpt-x',
+      developerInstructions: QED_BOARD_SUBAGENT_RULE,
+      config: { project_doc_fallback_filenames: ['CLAUDE.md'] },
+    });
+    expect(threadParams({ cwd: 'C:/r', codex_model: 'gpt-x', answer_style: 'default' }, home, undefined, undefined, undefined, undefined, undefined, false, false)).toEqual({
+      cwd: 'C:/r',
+      model: 'gpt-x',
       developerInstructions: QED_SUBAGENT_RULE,
       config: { project_doc_fallback_filenames: ['CLAUDE.md'] },
     });
@@ -189,13 +195,13 @@ describe('the style of answers as instructions of Codex', () => {
     fs.writeFileSync(path.join(home, 'output-styles', 'sut.md'), '---\nname: Sut\ndescription: x\n---\n# Стиль «Суть»\nПлотный ответ.\n');
     const adhd = threadParams({ cwd: 'C:/r', answer_style: 'adhd' }, home);
     expect(adhd.developerInstructions).toBe(
-      `${QED_SUBAGENT_RULE}\n\nСтиль ответов человеку (QED — отменяет стили по умолчанию из CLAUDE.md/AGENTS.md и шаблон 6-строчного старта):\n# Стиль «СДВГ»\nКарточка до 3 строк.`,
+      `${QED_BOARD_SUBAGENT_RULE}\n\nСтиль ответов человеку (QED — отменяет стили по умолчанию из CLAUDE.md/AGENTS.md и шаблон 6-строчного старта):\n# Стиль «СДВГ»\nКарточка до 3 строк.`,
     );
     const sut = threadParams({ cwd: 'C:/r', answer_style: 'sut' }, home);
     expect(sut.developerInstructions).toBe(
-      `${QED_SUBAGENT_RULE}\n\nСтиль ответов человеку (QED — отменяет стили по умолчанию из CLAUDE.md/AGENTS.md):\n# Стиль «Суть»\nПлотный ответ.`,
+      `${QED_BOARD_SUBAGENT_RULE}\n\nСтиль ответов человеку (QED — отменяет стили по умолчанию из CLAUDE.md/AGENTS.md):\n# Стиль «Суть»\nПлотный ответ.`,
     );
-    expect(threadParams({ cwd: 'C:/r', answer_style: 'default' }, home).developerInstructions).toBe(QED_SUBAGENT_RULE);
+    expect(threadParams({ cwd: 'C:/r', answer_style: 'default' }, home).developerInstructions).toBe(QED_BOARD_SUBAGENT_RULE);
   });
 
   it('T-351: omits /qed-visual lines from SDVG instructions when qed-visual is disabled', () => {
@@ -217,21 +223,21 @@ describe('the style of answers as instructions of Codex', () => {
   });
 
   it('T-367: includes CODEX_PROFILE_SUBAGENT_RULE only when profile uses custom delivery and subagents are allowed', () => {
-    const plain = threadParams({ cwd: 'C:/r', answer_style: 'default' }, home, undefined, undefined, undefined, undefined, undefined, false);
+    const plain = threadParams({ cwd: 'C:/r', answer_style: 'default' }, home, undefined, undefined, undefined, undefined, undefined, false, false);
     expect(plain.developerInstructions).toBe(QED_SUBAGENT_RULE);
     expect(plain.developerInstructions).not.toContain(CODEX_PROFILE_SUBAGENT_RULE);
 
-    const customMain = threadParams({ cwd: 'C:/r', answer_style: 'default' }, home, undefined, undefined, undefined, undefined, undefined, true);
+    const customMain = threadParams({ cwd: 'C:/r', answer_style: 'default' }, home, undefined, undefined, undefined, undefined, undefined, true, false);
     expect(customMain.developerInstructions).toContain(QED_SUBAGENT_RULE);
     expect(customMain.developerInstructions).toContain(CODEX_PROFILE_SUBAGENT_RULE);
 
-    const customChildDepth1 = threadParams({ cwd: 'C:/r', answer_style: 'default', parent_session: 'p1', subagent_depth: 1 }, home, 'workspace-write', undefined, undefined, undefined, undefined, true);
+    const customChildDepth1 = threadParams({ cwd: 'C:/r', answer_style: 'default', parent_session: 'p1', subagent_depth: 1 }, home, 'workspace-write', undefined, undefined, undefined, undefined, true, false);
     expect(customChildDepth1.developerInstructions).toBe(CODEX_PROFILE_SUBAGENT_RULE);
 
-    const customReadOnly = threadParams({ cwd: 'C:/r', answer_style: 'default', parent_session: 'p1', subagent_depth: 1 }, home, 'read-only', undefined, undefined, undefined, undefined, true);
+    const customReadOnly = threadParams({ cwd: 'C:/r', answer_style: 'default', parent_session: 'p1', subagent_depth: 1 }, home, 'read-only', undefined, undefined, undefined, undefined, true, false);
     expect(customReadOnly.developerInstructions).toBeUndefined();
 
-    const customMaxDepth = threadParams({ cwd: 'C:/r', answer_style: 'default', parent_session: 'p1', subagent_depth: 2 }, home, 'workspace-write', undefined, undefined, undefined, undefined, true);
+    const customMaxDepth = threadParams({ cwd: 'C:/r', answer_style: 'default', parent_session: 'p1', subagent_depth: 2 }, home, 'workspace-write', undefined, undefined, undefined, undefined, true, false);
     expect(customMaxDepth.developerInstructions).toBeUndefined();
   });
 });

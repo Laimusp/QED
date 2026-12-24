@@ -1132,6 +1132,8 @@ export interface BoardSettings extends Record<LaunchAgentSetting, AgentKind | nu
   blocked_mcps?: string[];
   /** T-351: optional built-in QED skills disabled across Claude Code, Codex and Antigravity; core skills can never be disabled */
   disabled_skills?: OptionalSkillName[];
+  /** T-373: route ordinary subagents in Claude Code, Codex and Antigravity through live QED board subagents (MCP `qed`); on by default */
+  board_subagents?: boolean;
   git_skip_hooks?: boolean;
   git_trust_directories?: boolean;
   updates_enabled?: boolean;
@@ -3954,6 +3956,10 @@ export interface SubagentCallDeliveryRequest {
   engine?: 'claude' | 'antigravity';
   /** true when target subagent does not inherit parent's system prompt (Antigravity non-`self` subagents) */
   external_system_prompt?: boolean;
+  /** T-373: built-in tool name (`invoke_subagent`, `send_message`, `swarm`, `Agent`, `Task`, `SendMessage`) */
+  tool?: string;
+  /** T-373: built-in subagent type (`TypeName` in Antigravity, `subagent_type` in Claude Code) */
+  subagent_type?: string;
 }
 
 export interface SubagentCallDeliveryResponse {
@@ -3963,6 +3969,10 @@ export interface SubagentCallDeliveryResponse {
   text: string;
   /** temporary file path created when `send_mode=file`, if any */
   file?: string;
+  /** T-373: true when ordinary built-in subagents are blocked in favor of live QED board subagents */
+  deny?: boolean;
+  /** T-373: explanation instructing the model to invoke QED board subagents instead */
+  reason?: string;
 }
 
 // ---------- hooks → server --------------------------------------------------
@@ -4236,9 +4246,55 @@ export const qedMcpToolName = (tool: QedMcpTool): string => `mcp__${QED_MCP_SERV
 /** Streamable HTTP MCP URL for a live QED session (`http://127.0.0.1:<port>/mcp?session=<id>`). */
 export const qedMcpUrl = (port: number, sessionId: string): string => `http://${DEFAULT_HOST}:${port}${ROUTES.mcp}?session=${encodeURIComponent(sessionId)}`;
 
-/** Explain how to launch a visible child without disabling third-party MCP servers. */
+/** Explain how to launch a visible child without disabling third-party MCP servers (when `board_subagents` is off). */
 export const QED_SUBAGENT_RULE =
   'Чтобы открыть субагента в отдельном чате доски QED, используй MCP `qed` (`call_agent`, `start_agent`, `wait_agent`, `list_agents`) или команду `qed agent` (список — `qed agent --list`).';
+
+/** Mandatory board-subagent rule injected when `board_subagents` is enabled (default, T-373). */
+export const QED_BOARD_SUBAGENT_RULE =
+  'В настройках доски QED включён приоритет субагентов доски: всех обычных субагентов (включая свою модель и свою среду) обязательно запускай через живых субагентов доски — MCP `qed` (`call_agent`, `start_agent`, `wait_agent`, `list_agents`) или команду `qed agent` (список — `qed agent --list`), а не встроенные субагенты программы (`Agent`/`Task`, `invoke_subagent`, `spawn_agent`). ' +
+  'Если не указывать `agent` и `model`, откроется живой субагент текущей среды и модели с наследованием профиля; для чтения передай `mode: "plan"`. ' +
+  'Специальные встроенные субагенты, которые текстовый субагент не заменит (например, `image-generator` в Antigravity), оставляй встроенными.';
+
+/** Returns the session subagent routing rule according to `board_subagents`. */
+export function qedSubagentRule(boardSubagents = true): string {
+  return boardSubagents ? QED_BOARD_SUBAGENT_RULE : QED_SUBAGENT_RULE;
+}
+
+/** Special built-in Antigravity subagent `TypeName` values that a text board subagent cannot replace (T-373). */
+export const AGY_BUILTIN_SUBAGENT_EXCEPTIONS = ['image-generator', 'browser-subagent', 'browser_subagent'] as const;
+
+/** Special built-in Claude Code `subagent_type` values reserved for internal non-general flows (T-373). */
+export const CLAUDE_BUILTIN_SUBAGENT_EXCEPTIONS = ['statusline-setup'] as const;
+
+/** True when an Antigravity `invoke_subagent` `TypeName` must always remain built-in (never blocked or transformed). */
+export function isAgyBuiltinSubagentException(typeName: string | undefined): boolean {
+  const norm = typeName?.trim().toLowerCase() ?? '';
+  return !!norm && (AGY_BUILTIN_SUBAGENT_EXCEPTIONS as readonly string[]).includes(norm);
+}
+
+/** True when a Claude Code `Agent`/`Task` `subagent_type` must always remain built-in (never blocked by board priority). */
+export function isClaudeBuiltinSubagentException(subagentType: string | undefined): boolean {
+  const norm = subagentType?.trim().toLowerCase() ?? '';
+  return !!norm && (CLAUDE_BUILTIN_SUBAGENT_EXCEPTIONS as readonly string[]).includes(norm);
+}
+
+/** Denial explanation for ordinary Antigravity `invoke_subagent` calls when `board_subagents` is enabled (T-373). */
+export const AGY_BOARD_SUBAGENT_DENY_REASON =
+  'В настройках доски QED включён приоритет субагентов доски: обычные встроенные субагенты отключены. ' +
+  'Запусти живого субагента доски через MCP `qed`: `call_agent` (один запуск с ожиданием), `start_agent` + `wait_agent` (параллельно или в фоне), `list_agents` (модели и роли). ' +
+  'Если не указывать `agent` и `model`, откроется субагент текущей среды и модели с наследованием профиля; для чтения передай `mode: "plan"`. ' +
+  'Если MCP `qed` недоступен, используй команду `qed agent`. Специальные встроенные субагенты (например, `image-generator`) остаются доступны как обычно.';
+
+/** Denial explanation for ordinary Claude Code `Agent`/`Task` calls when `board_subagents` is enabled (T-373). */
+export const CLAUDE_BOARD_SUBAGENT_DENY_REASON =
+  'В настройках доски QED включён приоритет субагентов доски: обычные встроенные субагенты (`Agent`/`Task`) отключены. ' +
+  'Запусти живого субагента доски через MCP `qed`: `mcp__qed__call_agent` (запуск с ожиданием), `mcp__qed__start_agent` + `mcp__qed__wait_agent` (параллельно или в фоне), `mcp__qed__list_agents` (модели и роли; при отложенной загрузке найди их через `ToolSearch` по `mcp__qed__`). ' +
+  'Если не указывать `agent` и `model`, откроется субагент текущей среды и модели с наследованием профиля; для чтения передай `mode: "plan"`. Запасной вариант — команда `qed agent`.';
+
+/** Denial explanation when a child subagent already reached `SUBAGENT_DEPTH_MAX` (no MCP bridge attached, T-373). */
+export const BOARD_SUBAGENT_DEPTH_DENY_REASON =
+  `Достигнута максимальная глубина вложенности субагентов доски QED (${SUBAGENT_DEPTH_MAX}): запуск новых встроенных и дочерних субагентов запрещён — выполни задачу напрямую в текущем агенте.`;
 
 /** Per-session hooks, opt-in MCP exclusions and optional QED style. Default leaves the owner's outputStyle alone. */
 export function sessionSettings(agentsCommand: string, port?: number, style?: AnswerStyle, statusCommand?: string, blockedMcps?: readonly string[]): string {
@@ -4286,7 +4342,7 @@ export function chatHooks(port: number): Record<string, unknown> {
   return {
     MessageDisplay: [{ hooks: [hook(ROUTES.hookDisplay, DISPLAY_HOOK_TIMEOUT_S)] }],
     PreToolUse: [
-      ...['AskUserQuestion', 'ExitPlanMode'].map((matcher) => ({ matcher, hooks: [hook(ROUTES.hookAsk, ASK_HOOK_TIMEOUT_S)] })),
+      ...['AskUserQuestion', 'ExitPlanMode', 'Agent', 'Task'].map((matcher) => ({ matcher, hooks: [hook(ROUTES.hookAsk, ASK_HOOK_TIMEOUT_S)] })),
       // no matcher — every tool
       { hooks: [hook(ROUTES.hookGate, GATE_HOOK_TIMEOUT_S)] },
     ],

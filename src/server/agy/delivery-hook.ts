@@ -1,19 +1,24 @@
 /**
- * Standalone Antigravity PreToolUse command for built-in subagent prompt delivery (T-367).
- * Intercepts `invoke_subagent`, `send_message` and `swarm` (action: `add`), asks the running QED board server
- * (`POST /hook/subagent-call` using `QED_PORT` and `QED_SESSION`) to apply the session's active profile
- * (`layout_switch` and/or `send_mode=file`) and record readable originals in `MessageOriginals`.
+ * Standalone Antigravity PreToolUse command for board subagent priority (T-373) and built-in subagent prompt
+ * delivery (T-367). Intercepts `invoke_subagent`, `send_message` and `swarm` (action: `add`), asks the running QED
+ * board server (`POST /hook/subagent-call` using `QED_PORT` and `QED_SESSION`) whether ordinary built-in subagents
+ * should be denied in favor of QED live subagents (MCP `qed`), and otherwise applies the session's active profile
+ * (`layout_switch` and/or `send_mode=file`) and records readable originals in `MessageOriginals`.
  *
- * Fail-open: any missing env, unreachable server, invalid JSON, skipped tool (`image-generator`), or plain profile
- * writes `{}\n` and exits 0 so Antigravity proceeds untouched.
+ * Special built-in subagents (`image-generator`, `browser-subagent`, `browser_subagent`) are always skipped cleanly
+ * (`{}`) so they stay built-in and untouched.
+ * Fail-open: any missing env, unreachable server, invalid JSON, skipped tool, or plain profile writes `{}\n` and
+ * exits 0 so Antigravity proceeds untouched.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  AGY_BOARD_SUBAGENT_DENY_REASON,
   CHAT_SESSION_HEADER,
   DEFAULT_HOST,
   ROUTES,
+  isAgyBuiltinSubagentException,
   type SubagentCallDeliveryRequest,
   type SubagentCallDeliveryResponse,
 } from '../../shared/api.js';
@@ -21,7 +26,8 @@ import {
 export type AgySubagentDeliver = (req: SubagentCallDeliveryRequest) => Promise<SubagentCallDeliveryResponse>;
 
 export interface AgyDeliveryHookOutput {
-  decision?: 'allow';
+  decision?: 'allow' | 'deny';
+  reason?: string;
   overwrite?: Record<string, unknown>;
 }
 
@@ -42,6 +48,14 @@ async function deliverViaBoard(port: number, session: string, req: SubagentCallD
     });
     if (!res.ok) return { transformed: false, text: req.text };
     const data = (await res.json()) as Partial<SubagentCallDeliveryResponse>;
+    if (data && data.deny === true) {
+      return {
+        transformed: false,
+        text: req.text,
+        deny: true,
+        ...(typeof data.reason === 'string' && data.reason.trim() ? { reason: data.reason.trim() } : {}),
+      };
+    }
     if (data && data.transformed === true && typeof data.text === 'string') {
       return { transformed: true, text: data.text, ...(typeof data.file === 'string' ? { file: data.file } : {}) };
     }
@@ -51,7 +65,7 @@ async function deliverViaBoard(port: number, session: string, req: SubagentCallD
   return { transformed: false, text: req.text };
 }
 
-/** Evaluates one Antigravity PreToolUse payload and returns `{ decision: 'allow', overwrite }` or `{}`. */
+/** Evaluates one Antigravity PreToolUse payload and returns `{ decision: 'deny', reason }`, `{ decision: 'allow', overwrite }` or `{}`. */
 export async function evaluateAgyDeliveryHook(
   stdinText: string,
   env: NodeJS.ProcessEnv,
@@ -84,21 +98,24 @@ export async function evaluateAgyDeliveryHook(
         : typeof args.typeName === 'string'
           ? args.typeName.trim()
           : '';
-    // Nano Banana image model has no file-reading tools or QWERTY decoding capability.
-    if (typeName.toLowerCase() === 'image-generator') return {};
+    // Special built-in subagents (Nano Banana image-generator, browser subagent) must always stay built-in.
+    if (isAgyBuiltinSubagentException(typeName)) return {};
     const key = typeof args.Prompt === 'string' ? 'Prompt' : typeof args.prompt === 'string' ? 'prompt' : null;
-    if (!key) return {};
-    const prompt = args[key] as string;
-    if (!prompt.trim()) return {};
+    const prompt = key ? (args[key] as string) : '';
     const external = Boolean(typeName && typeName.toLowerCase() !== 'self');
     const res = await runDeliver({
       text: prompt,
       original: prompt,
       ...(cwd ? { cwd } : {}),
       engine: 'antigravity',
+      tool: 'invoke_subagent',
+      ...(typeName ? { subagent_type: typeName } : {}),
       ...(external ? { external_system_prompt: true } : {}),
     });
-    if (res.transformed && res.text !== prompt) {
+    if (res.deny === true) {
+      return { decision: 'deny', reason: res.reason || AGY_BOARD_SUBAGENT_DENY_REASON };
+    }
+    if (key && prompt.trim() && res.transformed && res.text !== prompt) {
       return { decision: 'allow', overwrite: { [key]: res.text } };
     }
     return {};
@@ -114,6 +131,7 @@ export async function evaluateAgyDeliveryHook(
       original: msg,
       ...(cwd ? { cwd } : {}),
       engine: 'antigravity',
+      tool: 'send_message',
     });
     if (res.transformed && res.text !== msg) {
       return { decision: 'allow', overwrite: { [key]: res.text } };
@@ -131,6 +149,7 @@ export async function evaluateAgyDeliveryHook(
         original: args.brief,
         ...(cwd ? { cwd } : {}),
         engine: 'antigravity',
+        tool: 'swarm',
         external_system_prompt: true,
       });
       if (res.transformed && res.text !== args.brief) {
@@ -148,6 +167,7 @@ export async function evaluateAgyDeliveryHook(
             original: item,
             ...(cwd ? { cwd } : {}),
             engine: 'antigravity',
+            tool: 'swarm',
             external_system_prompt: true,
           });
           if (res.transformed && res.text !== item) {

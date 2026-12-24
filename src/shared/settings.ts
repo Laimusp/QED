@@ -128,6 +128,8 @@ export function settingsFromRaw(raw: Record<string, unknown>): BoardSettings {
     agent_permissions: raw.agent_permissions === 'full' ? 'full' : 'safe',
     blocked_mcps: Array.isArray(raw.blocked_mcps) ? [...new Set(raw.blocked_mcps.filter(validMcpName))].slice(0, 100) : [],
     disabled_skills: Array.isArray(raw.disabled_skills) ? [...new Set(raw.disabled_skills.filter(isOptionalSkill))] : [],
+    // on unless switched off (T-373): ordinary subagents across Claude Code, Codex and Antigravity route to live QED board subagents
+    board_subagents: raw.board_subagents !== false,
     git_skip_hooks: raw.git_skip_hooks === true,
     git_trust_directories: raw.git_trust_directories === true,
     updates_enabled: raw.updates_enabled !== false,

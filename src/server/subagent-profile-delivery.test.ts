@@ -631,6 +631,8 @@ describe('T-367: HTTP /hook/subagent-call, live profile switching, and readable 
     dirs.push(repo);
     const home = tmpDir('qed-t367-http-home-');
     const settingsFile = path.join(home, 'settings.json');
+    // Built-in ordinary subagents run when `board_subagents` priority is disabled (T-373)
+    writeSettings({ board_subagents: false }, settingsFile);
 
     const pAgyBoth = createProfile(
       { name: 'Agy оба', agent: 'antigravity', model: 'gemini-4-neon', prompt: 'Инструкции', layout_switch: true, send_mode: 'file' },

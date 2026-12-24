@@ -391,6 +391,81 @@ describe('the themes of the app (T-102 → T-188)', () => {
     expect(count(oldSrv, /data-state="unknown"/g)).toBe(5);
     expect(count(oldSrv, /disabled=""/g)).toBe(5);
   });
+
+  it('T-373: «Сессии» renders «Субагенты через доску QED» quiet switch on PC and permitted device, hides it on unpermitted device and old server', () => {
+    const sessionsOnly = SETTINGS_THEMES.filter((t) => t.id === 'claude');
+    setState({
+      settings: {
+        settings: {
+          agent_permissions: 'safe',
+          board_subagents: true,
+          blocked_mcps: [],
+          time_zone: null,
+          agy_bridge_family: null,
+        },
+      } as unknown as SettingsResponse,
+    });
+    const onHtml = html({ themes: sessionsOnly, current: 'claude' });
+    expect(onHtml).toContain('Субагенты через доску QED');
+    expect(onHtml).toMatch(/role="switch" aria-checked="true" aria-label="Субагенты через доску QED" data-state="on"/);
+
+    setState({
+      settings: {
+        settings: {
+          agent_permissions: 'safe',
+          board_subagents: false,
+          blocked_mcps: [],
+          time_zone: null,
+          agy_bridge_family: null,
+        },
+      } as unknown as SettingsResponse,
+    });
+    const offHtml = html({ themes: sessionsOnly, current: 'claude' });
+    expect(offHtml).toMatch(/role="switch" aria-checked="false" aria-label="Субагенты через доску QED" data-state="off"/);
+
+    // Paired device WITHOUT settings permission does not see the toggle
+    resetAccess({
+      phase: 'board',
+      me: {
+        where: 'device',
+        remote_url: 'https://board.example.org',
+        device: {
+          id: 'phone',
+          name: 'Телефон',
+          added: '',
+          last_seen: null,
+          online: true,
+          push: false,
+          permissions: { board: true, files: false, commands: false, settings: false },
+        },
+      },
+    });
+    expect(html({ themes: sessionsOnly, current: 'claude' })).not.toContain('Субагенты через доску QED');
+
+    // Paired device WITH settings permission sees the toggle
+    resetAccess({
+      phase: 'board',
+      me: {
+        where: 'device',
+        remote_url: 'https://board.example.org',
+        device: {
+          id: 'mac',
+          name: 'MacBook',
+          added: '',
+          last_seen: null,
+          online: true,
+          push: false,
+          permissions: { board: true, files: false, commands: false, settings: true },
+        },
+      },
+    });
+    expect(html({ themes: sessionsOnly, current: 'claude' })).toContain('Субагенты через доску QED');
+
+    // Old server without board_subagents omits the row cleanly
+    resetAccess();
+    setState({ settings: { settings: { agent_permissions: 'safe' } } as unknown as SettingsResponse });
+    expect(html({ themes: sessionsOnly, current: 'claude' })).not.toContain('Субагенты через доску QED');
+  });
 });
 
 describe('the store: the open theme', () => {

@@ -731,4 +731,26 @@ describe('T-211: the model of linking and of the sessions — the chat menu’s 
     expect(getState().settings?.settings.limits_hidden_agents).toEqual(['codex']);
     expect(getState().toasts.at(-1)?.message).toBe('Настройка отображения лимитов не сохранена: нужно право Настройки');
   });
+
+  it('T-373: choose({ board_subagents }) patches setting and surfaces dedicated failure toast', async () => {
+    const full = resp(null, 'max', { board_subagents: true });
+    get.mockResolvedValueOnce(full);
+    await loadSettings();
+
+    patch.mockImplementation(async (u: SettingsUpdate) => {
+      const cur = getState().settings ?? full;
+      return { ...cur, settings: { ...cur.settings, ...u } };
+    });
+
+    choose({ board_subagents: false });
+    expect(patch).toHaveBeenLastCalledWith({ board_subagents: false });
+    await tick();
+    expect(getState().settings?.settings.board_subagents).toBe(false);
+
+    patch.mockRejectedValueOnce(new ApiError(403, 'нужно право Настройки'));
+    choose({ board_subagents: true });
+    await tick();
+    expect(getState().settings?.settings.board_subagents).toBe(false);
+    expect(getState().toasts.at(-1)?.message).toBe('Приоритет субагентов доски не сохранён: нужно право Настройки');
+  });
 });

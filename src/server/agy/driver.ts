@@ -92,14 +92,17 @@ export class AgyDriver implements AgentDriver {
     const app: AgyApp = {
       ...host,
       hookEnv: (info) => hostEnv(info, host.port(), process.env, host.settingsFile),
-      sessionParams: (info, readOnly) =>
-        sessionParams(info, undefined, {
+      sessionParams: (info, readOnly) => {
+        const s = readSettings(host.settingsFile);
+        return sessionParams(info, undefined, {
           readOnly,
           profilePrompt: host.profilePrompt?.(info),
           rolesPrompt: host.rolesPrompt?.(info),
           mcpServers: agyMcpServersFor(info, host.port(), readOnly),
-          disabledSkills: readSettings(host.settingsFile).disabled_skills,
-        }),
+          disabledSkills: s.disabled_skills,
+          boardSubagents: s.board_subagents !== false,
+        });
+      },
     };
     this.sessions = new AgySessions(app);
   }
@@ -243,6 +246,7 @@ export class AgyDriver implements AgentDriver {
       rolesPrompt: app.rolesPromptOf(info),
       mcpServers: agyMcpServersFor(info, app.port, readOnly),
       disabledSkills: chosen.disabled_skills,
+      boardSubagents: chosen.board_subagents !== false,
     });
     const opening = this.sessions.start(id, params, {
       conversation: opts.conversation,

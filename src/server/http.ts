@@ -466,6 +466,12 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
       sendJson(res, 200, subDecision);
       return;
     }
+    // T-373: when board_subagents is enabled, deny ordinary built-in Agent/Task calls on Claude Code board sessions.
+    const boardSubDecision = app.boardSubagentHookDecision(chatSessionHeader(req), body);
+    if (boardSubDecision) {
+      sendJson(res, 200, boardSubDecision);
+      return;
+    }
     // the plan's PermissionRequest (after its held PreToolUse): the board's decision at once, never held
     const decided = app.chatPlanPermission(chatSessionHeader(req), body);
     if (decided) {

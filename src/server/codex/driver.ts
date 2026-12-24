@@ -21,7 +21,7 @@ import { readProviders } from '../providers/store.js';
 import { PtySpawnError } from '../pty.js';
 import { readSettings } from '../settings.js';
 import { codexCommands } from './commands.js';
-import { CODEX_PROFILE_SUBAGENT_RULE, disabledMcpArgs, readOnlyMcpArgs, freePort, hostEnv, hostLaunch, qedCodexMcpArgs, styleInstructions, threadParams, writeHostSpec } from './launch.js';
+import { CODEX_DISABLE_SUBAGENTS_FLAGS, CODEX_PROFILE_SUBAGENT_RULE, disabledMcpArgs, readOnlyMcpArgs, freePort, hostEnv, hostLaunch, qedCodexMcpArgs, styleInstructions, threadParams, writeHostSpec } from './launch.js';
 import { allowedCodexSandbox, type CodexSandbox } from './policy.js';
 import { CodexSessions, codexChatFile } from './registry.js';
 
@@ -55,7 +55,7 @@ export function restyleText(style: AnswerStyle, disabledSkills: readonly Optiona
 export function codexProfileText(
   next: ModelProfile | null,
   hadPrompt: boolean,
-  opts: { hadCustomDelivery?: boolean; noPrompt?: boolean; allowSubagents?: boolean } = {},
+  opts: { hadCustomDelivery?: boolean; noPrompt?: boolean; allowSubagents?: boolean; boardSubagents?: boolean } = {},
 ): string | null {
   const parts: string[] = [];
   const text = !opts.noPrompt && profileUsesBackgroundPrompt(next) ? next!.prompt.trim() : '';
@@ -63,7 +63,7 @@ export function codexProfileText(
   else if (hadPrompt) parts.push('QED: прежние инструкции профиля больше не действуют — работай без них.');
   const nextCustom = opts.allowSubagents !== false && !!next && (profileLayoutSwitch(next) || profileSendMode(next) === 'file');
   if (nextCustom) parts.push(CODEX_PROFILE_SUBAGENT_RULE);
-  else if (opts.hadCustomDelivery) {
+  else if (opts.hadCustomDelivery && opts.boardSubagents !== true) {
     parts.push('QED: ограничение на встроенных субагентов Codex снято — прежний режим раскладки/файловой отправки профиля больше не действует.');
   }
   return parts.length ? parts.join('\n\n') : null;
@@ -139,12 +139,14 @@ export class CodexDriver implements AgentDriver {
       if (opts.gone?.()) return false;
       env = hostEnv(info, app.port, process.env, network);
       port = await freePort();
+      const boardSubagents = chosen.board_subagents !== false;
       const attachMcp = app.port > 0 && sandbox !== 'read-only' && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
       const providerArgs = codexProviderArgs(providers, serviceOf, bridgeBase(app.port), selfCommand(), id);
       const serverArgs = [
         ...providerArgs,
         '-c', `sandbox_mode="${sandbox}"`, '-c', `approval_policy="${full ? 'never' : 'on-request'}"`,
         ...(sandbox === 'read-only' ? await readOnlyMcpArgs(info.cwd, env) : disabledMcpArgs(chosen.blocked_mcps)),
+        ...(boardSubagents ? CODEX_DISABLE_SUBAGENTS_FLAGS : []),
         ...(attachMcp ? qedCodexMcpArgs(app.port, id, full) : []),
       ];
       spec = writeHostSpec(id, port, serverArgs, { tuiArgs: providerArgs, headless: opts.headless });
@@ -180,9 +182,10 @@ export class CodexDriver implements AgentDriver {
     app.startChat(info);
     const profilePrompt = opts.noPrompt || !profileUsesBackgroundPrompt(prof) ? undefined : prof?.prompt;
     const customDelivery = !!prof && (profileLayoutSwitch(prof) || profileSendMode(prof) === 'file');
+    const boardSubagents = chosen.board_subagents !== false;
     const opening = this.sessions.start(
       id,
-      threadParams(info, undefined, sandbox, profilePrompt, app.rolesPromptOf(info), undefined, chosen.disabled_skills, customDelivery),
+      threadParams(info, undefined, sandbox, profilePrompt, app.rolesPromptOf(info), undefined, chosen.disabled_skills, customDelivery, boardSubagents),
       { thread, prompt: out?.text, onPromptFailed: out?.rollback },
     ).catch((e: unknown) => {
       const why = (e as Error).message;

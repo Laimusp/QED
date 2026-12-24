@@ -8,8 +8,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  AGY_BOARD_SUBAGENT_DENY_REASON,
+  BOARD_SUBAGENT_DEPTH_DENY_REASON,
   CHAT_HISTORY_MAX,
   CHAT_SEND_MAX,
+  CLAUDE_BOARD_SUBAGENT_DENY_REASON,
   END_REASON_CHAT_CLOSED,
   END_REASON_IDLE,
   END_REASON_TASK_CLOSED,
@@ -25,7 +28,9 @@ import {
   agentOf,
   capsOf,
   isAgentKind,
+  isAgyBuiltinSubagentException,
   isAgyEffort,
+  isClaudeBuiltinSubagentException,
   isCodexEffort,
   isDrivenAgent,
   isIdleAsleep,
@@ -4084,21 +4089,85 @@ export class App extends EventEmitter {
   }
 
   /**
-   * Applies the active profile's outgoing message transforms (`layout_switch` and/or `send_mode=file`) to a built-in
-   * engine subagent prompt (`POST /hook/subagent-call`, T-367): Antigravity (`invoke_subagent`/`send_message`/`swarm`)
-   * and Claude Code (`Agent`/`Task`/`SendMessage`). Records readable originals in `this.originals` (RAM + disk).
+   * Returns a denial explanation when `board_subagents` is enabled and an engine tries to invoke an ordinary
+   * built-in subagent instead of QED's live board subagents (`MCP qed` / `qed agent`), or `null` when allowed
+   * (switch off, special built-in exception such as Antigravity `image-generator`, or non-spawn tool like `SendMessage`).
+   */
+  boardSubagentDenial(
+    info: Pick<SessionInfo, 'subagent_depth'>,
+    engine: 'claude' | 'antigravity' | undefined,
+    tool: string | undefined,
+    subagentType: string | undefined,
+  ): string | null {
+    if (readSettings(this.settingsFile).board_subagents === false) return null;
+    if (engine === 'antigravity' && tool === 'invoke_subagent') {
+      if (isAgyBuiltinSubagentException(subagentType)) return null;
+      return (info.subagent_depth ?? 0) >= SUBAGENT_DEPTH_MAX ? BOARD_SUBAGENT_DEPTH_DENY_REASON : AGY_BOARD_SUBAGENT_DENY_REASON;
+    }
+    if (engine === 'claude' && (tool === 'Agent' || tool === 'Task')) {
+      if (isClaudeBuiltinSubagentException(subagentType)) return null;
+      return (info.subagent_depth ?? 0) >= SUBAGENT_DEPTH_MAX ? BOARD_SUBAGENT_DEPTH_DENY_REASON : CLAUDE_BOARD_SUBAGENT_DENY_REASON;
+    }
+    return null;
+  }
+
+  /**
+   * `POST /hook/ask` guard for top-level and child Claude Code sessions (T-373): denies ordinary `Agent`/`Task`
+   * PreToolUse calls when `board_subagents` is enabled, even if `~/.claude/settings.json` lacks `qed hook agent-call`.
+   * Never returns `updatedInput`, so it cannot race with `qed hook agent-call` when allowed.
+   */
+  boardSubagentHookDecision(header: string | undefined, body: unknown): HookAnswer | null {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const b = body as Record<string, unknown>;
+    const event = typeof b.hook_event_name === 'string' ? b.hook_event_name : 'PreToolUse';
+    if (event !== 'PreToolUse') return null;
+    const tool = typeof b.tool_name === 'string' ? b.tool_name.trim() : '';
+    if (tool !== 'Agent' && tool !== 'Task') return null;
+    let info: SessionInfo | undefined;
+    for (const raw of [header, claudeSessionOf(body)]) {
+      if (!raw) continue;
+      const owner = this.sessions.resolve(raw);
+      const found = this.sessions.get(owner);
+      if (found) {
+        info = found;
+        break;
+      }
+    }
+    if (!info) return null;
+    const input = b.tool_input && typeof b.tool_input === 'object' && !Array.isArray(b.tool_input)
+      ? (b.tool_input as Record<string, unknown>)
+      : null;
+    const subagentType = typeof input?.subagent_type === 'string' ? input.subagent_type.trim() : undefined;
+    const reason = this.boardSubagentDenial(info, 'claude', tool, subagentType);
+    if (!reason) return null;
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+  }
+
+  /**
+   * Applies board-subagent priority blocking (T-373) and the active profile's outgoing message transforms
+   * (`layout_switch` and/or `send_mode=file`, T-367) to a built-in engine subagent call (`POST /hook/subagent-call`):
+   * Antigravity (`invoke_subagent`/`send_message`/`swarm`) and Claude Code (`Agent`/`Task`/`SendMessage`).
+   * Records readable originals in `this.originals` (RAM + disk) when transformed.
    */
   async prepareSubagentCall(header: string | undefined, raw: unknown): Promise<SubagentCallDeliveryResponse> {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { transformed: false, text: '' };
     const body = raw as Partial<SubagentCallDeliveryRequest>;
     const text = typeof body.text === 'string' ? body.text : '';
     const original = typeof body.original === 'string' && body.original ? body.original : text;
-    if (!text.trim() || isChatCommand(original) || !header) return { transformed: false, text };
+    if (!header) return { transformed: false, text };
     const owner = this.sessions.resolve(header);
     const info = this.sessions.get(owner);
     if (!info) return { transformed: false, text };
     // Read-only children are denied subagent tools by readonly hooks; never write orphan temp files or originals.
     if (this.subagents.isReadOnly(owner)) return { transformed: false, text };
+    const denyReason = this.boardSubagentDenial(
+      info,
+      body.engine,
+      typeof body.tool === 'string' ? body.tool.trim() : undefined,
+      typeof body.subagent_type === 'string' ? body.subagent_type.trim() : undefined,
+    );
+    if (denyReason) return { transformed: false, text, deny: true, reason: denyReason };
+    if (!text.trim() || isChatCommand(original)) return { transformed: false, text };
     const prof = this.activeProfileOf(info);
     if (!prof) return { transformed: false, text };
     const layout = profileLayoutSwitch(prof);
@@ -4168,6 +4237,7 @@ export class App extends EventEmitter {
           this.codexProviderCatalog(info),
           settings.disabled_skills,
           this.profileUsesCustomDelivery(info),
+          settings.board_subagents !== false,
         );
       },
       skillRoots: () => {
@@ -5014,7 +5084,8 @@ export class App extends EventEmitter {
     if (s && nextProfileId !== prevProfileId) {
       const allowSubagents = !this.subagents.isReadOnly(owner) && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
       const hadCustomDelivery = !!prevProf && (profileLayoutSwitch(prevProf) || profileSendMode(prevProf) === 'file');
-      const note = codexProfileText(nextProf, profileUsesBackgroundPrompt(prevProf), { hadCustomDelivery, allowSubagents });
+      const boardSubagents = readSettings(this.settingsFile).board_subagents !== false;
+      const note = codexProfileText(nextProf, profileUsesBackgroundPrompt(prevProf), { hadCustomDelivery, allowSubagents, boardSubagents });
       if (note) await s.restyle(note).catch((err: unknown) => this.log(`сессия ${owner}: инструкции профиля Codex не переданы: ${(err as Error).message}`));
     }
     if (next) return next;

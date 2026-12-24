@@ -22,6 +22,7 @@
 import fs from 'node:fs';
 import {
   CHAT_SESSION_HEADER,
+  CLAUDE_BOARD_SUBAGENT_DENY_REASON,
   DEFAULT_HOST,
   ROUTES,
   type SubagentCallDeliveryRequest,
@@ -125,6 +126,14 @@ async function deliverViaBoard(env: NodeJS.ProcessEnv, req: SubagentCallDelivery
     });
     if (!res.ok) return { transformed: false, text: req.text };
     const data = (await res.json()) as Partial<SubagentCallDeliveryResponse>;
+    if (data && data.deny === true) {
+      return {
+        transformed: false,
+        text: req.text,
+        deny: true,
+        ...(typeof data.reason === 'string' && data.reason.trim() ? { reason: data.reason.trim() } : {}),
+      };
+    }
     if (data && data.transformed === true && typeof data.text === 'string') {
       return { transformed: true, text: data.text, ...(typeof data.file === 'string' ? { file: data.file } : {}) };
     }
@@ -161,12 +170,13 @@ export async function agentCallOutputAsync(
   if (tool === 'SendMessage') {
     const message = typeof input.message === 'string' ? input.message : null;
     if (message === null || !message.trim()) return '';
-    const res = await runDeliver({ text: message, original: message, ...(cwd ? { cwd } : {}), engine: 'claude' });
+    const res = await runDeliver({ text: message, original: message, ...(cwd ? { cwd } : {}), engine: 'claude', tool: 'SendMessage' });
     if (!res.transformed || res.text === message) return '';
     return `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: { ...input, message: res.text } } })}\n`;
   }
 
   if (tool !== 'Agent' && tool !== 'Task') return '';
+  const subagentType = typeof input.subagent_type === 'string' ? input.subagent_type.trim() : '';
   const named = NAME_FIELDS.some((k) => k in input);
   const prompt = typeof input.prompt === 'string' ? input.prompt : null;
   const addRule = prompt !== null && !prompt.includes(REPORT_RULE_MARK);
@@ -175,12 +185,26 @@ export async function agentCallOutputAsync(
 
   let deliveredText = combined;
   let transformed = false;
-  if (combined !== null && combined.trim()) {
-    const res = await runDeliver({ text: combined, original: prompt!, ...(cwd ? { cwd } : {}), engine: 'claude' });
-    if (res.transformed && res.text !== combined) {
-      deliveredText = res.text;
-      transformed = true;
-    }
+  const res = await runDeliver({
+    text: combined ?? '',
+    original: prompt ?? '',
+    ...(cwd ? { cwd } : {}),
+    engine: 'claude',
+    tool,
+    ...(subagentType ? { subagent_type: subagentType } : {}),
+  });
+  if (res.deny === true) {
+    return `${JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: res.reason || CLAUDE_BOARD_SUBAGENT_DENY_REASON,
+      },
+    })}\n`;
+  }
+  if (combined !== null && combined.trim() && res.transformed && res.text !== combined) {
+    deliveredText = res.text;
+    transformed = true;
   }
   if (!named && !addRule && !transformed) return '';
 

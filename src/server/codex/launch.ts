@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { QED_MCP_SERVER_NAME, QED_MCP_TOOLS, QED_SUBAGENT_RULE, SUBAGENT_DEPTH_MAX, qedMcpUrl, sessionEnvFor, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
+import { QED_BOARD_SUBAGENT_RULE, QED_MCP_SERVER_NAME, QED_MCP_TOOLS, SUBAGENT_DEPTH_MAX, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
 import { selfCommand } from '../../shared/self.js';
 import { writeFileAtomic } from '../../shared/store.js';
 import { agentNetworkEnv, type AgentNetwork } from '../providers/agent-network.js';
@@ -30,6 +30,19 @@ export const CODEX_READONLY_FEATURE_FLAGS = [
   '-c', 'features.plugins=false',
   '-c', 'features.remote_plugin=false',
   '-c', 'features.skill_mcp_dependency_install=false',
+] as const;
+
+/**
+ * Per-session flags disabling Codex's built-in subagents (v1 + v2) when `board_subagents` is enabled (T-373).
+ * Passed only to `codex app-server` (`serverArgs`), never to `codex resume --remote` (`tuiArgs`, D-2026-12-22-T339).
+ * Verified on codex-cli 0.177.3: `[agents].enabled = false` disables subagent tools even when the model selects a
+ * subagent version, unless `[features].multi_agent_v2` is enabled; clearing both feature flags covers v1/v2 and
+ * user `config.toml` overrides while keeping direct tools (`image_generation`, `web_search`, MCP `qed`) intact.
+ */
+export const CODEX_DISABLE_SUBAGENTS_FLAGS = [
+  '-c', 'agents.enabled=false',
+  '-c', 'features.multi_agent=false',
+  '-c', 'features.multi_agent_v2=false',
 ] as const;
 
 /** Ask Codex for its merged configuration, including project servers. An empty TOML table would merge, not clear it. */
@@ -224,13 +237,17 @@ export function threadParams(
   catalogFile?: string,
   disabledSkills?: readonly OptionalSkillName[],
   customDelivery = false,
+  boardSubagents = true,
 ): ThreadParams {
   // live child subagents return detailed technical answers to their parent rather than owner-facing answer styles
+  const canSubagent = sandbox !== 'read-only' && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
   const parts = [
-    info.parent_session ? undefined : QED_SUBAGENT_RULE,
-    customDelivery && sandbox !== 'read-only' && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX
-      ? CODEX_PROFILE_SUBAGENT_RULE
-      : undefined,
+    info.parent_session
+      ? boardSubagents && canSubagent
+        ? QED_BOARD_SUBAGENT_RULE
+        : undefined
+      : qedSubagentRule(boardSubagents),
+    customDelivery && canSubagent ? CODEX_PROFILE_SUBAGENT_RULE : undefined,
     info.parent_session ? undefined : stylePrompt(info.answer_style, home, disabledSkills),
     profilePrompt?.trim() ? `Дополнительные инструкции профиля (QED):\n${profilePrompt.trim()}` : undefined,
     // the agent roles (T-293): in the thread's instructions they live through Codex's compaction

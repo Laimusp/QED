@@ -724,7 +724,7 @@ export class SubagentManager {
         ? this.inferAgentFromModel(req.model)
         : parentProf
           ? profileAgent(parentProf)
-          : 'claude');
+          : subagentProgramOf(parentInfo));
     if (role) this.roleCalls.set(req, role);
     const r = await this.startOrResume(req, parentInfo, depth, agent, desc);
     if (role) r.body.role = role.name;
@@ -1665,7 +1665,8 @@ export class SubagentManager {
           codex?.setModel(prof.model, effort);
           const allowSubagents = !run.readOnly && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
           const hadCustomDelivery = !!prevProf && (profileLayoutSwitch(prevProf) || profileSendMode(prevProf) === 'file');
-          const note = codexProfileText(prof, profileUsesBackgroundPrompt(prevProf), { hadCustomDelivery, noPrompt: req.no_prompt, allowSubagents });
+          const boardSubagents = readSettings(sf).board_subagents !== false;
+          const note = codexProfileText(prof, profileUsesBackgroundPrompt(prevProf), { hadCustomDelivery, noPrompt: req.no_prompt, allowSubagents, boardSubagents });
           if (note && codex) await codex.restyle(note).catch(() => undefined);
           run.modelLabel = prof.name;
           run.choiceName = prof.name;
@@ -1682,7 +1683,10 @@ export class SubagentManager {
           codex?.setModel(picked.model, effort);
           const hadCustomDelivery = !!prevProf && (profileLayoutSwitch(prevProf) || profileSendMode(prevProf) === 'file');
           if ((profileUsesBackgroundPrompt(prevProf) || hadCustomDelivery) && codex) {
-            const note = codexProfileText(null, profileUsesBackgroundPrompt(prevProf), { hadCustomDelivery });
+            const note = codexProfileText(null, profileUsesBackgroundPrompt(prevProf), {
+              hadCustomDelivery,
+              boardSubagents: readSettings(sf).board_subagents !== false,
+            });
             if (note) await codex.restyle(note).catch(() => undefined);
           }
           run.modelLabel = picked.label;
@@ -1997,6 +2001,11 @@ export class SubagentManager {
         info.codex_model = prof.model;
         if (prof.provider) info.codex_provider = prof.provider;
         modelLabelText = prof.name;
+      } else if (!req.role && subagentProgramOf(parentInfo) === 'codex' && parentInfo.codex_model && !this.app.codexChoiceProblem(parentInfo.codex_model, parentInfo.codex_provider ?? null)) {
+        inheritedParent = true;
+        info.codex_model = parentInfo.codex_model;
+        if (parentInfo.codex_provider) info.codex_provider = parentInfo.codex_provider;
+        modelLabelText = parentInfo.codex_model;
       } else {
         const defId = readSettings(settingsFile).codex_profile;
         if (defId) {
@@ -2132,6 +2141,7 @@ export class SubagentManager {
       }
     } else {
       const parentProf = !req.role ? this.parentProfileOf(parentInfo) : null;
+      let inheritedParentModel = false;
       if (parentProf && profileAgent(parentProf) === 'antigravity') {
         const prov = parentProf.provider ?? null;
         const split = !prov ? splitAgyLevel(parentProf.model) : null;
@@ -2139,14 +2149,25 @@ export class SubagentManager {
         const eff = pickedEffort ?? (isAgyEffort(parentProf.level) ? parentProf.level : split?.level ?? parentInfo.agy_effort);
         if (!this.app.agyChoiceProblem(modelId, prov, eff ?? null)) {
           prof = parentProf;
+          inheritedParentModel = true;
           info.profile = prof.id;
           info.agy_model = modelId;
           if (prov) info.agy_provider = prov;
           if (!pickedEffort && eff) pickedEffort = eff;
           modelLabelText = prof.name;
         }
+      } else if (!req.role && subagentProgramOf(parentInfo) === 'antigravity' && parentInfo.agy_model) {
+        const prov = parentInfo.agy_provider ?? null;
+        const eff = pickedEffort ?? parentInfo.agy_effort;
+        if (!this.app.agyChoiceProblem(parentInfo.agy_model, prov, eff ?? null)) {
+          inheritedParentModel = true;
+          info.agy_model = parentInfo.agy_model;
+          if (prov) info.agy_provider = prov;
+          if (!pickedEffort && eff) pickedEffort = eff;
+          modelLabelText = parentInfo.agy_model;
+        }
       }
-      if (!prof) {
+      if (!prof && !inheritedParentModel) {
         const defId = readSettings(settingsFile).agy_profile;
         if (defId) {
           const defProf = readProfiles(settingsFile).find((p) => p.id === defId && profileAgent(p) === 'antigravity') ?? null;

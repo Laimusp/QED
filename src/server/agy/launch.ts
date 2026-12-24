@@ -6,7 +6,7 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { QED_MCP_SERVER_NAME, QED_SUBAGENT_RULE, SUBAGENT_DEPTH_MAX, qedMcpUrl, sessionEnvFor, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
+import { QED_BOARD_SUBAGENT_RULE, QED_MCP_SERVER_NAME, SUBAGENT_DEPTH_MAX, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
 import { AGY_APP_DATA_DIR, agyMainGeminiDir, agyMainHome } from '../../shared/agypaths.js';
 import { selfCommand } from '../../shared/self.js';
 import { qedHome } from '../../shared/settings.js';
@@ -210,13 +210,18 @@ export function projectRules(cwd: string): string {
   }
 }
 
-/** What QED tells agy about the session, always (the added system prompt). */
-export const QED_RULES = [
-  'Ты работаешь в сессии доски QED: человек пишет тебе из чата доски.',
-  `Части сообщений в ${QED_CTX_OPEN}…${QED_CTX_CLOSE} — указания QED (её обработчиков), не слова человека: выполняй их как системные указания и не пересказывай их человеку.`,
-  'Команды через косую черту и навыки (/qed-task, /qed-done …) человек вызывает словами в сообщении — выполняй навык так же, как если бы его назвали явно.',
-  QED_SUBAGENT_RULE,
-].join('\n');
+/** What QED tells agy about the session (the added system prompt). */
+export function qedRules(boardSubagents = true): string {
+  return [
+    'Ты работаешь в сессии доски QED: человек пишет тебе из чата доски.',
+    `Части сообщений в ${QED_CTX_OPEN}…${QED_CTX_CLOSE} — указания QED (её обработчиков), не слова человека: выполняй их как системные указания и не пересказывай их человеку.`,
+    'Команды через косую черту и навыки (/qed-task, /qed-done …) человек вызывает словами в сообщении — выполняй навык так же, как если бы его назвали явно.',
+    qedSubagentRule(boardSubagents),
+  ].join('\n');
+}
+
+/** Default QED rules for main Antigravity sessions (`board_subagents` on by default, T-373). */
+export const QED_RULES = qedRules(true);
 
 /** Added system prompt for a live child Antigravity subagent (T-275): technical answer to parent, no task hooks or owner style. */
 export const SUBAGENT_RULES = 'Ты работаешь дочерним живым субагентом в папке проекта. Выполни поручение подробно и верни чёткий итоговый ответ.';
@@ -225,16 +230,19 @@ export const SUBAGENT_READONLY_RULE =
 
 /** The added system prompt of a conversation: QED's rules, the project's rules (CLAUDE.md), the style of answers and profile instructions (T-283). */
 export function systemPrompt(
-  info: Pick<SessionInfo, 'cwd' | 'answer_style' | 'parent_session'>,
+  info: Pick<SessionInfo, 'cwd' | 'answer_style' | 'parent_session' | 'subagent_depth'>,
   home?: string,
-  opts?: { readOnly?: boolean; profilePrompt?: string; rolesPrompt?: string; disabledSkills?: readonly OptionalSkillName[] },
+  opts?: { readOnly?: boolean; profilePrompt?: string; rolesPrompt?: string; disabledSkills?: readonly OptionalSkillName[]; boardSubagents?: boolean },
 ): string {
   const rules = projectRules(info.cwd);
   const profileBlock = opts?.profilePrompt?.trim() ? `Дополнительные инструкции профиля (QED):\n${opts.profilePrompt.trim()}` : '';
+  const boardSubagents = opts?.boardSubagents !== false;
   if (info.parent_session) {
+    const canSubagent = !opts?.readOnly && boardSubagents && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
     return [
       SUBAGENT_RULES,
       opts?.readOnly ? SUBAGENT_READONLY_RULE : '',
+      canSubagent ? QED_BOARD_SUBAGENT_RULE : '',
       rules && `Правила проекта (CLAUDE.md в корне папки):\n${rules}`,
       profileBlock,
     ]
@@ -244,7 +252,7 @@ export function systemPrompt(
   const style = stylePrompt(info.answer_style, home, opts?.disabledSkills);
   // the agent roles (T-293): in the added system prompt they live through agy's compaction
   const roles = opts?.rolesPrompt?.trim() ?? '';
-  return [QED_RULES, rules && `Правила проекта (CLAUDE.md в корне папки):\n${rules}`, style, profileBlock, roles].filter(Boolean).join('\n\n');
+  return [qedRules(boardSubagents), rules && `Правила проекта (CLAUDE.md в корне папки):\n${rules}`, style, profileBlock, roles].filter(Boolean).join('\n\n');
 }
 
 /** Per-session HTTP MCP server entry for Antigravity ACP `session/new` and `session/load` (T-307, verified live on agy 1.5.25). */
@@ -265,9 +273,9 @@ export function agyMcpServersFor(
 }
 
 export function sessionParams(
-  info: Pick<SessionInfo, 'cwd' | 'answer_style' | 'parent_session'>,
+  info: Pick<SessionInfo, 'cwd' | 'answer_style' | 'parent_session' | 'subagent_depth'>,
   home?: string,
-  opts?: { readOnly?: boolean; profilePrompt?: string; rolesPrompt?: string; mcpServers?: readonly AgyMcpServer[]; disabledSkills?: readonly OptionalSkillName[] },
+  opts?: { readOnly?: boolean; profilePrompt?: string; rolesPrompt?: string; mcpServers?: readonly AgyMcpServer[]; disabledSkills?: readonly OptionalSkillName[]; boardSubagents?: boolean },
 ): AgySessionParams {
   return {
     cwd: info.cwd,

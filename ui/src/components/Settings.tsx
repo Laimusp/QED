@@ -1212,7 +1212,7 @@ function PreferenceText({ field, label, hint, placeholder }: { field: TextPrefer
   );
 }
 
-type SwitchPreference = 'git_skip_hooks' | 'git_trust_directories' | 'updates_enabled' | 'agent_permissions';
+type SwitchPreference = 'git_skip_hooks' | 'git_trust_directories' | 'updates_enabled' | 'agent_permissions' | 'board_subagents';
 function PreferenceSwitch({ field, label, hint, rowToggle = false }: { field: SwitchPreference; label: string; hint?: string; rowToggle?: boolean }) {
   const saved = useStore((s) => s.settings?.settings[field]);
   const settingsError = useStore((s) => s.settingsError);
@@ -1238,6 +1238,12 @@ function SessionPolicy() {
   return (
     <>
       <PreferenceSwitch field="agent_permissions" label="Полный доступ агентов" hint="Позволяет менять файлы и выполнять команды без подтверждения в новых сессиях" />
+      <PreferenceSwitch
+        field="board_subagents"
+        label="Субагенты через доску QED"
+        hint="Обычные субагенты всех сред идут в живые чаты доски, спец-инструменты остаются встроенными"
+        rowToggle
+      />
       <PreferenceText field="blocked_mcps" label="Отключённые серверы MCP" hint="Укажи имена через запятую. Пустое поле оставляет все серверы включёнными" />
       <PreferenceText field="time_zone" label="Часовой пояс задач" hint="Укажи город в формате IANA или оставь пустым для времени компьютера" placeholder="Например, Asia/Tokyo" />
       <PreferenceText field="agy_bridge_family" label="Семейство моделей Antigravity" hint="Для подключения сторонних моделей через Antigravity" placeholder="По умолчанию" />

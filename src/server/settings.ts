@@ -68,6 +68,9 @@ export function parseSettingsUpdate(
         }
       }
       out.disabled_skills = list;
+    } else if (k === 'board_subagents') {
+      if (typeof v !== 'boolean') return `приоритет субагентов доски ${JSON.stringify(v)} — нужно true или false`;
+      out.board_subagents = v;
     } else if (k === 'git_skip_hooks' || k === 'git_trust_directories' || k === 'updates_enabled') {
       if (typeof v !== 'boolean') return 'выбери, включить настройку или выключить';
       out[k] = v;
@@ -308,6 +311,8 @@ export function settingsLog(update: SettingsUpdate, s: BoardSettings, nameOf: (i
   if ('blocked_mcps' in update) out.push(`отключено серверов MCP — ${s.blocked_mcps?.length ?? 0}`);
   if ('disabled_skills' in update)
     out.push(`отключённые встроенные скиллы: ${s.disabled_skills?.length ? s.disabled_skills.map((n) => `/${n}`).join(', ') : 'нет — все включены'}`);
+  if ('board_subagents' in update)
+    out.push(`субагенты через доску QED: ${s.board_subagents !== false ? 'включены — обычные субагенты идут в живые чаты доски' : 'выключены — своя модель использует встроенных субагентов'}`);
   if ('git_skip_hooks' in update) out.push(s.git_skip_hooks ? 'проверки git пропускаются' : 'проверки git включены');
   if ('git_trust_directories' in update) out.push(s.git_trust_directories ? 'включено автоматическое доверие папкам git' : 'автоматическое доверие папкам git отключено');
   if ('updates_enabled' in update) out.push(s.updates_enabled ? 'проверка обновлений включена' : 'проверка обновлений отключена');

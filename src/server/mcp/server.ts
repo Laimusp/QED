@@ -99,8 +99,8 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
       properties: {
         prompt: { type: 'string', description: 'Самодостаточный текст задачи для субагента (UTF-8, до 500 000 символов). Взаимоисключающе с prompt_file.' },
         prompt_file: { type: 'string', description: 'Путь к UTF-8 файлу с текстом задачи (относительно рабочей папки или абсолютный). Взаимоисключающе с prompt.' },
-        agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Среда субагента: claude, codex или antigravity. Не указывай вместе с role.' },
-        model: { type: 'string', description: 'Идентификатор или название модели/профиля из list_agents. Не указывай вместе с role.' },
+        agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Среда субагента: claude, codex или antigravity. Если не указывать, берётся среда текущей сессии. Не указывай вместе с role.' },
+        model: { type: 'string', description: 'Идентификатор или название модели/профиля из list_agents. Если не указывать, наследуются модель и профиль текущей сессии. Не указывай вместе с role.' },
         provider: { type: 'string', description: 'Идентификатор провайдера QED (когда модель принадлежит провайдеру).' },
         role: { type: 'string', description: 'Название или id роли из настроек доски («Роли агентов»): сама выбирает среду, модель, глубину и права.' },
         desc: { type: 'string', description: 'Короткое описание работы для плашки субагента в чате родителя.' },
@@ -129,8 +129,8 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
       properties: {
         prompt: { type: 'string', description: 'Самодостаточный текст задачи для субагента (UTF-8, до 500 000 символов). Взаимоисключающе с prompt_file.' },
         prompt_file: { type: 'string', description: 'Путь к UTF-8 файлу с текстом задачи. Взаимоисключающе с prompt.' },
-        agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Среда субагента: claude, codex или antigravity. Не указывай вместе с role.' },
-        model: { type: 'string', description: 'Идентификатор или название модели/профиля из list_agents. Не указывай вместе с role.' },
+        agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Среда субагента: claude, codex или antigravity. Если не указывать, берётся среда текущей сессии. Не указывай вместе с role.' },
+        model: { type: 'string', description: 'Идентификатор или название модели/профиля из list_agents. Если не указывать, наследуются модель и профиль текущей сессии. Не указывай вместе с role.' },
         provider: { type: 'string', description: 'Идентификатор провайдера QED.' },
         role: { type: 'string', description: 'Название или id роли из настроек доски («Роли агентов»).' },
         desc: { type: 'string', description: 'Короткое описание работы для плашки субагента в чате родителя.' },
@@ -217,7 +217,7 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
 
 const SERVER_INSTRUCTIONS =
   'После обрыва связи продолжай ждать через wait_agent по прежнему session_id. Если номер потерян, вызови list_agents с children: true. Не повторяй запуск. ' +
-  'Единый MCP-мост доски QED: call_agent и start_agent открывают живой дочерний чат с кликабельной плашкой (модели и роли — list_agents, параллельная работа — start_agent + wait_agent, продолжить — resume); attach_file явно прикрепляет файлы с диска (включая TXT) кнопками в чат; close_chat закрывает текущий обычный чат без задачи по явной просьбе пользователя после конца хода.';
+  'Единый MCP-мост доски QED: call_agent и start_agent открывают живой дочерний чат с кликабельной плашкой — без agent и model субагент запускается на среде, модели и профиле текущей сессии (другие модели и роли — list_agents, параллельная работа — start_agent + wait_agent, чтение — mode: "plan", продолжить — resume); attach_file явно прикрепляет файлы с диска (включая TXT) кнопками в чат; close_chat закрывает текущий обычный чат без задачи по явной просьбе пользователя после конца хода.';
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v);

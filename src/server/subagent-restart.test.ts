@@ -460,7 +460,7 @@ it('does not merge concurrent identical launches based on a guessed tool row', a
   await open();
   const parent = register('antigravity').session_id;
   vi.spyOn(server.app.chat, 'findUnboundMcpTool').mockReturnValue('same-hint');
-  const start = () => mcp(parent, 'start_agent', { prompt: 'Сверь расчёт' });
+  const start = () => mcp(parent, 'start_agent', { agent: 'claude', prompt: 'Сверь расчёт' });
   const [a, b] = await Promise.all([start(), start()]);
   expect(a.error || b.error).toBe(false);
   expect(a.text).not.toEqual(b.text);

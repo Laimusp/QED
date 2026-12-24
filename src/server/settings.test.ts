@@ -11,7 +11,7 @@ import { chatEffortEnv, chatModelEnv, inheritedEffort, parseSettingsUpdate, read
 import { parseAgyModelList } from './agy/models.js';
 import { networkFile, networkFromRaw } from './voice/network.js';
 
-const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
+const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], board_subagents: true, git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
 
 describe('board settings file (~/.qed/settings.json)', () => {
   let dir: string;
@@ -677,6 +677,34 @@ describe('what the server says and logs', () => {
       }
       expect(claimsDone(CORE_SKILL_BADGE_LABEL)).toBe(false);
       expect(new Set([...CORE_SKILLS, ...OPTIONAL_SKILLS])).toEqual(new Set(BUILTIN_SKILLS));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('T-373: board_subagents defaults to true, validates booleans, persists and logs', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-settings-board-sub-'));
+    try {
+      const file = path.join(dir, 'settings.json');
+      expect(readSettings(file).board_subagents).toBe(true);
+      fs.writeFileSync(file, JSON.stringify({ board_subagents: 'false' }));
+      expect(readSettings(file).board_subagents).toBe(true);
+      for (const bad of ['false', 'true', 0, 1, null, {}]) {
+        expect(parseSettingsUpdate({ board_subagents: bad }), String(bad)).toBeTypeOf('string');
+      }
+      expect(parseSettingsUpdate({ board_subagents: false })).toEqual({ board_subagents: false });
+      expect(parseSettingsUpdate({ board_subagents: true })).toEqual({ board_subagents: true });
+      const off = writeSettings({ board_subagents: false }, file);
+      expect(off).toEqual({ ...NONE, board_subagents: false });
+      expect(readSettings(file).board_subagents).toBe(false);
+      expect(settingsLog({ board_subagents: false }, off)).toEqual([
+        'субагенты через доску QED: выключены — своя модель использует встроенных субагентов',
+      ]);
+      const on = writeSettings({ board_subagents: true }, file);
+      expect(on).toEqual(NONE);
+      expect(settingsLog({ board_subagents: true }, on)).toEqual([
+        'субагенты через доску QED: включены — обычные субагенты идут в живые чаты доски',
+      ]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
