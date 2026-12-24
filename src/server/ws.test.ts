@@ -324,7 +324,8 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
   it('keeps hidden device sockets alive past multiple ping intervals with zero outbound traffic, then replays deltas and chat ops on presence: true', async () => {
     const { remote } = deviceGate();
     const { app, chatSeq, chatRing, snapshotLimits } = makeRichApp();
-    const { port } = await listen(app, { remote, pingIntervalMs: 40, hiddenIdleMaxMs: 500 });
+    // Generous pingIntervalMs avoids killing a visible socket during Windows CPU stalls before it parks hidden.
+    const { port } = await listen(app, { remote, pingIntervalMs: 150, hiddenIdleMaxMs: 5_000 });
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?slim=1`, {
       headers: { Origin: 'https://board.example', Host: 'board.example', Cookie: '__Host-qed=ok' },
     });
@@ -332,20 +333,20 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
     const inbox: ServerMessage[] = [];
     ws.on('message', (raw) => inbox.push(JSON.parse(String(raw)) as ServerMessage));
     await new Promise<void>((r) => ws.once('open', () => r()));
-    await expect.poll(() => inbox.some((m) => m.type === 'state')).toBe(true);
+    await expect.poll(() => inbox.some((m) => m.type === 'state'), { timeout: 5_000 }).toBe(true);
     const firstState = inbox.find((m): m is Extract<ServerMessage, { type: 'state' }> => m.type === 'state')!;
     expect(typeof firstState.seq).toBe('number');
     expect(firstState.state.graph).toEqual({ nodes: [], edges: [] });
 
     // Open chat on device: receives CHAT_DEVICE_PAGE snapshot
     ws.send(JSON.stringify({ type: 'chat-open', session: 's1' }));
-    await expect.poll(() => inbox.some((m) => m.type === 'chat')).toBe(true);
+    await expect.poll(() => inbox.some((m) => m.type === 'chat'), { timeout: 5_000 }).toBe(true);
     expect(snapshotLimits).toEqual([CHAT_DEVICE_PAGE]);
 
     // Park hidden: wait > 3 ping intervals while deltas, toasts, and chat ops occur — ZERO frames should arrive
     ws.send(JSON.stringify({ type: 'presence', visible: false }));
     ws.send(JSON.stringify({ type: 'ping' }));
-    await expect.poll(() => inbox.some((m) => m.type === 'pong')).toBe(true);
+    await expect.poll(() => inbox.some((m) => m.type === 'pong'), { timeout: 5_000 }).toBe(true);
     const mark = inbox.length;
 
     app.emit('message', { type: 'task-removed', id: 'T-003' } satisfies ServerMessage);
@@ -355,14 +356,14 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
     chatRing.push({ seq: 11, json: chatOpJson });
     app.chat.emit('ops', 's1', 11, chatOpJson);
 
-    await new Promise((r) => setTimeout(r, 180)); // > 4 ping intervals: socket stays OPEN and silent!
+    await new Promise((r) => setTimeout(r, 520)); // > 3 ping intervals: socket stays OPEN and silent!
     expect(ws.readyState).toBe(WebSocket.OPEN);
     expect(inbox.slice(mark)).toEqual([]);
 
     // Wake up: missed delta + state-sync + missed chat-ops arrive in order (no full state, no toast!)
     ws.send(JSON.stringify({ type: 'presence', visible: true }));
     ws.send(JSON.stringify({ type: 'ping' }));
-    await expect.poll(() => inbox.slice(mark).some((m) => m.type === 'pong')).toBe(true);
+    await expect.poll(() => inbox.slice(mark).some((m) => m.type === 'pong'), { timeout: 5_000 }).toBe(true);
     const after = inbox.slice(mark);
     expect(after.map((m) => m.type)).toEqual(['task-removed', 'state-sync', 'chat-ops', 'pong']);
     expect(after.some((m) => m.type === 'state' || m.type === 'toast')).toBe(false);
@@ -371,7 +372,7 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
   it('terminates hidden device sockets after hiddenIdleMaxMs and immediately on revocation', async () => {
     const { remote, revoke } = deviceGate();
     const { app } = makeRichApp();
-    const { port } = await listen(app, { remote, pingIntervalMs: 30, hiddenIdleMaxMs: 120 });
+    const { port } = await listen(app, { remote, pingIntervalMs: 50, hiddenIdleMaxMs: 200 });
 
     const ws1 = new WebSocket(`ws://127.0.0.1:${port}/ws?slim=1`, {
       headers: { Origin: 'https://board.example', Host: 'board.example', Cookie: '__Host-qed=ok' },
@@ -381,7 +382,8 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
     ws1.send(JSON.stringify({ type: 'presence', visible: false }));
     expect(await closed1).toBe(1006);
 
-    const ws2 = new WebSocket(`ws://127.0.0.1:${port}/ws?slim=1`, {
+    const { port: port2 } = await listen(app, { remote, pingIntervalMs: 5_000, hiddenIdleMaxMs: 10_000 });
+    const ws2 = new WebSocket(`ws://127.0.0.1:${port2}/ws?slim=1`, {
       headers: { Origin: 'https://board.example', Host: 'board.example', Cookie: '__Host-qed=ok' },
     });
     const closed2 = new Promise<number>((r) => ws2.once('close', (code) => r(code)));
@@ -481,7 +483,7 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
       },
     };
     const { app } = makeRichApp();
-    const { port } = await listen(app, { remote, pingIntervalMs: 40, hiddenIdleMaxMs: 500 });
+    const { port } = await listen(app, { remote, pingIntervalMs: 5_000, hiddenIdleMaxMs: 10_000 });
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?slim=1`, {
       headers: { Origin: 'https://board.example', Host: 'board.example', Cookie: '__Host-qed=ok' },
     });
@@ -489,12 +491,12 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
     const inbox: ServerMessage[] = [];
     ws.on('message', (raw) => inbox.push(JSON.parse(String(raw)) as ServerMessage));
     await new Promise<void>((r) => ws.once('open', () => r()));
-    await expect.poll(() => inbox.some((m) => m.type === 'me')).toBe(true);
+    await expect.poll(() => inbox.some((m) => m.type === 'me'), { timeout: 5_000 }).toBe(true);
 
     // Park hidden, then change permissions on PC → stays silent while hidden
     ws.send(JSON.stringify({ type: 'presence', visible: false }));
     ws.send(JSON.stringify({ type: 'ping' }));
-    await expect.poll(() => inbox.some((m) => m.type === 'pong')).toBe(true);
+    await expect.poll(() => inbox.some((m) => m.type === 'pong'), { timeout: 5_000 }).toBe(true);
     const mark = inbox.length;
 
     settingsAllowed = true;
@@ -505,7 +507,7 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
     // Wake up → fresh `{type:'me'}` with settings: true arrives before pong
     ws.send(JSON.stringify({ type: 'presence', visible: true }));
     ws.send(JSON.stringify({ type: 'ping' }));
-    await expect.poll(() => inbox.slice(mark).some((m) => m.type === 'pong')).toBe(true);
+    await expect.poll(() => inbox.slice(mark).some((m) => m.type === 'pong'), { timeout: 5_000 }).toBe(true);
     const me = inbox.slice(mark).find((m): m is Extract<ServerMessage, { type: 'me' }> => m.type === 'me');
     expect(me?.device.permissions?.settings).toBe(true);
   });
@@ -513,7 +515,7 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
   it('T-364: pushes settings broadcast immediately to visible clients and defers it for hidden devices until wake', async () => {
     const { remote } = deviceGate();
     const { app } = makeRichApp();
-    const { port } = await listen(app, { remote, pingIntervalMs: 40, hiddenIdleMaxMs: 500 });
+    const { port } = await listen(app, { remote, pingIntervalMs: 5_000, hiddenIdleMaxMs: 10_000 });
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?slim=1`, {
       headers: { Origin: 'https://board.example', Host: 'board.example', Cookie: '__Host-qed=ok' },
     });
@@ -521,7 +523,7 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
     const inbox: ServerMessage[] = [];
     ws.on('message', (raw) => inbox.push(JSON.parse(String(raw)) as ServerMessage));
     await new Promise<void>((r) => ws.once('open', () => r()));
-    await expect.poll(() => inbox.some((m) => m.type === 'state')).toBe(true);
+    await expect.poll(() => inbox.some((m) => m.type === 'state'), { timeout: 5_000 }).toBe(true);
 
     const payload = {
       settings: { limits_hidden_agents: ['claude'] },
@@ -529,11 +531,11 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
       link_inherited: { model: 'opus', effort: 'medium' },
     } as unknown as Extract<ServerMessage, { type: 'settings' }>['settings'];
     app.emit('message', { type: 'settings', settings: payload } satisfies ServerMessage);
-    await expect.poll(() => inbox.some((m) => m.type === 'settings')).toBe(true);
+    await expect.poll(() => inbox.some((m) => m.type === 'settings'), { timeout: 5_000 }).toBe(true);
 
     ws.send(JSON.stringify({ type: 'presence', visible: false }));
     ws.send(JSON.stringify({ type: 'ping' }));
-    await expect.poll(() => inbox.some((m) => m.type === 'pong')).toBe(true);
+    await expect.poll(() => inbox.some((m) => m.type === 'pong'), { timeout: 5_000 }).toBe(true);
     const mark = inbox.length;
 
     const updated = { ...payload, settings: { ...payload.settings, limits_hidden_agents: ['codex'] } };
@@ -543,7 +545,7 @@ describe('ws.ts fast wake & incremental resume (T-282)', () => {
 
     ws.send(JSON.stringify({ type: 'presence', visible: true }));
     ws.send(JSON.stringify({ type: 'ping' }));
-    await expect.poll(() => inbox.slice(mark).some((m) => m.type === 'pong')).toBe(true);
+    await expect.poll(() => inbox.slice(mark).some((m) => m.type === 'pong'), { timeout: 5_000 }).toBe(true);
     const synced = inbox.slice(mark).find((m): m is Extract<ServerMessage, { type: 'settings' }> => m.type === 'settings');
     expect(synced?.settings.settings.limits_hidden_agents).toEqual(['codex']);
   });

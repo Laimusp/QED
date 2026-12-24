@@ -139,7 +139,7 @@ describe('qed agent: the choices are the chat’s model menu (T-163)', () => {
 
 describe('qed agent: the environment of the agent', () => {
   it('a session on a provider: its variables go (the mark, or an address without a key of its own); the session’s too', () => {
-    const session = { PATH: 'p', HTTPS_PROXY: 'http://proxy:1', QED_SESSION: 's', QED_PORT: '4242', QED_TASK: 'T-1', QED_REPO: 'r' };
+    const session = { PATH: 'p', HTTPS_PROXY: 'http://proxy:1', QED_SESSION: 's', QED_PORT: '4242', QED_TASK: 'T-1', QED_REPO: 'r', QED_CWD: 'r', QED_READ_AUTO_EXEC: '0' };
     const marked = callerBase({ ...session, QED_PROVIDER: 'abcd1234', ANTHROPIC_BASE_URL: 'https://openrouter.ai/api', ANTHROPIC_API_KEY: '', CLAUDE_CODE_EXTRA_BODY: '{}', ANTHROPIC_DEFAULT_OPUS_MODEL: 'deepseek' });
     expect(marked).toEqual({ PATH: 'p', HTTPS_PROXY: 'http://proxy:1' });
     // a session started before the mark: the address without a key is taken as a provider’s

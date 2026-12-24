@@ -357,6 +357,7 @@ export class AgyHost {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       QED_HOME: qedHome(),
+      QED_CWD: this.spec.cwd,
       [QED_OWNER_HOME_ENV]: ownerHome,
       USERPROFILE: server.home,
       CLOUD_CODE_URL: cloud,
@@ -407,7 +408,8 @@ export class AgyHost {
     const fresh = this.logged > LOG_MAX_BYTES;
     if (fresh) this.logged = 0;
     this.log = fs.createWriteStream(this.spec.log, { flags: fresh ? 'w' : 'a' });
-    const agy = spawn(file, args, { cwd: this.spec.cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env });
+    const childEnv: NodeJS.ProcessEnv = { ...env, QED_CWD: this.spec.cwd };
+    const agy = spawn(file, args, { cwd: this.spec.cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: childEnv });
     this.agy = agy;
     this.agyExit = new Promise<void>((resolve) => {
       agy.once('close', () => resolve());
@@ -947,7 +949,7 @@ export class AgyHost {
     const providerArgs = this.authMode === 'gemini-api-key' && this.authApiKey ? ['--settings', '{"modelProvider":"gemini"}'] : [];
     const providerEnv = this.authMode === 'gemini-api-key' && this.authApiKey ? { GEMINI_API_KEY: this.authApiKey } : {};
     const mode = input ? ['--log-file', input.file] : ['--server'];
-    const tui = spawn(spec.file, [...spec.args, ...providerArgs, ...tuiModelArgs(this.model), ...mode, '--conversation', id], { cwd: this.spec.cwd, stdio: 'inherit', windowsHide: true, env: { ...(this.serverEnv ?? process.env), ...spec.env, ...providerEnv } });
+    const tui = spawn(spec.file, [...spec.args, ...providerArgs, ...tuiModelArgs(this.model), ...mode, '--conversation', id], { cwd: this.spec.cwd, stdio: 'inherit', windowsHide: true, env: { ...(this.serverEnv ?? process.env), QED_CWD: this.spec.cwd, ...spec.env, ...providerEnv } });
     this.tui = tui;
     this.tuiExit = new Promise<void>((resolve) => tui.once('close', () => resolve())).then(async () => {
       if (input && finishTranscript) await Promise.all([finishTranscript(), input.close()]);

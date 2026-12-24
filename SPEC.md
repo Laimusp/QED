@@ -826,7 +826,7 @@ server (`src/server`):
     пункт — номер, название целиком или слова названия, модели и провайдера; ни одного или несколько — отказ (код 1) со списком подходящих.
     Профиль — `--model` и `--append-system-prompt-file` его инструкций (`--no-prompt` — без них), провайдер — переменные и `apiKeyHelper` как у сессии (`launchForProfile`, `qed provider-key`);
     модель провайдера или Claude Code — без инструкций.
-    Окружение — вызывающего без его провайдера и сессии (`callerBase`: метка `QED_PROVIDER` или адрес без своего ключа → все `PROVIDER_SET`; `QED_SESSION`, `QED_PORT`, `QED_TASK`, `QED_REPO`), дальше как у сессии (`sessionEnv`: глубина доски, субагенты агента на его модели), `QED_HOOK_SKIP=1`;
+    Окружение — вызывающего без его провайдера и сессии (`callerBase`: метка `QED_PROVIDER` или адрес без своего ключа → все `PROVIDER_SET`; `QED_SESSION`, `QED_PORT`, `QED_TASK`, `QED_REPO`, `QED_CWD`, `QED_READ_AUTO_EXEC`), дальше как у сессии (`sessionEnv`: глубина доски, субагенты агента на его модели), `QED_HOOK_SKIP=1`;
     адрес провайдера без команды ключа — отказ (токен подписки чужому серверу не уходит).
     `--effort` — над уровнем профиля и модели; субагенты Claude Code по умолчанию идут с `--permission-mode default` (при полном доступе без чтения — `bypassPermissions`) и запретом `EnterPlanMode`/`ExitPlanMode` в `permissions.deny` (без интерактивного режима плана и зависаний на утверждении, T-313); `--mode plan` включает режим только чтения по белому списку (`readonly-policy.ts`: запрет инструментов записи в `--settings` + синхронная проверка инструментов и `Bash`/`PowerShell` в `PreToolUse`, авторазрешение `PermissionRequest` только при доказанном праве чтения — реальная политика полного доступа, проверенный инструмент и границы рабочей папки без секретных файлов, T-349; в автономном `claude -p` — запрет записи и shell в `--settings`);
     при ожидании подтверждения в дочернем субагенте (`needs_input`) состояние и очищенное от секретов описание запроса сразу доходят до плашки родителя, списка агентов, `GET /api/sessions/subagent/:id`, обоих режимов `wait_agent` (прерывая уже начатое ожидание) и `qed agent wait`, а родительская сессия выходит из фонового ожидания субагентов;
@@ -978,7 +978,7 @@ cwd = корень проекта или рабочая копия задачи 
 `--settings` — настройки сессий доски поверх настроек пользователя, его файлы не меняются: `sessionSettings` в `api.ts`, команда — `selfCommandLine`, как у обработчиков;
 у чата — так же;
 кроме `subagentStatusLine` — `hooks` = `chatHooks(<порт сервера>)` (`sessionSettings(команда, порт)`, `boardSessionSettings(app.port)` в `src/server/sessions.ts`): http-обработчики чата, ниже «Чат сессии»).
-env: `QED_TASK=T-042`, `QED_SESSION=<uuid>`, `QED_PORT=4242`, `QED_REPO=<корень>`;
+env: `QED_TASK=T-042`, `QED_SESSION=<uuid>`, `QED_PORT=4242`, `QED_REPO=<корень>`, `QED_CWD=<корень>`;
 глубина, выбранная в окне «Настройки» (`BoardSettings.chat_effort`, файл читается при каждом запуске — перезапуск сервера не нужен), — `CLAUDE_CODE_EFFORT_LEVEL=<уровень>`: Claude Code ставит эту переменную выше флага `--effort`, `/effort` и своих настроек (https://code.claude.com/docs/en/env-vars;
 проверено на 2.1.308: переменная medium и `--effort low` → medium), иначе унаследованная переменная переопределит флаг;
 не выбрана — переменная наследуется от сервера.
@@ -1593,7 +1593,7 @@ Shift+Tab в ряду клавиш, вопрос о доверии папке, �
   pty закрыт — всё дерево уходит с ним (app-server на той же консоли).
   Другой разговор в файле (`/new` из чата) — терминал открывается заново на нём.
   Держатель терминалов сохраняет сессию при перезапуске сервера (T-173): следующий сервер берёт порт из данных держателя (`PtyMeta.codex_port`) и подключается снова (`thread/resume` с `excludeTurns`).
-- env pty — сервера без меток вложенности Claude Code (`scrubEnv`) + `QED_SESSION`, `QED_TASK`, `QED_PORT`, `QED_REPO` и `CLAUDE_CODE_SESSION_ID` = идентификатор сессии (`hostEnv`): команды `qed`, которые запускает Codex, и навыки находят сессию по нему, как в Claude Code.
+- env pty — сервера без меток вложенности Claude Code (`scrubEnv`) + `QED_SESSION`, `QED_TASK`, `QED_PORT`, `QED_REPO`, `QED_CWD` и `CLAUDE_CODE_SESSION_ID` = идентификатор сессии (`hostEnv`): команды `qed`, которые запускает Codex, и навыки находят сессию по нему, как в Claude Code.
 - Сервер QED — клиент того же app-server (`codex/rpc.ts`, JSON-RPC без поля `jsonrpc`, объект на сообщение WebSocket; `codex/session.ts` `CodexSession`).
   Разговор: `thread/start` (новый) или `thread/resume` (продолжение) с `cwd` сессии, `approvalPolicy: on-request` и `sandbox: workspace-write` (полный доступ — `never` и `danger-full-access`), моделью, указаниями стиля ответов (`developerInstructions` — заголовок приоритета поверх глобальных `CLAUDE.md`/`AGENTS.md`, а для «СДВГ» — и 6-строчной анкеты старта, + текст файла стиля из `~/.claude/output-styles/` без шапки, `stylePrompt`; «Обычный» — ничего) и `config.project_doc_fallback_filenames: ["CLAUDE.md"]` (Codex читает CLAUDE.md при отсутствии AGENTS.md).
   Идентификатор сессии — свой, QED (pty, карточка, файл сессии, файл ответа); разговор Codex — `SessionInfo.codex_thread`.

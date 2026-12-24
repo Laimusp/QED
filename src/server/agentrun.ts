@@ -81,7 +81,7 @@ export function childPermissionMode(full: boolean, readOnly: boolean, mode?: str
 }
 
 /** The caller's session variables: the agent is not that session (its `qed` commands must not speak for it). */
-const CALLER_SESSION_KEYS = ['QED_SESSION', 'QED_PORT', 'QED_TASK', 'QED_REPO'] as const;
+const CALLER_SESSION_KEYS = ['QED_SESSION', 'QED_PORT', 'QED_TASK', 'QED_REPO', 'QED_CWD', 'QED_READ_AUTO_EXEC'] as const;
 
 export type ChoiceKind = 'profile' | 'provider' | 'claude';
 

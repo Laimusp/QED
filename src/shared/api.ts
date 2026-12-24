@@ -4246,7 +4246,7 @@ export interface DiagRequest {
 
 /** env of a session's pty; a chat (`task: null`) gets no QED_TASK — its hooks see no task. */
 export function sessionEnvFor(task: string | null, sessionId: string, port: number, repo: string): Record<string, string> {
-  const env: Record<string, string> = { QED_SESSION: sessionId, QED_PORT: String(port), QED_REPO: repo };
+  const env: Record<string, string> = { QED_SESSION: sessionId, QED_PORT: String(port), QED_REPO: repo, QED_CWD: repo };
   return task ? { QED_TASK: task, ...env } : env;
 }
 

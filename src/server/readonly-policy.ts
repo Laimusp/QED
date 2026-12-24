@@ -1241,8 +1241,9 @@ export function isReadOnlyAgyTool(body: unknown, cwd?: string, opts: { allowShel
   if (call.name !== 'run_command') return false;
   if (opts.allowShell === false) return false;
   if (typeof args.CommandLine !== 'string') return false;
-  if (typeof args.Cwd === 'string' && args.Cwd.trim() && cwd && !isPathWithinScope(args.Cwd, cwd)) return false;
-  const effectiveCwd = typeof args.Cwd === 'string' && args.Cwd.trim() ? args.Cwd : cwd;
+  const reqCwds = [args.Cwd, args.cwd].filter((v): v is string => typeof v === 'string' && !!v.trim()).map((v) => v.trim());
+  if (cwd && reqCwds.some((c) => !isPathWithinScope(c, cwd))) return false;
+  const effectiveCwd = reqCwds[0] ? (cwd ? path.resolve(cwd, reqCwds[0]) : reqCwds[0]) : cwd;
   return effectiveCwd ? isReadOnlyShellCommandInScope(args.CommandLine, effectiveCwd) : isReadOnlyShellCommand(args.CommandLine);
 }
 
@@ -1282,12 +1283,11 @@ export function isReadOnlyAgyPermission(params: unknown, opts: ReadOnlyAgyPermis
       (typeof rawInput.command === 'string' && rawInput.command) ||
       '';
     if (!cmd) return false;
-    const reqCwd =
-      (typeof args.Cwd === 'string' && args.Cwd.trim()) ||
-      (typeof rawInput.Cwd === 'string' && rawInput.Cwd.trim()) ||
-      '';
-    if (reqCwd && opts.cwd && !isPathWithinScope(reqCwd, opts.cwd)) return false;
-    const effectiveCwd = reqCwd || opts.cwd;
+    const reqCwds = [args.Cwd, args.cwd, rawInput.Cwd, rawInput.cwd]
+      .filter((v): v is string => typeof v === 'string' && !!v.trim())
+      .map((v) => v.trim());
+    if (opts.cwd && reqCwds.some((c) => !isPathWithinScope(c, opts.cwd!))) return false;
+    const effectiveCwd = reqCwds[0] ? (opts.cwd ? path.resolve(opts.cwd, reqCwds[0]) : reqCwds[0]) : opts.cwd;
     return effectiveCwd ? isReadOnlyShellCommandInScope(cmd, effectiveCwd) : isReadOnlyShellCommand(cmd);
   }
 
@@ -1302,7 +1302,7 @@ export function isReadOnlyCodexCommand(params: unknown, cwd?: string): boolean {
   const p = asObj(params);
   const reqCwd = typeof p.cwd === 'string' && p.cwd.trim() ? p.cwd.trim() : '';
   if (reqCwd && cwd && !isPathWithinScope(reqCwd, cwd)) return false;
-  const effectiveCwd = reqCwd || cwd || '';
+  const effectiveCwd = reqCwd ? (cwd ? path.resolve(cwd, reqCwd) : reqCwd) : cwd || '';
   const cmd = p.command;
   if (typeof cmd === 'string') {
     return effectiveCwd ? isReadOnlyShellCommandInScope(cmd, effectiveCwd) : isReadOnlyShellCommand(cmd);

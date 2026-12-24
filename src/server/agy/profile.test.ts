@@ -198,6 +198,74 @@ describe('Antigravity profile serialization, cache and subagent isolation (T-275
     await expect(prepareSubagentProfile('reader', { ...opts, readOnly: true })).rejects.toThrow();
   }, 45_000);
 
+  it('T-380: installed readonly-hook allows in-scope read_file and absolute paths when hook process.cwd() differs from workspace while still blocking escapes and .env', async () => {
+    const repo = path.join(tmp, 'workspace-380');
+    const outside = path.join(tmp, 'outside-380');
+    const foreignHookCwd = path.join(tmp, 'foreign-hook-cwd');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.mkdirSync(foreignHookCwd, { recursive: true });
+    const insideFile = path.join(repo, 'src', 'app.ts');
+    const envFile = path.join(repo, '.env');
+    const outsideFile = path.join(outside, 'secret.txt');
+    fs.writeFileSync(insideFile, 'export const v = 1;\n');
+    fs.writeFileSync(envFile, 'TOKEN=secret\n');
+    fs.writeFileSync(outsideFile, 'outside\n');
+    const linkDir = path.join(repo, 'escape-link');
+    fs.symlinkSync(outside, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const { geminiDir } = await prepareSubagentProfile('reader-380', { cwd: repo, ownerGemini, qedSkills, env, readOnly: true });
+    const command: string = JSON.parse(fs.readFileSync(path.join(geminiDir, 'config', 'hooks.json'), 'utf8'))['qed-readonly'].PreToolUse[0].hooks[0].command;
+
+    const run = (payload: Record<string, unknown>, extraEnv: NodeJS.ProcessEnv) =>
+      new Promise<{ decision?: string; reason?: string }>((resolve, reject) => {
+        const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+        delete cleanEnv.QED_CWD;
+        delete cleanEnv.QED_REPO;
+        delete cleanEnv.QED_READ_AUTO_EXEC;
+        const child = exec(
+          command,
+          { cwd: foreignHookCwd, env: { ...cleanEnv, ...extraEnv }, encoding: 'utf8', windowsHide: true, timeout: 20_000 },
+          (err, stdout) => (err ? reject(err) : resolve(JSON.parse(stdout) as { decision?: string; reason?: string })),
+        );
+        child.stdin!.end(JSON.stringify({ hookEventName: 'PreToolUse', ...payload }));
+      });
+
+    const results = await Promise.all([
+      // Live QED_CWD env allows read_file (Path / AbsolutePath) & in-scope absolute command even from foreignHookCwd
+      run({ cwd: repo, toolCall: { name: 'read_file', args: { Path: insideFile } } }, { QED_CWD: repo, QED_REPO: repo }),
+      run({ toolCall: { name: 'read_file', args: { AbsolutePath: insideFile } } }, { QED_CWD: repo }),
+      run({ cwd: repo, toolCall: { name: 'run_command', args: { CommandLine: `cat "${insideFile}"` } } }, { QED_CWD: repo }),
+      // QED_REPO fallback & payload.cwd fallback both allow in-scope read_file from foreignHookCwd
+      run({ toolCall: { name: 'read_file', args: { Path: insideFile } } }, { QED_REPO: repo }),
+      run({ cwd: repo, toolCall: { name: 'read_file', args: { Path: insideFile } } }, {}),
+      // Trusted QED_CWD blocks spoofed payload.cwd pointing outside workspace
+      run({ cwd: outside, toolCall: { name: 'read_file', args: { Path: outsideFile } } }, { QED_CWD: repo }),
+      // Out-of-scope, .., symlink escape, .env, write_file, and shell with QED_READ_AUTO_EXEC=0 stay denied
+      run({ cwd: repo, toolCall: { name: 'read_file', args: { Path: outsideFile } } }, { QED_CWD: repo }),
+      run({ cwd: repo, toolCall: { name: 'read_file', args: { Path: '../outside-380/secret.txt' } } }, { QED_CWD: repo }),
+      run({ cwd: repo, toolCall: { name: 'read_file', args: { Path: path.join(linkDir, 'secret.txt') } } }, { QED_CWD: repo }),
+      run({ cwd: repo, toolCall: { name: 'read_file', args: { Path: envFile } } }, { QED_CWD: repo }),
+      run({ cwd: repo, toolCall: { name: 'write_file', args: { Path: insideFile, Content: 'hack' } } }, { QED_CWD: repo }),
+      run({ cwd: repo, toolCall: { name: 'run_command', args: { CommandLine: `cat "${insideFile}"` } } }, { QED_CWD: repo, QED_READ_AUTO_EXEC: '0' }),
+    ]);
+
+    expect(results.map((r) => r.decision)).toEqual([
+      'allow',
+      'allow',
+      'allow',
+      'allow',
+      'allow',
+      'deny',
+      'deny',
+      'deny',
+      'deny',
+      'deny',
+      'deny',
+      'deny',
+    ]);
+  }, 45_000);
+
   it('T-296: prepareMainProfile syncs shipped qed-visual skill directly (<= 24 KB, no FULL.md) together with its HTML templates', () => {
     const cwd = path.join(tmp, 'proj-visual');
     fs.mkdirSync(cwd, { recursive: true });

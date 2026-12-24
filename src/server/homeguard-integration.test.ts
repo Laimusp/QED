@@ -438,6 +438,13 @@ describe('T-376: Antigravity qed-path-guard and mergeAgyHooks', () => {
     const payload = JSON.stringify({ cwd, toolCall: { name: 'write_to_file', args: { TargetFile: path.join(fakeHome, 'stray.txt') } } });
     expect(evaluateAgyPathGuardHook(payload, baseEnv).decision).toBe('deny');
 
+    // Relative write targeting home root falls back to QED_CWD / QED_REPO when payload.cwd is omitted (T-380)
+    const relPayload = JSON.stringify({ toolCall: { name: 'write_file', args: { Path: '../../stray.txt' } } });
+    expect(evaluateAgyPathGuardHook(relPayload, baseEnv).decision).toBe('deny');
+    const repoOnlyEnv = { ...baseEnv, QED_REPO: cwd };
+    delete repoOnlyEnv.QED_CWD;
+    expect(evaluateAgyPathGuardHook(relPayload, repoOnlyEnv).decision).toBe('deny');
+
     // Escape hatch env var
     expect(evaluateAgyPathGuardHook(payload, { ...baseEnv, [QED_ALLOW_HOME_WRITE_ENV]: '1' })).toEqual({});
 

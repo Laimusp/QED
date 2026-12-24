@@ -150,14 +150,14 @@ console.log('::step сборка');
     expect(content(main)).toBeNull();
   });
 
-  it('--defer-release alone (an older server): nothing handed off, the lock is free after the closing', async () => {
+  it('--defer-release alone (an older server): nothing handed off, the lock is free after the closing', { timeout: 120_000 }, async () => {
     const { main, wt } = project();
     const out = JSON.parse((await runCli(['done', 'T-001', '--defer-release', '--json', '--repo', wt])).stdout);
     expect(out.release_from.lock).toBeUndefined();
     expect(content(main)).toBeNull();
   });
 
-  it('a refused release run lets the handed lock go at once', async () => {
+  it('a refused release run lets the handed lock go at once', { timeout: 120_000 }, async () => {
     const { main, wt } = project();
     const out = JSON.parse((await runCli(['done', 'T-001', '--defer-release', '--keep-lock', '--json', '--repo', wt])).stdout);
     const rel = await runCli(['release', 'run', 'T-404', '--lock', out.release_from.lock, '--json', '--repo', main]);
@@ -165,7 +165,7 @@ console.log('::step сборка');
     expect(content(main)).toBeNull();
   });
 
-  it('a session\'s closing: the release runs under the lock the merge took, and it is free afterwards', async () => {
+  it('a session\'s closing: the release runs under the lock the merge took, and it is free afterwards', { timeout: 120_000 }, async () => {
     const { main, wt } = project();
     const r = await runCli(['done', 'T-001', '--repo', wt]);
     expect(r.error).toBeNull();

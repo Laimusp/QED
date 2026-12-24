@@ -89,7 +89,7 @@ export async function evaluateAgyDeliveryHook(
   const name = typeof payload.toolCall.name === 'string' ? payload.toolCall.name : '';
   const args = isObj(payload.toolCall.args) ? payload.toolCall.args : null;
   if (!name || !args) return {};
-  const cwd = (typeof payload.cwd === 'string' && payload.cwd.trim()) || env.QED_CWD?.trim() || undefined;
+  const cwd = (typeof payload.cwd === 'string' && payload.cwd.trim()) || env.QED_CWD?.trim() || env.QED_REPO?.trim() || undefined;
 
   if (name === 'invoke_subagent') {
     const typeName =

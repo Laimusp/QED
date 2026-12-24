@@ -36,6 +36,8 @@ export const SCRUB_ENV_KEYS = [
   'QED_SUBAGENT_DEPTH',
   // …nor tie a chat without a task to its own task (a task session gets QED_TASK anew from sessionEnvFor)
   'QED_TASK',
+  'QED_CWD',
+  'QED_READ_AUTO_EXEC',
   // a server started from a Windows Terminal tab must not tell Claude Code it runs there: Claude would then ask for
   // extended keys, and a newer ConPTY would turn the line feed QED sends for Ctrl+Enter into «send now»
   'WT_SESSION',

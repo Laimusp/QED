@@ -12,6 +12,7 @@ import {
   isReadOnlyShellCommand,
   isReadOnlyShellCommandInScope,
 } from './readonly-policy.js';
+import { evaluateAgyReadOnlyHook, resolveReadOnlyHookCwd } from './agy/readonly-hook.js';
 
 describe('read-only policy for --mode plan subagents (T-306)', () => {
   it('allows real inspection commands used by Antigravity and Codex on Windows and POSIX', () => {
@@ -333,6 +334,72 @@ describe('read-only policy for --mode plan subagents (T-306)', () => {
       expect(isReadOnlyAgyTool({ hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: 'git status -s' } } }, repo, { allowShell: false })).toBe(false);
       expect(isReadOnlyAgyTool({ hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: 'git status -s' } } }, repo, { allowShell: true })).toBe(true);
       expect(isReadOnlyAgyTool({ hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: 'cat ../outside/secret.txt' } } }, repo, { allowShell: true })).toBe(false);
+      // Relative args.Cwd resolves against workspace cwd (not process.cwd()), and lowercase args.cwd cannot bypass scope
+      expect(isReadOnlyAgyTool({ hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: 'cat index.ts', Cwd: 'src' } } }, repo, { allowShell: true })).toBe(true);
+      expect(isReadOnlyAgyTool({ hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: 'cat index.ts', cwd: '../outside' } } }, repo, { allowShell: true })).toBe(false);
+    } finally {
+      try {
+        fs.unlinkSync(path.join(repo, 'escape-link'));
+      } catch {
+        /* ignore */
+      }
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('T-380: readonly-hook prioritizes trusted QED_CWD/QED_REPO over payload.cwd and process.cwd() without weakening scope or secret guards', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-t380-hook-'));
+    const repo = path.join(tmp, 'repo');
+    const outside = path.join(tmp, 'outside');
+    const foreignCwd = path.join(tmp, 'agy-hook-cwd');
+    try {
+      fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+      fs.mkdirSync(outside, { recursive: true });
+      fs.mkdirSync(foreignCwd, { recursive: true });
+      const insideFile = path.join(repo, 'src', 'index.ts');
+      const envFile = path.join(repo, '.env');
+      const outsideFile = path.join(outside, 'secret.txt');
+      fs.writeFileSync(insideFile, 'export const ok = 1;\n');
+      fs.writeFileSync(envFile, 'SECRET=1\n');
+      fs.writeFileSync(outsideFile, 'outside\n');
+      const linkDir = path.join(repo, 'escape-link');
+      fs.symlinkSync(outside, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+      // Priority order: QED_CWD > QED_REPO > payload.cwd > process.cwd()
+      expect(resolveReadOnlyHookCwd({ cwd: outside }, { QED_CWD: repo, QED_REPO: outside }, foreignCwd)).toBe(repo);
+      expect(resolveReadOnlyHookCwd({ cwd: outside }, { QED_REPO: repo }, foreignCwd)).toBe(repo);
+      expect(resolveReadOnlyHookCwd({ cwd: repo }, {}, foreignCwd)).toBe(repo);
+      expect(resolveReadOnlyHookCwd({ cwd: '   ' }, {}, foreignCwd)).toBe(foreignCwd);
+      expect(resolveReadOnlyHookCwd(null, {}, foreignCwd)).toBe(foreignCwd);
+
+      const hookInput = (name: string, args: Record<string, unknown>, cwd?: string) =>
+        JSON.stringify({ hookEventName: 'PreToolUse', ...(cwd !== undefined ? { cwd } : {}), toolCall: { name, args } });
+
+      // Real agy read_file (Path and AbsolutePath) + absolute command paths pass when process.cwd() is a foreign dir
+      for (const env of [{ QED_CWD: repo }, { QED_REPO: repo }, {}] as NodeJS.ProcessEnv[]) {
+        const payloadCwd = env.QED_CWD || env.QED_REPO ? undefined : repo;
+        expect((await evaluateAgyReadOnlyHook(hookInput('read_file', { Path: insideFile }, payloadCwd), env, foreignCwd)).decision).toBe('allow');
+        expect((await evaluateAgyReadOnlyHook(hookInput('read_file', { AbsolutePath: insideFile }, payloadCwd), env, foreignCwd)).decision).toBe('allow');
+        expect((await evaluateAgyReadOnlyHook(hookInput('run_command', { CommandLine: `cat "${insideFile}"` }, payloadCwd), env, foreignCwd)).decision).toBe('allow');
+        expect((await evaluateAgyReadOnlyHook(hookInput('run_command', { CommandLine: `git -C "${repo}" status -s` }, payloadCwd), env, foreignCwd)).decision).toBe('allow');
+      }
+
+      // Trusted QED_CWD / QED_REPO cannot be overridden by a foreign payload.cwd
+      expect((await evaluateAgyReadOnlyHook(hookInput('read_file', { Path: outsideFile }, outside), { QED_CWD: repo }, foreignCwd)).decision).toBe('deny');
+      expect((await evaluateAgyReadOnlyHook(hookInput('read_file', { Path: outsideFile }, outside), { QED_REPO: repo }, foreignCwd)).decision).toBe('deny');
+
+      // Out-of-scope, .., symlink escape, .env, write_file, and shell in safe mode remain blocked
+      for (const [name, args, env] of [
+        ['read_file', { Path: outsideFile }, { QED_CWD: repo }],
+        ['read_file', { Path: '../outside/secret.txt' }, { QED_CWD: repo }],
+        ['read_file', { Path: path.join(linkDir, 'secret.txt') }, { QED_CWD: repo }],
+        ['read_file', { Path: envFile }, { QED_CWD: repo }],
+        ['write_file', { Path: insideFile, Content: 'x' }, { QED_CWD: repo }],
+        ['run_command', { CommandLine: `cat "${outsideFile}"` }, { QED_CWD: repo }],
+        ['run_command', { CommandLine: `cat "${insideFile}"` }, { QED_CWD: repo, QED_READ_AUTO_EXEC: '0' }],
+      ] as Array<[string, Record<string, unknown>, NodeJS.ProcessEnv]>) {
+        expect((await evaluateAgyReadOnlyHook(hookInput(name, args, repo), env, foreignCwd)).decision, `${name} ${JSON.stringify(args)}`).toBe('deny');
+      }
     } finally {
       try {
         fs.unlinkSync(path.join(repo, 'escape-link'));

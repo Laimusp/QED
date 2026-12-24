@@ -53,7 +53,7 @@ export function evaluateAgyPathGuardHook(
   const settings = readSettings(file);
   if (!isHomeGuardEnabled(settings, env)) return {};
 
-  const cwd = (typeof payload.cwd === 'string' && payload.cwd.trim()) || env.QED_CWD?.trim() || undefined;
+  const cwd = (typeof payload.cwd === 'string' && payload.cwd.trim()) || env.QED_CWD?.trim() || env.QED_REPO?.trim() || undefined;
   const ctx = buildHomeGuardContext(settings, {
     ...opts,
     home,

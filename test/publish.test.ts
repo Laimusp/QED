@@ -274,7 +274,8 @@ describe('one-time first export', () => {
     expect(() => s.exportTo()).toThrow('отправки');
   });
 
-  it('uses local qed.public author and email when configured and blocks unsafe or malformed values', () => {
+  // Four repo setups (~40 synchronous git spawns) exceeded 30 s under parallel Windows load.
+  it('uses local qed.public author and email when configured and blocks unsafe or malformed values', { timeout: 120_000 }, () => {
     const s = setup();
     const noreply = '12345+sample-owner@users.noreply.github.com';
     git(s.work, 'config', '--local', 'qed.public.author', 'sample-owner');

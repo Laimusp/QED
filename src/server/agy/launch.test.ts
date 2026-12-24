@@ -67,11 +67,14 @@ describe('Antigravity launch systemPrompt and style priority (T-276)', () => {
     expect(ro.systemPrompt).toContain(SUBAGENT_READONLY_RULE);
     expect(ro.readOnly).toBe(true);
 
-    const env = hostEnv({ session_id: 'sub-1', task: null, cwd, parent_session: 'parent-1', subagent_depth: 2 }, 4242, { PATH: 'p' });
+    const env = hostEnv({ session_id: 'sub-1', task: null, cwd, parent_session: 'parent-1', subagent_depth: 2 }, 4242, { PATH: 'p', QED_CWD: path.join(dir, 'stale'), QED_READ_AUTO_EXEC: '0' });
     expect(env.QED_SUBAGENT).toBe('1');
     expect(env.QED_SUBAGENT_DEPTH).toBe('2');
     expect(env.QED_SESSION).toBe('sub-1');
     expect(env.QED_PORT).toBe('4242');
+    expect(env.QED_REPO).toBe(cwd);
+    expect(env.QED_CWD).toBe(cwd);
+    expect(env.QED_READ_AUTO_EXEC).toBeUndefined();
 
     const customGemini = path.join(dir, 'iso', '.gemini');
     const qedEnv = { ...process.env, QED_HOME: dir };
