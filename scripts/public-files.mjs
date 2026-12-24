@@ -56,7 +56,7 @@ const textPaths = [
 
 // Only these explicitly private trees disappear in the one-time export.
 // A release from the public origin must reject them, even if they were added with git add -f.
-export const privateTree = (p) => /^(?:\.qed|\.claude|ui\/screenshots|docs\/telegram)(?:\/|$)/.test(p);
+export const privateTree = (p) => /^(?:\.qed|\.claude|private|ui\/screenshots|docs\/telegram)(?:\/|$)/.test(p);
 
 export function publicType(p) {
   if (/[\\:\x00-\x1f\x7f\ufffd]/.test(p) || p.split('/').some((s) => !s || /[ .]$/.test(s))) return null;

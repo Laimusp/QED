@@ -104,7 +104,7 @@ function setup() {
   write(work, 'package.json', '{"name":"qed","version":"0.3.0"}\n');
   write(work, 'src/a.ts', 'export const a = 1;\n');
   write(work, 'fixtures/repo/.qed/tasks/T-001.md', 'test\n');
-  for (const name of ['.qed/INDEX.md', '.claude/notes.md', 'ui/screenshots/board.png', 'docs/telegram/x.webm']) write(work, name, marker);
+  for (const name of ['.qed/INDEX.md', '.claude/notes.md', 'private/release-worker.mjs', 'ui/screenshots/board.png', 'docs/telegram/x.webm']) write(work, name, marker);
   write(work, 'scripts/public.gitignore', fs.readFileSync(new URL('../scripts/public.gitignore', import.meta.url)));
   const commit = (subject = 'update') => {
     git(work, 'add', '-A');
@@ -166,7 +166,7 @@ describe('one-time first export', { timeout: 120_000 }, () => {
     expect(() => s.exportTo()).toThrow('без истории');
     expect(git(s.work, 'rev-parse', 'HEAD')).toBe(before);
     expect(() => s.run('--check', '--public-tree')).toThrow('не разрешён');
-    const ignored = ['.qed/tasks/task.md', '.claude/notes.md', 'ui/screenshots/a.png', '.env.local', 'src/.env', 'a.pem',
+    const ignored = ['.qed/tasks/task.md', '.claude/notes.md', 'private/release-worker.mjs', 'ui/screenshots/a.png', '.env.local', 'src/.env', 'a.pem',
       'k.key', 'x.stackdump', 'dist.tmp-build-1/index.js', 'QED.exe.bak', 'qed-serve.cmd'];
     expect(git(s.target, 'check-ignore', '--no-index', ...ignored, 'fixtures/repo/.qed/tasks/T-002.md').split('\n')).toEqual(ignored);
   });
@@ -206,7 +206,7 @@ describe('one-time first export', { timeout: 120_000 }, () => {
 
   it('refuses unreviewed paths and binary data, including after the first 8KB and at allowed names', () => {
     for (const p of ['unknown/data.md', 'src/.env.ts', '.env.local', 'test/cert.pem', 'src/key.key', 'ui/public/unknown.png',
-      'fixtures/repo/.qed/sessions/private.json', 'fixtures/chat/.qed/config.json', 'src/../other.ts', 'ui/screenshots/a.png']) {
+      'fixtures/repo/.qed/sessions/private.json', 'fixtures/chat/.qed/config.json', 'src/../other.ts', 'private/release-worker.mjs', 'private/sub/tool.ps1', 'ui/screenshots/a.png']) {
       expect(publicType(p), p).toBeNull();
     }
     const s = setup();
@@ -321,5 +321,20 @@ describe('one-time first export', { timeout: 120_000 }, () => {
     git(s4.work, 'config', '--local', 'qed.public.author', 'sample-owner');
     git(s4.work, 'config', '--local', 'qed.public.email', privateMail);
     expect(() => s4.run('--check')).toThrow('Данные автора коммита');
+  });
+
+  it('excludes private/ from export and worktree checks and rejects private/ in a public tree', () => {
+    const s = setup();
+    write(s.work, 'private/nested/tool.mjs', `// ${marker}\n`);
+    expect(s.run('--check', '--worktree').files).toBe(5);
+    s.commit();
+    expect(s.exportTo('--check').files).toBe(5);
+    s.exportTo();
+    expect(git(s.target, 'ls-files').split('\n').some((p) => p === 'private' || p.startsWith('private/'))).toBe(false);
+    expect(main(['--check', '--public-tree'], s.env, () => {}, s.target).files).toBe(5);
+    write(s.target, 'private/leak.mjs', 'export const x = 1;\n');
+    git(s.target, 'add', '-f', 'private/leak.mjs');
+    git(s.target, 'commit', '-qm', 'add private file');
+    expect(() => main(['--check', '--public-tree'], s.env, () => {}, s.target)).toThrow('Личная папка');
   });
 });

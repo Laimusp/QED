@@ -12,6 +12,7 @@ coverage/
 # Local board and screenshots. Keep fixtures/repo/.qed/ in Git.
 /.qed/
 /.claude/
+/private/
 /ui/screenshots/
 
 # Local builds and launcher

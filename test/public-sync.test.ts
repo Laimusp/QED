@@ -140,4 +140,26 @@ describe('local publication safeguards', { timeout: 120_000 }, () => {
     s.config('email', 'owner@' + ['gmail', 'com'].join('.'));
     expect(() => s.check(s.head)).toThrow('личная почта');
   });
+
+  it('strips private/ during sync export and rejects private/ in public candidates', () => {
+    const s = setup(true);
+    fs.mkdirSync(path.join(s.work, 'private'), { recursive: true });
+    fs.writeFileSync(path.join(s.work, 'private', 'owner-tool.mjs'), '// hidden-word sample-owner\n');
+    git(s.work, ['add', '--', 'private/owner-tool.mjs']);
+    git(s.work, ['commit', '-qm', 'add private tool']);
+    const headWithPrivate = git(s.work, ['rev-parse', 'HEAD']).trim();
+    expect(s.check(headWithPrivate)).toMatch(/^[a-f0-9]{40}$/);
+
+    git(s.target, ['remote', 'add', 'origin', 'https://github.com/' + slug + '.git']);
+    const { commit: first } = exportRoot(['--target', s.target], s.env, quiet, s.work, headWithPrivate);
+    const exportedFiles = git(s.target, ['ls-tree', '-r', '--name-only', first]).trim().split('\n');
+    expect(exportedFiles.some((p) => p === 'private' || p.startsWith('private/'))).toBe(false);
+
+    fs.mkdirSync(path.join(s.target, 'private'), { recursive: true });
+    fs.writeFileSync(path.join(s.target, 'private', 'tool.mjs'), 'export const ok = true;\n');
+    git(s.target, ['add', '-f', '--', 'private/tool.mjs']);
+    const badTree = git(s.target, ['write-tree']).trim();
+    const badCommit = git(s.target, ['commit-tree', badTree, '-m', 'add private'], { env: publicIdentity() }).trim();
+    expect(() => candidate(s.target, badCommit, first, ['hidden-word', 'hidden-project'], slug)).toThrow('Личная папка');
+  });
 });
