@@ -109,12 +109,18 @@ describe('стили доски', () => {
     expect(agentRow).not.toMatch(/38px/);
   });
 
-  it('зимний режим не перехватывает клики и выделение, уважает reduced-motion и крепит шапку к cap-высоте D (T-377)', () => {
+  it('зимний режим не перехватывает клики и выделение, уважает reduced-motion и крепит шапку к cap-высоте D (T-377, T-379)', () => {
     const raw = fs.readFileSync(path.join(styles, 'winter.css'), 'utf8');
     const winter = rules(raw);
     const passthrough = winter.find((r) => r.selector.includes('.wn-world') && r.selector.includes('.wn-dust'))?.body ?? '';
     expect(passthrough).toMatch(/pointer-events:\s*none;/);
     expect(passthrough).toMatch(/user-select:\s*none;/);
+    const passthroughSel = winter.find((r) => r.selector.includes('.wn-world') && r.selector.includes('.wn-dust'))?.selector ?? '';
+    expect(passthroughSel).toContain('.wn-land');
+    expect(passthroughSel).toContain('.wn-leaving');
+    const land = winter.find((r) => r.selector === '.wn-land')?.body ?? '';
+    expect(land).toMatch(/width:\s*100%;/);
+    expect(land).toMatch(/height:\s*100%;/);
     const originCap = winter.find((r) => r.selector === '.wn-origin > .wn-cap')?.body ?? '';
     expect(originCap).toMatch(/bottom:\s*calc\(1cap - 0\.235em\);/);
     const leftCap = winter.find((r) => r.selector === "[data-wnside='left'] .wn-origin > .wn-cap")?.body ?? '';

@@ -1,28 +1,31 @@
 /**
- * Winter appearance components and Settings → «Внешний вид» panel (T-377, ui/design/winter.md).
+ * Winter appearance components and Settings → «Внешний вид» panel (T-377, T-379, ui/design/winter.md).
  * All decorative layers skip rendering completely when disabled so the default look pays zero DOM or paint cost.
  */
-import { memo, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import { IcChevronDown, IcChevronLeft, IcChevronRight } from '../icons2';
+import { memo, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { IcCheck, IcChevronDown, IcChevronLeft, IcChevronRight } from '../icons2';
 import { PHONE_QUERY } from '../lib/mobile';
 import {
   REDUCED_MOTION_QUERY,
   WINTER_FULL_MASK,
   WINTER_ITEMS,
+  WINTER_SCENES,
   WINTER_SHORT_HEADER_QUERY,
   applyWinterDataset,
   cycleWinter,
   setWinterEnabled,
+  setWinterScene,
   toggleWinterBit,
   updateWinterPrefs,
   useWinterActive,
   useWinterPrefs,
   type WinterKey,
+  type WinterSceneId,
 } from '../lib/winter';
 import { useStore } from '../store';
 import { Brand } from './Brand';
 import { Switch } from './Switch';
-import { ForestSymbols, WinterLandscape } from './WinterLandscape';
+import { WinterLandscape, WinterSceneThumb } from './WinterLandscape';
 import { useMedia } from './useMedia';
 
 const LIGHT_COLORS = ['#ffc370', '#f08072', '#84d8bd', '#ffca72', '#90cafa', '#ffaf6d', '#f88778', '#8ce2bf', '#ffcd81'] as const;
@@ -148,7 +151,7 @@ export const WinterWorld = memo(function WinterWorld({ phone = false, sessions =
   if (!wood && !snow && !(phone && bulbs)) return null;
   return (
     <div className="wn-world" aria-hidden="true">
-      <WinterLandscape />
+      <WinterLandscape mode={sessions ? 'sessions' : 'board'} />
       <WinterDust phone={phone || sessions} />
       {phone && <WinterLights />}
     </div>
@@ -183,7 +186,7 @@ export function WinterCap() {
   );
 }
 
-/** Syncs `<html>` data attributes with saved preferences, viewport queries and system reduced-motion, and mounts shared SVG symbols. */
+/** Syncs `<html>` data attributes with saved preferences, viewport queries and system reduced-motion. */
 export function WinterRuntime() {
   const prefs = useWinterPrefs();
   const reduced = useMedia(REDUCED_MOTION_QUERY);
@@ -193,7 +196,7 @@ export function WinterRuntime() {
     if (typeof document === 'undefined') return;
     applyWinterDataset(document.documentElement, prefs, { reduced, narrowHat: short || phone });
   }, [prefs, reduced, short, phone]);
-  return <ForestSymbols />;
+  return null;
 }
 
 function Mini({ name }: { name: WinterKey }) {
@@ -242,10 +245,52 @@ function Pair({ title, value, choices, onChange }: { title: string; value: boole
   );
 }
 
+function ScenePicker({ value, onChange }: { value: WinterSceneId; onChange: (next: WinterSceneId) => void }) {
+  const groupRef = useRef<HTMLDivElement>(null);
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const dir = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+    if (!dir) return;
+    const buttons = [...(groupRef.current?.querySelectorAll<HTMLButtonElement>('.wf-scene') ?? [])];
+    const activeIdx = buttons.findIndex((b) => b === document.activeElement);
+    const baseIdx = activeIdx >= 0 ? activeIdx : WINTER_SCENES.findIndex((s) => s.id === value);
+    const next = WINTER_SCENES[(baseIdx + dir + WINTER_SCENES.length) % WINTER_SCENES.length];
+    if (!next) return;
+    e.preventDefault();
+    onChange(next.id);
+    buttons[next.index]?.focus({ preventScroll: true });
+  };
+  return (
+    <div ref={groupRef} role="group" aria-label="Зимний пейзаж" className="wf-scenes" onKeyDown={onKeyDown}>
+      {WINTER_SCENES.map((item) => {
+        const on = item.id === value;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            className={`wf-scene${on ? ' on' : ''}`}
+            aria-pressed={on}
+            onClick={() => onChange(item.id)}
+          >
+            <span className="wf-scene-art" aria-hidden="true">
+              <WinterSceneThumb scene={item.id} />
+            </span>
+            <span className="wf-scene-bar">
+              <span className="wf-scene-name">{item.title}</span>
+              <span className="wf-scene-check" aria-hidden="true">
+                <IcCheck size={12} />
+              </span>
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 function Preview({ logo }: { logo: boolean }) {
   return (
     <div className="wf-preview" aria-hidden="true" data-place={logo ? 'logo' : 'letter'}>
-      <WinterLandscape />
+      <WinterLandscape mode="preview" />
       <WinterDust phone />
       <WinterLights />
       <div className="wf-sample">
@@ -262,7 +307,7 @@ function Preview({ logo }: { logo: boolean }) {
 }
 
 export function WinterAppearance() {
-  const { enabled, mask, logo, left, still } = useWinterPrefs();
+  const { enabled, mask, scene, logo, left, still } = useWinterPrefs();
   const [expanded, setExpanded] = useState(false);
   const reduced = useMedia(REDUCED_MOTION_QUERY);
   const phone = useMedia(PHONE_QUERY);
@@ -303,6 +348,7 @@ export function WinterAppearance() {
                   {narrowHat && !logo && <div className="set-hint">На узком экране шапка переходит на значок.</div>}
                 </div>
               )}
+              {item.key === 'wood' && (mask & item.bit) !== 0 && <ScenePicker value={scene} onChange={setWinterScene} />}
             </div>
           ))}
           <div className="wf-line wf-motion">

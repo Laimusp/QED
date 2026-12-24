@@ -1,7 +1,7 @@
 /**
- * Local-only winter appearance preferences (T-377, ui/design/winter.md).
+ * Local-only winter appearance preferences (T-377, T-379, ui/design/winter.md).
  * Stored in `localStorage` per browser/device: off by default, first enable turns on the full set, and turning the
- * master switch off keeps the user's chosen subset, hat placement/tilt and motion setting across reloads.
+ * master switch off keeps the user's chosen subset, landscape scene, hat placement/tilt and motion setting across reloads.
  */
 import { useSyncExternalStore } from 'react';
 import { PHONE_QUERY } from './mobile';
@@ -20,12 +20,45 @@ export interface WinterItem {
 
 export type WinterKey = 'hat' | 'banks' | 'snow' | 'bulbs' | 'wood';
 
+export type WinterSceneId = 'bay' | 'express' | 'north' | 'eve';
+export type WinterSceneIndex = 0 | 1 | 2 | 3;
+
+export interface WinterSceneInfo {
+  readonly id: WinterSceneId;
+  readonly index: WinterSceneIndex;
+  readonly title: string;
+}
+
+export const WINTER_SCENES: readonly WinterSceneInfo[] = [
+  { id: 'bay', index: 0, title: 'Лунная бухта' },
+  { id: 'express', index: 1, title: 'Ночной экспресс' },
+  { id: 'north', index: 2, title: 'Северное сияние' },
+  { id: 'eve', index: 3, title: 'Сочельник' },
+] as const;
+
+export const DEFAULT_WINTER_SCENE: WinterSceneId = 'bay';
+
+const SCENE_INDEX_BY_ID: Record<WinterSceneId, WinterSceneIndex> = {
+  bay: 0,
+  express: 1,
+  north: 2,
+  eve: 3,
+};
+
+export function parseWinterScene(raw: unknown): WinterSceneId {
+  return typeof raw === 'string' && Object.hasOwn(SCENE_INDEX_BY_ID, raw) ? (raw as WinterSceneId) : DEFAULT_WINTER_SCENE;
+}
+
+export function winterSceneIndex(id: WinterSceneId): WinterSceneIndex {
+  return SCENE_INDEX_BY_ID[id] ?? 0;
+}
+
 export const WINTER_ITEMS: readonly WinterItem[] = [
   { key: 'hat', bit: 1, title: 'Новогодняя шапка', short: 'Шапка' },
   { key: 'banks', bit: 2, title: 'Снег на полях ввода', short: 'Сугробы' },
   { key: 'snow', bit: 4, title: 'Снегопад', short: 'Снегопад' },
   { key: 'bulbs', bit: 8, title: 'Гирлянда', short: 'Гирлянда' },
-  { key: 'wood', bit: 16, title: 'Зимняя деревня', short: 'Деревня' },
+  { key: 'wood', bit: 16, title: 'Зимний пейзаж', short: 'Пейзаж' },
 ] as const;
 
 export const WINTER_FULL_MASK = (1 << WINTER_ITEMS.length) - 1; // 31
@@ -42,6 +75,8 @@ export interface WinterPrefs {
   enabled: boolean;
   /** Bitmask of the 5 decorations (0..31); preserved when `enabled` is switched off. */
   mask: number;
+  /** Selected landscape pair for Board and Sessions (default: «Лунная бухта»). */
+  scene: WinterSceneId;
   /** false = hat on letter D, true = hat on icon mark. */
   logo: boolean;
   /** false = hat tilted right, true = hat tilted left. */
@@ -53,6 +88,7 @@ export interface WinterPrefs {
 export const DEFAULT_WINTER_PREFS: WinterPrefs = {
   enabled: false,
   mask: WINTER_FULL_MASK,
+  scene: DEFAULT_WINTER_SCENE,
   logo: false,
   left: false,
   still: false,
@@ -70,6 +106,7 @@ export function parseWinterPrefs(raw: string | null): WinterPrefs {
     return {
       enabled,
       mask,
+      scene: parseWinterScene(obj.scene),
       logo: obj.logo === true,
       left: obj.left === true,
       still: obj.still === true,
@@ -83,6 +120,7 @@ export function serializeWinterPrefs(prefs: WinterPrefs): string {
   return JSON.stringify({
     enabled: prefs.enabled,
     mask: prefs.mask & WINTER_FULL_MASK,
+    scene: prefs.scene,
     logo: prefs.logo,
     left: prefs.left,
     still: prefs.still,
@@ -152,7 +190,7 @@ let current: WinterPrefs = parseWinterPrefs(readStorage());
 const listeners = new Set<() => void>();
 
 function samePrefs(a: WinterPrefs, b: WinterPrefs): boolean {
-  return a.enabled === b.enabled && a.mask === b.mask && a.logo === b.logo && a.left === b.left && a.still === b.still;
+  return a.enabled === b.enabled && a.mask === b.mask && a.scene === b.scene && a.logo === b.logo && a.left === b.left && a.still === b.still;
 }
 
 function emit(next: WinterPrefs, persist: boolean): void {
@@ -185,6 +223,14 @@ export function useWinterActive(key: WinterKey): boolean {
   );
 }
 
+export function useWinterScene(): WinterSceneId {
+  return useSyncExternalStore(
+    subscribeWinter,
+    () => current.scene,
+    () => current.scene,
+  );
+}
+
 export function updateWinterPrefs(patch: Partial<WinterPrefs>): void {
   const mask = patch.mask !== undefined ? patch.mask & WINTER_FULL_MASK : current.mask;
   const enabled = patch.enabled !== undefined ? patch.enabled && mask !== 0 : current.enabled && mask !== 0;
@@ -192,12 +238,17 @@ export function updateWinterPrefs(patch: Partial<WinterPrefs>): void {
     {
       enabled,
       mask,
+      scene: patch.scene !== undefined ? parseWinterScene(patch.scene) : current.scene,
       logo: patch.logo ?? current.logo,
       left: patch.left ?? current.left,
       still: patch.still ?? current.still,
     },
     true,
   );
+}
+
+export function setWinterScene(scene: WinterSceneId): void {
+  updateWinterPrefs({ scene });
 }
 
 export function setWinterEnabled(enabled: boolean): void {
