@@ -34,7 +34,7 @@
   position: relative;
 }
 
-/* Snowbanks on task and chat input fields */
+/* Snowbanks on task and chat input fields (static across focus and session switches, T-387) */
 [data-winter~='banks'] :is(.taskbar .field, .cmp:not(.off), .nt-wrap, .wf-field)::before,
 [data-winter~='banks'] :is(.taskbar .field, .cmp:not(.off), .nt-wrap, .wf-field)::after {
   position: absolute;
@@ -44,8 +44,6 @@
   width: min(34%, 182px);
   height: 17px;
   background: var(--wn-bank) left center / 100% 100% no-repeat;
-  transition: opacity 0.2s, transform 0.2s;
-  transform-origin: left center;
   filter: drop-shadow(0 1px 1px #0f17215e);
 }
 [data-winter~='banks'] :is(.taskbar .field, .cmp:not(.off), .nt-wrap, .wf-field)::after {
@@ -57,13 +55,6 @@
   background:
     var(--wn-holly) 22px 0 / 26px 11px no-repeat,
     var(--wn-bank) 0 3px / 100% 15px no-repeat;
-}
-[data-winter~='banks'] :is(.taskbar .field, .cmp, .nt-wrap):focus-within::before {
-  transform: scale(0.62, 0.85);
-  opacity: 0.69;
-}
-[data-winter~='banks'] :is(.taskbar .field, .cmp, .nt-wrap):focus-within::after {
-  opacity: 0.68;
 }
 
 /* Header / task-field / phone garland */
@@ -248,8 +239,6 @@ html:not([data-winter~='snow']) .wn-dust {
 [data-wnmotion='off'] .wn-dust i {
   top: var(--still);
 }
-[data-wnmotion='off'] :is(.taskbar .field, .cmp, .nt-wrap)::before,
-[data-wnmotion='off'] :is(.taskbar .field, .cmp, .nt-wrap)::after,
 [data-wnmotion='off'] :is(.wf-scene, .wf-scene-check) {
   transition: none !important;
 }
@@ -276,8 +265,6 @@ html:not([data-winter~='snow']) .wn-dust {
   .wn-dust i {
     top: var(--still);
   }
-  :is(.taskbar .field, .cmp, .nt-wrap)::before,
-  :is(.taskbar .field, .cmp, .nt-wrap)::after,
   :is(.wf-scene, .wf-scene-check) {
     transition: none !important;
   }

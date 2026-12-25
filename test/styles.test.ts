@@ -129,6 +129,16 @@ describe('стили доски', () => {
     expect(raw).toMatch(/\[data-wnmotion='off'\]\s*\.wn-dust\s+i\s*\{\s*top:\s*var\(--still\);/);
   });
 
+  it('сугробы на полях ввода остаются статичными при смене фокуса и переключении сессий (T-387)', () => {
+    const winter = rules(fs.readFileSync(path.join(styles, 'winter.css'), 'utf8'));
+    const banks = winter.filter((r) => /::(?:before|after)/.test(r.selector) && /(?:\.taskbar\s+\.field|\.cmp\b|\.nt-wrap)/.test(r.selector));
+    expect(banks.length).toBeGreaterThanOrEqual(3);
+    expect(banks.some((r) => r.selector.includes("[data-winter~='banks']") && /::before/.test(r.selector))).toBe(true);
+    expect(banks.some((r) => r.selector.includes("[data-winter~='banks']") && /::after/.test(r.selector))).toBe(true);
+    expect(banks.filter((r) => /:focus/.test(r.selector))).toEqual([]);
+    expect(banks.filter((r) => /\btransition\s*:/.test(r.body))).toEqual([]);
+  });
+
   it('меню из списка «Сессии» вынесены поверх окна чата, а изоляция зимнего фона сохранена (T-381)', () => {
     const app = rules(fs.readFileSync(path.join(styles, 'app.css'), 'utf8'));
     const winter = rules(fs.readFileSync(path.join(styles, 'winter.css'), 'utf8'));
