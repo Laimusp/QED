@@ -9,7 +9,7 @@ import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
 import type { SessionFile } from '../../shared/schema.js';
 import { selfCommand } from '../../shared/self.js';
 import { readProfiles } from '../../shared/settings.js';
-import type { AgentDriver, DrivenLaunch, DrivenRewind } from '../agent/driver.js';
+import type { AgentDriver, DrivenLaunch, DrivenRewind, DriverSendOptions } from '../agent/driver.js';
 import { HttpError, type App } from '../app.js';
 import { ChatRefusal } from '../chat/asks.js';
 import { SEND_NOT_LIVE } from '../chat/input.js';
@@ -261,8 +261,8 @@ export class CodexDriver implements AgentDriver {
     return s;
   }
 
-  send(id: string, text: string, images: readonly string[]): Promise<void> {
-    return this.live(id).send(text, images);
+  send(id: string, text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void> {
+    return this.live(id).send(text, images, opts);
   }
 
   interrupt(id: string): Promise<void> {

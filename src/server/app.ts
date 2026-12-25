@@ -178,10 +178,10 @@ import { AttachmentStore, MCP_ATTACH_FILE_TOOL, verifyServingPath, type AttachSe
 import { readDb } from './chat/sqlite.js';
 import { ChatImages, decodeImages, imageExt } from './chat/images.js';
 import { ChatMessageFiles, MessageOriginals, fileReferencePrompt, isChatCommand, messageFilesRoot, ruToEnLayout } from './chat/delivery.js';
-import { ChatInput, SEND_NOT_LIVE, SEND_WINDOW_OPEN, pasteText, type Pictures } from './chat/input.js';
+import { ChatInput, SEND_NOT_LIVE, SEND_WINDOW_OPEN, pasteText, type ChatDeliveryOutcome, type Pictures } from './chat/input.js';
 import { isKeptSubagent, SubagentManager, type KeptSubagent } from './subagent.js';
 import { canAutoAllowReadOnlyClaudePermission, isReadOnlyClaudeTool } from './readonly-policy.js';
-import { QedMcpBridge } from './mcp/server.js';
+import { QedMcpBridge, type UserInputTicket } from './mcp/server.js';
 import { ESC_SETTLE_MS, createJournalChat } from './chat/journal.js';
 import { journalFile, samePath } from './chat/paths.js';
 import { agyTranscript, agyMainHome } from '../shared/agypaths.js';
@@ -252,7 +252,7 @@ import { AgyDriver, agyProfileText } from './agy/driver.js';
 import { clearProfileCache, dropSubagentProfile, pruneServerProfiles, pruneSubagentProfiles } from './agy/profile.js';
 import type { AgyTurnOutcome } from './agy/session.js';
 import { runQedHook } from './agent/hooks.js';
-import { AgentRegistry, type AgentHost } from './agent/driver.js';
+import { AgentRegistry, type AgentHost, type DriverSendOptions } from './agent/driver.js';
 import { writeProviderCatalog } from './codex/catalog.js';
 import { hostEnv, threadParams } from './codex/launch.js';
 import { allowedCodexSandbox, isCodexSandbox, reconcileAdoptedSandbox, type CodexSandbox } from './codex/policy.js';
@@ -4147,6 +4147,7 @@ export class App extends EventEmitter {
       if (wasIdleAsleep && !info.task && !info.parent_session) this.chatNotes.soon();
     }
     this.idleSleep.forget(id);
+    this.mcp.forgetParent(id);
     this.presence.onSessionEnded(id);
     this.sessionCrons.delete(id);
     this.failClaudeReady(id, new ChatRefusal(409, SEND_NOT_LIVE));
@@ -4315,6 +4316,7 @@ export class App extends EventEmitter {
       },
       quotaOf: (model) => this.agentSleeps.get(agent)?.limits.quotaOf?.(model) ?? null,
       hasRunningSubagents: (id) => this.subagents.activeCount(id) > 0,
+      onTerminalUserInput: (id) => this.mcp.confirmUserInput(id),
     };
   }
 
@@ -4584,6 +4586,7 @@ export class App extends EventEmitter {
       live: host.live,
       markIdle: host.markIdle,
       runHook: host.runHook,
+      onTerminalUserInput: host.onTerminalUserInput,
       policyCeiling: (info) => {
         const readOnly = !!info.parent_session && this.subagents.isReadOnly(info.session_id);
         return allowedCodexSandbox(readSettings(this.settingsFile), readOnly);
@@ -5162,14 +5165,85 @@ export class App extends EventEmitter {
         anchorSession: !isEsc,
       });
     }
-    return this.sendChatMessage(owner, req, origin === undefined || 'key' in req ? undefined : () => this.noteOrigin(owner, origin, true));
+    // T-390: record pending user input BEFORE saving images / `prepareOutgoing` so no new long MCP wait opens past it.
+    // Programmatic subagent launches/resumes call `sendChat(childId, { text })` without `origin`; human input into a child chat supplies `origin` (`null` or device id).
+    const isHumanInput = 'text' in req && (!info.parent_session || origin !== undefined);
+    const inputTicket = isHumanInput ? this.mcp.beginUserInput(owner) : undefined;
+    return this.sendChatMessage(
+      owner,
+      req,
+      origin === undefined || 'key' in req ? undefined : () => this.noteOrigin(owner, origin, true),
+      inputTicket,
+    );
   }
 
-  private async sendChatMessage(owner: string, req: ReturnType<typeof chatSendRequest>, onTurn?: () => void): Promise<void> {
+  /** Mid-turn steer delivery to a running Claude Code child subagent (`send_to_agent`, T-390). */
+  async sendClaudeSteer(id: string, text: string, onDelivery: (outcome: ChatDeliveryOutcome) => void): Promise<void> {
+    const owner = this.sessions.resolve(id);
+    const info = this.sessions.get(owner);
+    if (!info) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
+    const check = () => this.chatInputBlock(owner);
+    const refused = check();
+    if (refused) throw new HttpError(409, { error: refused });
+    const inputTicket = this.mcp.beginUserInput(owner);
+    let out: { text: string; rollback: () => Promise<void> } | null = null;
+    let handedToInput = false;
+    try {
+      out = await this.prepareOutgoing(owner, info, text);
+      handedToInput = true;
+      await this.input.send(owner, out.text, check, undefined, undefined, (outcome) => {
+        if (outcome === 'failed') inputTicket.cancel();
+        else inputTicket.confirm();
+        onDelivery(outcome);
+      });
+    } catch (e) {
+      if (!handedToInput) inputTicket.cancel();
+      await out?.rollback();
+      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) }) : e;
+    }
+  }
+
+  /** Mid-turn steer delivery to a running Codex or Antigravity child subagent (`send_to_agent`, T-390). */
+  async sendDrivenSteer(id: string, text: string, opts: DriverSendOptions): Promise<void> {
+    const owner = this.sessions.resolve(id);
+    const info = this.sessions.get(owner);
+    if (!info) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
+    const d = this.agents.of(info);
+    if (!d?.has(owner)) throw new HttpError(409, { error: SEND_NOT_LIVE });
+    if (!d.queuesInput?.(owner)) {
+      const refused = this.chatInputBlock(owner);
+      if (refused) throw new HttpError(409, { error: refused });
+    }
+    const inputTicket = this.mcp.beginUserInput(owner);
+    let out: { text: string; rollback: () => Promise<void> } | null = null;
+    try {
+      out = await this.prepareOutgoing(owner, info, text);
+      await d.send(owner, out.text, [], {
+        strictDelivery: opts.strictDelivery,
+        onAccepted: () => {
+          inputTicket.confirm();
+          opts.onAccepted?.();
+        },
+      });
+    } catch (e) {
+      await out?.rollback();
+      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) }) : e;
+    } finally {
+      inputTicket.cancel();
+    }
+  }
+
+  private async sendChatMessage(
+    owner: string,
+    req: ReturnType<typeof chatSendRequest>,
+    onTurn?: () => void,
+    inputTicket?: UserInputTicket,
+  ): Promise<void> {
     if (isDrivenAgent(this.sessions.get(owner)?.agent)) {
       onTurn?.();
-      return this.sendDriven(owner, req);
+      return this.sendDriven(owner, req, inputTicket);
     }
+    let handedToInput = false;
     try {
       if ('key' in req) {
         const refused = this.chatInputBlock(owner);
@@ -5209,12 +5283,26 @@ export class App extends EventEmitter {
       const out = await this.prepareOutgoing(owner, this.sessions.get(owner), req.text);
       if (pictures) this.chat.noteSentImages(owner, out.text, pictures.paths);
       try {
-        await this.input.send(owner, out.text, check, pictures, onTurn);
+        handedToInput = true;
+        await this.input.send(
+          owner,
+          out.text,
+          check,
+          pictures,
+          onTurn,
+          inputTicket
+            ? (outcome) => {
+                if (outcome === 'failed') inputTicket.cancel();
+                else inputTicket.confirm();
+              }
+            : undefined,
+        );
       } catch (e) {
         await out.rollback();
         throw e;
       }
     } catch (e) {
+      if (!handedToInput) inputTicket?.cancel();
       throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
     }
   }
@@ -5224,7 +5312,7 @@ export class App extends EventEmitter {
    * messages), a message goes as a turn (or into the one running); drivers that support `queuesInput` accept messages
    * during startup and terminal handoff and deliver them in strict order.
    */
-  private async sendDriven(owner: string, req: ReturnType<typeof chatSendRequest>): Promise<void> {
+  private async sendDriven(owner: string, req: ReturnType<typeof chatSendRequest>, inputTicket?: UserInputTicket): Promise<void> {
     try {
       const info0 = this.sessions.get(owner);
       const d0 = this.agents.of(info0);
@@ -5264,12 +5352,13 @@ export class App extends EventEmitter {
           const out = await this.prepareOutgoing(owner, this.sessions.get(owner), req.text);
           if (paths.length) this.chat.noteSentImages(owner, out.text, paths);
           try {
-            await d0.send(owner, out.text, paths);
+            await d0.send(owner, out.text, paths, inputTicket ? { onAccepted: () => inputTicket.confirm() } : undefined);
           } catch (e) {
             await out.rollback();
             throw e;
           }
         } finally {
+          inputTicket?.cancel();
           this.chatWritten.delete(owner);
         }
         return;
@@ -5320,10 +5409,12 @@ export class App extends EventEmitter {
         }
         dropCancel();
         if (paths.length) this.chat.noteSentImages(owner, out.text, paths);
-        const delivery = d.send(owner, out.text, paths).catch(async (e: unknown) => {
-          await out.rollback();
-          throw e;
-        });
+        const delivery = d
+          .send(owner, out.text, paths, inputTicket ? { onAccepted: () => inputTicket.confirm() } : undefined)
+          .catch(async (e: unknown) => {
+            await out.rollback();
+            throw e;
+          });
         delivery.catch(() => undefined);
         return delivery;
       });
@@ -5340,10 +5431,12 @@ export class App extends EventEmitter {
         const delivery = await Promise.race([enqueue, cancelPromise]);
         await delivery;
       } finally {
+        inputTicket?.cancel();
         dropCancel();
         if (!this.drivenQueue.has(owner)) this.chatWritten.delete(owner);
       }
     } catch (e) {
+      inputTicket?.cancel();
       throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) }) : e;
     }
   }
@@ -6252,7 +6345,12 @@ export class App extends EventEmitter {
       if (!isCompaction(ingest.event, ingest.payload)) {
         this.turnAt.set(info.session_id, Date.now());
         // a message the chat sent reached Claude Code: on Enter, a message put in its queue too
-        if (ingest.event === 'user-prompt-submit') this.input.delivered(info.session_id, typeof ingest.payload.prompt === 'string' ? ingest.payload.prompt : undefined);
+        if (ingest.event === 'user-prompt-submit') {
+          const matched = this.input.delivered(info.session_id, typeof ingest.payload.prompt === 'string' ? ingest.payload.prompt : undefined);
+          if (!matched && !driven && !isTaskNotification(ingest.payload)) {
+            this.mcp.confirmUserInput(info.session_id);
+          }
+        }
         this.stoppedHeld.delete(info.session_id);
       }
     }

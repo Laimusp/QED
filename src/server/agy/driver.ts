@@ -12,7 +12,7 @@ import { agySubagentData } from '../../shared/agypaths.js';
 import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
 import type { SessionFile } from '../../shared/schema.js';
 import { readProfiles } from '../../shared/settings.js';
-import type { AgentDriver, AgentHost, DrivenLaunch, DrivenRewind } from '../agent/driver.js';
+import type { AgentDriver, AgentHost, DrivenLaunch, DrivenRewind, DriverSendOptions } from '../agent/driver.js';
 import { styleInstructions } from '../agent/launch.js';
 import { HttpError, type App } from '../app.js';
 import { ChatRefusal } from '../chat/asks.js';
@@ -332,8 +332,8 @@ export class AgyDriver implements AgentDriver {
     return s;
   }
 
-  send(id: string, text: string, images: readonly string[]): Promise<void> {
-    return this.live(id).send(text, images);
+  send(id: string, text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void> {
+    return this.live(id).send(text, images, opts);
   }
 
   interrupt(id: string): Promise<void> {

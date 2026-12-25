@@ -20,6 +20,7 @@ import {
   isAgyEffort,
   isCodexEffort,
   isEffortLevel,
+  isIdleAsleep,
   isModelValue,
   isProfileLevel,
   isSubagentProgram,
@@ -327,6 +328,17 @@ export function isKeptSubagent(value: unknown): value is KeptSubagent {
     (stop === undefined || (!!stop && typeof stop.answer === 'string' && typeof stop.transcript === 'string' && Number.isSafeInteger(stop.offset) && stop.offset >= 0));
 }
 
+export interface SubagentSendResult {
+  outcome: 'steered' | 'queued' | 'continued' | 'needs_input' | 'finished';
+  wait: SubagentWaitResponse;
+  note?: string;
+}
+
+type DeferredChildTurnEnd =
+  | { kind: 'codex'; outcome: CodexTurnOutcome }
+  | { kind: 'agy'; outcome: AgyTurnOutcome }
+  | { kind: 'claude'; info: SessionInfo; answer: string; payload: Record<string, unknown> };
+
 interface SubagentRun {
   requestId?: string;
   id: string;
@@ -384,6 +396,12 @@ interface SubagentRun {
   persistedAgySession?: string;
   /** T-350: confirmed files explicitly attached by this finished non-read-only child subagent */
   files?: ChatFile[];
+  /** T-390: in-flight mid-turn refinements (`send_to_agent`) protecting against premature `onTurnEnded` before absorption */
+  pendingSteers: number;
+  /** T-390: refinements queued while a Claude Code child is still starting (`!startedSeen` / `pendingPrompt` / `delivering`) */
+  queuedSteers: string[];
+  /** T-390: completed turn-end outcome deferred while `pendingSteers > 0` */
+  deferredTurnEnd?: DeferredChildTurnEnd;
 }
 
 /** A call by a role (T-293): what its line in `~/.qed/roles-log.jsonl` says. */
@@ -1085,6 +1103,8 @@ export class SubagentManager {
       ...(info.agy_session ? { persistedAgySession: info.agy_session } : {}),
       ...(!readOnly && status === 'done' && saved?.agent.files?.length ? { files: saved.agent.files } : {}),
       ...(roleName ? { role: { id: '', name: roleName, mode: 'edit' as const, reason: '', project: '', task: null, logged: true } } : {}),
+      pendingSteers: 0,
+      queuedSteers: [],
     };
     this.runs.set(info.session_id, run);
     this.app.chat.hydrateLiveAgent(run.parent, saved?.agent ?? this.buildChatAgent(run), [...run.toolUses]);
@@ -1173,6 +1193,7 @@ export class SubagentManager {
       run.stopSeq++;
       delete run.pendingPrompt;
       delete run.pendingStop;
+      delete run.deferredTurnEnd;
       if (run.status !== 'running') {
         run.status = 'running';
         delete run.statusBeforeInput;
@@ -1193,6 +1214,10 @@ export class SubagentManager {
       delete run.pendingPrompt;
       if (info.state === 'background') return; // still waiting on its own background tasks
       const msg = typeof payload.last_assistant_message === 'string' && payload.last_assistant_message.trim() ? payload.last_assistant_message.trim() : '';
+      if (run.pendingSteers > 0) {
+        run.deferredTurnEnd = { kind: 'claude', info, answer: msg, payload };
+        return;
+      }
       void this.finishClaudeTurn(run, info, msg, payload);
       return;
     }
@@ -1222,6 +1247,10 @@ export class SubagentManager {
       this.finishRun(run, 'failed', '', outcome.error || 'ошибка Codex');
       return;
     }
+    if (run.pendingSteers > 0) {
+      run.deferredTurnEnd = { kind: 'codex', outcome };
+      return;
+    }
     const answer = outcome.answer.trim() || latestTextSince(this.app.chat.items(id), run.turnItemFloor);
     this.finishRun(run, 'done', answer);
   }
@@ -1236,6 +1265,10 @@ export class SubagentManager {
     }
     if (outcome.status === 'failed') {
       this.finishRun(run, 'failed', '', outcome.error || 'ошибка Antigravity');
+      return;
+    }
+    if (run.pendingSteers > 0) {
+      run.deferredTurnEnd = { kind: 'agy', outcome };
       return;
     }
     // ACP supplies the answer for this turn. Chat history can include an earlier turn or a pre-tool message.
@@ -1611,11 +1644,16 @@ export class SubagentManager {
         stopSeq: 0,
         ...(req.tool_use_id ? { toolUse: req.tool_use_id } : {}),
         toolUses: new Set(req.tool_use_id ? [req.tool_use_id] : []),
+        pendingSteers: 0,
+        queuedSteers: [],
       };
       this.runs.set(id, run);
     } else {
       delete run.pendingAgyAnswer;
       delete run.pendingStop;
+      delete run.deferredTurnEnd;
+      run.pendingSteers = 0;
+      run.queuedSteers.length = 0;
       if (req.desc) {
         run.description = desc;
         info.subagent_desc = desc;
@@ -2253,6 +2291,184 @@ export class SubagentManager {
     };
   }
 
+  /**
+   * Sends a refinement/instruction to an owned child subagent without creating a new plaque (T-390):
+   * - `needs_input` / open ask: refuses cleanly without disturbing the human confirmation modal;
+   * - `running` (live PTY): delivers straight into the active turn (`turn/steer` / `SendUserCascadeMessage` / `session/prompt` / `ChatInput.send`)
+   *   without `continueLive` or resetting turn state, guarded by `pendingSteers` against premature `onTurnEnded`;
+   * - finished turn (live PTY, idle-asleep, or resumable historical conversation): continues the same live conversation;
+   * - unresumable finished child: returns explicit `finished` outcome.
+   */
+  async sendToChild(parentId: string, childId: string, message: string): Promise<SubagentSendResult> {
+    this.checkOpen();
+    const ownerParent = this.app.sessions.resolve(parentId);
+    const sid = this.app.sessions.resolve(childId);
+    const text = message.trim();
+    if (!text) throw new HttpError(400, { error: 'текст уточнения пустой → передай сообщение в поле message' });
+    if (text.length > SUBAGENT_PROMPT_MAX) throw new HttpError(400, { error: `текст уточнения длиннее ${SUBAGENT_PROMPT_MAX} символов` });
+
+    const info0 = this.app.sessions.get(sid);
+    const owner = this.parentOf(sid);
+    if (!owner) {
+      if (info0 && !info0.parent_session) {
+        throw new HttpError(409, { error: 'эта сессия — основная сессия доски, а не дочерний субагент → укажи номер разговора субагента' });
+      }
+      throw new HttpError(404, { error: 'субагент не найден — возможно, родительская сессия уже закрыта' });
+    }
+    if (owner !== ownerParent) {
+      throw new HttpError(409, { error: 'этот субагент принадлежит другой родительской сессии' });
+    }
+
+    const needsInputNow = (curRun: SubagentRun | undefined, curInfo: SessionInfo | undefined): boolean => {
+      if (curRun && this.branch(curRun).status === 'needs_input') return true;
+      if (curInfo?.state === 'needs_input') return true;
+      if (this.app.chat.asks.ofSession(sid).length > 0) return true;
+      if (curInfo && this.app.agents.of(curInfo)?.hasOpenAsk?.(sid) === true) return true;
+      return false;
+    };
+
+    const run0 = this.runs.get(sid);
+    if (needsInputNow(run0, info0)) {
+      return { outcome: 'needs_input', wait: run0 ? this.waitPayload(run0) : this.statusOrPersisted(sid, ownerParent) };
+    }
+
+    // 1. Live running child: deliver straight into the running turn without `continueLive` or resume
+    if (run0 && run0.status === 'running' && this.app.pty.isLive(sid)) {
+      if (run0.agent === 'claude' && (!run0.startedSeen || run0.pendingPrompt !== undefined || run0.delivering)) {
+        run0.queuedSteers.push(text);
+        run0.pendingSteers++;
+        if (run0.startedSeen && run0.pendingPrompt === undefined && !run0.delivering) {
+          void this.drainQueuedSteers(run0);
+        }
+        return { outcome: 'queued', wait: this.waitPayload(run0) };
+      }
+      await this.steerRunningChild(run0, text);
+      return { outcome: 'steered', wait: this.waitPayload(run0) };
+    }
+
+    // 2. Finished / idle-asleep child: wait if currently entering idle sleep, then continue or report `finished`
+    if (this.app.idleSleep.isSleeping(sid)) await this.app.idleSleep.waitExit(sid);
+    this.checkOpen();
+    const curInfo = this.app.sessions.get(sid);
+    const curRun = this.runs.get(sid);
+    if (needsInputNow(curRun, curInfo)) {
+      return { outcome: 'needs_input', wait: curRun ? this.waitPayload(curRun) : this.statusOrPersisted(sid, ownerParent) };
+    }
+    if (curRun && curRun.status === 'running' && this.app.pty.isLive(sid)) {
+      await this.steerRunningChild(curRun, text);
+      return { outcome: 'steered', wait: this.waitPayload(curRun) };
+    }
+
+    const readOnly = this.isReadOnly(sid);
+    const resumeReq: CreateSubagentRequest = {
+      parent_session: ownerParent,
+      prompt: text,
+      resume: sid,
+      detach: true,
+      ...(readOnly ? { mode: 'plan' } : {}),
+    };
+
+    if (curInfo && this.app.pty.isLive(sid)) {
+      const desc = curInfo.subagent_desc || curRun?.description || defaultDesc(text);
+      await this.continueLive(curInfo, subagentProgramOf(curInfo), resumeReq, desc);
+      return { outcome: 'continued', wait: this.waitPayload(this.runs.get(sid)!) };
+    }
+
+    const existing = curInfo ?? this.historicalSession(sid);
+    const parentInfo = this.app.sessions.get(ownerParent);
+    if (!parentInfo || !existing || !this.canResumeFinishedChild(sid, existing, curRun)) {
+      const wait = curRun ? this.waitPayload(curRun) : this.statusOrPersisted(sid, ownerParent);
+      return { outcome: 'finished', wait };
+    }
+    if (this.activeCount(ownerParent) >= SUBAGENT_PER_PARENT_MAX) {
+      throw new HttpError(409, { error: `у этой сессии уже работает ${SUBAGENT_PER_PARENT_MAX} субагентов → дождись окончания одного из них` });
+    }
+    this.trimIdleChildren(ownerParent);
+    const depth = Math.min(SUBAGENT_DEPTH_MAX, existing.subagent_depth ?? (parentInfo.subagent_depth ?? 0) + 1);
+    const desc = existing.subagent_desc || curRun?.description || defaultDesc(text);
+    await this.spawnChild(parentInfo, depth, subagentProgramOf(existing), resumeReq, desc, existing);
+    return { outcome: 'continued', wait: this.waitPayload(this.runs.get(sid)!) };
+  }
+
+  private canResumeFinishedChild(sid: string, existing: SessionInfo, run: SubagentRun | undefined): boolean {
+    if (!existing.cwd || !fs.existsSync(existing.cwd)) return false;
+    const agent = subagentProgramOf(existing);
+    if (agent === 'codex') return Boolean(existing.codex_thread || run?.persistedCodexThread);
+    if (agent === 'antigravity') return Boolean(existing.agy_session || run?.persistedAgySession);
+    if (isIdleAsleep(existing)) return true;
+    const saved = this.store.getChild(sid);
+    if (run?.startedSeen || saved?.transcript) return true;
+    const st = run?.status ?? (saved ? storedStatus(saved) : undefined);
+    return st === 'done' || st === 'interrupted';
+  }
+
+  private async steerRunningChild(run: SubagentRun, message: string): Promise<void> {
+    run.pendingSteers++;
+    await this.deliverRunningSteer(run, message);
+  }
+
+  private async deliverRunningSteer(run: SubagentRun, message: string): Promise<void> {
+    let settled = false;
+    const settle = (confirmed: boolean) => {
+      if (settled) return;
+      settled = true;
+      run.pendingSteers = Math.max(0, run.pendingSteers - 1);
+      if (confirmed) {
+        if (run.deferredTurnEnd) {
+          delete run.deferredTurnEnd;
+          run.turnItemFloor = this.app.chat.items(run.id).length;
+        }
+      } else {
+        this.flushDeferredTurnEnd(run);
+      }
+    };
+    try {
+      this.checkOpen();
+      if (run.agent === 'claude') {
+        await this.app.sendClaudeSteer(run.id, message, (outcome) => {
+          settle(outcome === 'confirmed');
+        });
+        return;
+      }
+      await this.app.sendDrivenSteer(run.id, message, {
+        onAccepted: () => settle(true),
+        strictDelivery: true,
+      });
+      if (!settled) {
+        settle(false);
+        throw new HttpError(409, { error: 'субагент не принял уточнение сейчас (возможно, ждёт сброса лимита) → повтори позже' });
+      }
+    } catch (e) {
+      settle(false);
+      throw e;
+    }
+  }
+
+  private async drainQueuedSteers(run: SubagentRun): Promise<void> {
+    while (run.queuedSteers.length > 0) {
+      const next = run.queuedSteers.shift()!;
+      if (this.closing || !isActiveSubagentStatus(run.status) || !this.app.pty.isLive(run.id)) {
+        run.pendingSteers = Math.max(0, run.pendingSteers - 1);
+        this.flushDeferredTurnEnd(run);
+        continue;
+      }
+      try {
+        await this.deliverRunningSteer(run, next);
+      } catch (e) {
+        this.app.log(`субагент ${run.id}: отложенное уточнение не доставлено: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  private flushDeferredTurnEnd(run: SubagentRun): void {
+    if (run.pendingSteers > 0 || !run.deferredTurnEnd || !isActiveSubagentStatus(run.status) || this.runs.get(run.id) !== run) return;
+    const deferred = run.deferredTurnEnd;
+    delete run.deferredTurnEnd;
+    if (deferred.kind === 'codex') this.onCodexTurnEnded(run.id, deferred.outcome);
+    else if (deferred.kind === 'agy') this.onAgyTurnEnded(run.id, deferred.outcome);
+    else void this.finishClaudeTurn(run, deferred.info, deferred.answer, deferred.payload);
+  }
+
   private createRun(
     info: SessionInfo,
     agent: SubagentProgram,
@@ -2268,6 +2484,14 @@ export class SubagentManager {
     this.checkOpen();
     const role = req ? this.roleCalls.get(req) : undefined;
     if (role) info.subagent_role = role.name;
+    const prevRun = this.runs.get(info.session_id);
+    const prevRec = !prevRun ? this.store.getChild(info.session_id) : undefined;
+    const carriedToolUse = req?.tool_use_id ?? prevRun?.toolUse ?? prevRec?.agent.tool_use;
+    const carriedToolUses = new Set<string>([
+      ...(prevRun ? prevRun.toolUses : prevRec?.tool_uses ?? []),
+      ...(prevRun?.toolUse ? [prevRun.toolUse] : prevRec?.agent.tool_use ? [prevRec.agent.tool_use] : []),
+      ...(req?.tool_use_id ? [req.tool_use_id] : []),
+    ]);
     const run: SubagentRun = {
       id: info.session_id,
       parent: info.parent_session!,
@@ -2290,9 +2514,11 @@ export class SubagentManager {
       waiters: new Set(),
       startedSeen: agent !== 'claude',
       stopSeq: 0,
-      ...(req?.tool_use_id ? { toolUse: req.tool_use_id } : {}),
-      toolUses: new Set(req?.tool_use_id ? [req.tool_use_id] : []),
+      ...(carriedToolUse ? { toolUse: carriedToolUse } : {}),
+      toolUses: carriedToolUses,
       ...(role ? { role } : {}),
+      pendingSteers: 0,
+      queuedSteers: [],
     };
     this.runs.set(info.session_id, run);
     return run;
@@ -2439,6 +2665,9 @@ export class SubagentManager {
       }
     } finally {
       delete run.delivering;
+      if (run.queuedSteers.length > 0 && run.status === 'running' && this.app.pty.isLive(run.id) && !this.closing) {
+        void this.drainQueuedSteers(run);
+      }
     }
   }
 
@@ -2486,6 +2715,9 @@ export class SubagentManager {
     delete run.statusBeforeInput;
     delete run.permission;
     delete run.needsInputReason;
+    delete run.deferredTurnEnd;
+    run.pendingSteers = 0;
+    run.queuedSteers.length = 0;
     run.stopSeq++;
     run.status = status;
     run.endedMs = Date.now();

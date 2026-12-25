@@ -52,8 +52,10 @@ interface Pending {
 
 export interface AgyClient {
   on(event: 'entry', listener: (e: AgyEntry, live: boolean) => void): this;
+  on(event: 'prompt-accepted', listener: (id: string) => void): this;
   on(event: 'close', listener: (why: string) => void): this;
   emit(event: 'entry', e: AgyEntry, live: boolean): boolean;
+  emit(event: 'prompt-accepted', id: string): boolean;
   emit(event: 'close', why: string): boolean;
 }
 
@@ -290,6 +292,11 @@ export class AgyClient extends EventEmitter {
         if (w.timer) clearTimeout(w.timer);
         w.resolve({ ok: rec.ok !== false, ...(typeof rec.error === 'string' && rec.error ? { error: rec.error } : {}) });
       }
+      return;
+    }
+    if (v && typeof v === 'object' && (v as { qed?: unknown }).qed === 'prompt-accepted') {
+      const id = typeof (v as { id?: unknown }).id === 'string' ? (v as { id: string }).id : '';
+      if (id) this.emit('prompt-accepted', id);
       return;
     }
     if (!isEntry(v)) return;

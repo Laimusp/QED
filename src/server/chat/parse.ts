@@ -986,6 +986,9 @@ export function toolTitle(name: string, input: Obj, cwd: string): string {
     case 'SendMessage':
       t = [s('to'), s('summary') || firstLine(s('message'))].filter(Boolean).join(': ');
       break;
+    case 'mcp__qed__send_to_agent':
+      t = firstLine(s('message'));
+      break;
     case 'Monitor':
       t = s('description') || firstLine(s('command'));
       break;

@@ -1919,4 +1919,17 @@ describe('AgySession over the host and a fake agy acp', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it('T-390: legacy ACP confirms acceptance once host writes session/prompt (without waiting for turn end)', async () => {
+    const t = await setup();
+    await t.s.begin({ cwd: t.dir }, {});
+    let accepted = 0;
+    await t.s.send('медленный: первый', [], { onAccepted: () => accepted++, strictDelivery: true });
+    expect(accepted).toBe(1);
+    await until(() => t.prompts().length === 1);
+    // Mid-turn steer also confirms acceptance via host write
+    await t.s.send('уточнение', [], { onAccepted: () => accepted++, strictDelivery: true });
+    expect(accepted).toBe(2);
+    await until(() => t.prompts().length === 2);
+  });
 });

@@ -8,9 +8,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   CHAT_SESSION_HEADER,
+  END_REASON_IDLE,
   QED_MCP_SERVER_NAME,
   QED_MCP_TOOLS,
   ROUTES,
@@ -20,6 +21,7 @@ import {
   type SubagentStartResponse,
   type SubagentWaitResponse,
 } from '../../shared/api.js';
+import type { DriverSendOptions } from '../agent/driver.js';
 import { claimsDone } from '../../shared/schema.js';
 import { AgyModelsService, parseAgyModelList } from '../agy/models.js';
 import { dropHostFiles, writeHostSpec } from '../agy/launch.js';
@@ -786,4 +788,646 @@ describe('built-in HTTP MCP bridge (/mcp, T-307)', () => {
       if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
     }
   }, 30_000);
+
+  it('T-390: user input interrupts call_agent and parallel wait_agent without onSyncWaitAborted, handles order race, cancel/error, simultaneous completion, and driven parents', async () => {
+    const parentId = await openParent();
+    srv.app.subagents.setTimings({ abortCancelGraceMs: 80 });
+    const abortSpy = vi.spyOn(srv.app.subagents, 'onSyncWaitAborted');
+    try {
+      // 1) Synchronous call_agent with an UNSTARTED Claude child (!startedSeen): user message + UserPromptSubmit
+      //    must unblock call_agent with okTool and NEVER call onSyncWaitAborted() or kill the starting child.
+      const callReq = mcpPost(
+        base,
+        parentId,
+        {
+          jsonrpc: '2.0',
+          id: 70,
+          method: 'tools/call',
+          params: {
+            name: 'call_agent',
+            arguments: { agent: 'claude', desc: 'Не трогать при вводе', prompt: 'начинай' },
+            _meta: { 'claudecode/toolUseId': 'toolu_t390_unstarted' },
+          },
+        },
+        { Accept: 'application/json, text/event-stream' },
+      );
+
+      let child1 = '';
+      for (const until = Date.now() + 5000; Date.now() < until; await new Promise((r) => setTimeout(r, 30))) {
+        const hit = srv.app.sessions.childrenOf(parentId).find((s) => s.subagent_desc === 'Не трогать при вводе');
+        if (hit && srv.app.mcp.hasActiveWaits(parentId)) {
+          child1 = hit.session_id;
+          break;
+        }
+      }
+      expect(child1).toBeTruthy();
+
+      // Send user message into parent Claude chat — wait must NOT unblock before UserPromptSubmit confirms delivery
+      let callDone = false;
+      void callReq.then(() => {
+        callDone = true;
+      });
+      const send1 = await api(base, 'POST', `${ROUTES.sessions}/${parentId}/chat`, { text: 'Срочное уточнение родителю' });
+      expect(send1.status, send1.text).toBe(204);
+      expect(callDone).toBe(false);
+
+      // Harness confirms via UserPromptSubmit -> call_agent immediately returns okTool over SSE
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'user-prompt-submit',
+        session_id: parentId,
+        qed_session: parentId,
+        task: srv.app.sessions.get(parentId)?.task ?? null,
+        cwd: root,
+        state: 'running',
+        payload: { prompt: 'Срочное уточнение родителю' },
+      });
+
+      const callRes = await callReq;
+      expect(callRes.status).toBe(200);
+      const sseMsgs = parseSseMessages(callRes.text);
+      const callFinal = sseMsgs.at(-1) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      expect(callFinal.result.isError).toBeFalsy();
+      const callText = callFinal.result.content[0].text;
+      expect(callText).toContain(child1);
+      expect(callText).toContain('продолжает работу в фоне');
+      expect(callText).toContain('wait_agent');
+      expect(callText).toContain('send_to_agent');
+      expect(claimsDone(callText)).toBe(false);
+
+      // Even after abortCancelGraceMs, unstarted child1 stays ALIVE and onSyncWaitAborted was never invoked!
+      await new Promise((r) => setTimeout(r, 150));
+      expect(abortSpy).not.toHaveBeenCalled();
+      expect(srv.app.sessions.get(child1)).toBeDefined();
+      expect(srv.app.pty.isLive(child1)).toBe(true);
+
+      // 2) Multiple parallel wait_agent calls: one user message wakes BOTH without stopping either child
+      const started2 = await mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 71,
+        method: 'tools/call',
+        params: { name: 'start_agent', arguments: { agent: 'claude', desc: 'Второй параллельный', prompt: 'работай 2' } },
+      });
+      const child2 = /session_id:\s*([0-9a-f-]{36})/i.exec(
+        (started2.json as { result: { content: Array<{ text: string }> } }).result.content[0].text,
+      )?.[1]!;
+      expect(child2).toBeTruthy();
+
+      const w1 = mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 72,
+        method: 'tools/call',
+        params: { name: 'wait_agent', arguments: { session_id: child1, timeout_minutes: 5 } },
+      });
+      const w2 = mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 73,
+        method: 'tools/call',
+        params: { name: 'wait_agent', arguments: { session_id: child2, timeout_minutes: 5 } },
+      });
+      await vi.waitFor(() => expect(srv.app.mcp.hasActiveWaits(parentId)).toBe(true));
+      await new Promise((r) => setTimeout(r, 60));
+
+      // Esc and failed send must NOT interrupt active waits
+      await api(base, 'POST', `${ROUTES.sessions}/${parentId}/chat`, { key: 'esc' });
+      const prepFail = vi.spyOn(srv.app, 'prepareOutgoing').mockRejectedValueOnce(new Error('временная ошибка подготовки'));
+      const badSend = await api(base, 'POST', `${ROUTES.sessions}/${parentId}/chat`, { text: 'сломается до отправки' });
+      expect(badSend.status).toBe(500);
+      prepFail.mockRestore();
+      expect(srv.app.mcp.hasPendingUserInput(parentId)).toBe(false);
+      expect(srv.app.mcp.hasActiveWaits(parentId)).toBe(true);
+
+      // Now confirm real user input -> BOTH parallel waits return okTool with their respective session_ids
+      await api(base, 'POST', `${ROUTES.sessions}/${parentId}/chat`, { text: 'Оба отпустите ожидание' });
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'user-prompt-submit',
+        session_id: parentId,
+        qed_session: parentId,
+        task: srv.app.sessions.get(parentId)?.task ?? null,
+        cwd: root,
+        state: 'running',
+        payload: { prompt: 'Оба отпустите ожидание' },
+      });
+      const [rw1, rw2] = await Promise.all([w1, w2]);
+      const t1 = (rw1.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+      const t2 = (rw2.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+      expect(t1.isError).toBeFalsy();
+      expect(t2.isError).toBeFalsy();
+      expect(t1.content[0].text).toContain(child1);
+      expect(t2.content[0].text).toContain(child2);
+      expect(srv.app.subagents.runningCount(parentId)).toBe(2);
+
+      // 3) Order race / in-flight gate: sendChat starts and pauses inside prepareOutgoing; a brand-new wait_agent
+      //    opened during that pause waits for confirmation instead of returning early or hanging past delivery.
+      let releasePrep!: () => void;
+      const prepGate = new Promise<void>((r) => {
+        releasePrep = r;
+      });
+      const prepSpy = vi.spyOn(srv.app, 'prepareOutgoing').mockImplementationOnce(async (_id, _info, text) => {
+        await prepGate;
+        return { text, rollback: async () => undefined };
+      });
+      const gatedSend = api(base, 'POST', `${ROUTES.sessions}/${parentId}/chat`, { text: 'Ввод во время открытия wait' });
+      await vi.waitFor(() => expect(srv.app.mcp.hasPendingUserInput(parentId)).toBe(true));
+
+      let gatedWaitDone = false;
+      const gatedWait = mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 74,
+        method: 'tools/call',
+        params: { name: 'wait_agent', arguments: { session_id: child1, timeout_minutes: 5 } },
+      }).then((r) => {
+        gatedWaitDone = true;
+        return r;
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      // Must NOT return before prepareOutgoing + harness confirmation
+      expect(gatedWaitDone).toBe(false);
+
+      releasePrep();
+      expect((await gatedSend).status).toBe(204);
+      prepSpy.mockRestore();
+      expect(gatedWaitDone).toBe(false);
+
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'user-prompt-submit',
+        session_id: parentId,
+        qed_session: parentId,
+        task: srv.app.sessions.get(parentId)?.task ?? null,
+        cwd: root,
+        state: 'running',
+        payload: { prompt: 'Ввод во время открытия wait' },
+      });
+      const gatedRes = await gatedWait;
+      expect((gatedRes.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result.content[0].text).toContain('продолжает работу в фоне');
+
+      // 4) Simultaneous child completion + user input: child finishes while sendChat is in flight -> returns final answer!
+      let releasePrep2!: () => void;
+      const prepGate2 = new Promise<void>((r) => {
+        releasePrep2 = r;
+      });
+      vi.spyOn(srv.app, 'prepareOutgoing').mockImplementationOnce(async (_id, _info, text) => {
+        await prepGate2;
+        return { text, rollback: async () => undefined };
+      });
+      const racingSend = api(base, 'POST', `${ROUTES.sessions}/${parentId}/chat`, { text: 'Гонка с финалом' });
+      await vi.waitFor(() => expect(srv.app.mcp.hasPendingUserInput(parentId)).toBe(true));
+
+      const racingWait = mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 75,
+        method: 'tools/call',
+        params: { name: 'wait_agent', arguments: { session_id: child1, timeout_minutes: 5 } },
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      // Child 1 completes BEFORE send confirms
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'stop',
+        session_id: child1,
+        qed_session: child1,
+        task: null,
+        cwd: root,
+        state: 'waiting',
+        payload: { last_assistant_message: 'Финальный результат ребёнка 1.', qed_subagent: true },
+      });
+      releasePrep2();
+      await racingSend;
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'user-prompt-submit',
+        session_id: parentId,
+        qed_session: parentId,
+        task: srv.app.sessions.get(parentId)?.task ?? null,
+        cwd: root,
+        state: 'running',
+        payload: { prompt: 'Гонка с финалом' },
+      });
+      const racingRes = await racingWait;
+      expect((racingRes.json as { result: { content: Array<{ text: string }> } }).result.content[0].text).toContain('Финальный результат ребёнка 1.');
+
+      // 5) Driven parent (Codex & Antigravity): wait_agent unblocks ONLY when driver.send invokes onAccepted (not on error)
+      const parentInfo = srv.app.sessions.get(parentId)!;
+      const origAgent = parentInfo.agent;
+      for (const drvAgent of ['codex', 'antigravity'] as const) {
+        parentInfo.agent = drvAgent;
+        const drv = srv.app.agents.get(drvAgent)!;
+        const hasSpy = vi.spyOn(drv, 'has').mockReturnValue(true);
+        const readySpy = vi.spyOn(drv, 'ready').mockReturnValue(true);
+        let fireAccepted!: () => void;
+        let finishSend!: () => void;
+        const sendSpy = vi
+          .spyOn(drv, 'send')
+          .mockImplementationOnce(async () => {
+            throw new Error('сбой доставки');
+          })
+          .mockImplementationOnce(
+            async (_id: string, _text: string, _imgs: readonly string[], opts?: DriverSendOptions) => {
+              await new Promise<void>((r) => {
+                fireAccepted = () => {
+                  opts?.onAccepted?.();
+                  r();
+                };
+              });
+              await new Promise<void>((r) => {
+                finishSend = r;
+              });
+            },
+          );
+        try {
+          let wDrvDone = false;
+          const wDrv = mcpPost(base, parentId, {
+            jsonrpc: '2.0',
+            id: 76,
+            method: 'tools/call',
+            params: { name: 'wait_agent', arguments: { session_id: child2, timeout_minutes: 5 } },
+          }).then((r) => {
+            wDrvDone = true;
+            return r;
+          });
+          await vi.waitFor(() => expect(srv.app.mcp.hasActiveWaits(parentId)).toBe(true));
+
+          // Rejected delivery must NOT interrupt wait_agent
+          const failRes = await api(base, 'POST', `${ROUTES.sessions}/${parentId}/chat`, { text: 'упадёт' });
+          expect(failRes.status).toBe(500);
+          await new Promise((r) => setTimeout(r, 50));
+          expect(wDrvDone).toBe(false);
+
+          // In-flight delivery holds until driver invokes onAccepted, then immediately unblocks wait_agent
+          const okSend = api(base, 'POST', `${ROUTES.sessions}/${parentId}/chat`, { text: `уточнение ${drvAgent}` });
+          await vi.waitFor(() => expect(fireAccepted).toBeDefined());
+          expect(wDrvDone).toBe(false);
+          fireAccepted();
+          const wDrvRes = await wDrv;
+          expect((wDrvRes.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result.isError).toBeFalsy();
+          expect((wDrvRes.json as { result: { content: Array<{ text: string }> } }).result.content[0].text).toContain(child2);
+          finishSend();
+          expect((await okSend).status).toBe(204);
+        } finally {
+          hasSpy.mockRestore();
+          readySpy.mockRestore();
+          sendSpy.mockRestore();
+          parentInfo.agent = origAgent;
+        }
+      }
+
+      // 6) Claude Code bounded Enter fallback (~2 s): wait_agent unblocks even if UserPromptSubmit never arrives
+      const fallbackWait = mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 77,
+        method: 'tools/call',
+        params: { name: 'wait_agent', arguments: { session_id: child2, timeout_minutes: 5 } },
+      });
+      await vi.waitFor(() => expect(srv.app.mcp.hasActiveWaits(parentId)).toBe(true));
+      const fbSend = await api(base, 'POST', `${ROUTES.sessions}/${parentId}/chat`, { text: 'без обратного хука' });
+      expect(fbSend.status).toBe(204);
+      const fbRes = await fallbackWait;
+      const fbResult = (fbRes.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+      expect(fbResult.isError).toBeFalsy();
+      expect(fbResult.content[0].text).toContain(child2);
+      expect(fbResult.content[0].text).toContain('продолжает работу в фоне');
+    } finally {
+      abortSpy.mockRestore();
+      srv.app.subagents.setTimings({ abortCancelGraceMs: ABORT_CANCEL_GRACE_MS });
+      if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
+    }
+  }, 30_000);
+
+  it('T-390: send_to_agent checks ownership and needs_input, steers running children across all 3 harnesses with pendingSteers guard, and continues finished/idleSleep children without duplicate plaques', async () => {
+    const parentId = await openParent();
+    const otherParentId = await openParent();
+    try {
+      // 1) Start Claude child (read-only so PermissionRequest holds cleanly) + mark started
+      const started = await mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 80,
+        method: 'tools/call',
+        params: {
+          name: 'start_agent',
+          arguments: { agent: 'claude', mode: 'plan', desc: 'Уточняемый Claude', prompt: 'начни анализ' },
+          _meta: { 'claudecode/toolUseId': 'toolu_t390_child' },
+        },
+      });
+      const childId = /session_id:\s*([0-9a-f-]{36})/i.exec(
+        (started.json as { result: { content: Array<{ text: string }> } }).result.content[0].text,
+      )?.[1]!;
+      expect(childId).toBeTruthy();
+
+      // Queued steer before SessionStart delivers once the child starts
+      const queuedSteer = await mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 801,
+        method: 'tools/call',
+        params: { name: 'send_to_agent', arguments: { session_id: childId, message: 'Очередь до старта' } },
+      });
+      const qRes = (queuedSteer.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+      expect(qRes.isError).toBeFalsy();
+      expect(qRes.content[0].text).toContain('поставлено в очередь');
+      expect(claimsDone(qRes.content[0].text)).toBe(false);
+
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'session-start',
+        session_id: childId,
+        qed_session: childId,
+        task: null,
+        cwd: root,
+        state: 'running',
+        payload: { source: 'startup', qed_subagent: true },
+      });
+      // Initial prompt and queued steer delivered; wait for paste + Enter (~460 ms), then confirm via UserPromptSubmit
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'user-prompt-submit',
+        session_id: childId,
+        qed_session: childId,
+        task: null,
+        cwd: root,
+        state: 'running',
+        payload: { prompt: 'начни анализ', qed_subagent: true },
+      });
+      await vi.waitFor(() => expect(srv.app.input.busy(childId)).toBe(true));
+      // Confirm once ChatInput finishes paste+Enter and enters waiting
+      await vi.waitFor(
+        async () => {
+          await api(base, 'POST', ROUTES.hook, {
+            event: 'user-prompt-submit',
+            session_id: childId,
+            qed_session: childId,
+            task: null,
+            cwd: root,
+            state: 'running',
+            payload: { prompt: 'Очередь до старта', qed_subagent: true },
+          });
+          expect(srv.app.input.busy(childId)).toBe(false);
+        },
+        { timeout: 3000, interval: 100 },
+      );
+
+      // Validation & ownership errors
+      const badUuid = await mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 81,
+        method: 'tools/call',
+        params: { name: 'send_to_agent', arguments: { session_id: 'not-a-uuid', message: 'привет' } },
+      });
+      expect((badUuid.json as { result: { isError?: boolean } }).result.isError).toBe(true);
+
+      const emptyMsg = await mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 82,
+        method: 'tools/call',
+        params: { name: 'send_to_agent', arguments: { session_id: childId, message: '   ' } },
+      });
+      expect((emptyMsg.json as { result: { isError?: boolean } }).result.isError).toBe(true);
+
+      const foreign = await mcpPost(base, otherParentId, {
+        jsonrpc: '2.0',
+        id: 83,
+        method: 'tools/call',
+        params: { name: 'send_to_agent', arguments: { session_id: childId, message: 'чужой' } },
+      });
+      expect((foreign.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result).toMatchObject({
+        isError: true,
+        content: [{ type: 'text', text: expect.stringContaining('другой родительской сессии') }],
+      });
+
+      const mainTarget = await mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 84,
+        method: 'tools/call',
+        params: { name: 'send_to_agent', arguments: { session_id: parentId, message: 'себе' } },
+      });
+      expect((mainTarget.json as { result: { isError?: boolean } }).result.isError).toBe(true);
+
+      // 2) needs_input guard: child holds a PermissionRequest -> send_to_agent returns clear status, never breaks modal
+      const permReq = fetch(`${base}${ROUTES.hookAsk}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', [CHAT_SESSION_HEADER]: childId },
+        body: JSON.stringify({
+          hook_event_name: 'PermissionRequest',
+          session_id: childId,
+          tool_name: 'Bash',
+          tool_input: { command: 'git diff --token sk-secret1234567890' },
+        }),
+      });
+      await vi.waitFor(() => expect(srv.app.sessions.get(childId)?.state).toBe('needs_input'));
+      const askId = srv.app.sessions.get(childId)!.permission!.ask;
+
+      const blockedSteer = await mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 85,
+        method: 'tools/call',
+        params: { name: 'send_to_agent', arguments: { session_id: childId, message: 'не ломай модал' } },
+      });
+      const blockedRes = (blockedSteer.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+      expect(blockedRes.isError).toBeFalsy();
+      expect(blockedRes.content[0].text).toContain('Уточнение не отправлено');
+      expect(blockedRes.content[0].text).toContain('подтверждения пользователя');
+      expect(blockedRes.content[0].text).not.toContain('sk-secret1234567890');
+      expect(claimsDone(blockedRes.content[0].text)).toBe(false);
+      // Modal is still intact
+      expect(srv.app.sessions.get(childId)?.permission?.ask).toBe(askId);
+
+      // Approve modal -> child returns to running
+      expect((await api(base, 'POST', `${ROUTES.sessions}/${childId}/answer`, { ask: askId, approve: true })).status).toBe(204);
+      await permReq;
+      await vi.waitFor(() => expect(srv.app.subagents.status(childId).status).toBe('running'));
+
+      // 3) Running Claude child steer + pendingSteers guard against premature Stop before UserPromptSubmit
+      const sendChatSpy = vi.spyOn(srv.app, 'sendChat');
+      const steerClaude = await mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 86,
+        method: 'tools/call',
+        params: { name: 'send_to_agent', arguments: { session_id: childId, message: 'Учти также кеш' } },
+      });
+      const scRes = (steerClaude.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+      expect(scRes.isError).toBeFalsy();
+      expect(scRes.content[0].text).toContain('Уточнение передано работающему субагенту');
+      expect(claimsDone(scRes.content[0].text)).toBe(false);
+      // Must NOT go through heavy continueLive / App.sendChat!
+      expect(sendChatSpy).not.toHaveBeenCalled();
+
+      // Premature Stop from turn 1 arrives BEFORE UserPromptSubmit for our steer -> held by pendingSteers!
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'stop',
+        session_id: childId,
+        qed_session: childId,
+        task: null,
+        cwd: root,
+        state: 'waiting',
+        payload: { last_assistant_message: 'Старый ответ без кеша.', qed_subagent: true },
+      });
+      expect(srv.app.subagents.status(childId).status).toBe('running');
+
+      // UserPromptSubmit arrives for the steer -> clears deferred old Stop, then Stop 2 finishes with updated answer!
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'user-prompt-submit',
+        session_id: childId,
+        qed_session: childId,
+        task: null,
+        cwd: root,
+        state: 'running',
+        payload: { prompt: 'Учти также кеш', qed_subagent: true },
+      });
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'stop',
+        session_id: childId,
+        qed_session: childId,
+        task: null,
+        cwd: root,
+        state: 'waiting',
+        payload: { last_assistant_message: 'Обновлённый ответ с кешем.', qed_subagent: true },
+      });
+      await vi.waitFor(() => expect(srv.app.subagents.status(childId).status).toBe('done'));
+      expect(srv.app.subagents.status(childId).result).toBe('Обновлённый ответ с кешем.');
+
+      // 4) Finished live child -> send_to_agent continues the same live conversation without duplicate plaques
+      const contRes = await mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 87,
+        method: 'tools/call',
+        params: { name: 'send_to_agent', arguments: { session_id: childId, message: 'Ещё один шаг после финала' } },
+      });
+      const contText = (contRes.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+      expect(contText.isError).toBeFalsy();
+      expect(contText.content[0].text).toContain('продолжением того же живого разговора');
+      expect(claimsDone(contText.content[0].text)).toBe(false);
+      expect(srv.app.subagents.status(childId).status).toBe('running');
+      expect(srv.app.chat.snapshot(parentId)!.agents.filter((a) => a.id === childId)).toHaveLength(1);
+      sendChatSpy.mockRestore();
+
+      // Finish childId, then simulate idleSleep (dead PTY + END_REASON_IDLE) -> send_to_agent wakes/resumes same session_id!
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'stop',
+        session_id: childId,
+        qed_session: childId,
+        task: null,
+        cwd: root,
+        state: 'waiting',
+        payload: { last_assistant_message: 'Ответ 2.', qed_subagent: true },
+      });
+      await vi.waitFor(() => expect(srv.app.subagents.status(childId).status).toBe('done'));
+      srv.app.pty.kill(childId);
+      await vi.waitFor(() => expect(srv.app.pty.isLive(childId)).toBe(false), { timeout: 5000 });
+      const sleepInfo = srv.app.sessions.get(childId)!;
+      sleepInfo.state = 'ended';
+      sleepInfo.end_reason = END_REASON_IDLE;
+
+      const wokeRes = await mcpPost(base, parentId, {
+        jsonrpc: '2.0',
+        id: 88,
+        method: 'tools/call',
+        params: { name: 'send_to_agent', arguments: { session_id: childId, message: 'Проснись и доделай' } },
+      });
+      const wokeOut = (wokeRes.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+      expect(wokeOut.isError).toBeFalsy();
+      expect(wokeOut.content[0].text).toContain(childId);
+      expect(wokeOut.content[0].text).toContain('продолжением того же живого разговора');
+      expect(srv.app.pty.isLive(childId)).toBe(true);
+      expect(srv.app.subagents.status(childId).status).toBe('running');
+
+      // 5) Driven running children (Codex & Antigravity): pendingSteers protects premature onTurnEnded AND flushes on steer error
+      for (const drvAgent of ['codex', 'antigravity'] as const) {
+        const drv = srv.app.agents.get(drvAgent)!;
+        const availSpy = vi.spyOn(srv.app.agents, 'available').mockReturnValue(true);
+        const spawnSpy = vi.spyOn(drv, 'spawn').mockImplementationOnce(async (app, r, info) => {
+          app.sessions.register(info, r);
+          app.pty.spawn({ id: info.session_id, file: process.execPath, args: ['-e', 'setInterval(()=>{},60000)'], cwd: info.cwd, env: process.env, cols: 80, rows: 24 });
+          info.state = 'running';
+          return true;
+        });
+        const drvStart = await mcpPost(base, parentId, {
+          jsonrpc: '2.0',
+          id: 89,
+          method: 'tools/call',
+          params: { name: 'start_agent', arguments: { agent: drvAgent, desc: `Живой ${drvAgent}`, prompt: 'работай' } },
+        });
+        spawnSpy.mockRestore();
+        availSpy.mockRestore();
+        const drvStartRes = (drvStart.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+        expect(drvStartRes.isError, drvStartRes.content[0].text).toBeFalsy();
+        const drvChild = /session_id:\s*([0-9a-f-]{36})/i.exec(drvStartRes.content[0].text)?.[1]!;
+        expect(drvChild).toBeTruthy();
+
+        const hasSpy = vi.spyOn(drv, 'has').mockReturnValue(true);
+        const readySpy = vi.spyOn(drv, 'ready').mockReturnValue(true);
+        let releaseSteer!: () => void;
+        let acceptSteer!: () => void;
+        const sendSpy = vi
+          .spyOn(drv, 'send')
+          .mockImplementationOnce(
+            async (_id: string, _text: string, _imgs: readonly string[], opts?: DriverSendOptions) => {
+              await new Promise<void>((r) => {
+                acceptSteer = () => {
+                  opts?.onAccepted?.();
+                  r();
+                };
+              });
+            },
+          )
+          .mockImplementationOnce(async () => {
+            await new Promise<void>((r) => {
+              releaseSteer = r;
+            });
+            throw new Error('отказ доставки уточнения');
+          });
+
+        try {
+          // Case A: old turn completes while steer is in flight -> deferred -> accepted -> old turn discarded -> new turn wins
+          const steerA = mcpPost(base, parentId, {
+            jsonrpc: '2.0',
+            id: 90,
+            method: 'tools/call',
+            params: { name: 'send_to_agent', arguments: { session_id: drvChild, message: 'уточнение А' } },
+          });
+          await vi.waitFor(() => expect(acceptSteer).toBeDefined());
+          if (drvAgent === 'codex') srv.app.subagents.onCodexTurnEnded(drvChild, { status: 'completed', answer: 'старый ответ А' });
+          else srv.app.subagents.onAgyTurnEnded(drvChild, { status: 'completed', answer: 'старый ответ А' });
+          expect(srv.app.subagents.status(drvChild).status).toBe('running');
+
+          acceptSteer();
+          const resA = await steerA;
+          expect((resA.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result.isError).toBeFalsy();
+          expect(srv.app.subagents.status(drvChild).status).toBe('running');
+
+          // Case B: steer fails after a deferred turn-end arrived -> deferred turn-end IS flushed so child never stays stuck!
+          const steerB = mcpPost(base, parentId, {
+            jsonrpc: '2.0',
+            id: 91,
+            method: 'tools/call',
+            params: { name: 'send_to_agent', arguments: { session_id: drvChild, message: 'упадёт Б' } },
+          });
+          await vi.waitFor(() => expect(releaseSteer).toBeDefined());
+          if (drvAgent === 'codex') srv.app.subagents.onCodexTurnEnded(drvChild, { status: 'completed', answer: 'итоговый ответ Б' });
+          else srv.app.subagents.onAgyTurnEnded(drvChild, { status: 'completed', answer: 'итоговый ответ Б' });
+          expect(srv.app.subagents.status(drvChild).status).toBe('running');
+
+          releaseSteer();
+          const resB = await steerB;
+          expect((resB.json as { result: { isError?: boolean } }).result.isError).toBe(true);
+          expect(srv.app.subagents.status(drvChild).status).toBe('done');
+          expect(srv.app.subagents.status(drvChild).result).toBe('итоговый ответ Б');
+
+          // Case C: dead Codex/Agy child without conversation id -> explicit `finished` status (never crashes)
+          srv.app.pty.kill(drvChild);
+          await vi.waitFor(() => expect(srv.app.pty.isLive(drvChild)).toBe(false), { timeout: 5000 });
+          const finRes = await mcpPost(base, parentId, {
+            jsonrpc: '2.0',
+            id: 92,
+            method: 'tools/call',
+            params: { name: 'send_to_agent', arguments: { session_id: drvChild, message: 'после закрытия' } },
+          });
+          const finOut = (finRes.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+          expect(finOut.isError).toBeFalsy();
+          expect(finOut.content[0].text).toContain('уже не принимает сообщения');
+          expect(finOut.content[0].text).toContain('итоговый ответ Б');
+          expect(claimsDone(finOut.content[0].text)).toBe(false);
+        } finally {
+          hasSpy.mockRestore();
+          readySpy.mockRestore();
+          sendSpy.mockRestore();
+        }
+      }
+    } finally {
+      if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
+      if (srv.app.sessions.get(otherParentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${otherParentId}`);
+    }
+  }, 45_000);
 });

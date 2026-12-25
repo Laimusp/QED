@@ -19,7 +19,7 @@ import type { CascadeRoute } from './cascade-route.js';
 type Obj = Record<string, unknown>;
 type Input = NonNullable<AgyStep['userInput']>;
 type Snapshot = { status: string; trajectory: { trajectoryId: string; steps?: AgyStep[] } };
-type Echo = { id: string; text: string; accepted: boolean };
+type Echo = { id: string; text: string; accepted: boolean; notified?: boolean };
 const IDLE = 'CASCADE_RUN_STATUS_IDLE';
 const RUNNING = 'CASCADE_RUN_STATUS_RUNNING';
 
@@ -61,6 +61,8 @@ export interface CascadeSink {
   model(id: string, fromBoard?: boolean): void;
   idle(): void;
   log(text: string): void;
+  /** Emitted once `SendUserCascadeMessage` (or its trajectory echo) proves prompt `id` was accepted by the server (T-390). */
+  accepted?(id: string): void;
 }
 
 export class CascadeEngine {
@@ -345,6 +347,12 @@ export class CascadeEngine {
     this.update({ sessionUpdate: 'config_option_update', configOptions: this.models.options, terminal, provider: this.route.provider });
   }
 
+  private markAccepted(echo: Echo): void {
+    if (echo.notified) return;
+    echo.notified = true;
+    this.sink.accepted?.(echo.id);
+  }
+
   private async send(id: string, parts: Obj[]): Promise<void> {
     const message = randomUUID();
     const media = parts.filter(p => p.type === 'image').map(p => ({ mimeType: p.mimeType, inlineData: p.data }));
@@ -364,13 +372,14 @@ export class CascadeEngine {
     this.terminalContext = null;
     this.sent.add(message);
     if (this.sent.size > 4096) this.sent.delete(this.sent.values().next().value!);
-    const echo = { id, text: items.map(x => x.text).join('\n'), accepted: false };
+    const echo: Echo = { id, text: items.map(x => x.text).join('\n'), accepted: false };
     this.awaitingEcho.set(message, echo);
     try {
       await this.ls.call('SendUserCascadeMessage', {
         cascadeId: this.conversation, clientMessageId: message, items, media, ...settings,
       });
       echo.accepted = true;
+      this.markAccepted(echo);
       if (this.awaitingEcho.has(message)) this.recheckSoon();
     } catch (e) {
       // A lost unary reply can race the stream. Never re-send, and keep the id even on failure.
@@ -415,9 +424,19 @@ export class CascadeEngine {
     const prompt = userParts(input);
     if (!message) {
       const match = [...this.awaitingEcho].find(([, v]) => v.text === str(prompt[0]?.text));
-      if (match) { this.awaitingEcho.delete(match[0]); return; }
+      if (match) {
+        this.markAccepted(match[1]);
+        this.awaitingEcho.delete(match[0]);
+        return;
+      }
     }
-    if (this.awaitingEcho.delete(message) || this.sent.has(message)) return;
+    const matchedEcho = this.awaitingEcho.get(message);
+    if (matchedEcho) {
+      this.markAccepted(matchedEcho);
+      this.awaitingEcho.delete(message);
+      return;
+    }
+    if (this.sent.has(message)) return;
     const id = 'terminal:' + randomUUID();
     this.prompts.add(id);
     this.sink.request({ jsonrpc: '2.0', id, method: 'session/prompt', params: { sessionId: this.conversation, prompt, terminal: true, shared: true } });

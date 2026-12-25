@@ -49,6 +49,16 @@ export interface AgentHost {
   quotaOf?(model?: string): 'spent' | 'left' | null;
   /** True when the session currently has actively running QED child subagents (`SubagentManager.runningCount`, T-337). */
   hasRunningSubagents?(id: string): boolean;
+  /** User submitted a message directly in the native terminal (outside board `sendChat`), T-390. */
+  onTerminalUserInput?(id: string): void;
+}
+
+/** Optional delivery callbacks for `AgentDriver.send` (T-390). */
+export interface DriverSendOptions {
+  /** Called once the harness explicitly confirmed accepting the message (without waiting for turn end). */
+  onAccepted?: () => void;
+  /** Reject the promise if delivery was explicitly refused or failed instead of resolving silently. */
+  strictDelivery?: boolean;
 }
 
 /** What a conversation of a driven agent is started or gone on with (`AgentDriver.spawn`). */
@@ -122,7 +132,7 @@ export interface AgentDriver {
   /** Waits until a newly started/resumed session is ready to accept `send` (for wake-on-message on non-queuing drivers, T-312). */
   waitReady?(id: string, timeoutMs?: number): Promise<void>;
   /** A message of the person (`images` — paths of saved pictures): a turn, or into the turn running. */
-  send(id: string, text: string, images: readonly string[]): Promise<void>;
+  send(id: string, text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void>;
   /** Esc: the turn running stops. */
   interrupt(id: string): Promise<void>;
   /** The answer to its question `ask` from the chat; false — it waits for it no more. */

@@ -27,7 +27,7 @@ import type { AgyEffort, AgyModel, HookEvent, SessionAgyRequest, SessionInfo } f
 import { agyMainData } from '../../shared/agypaths.js';
 import { AGY_EFFORT_LABEL, oneLine, shorten } from '../../shared/labels.js';
 import { LIMITS, awaitedWork, nowIso, stopAsk } from '../../shared/schema.js';
-import type { AgentHost } from '../agent/driver.js';
+import type { AgentHost, DriverSendOptions } from '../agent/driver.js';
 import { hookPayload, type HookOutput } from '../agent/hooks.js';
 import { ChatRefusal } from '../chat/asks.js';
 import { SEND_NOT_LIVE } from '../chat/input.js';
@@ -205,6 +205,8 @@ export class AgySession {
   private rewindGen = 0;
   /** queued question answers not yet handed to `deliver` */
   private pendingAnswers = 0;
+  /** per-prompt acceptance waiters settled by `prompt-accepted` (shared server) or host journal write (legacy ACP), T-390 */
+  private readonly promptWaits = new Map<string, { resolve: (res: { accepted: boolean; error?: string }) => void; timer: NodeJS.Timeout | null }>();
   /** a board has the terminal tab open and wants TUI launched once ready and idle */
   private wantTerminal = false;
   /** startup / rejoin gate: queued sends wait until the conversation is ready (or fail on startup failure) */
@@ -466,9 +468,11 @@ export class AgySession {
     }
     this.client = client;
     client.on('entry', (e, live) => this.onEntry(e, live));
+    client.on('prompt-accepted', (id) => this.settlePromptWait(id, { accepted: true }));
     client.on('close', (why) => {
       if (this.client !== client) return;
       this.client = null;
+      this.settleAllPromptWaits({ accepted: false, error: `соединение с Antigravity прервалось (${why})` });
       if (this.closed) return;
       this.app.log(`сессия ${this.id}: связь с Antigravity прервалась (${why}) — подключаюсь снова`);
       this.reconnect();
@@ -713,9 +717,26 @@ export class AgySession {
     this.wantTerminal = false;
     this.stopSelfTurn();
     this.stopAgentTimer();
+    this.settleAllPromptWaits({ accepted: false, error: why });
     this.failStart(why);
     this.client?.close();
     this.client = null;
+  }
+
+  private settlePromptWait(id: string, res: { accepted: boolean; error?: string }): void {
+    const w = this.promptWaits.get(id);
+    if (!w) return;
+    this.promptWaits.delete(id);
+    if (w.timer) clearTimeout(w.timer);
+    w.resolve(res);
+  }
+
+  private settleAllPromptWaits(res: { accepted: boolean; error?: string }): void {
+    for (const [id, w] of [...this.promptWaits]) {
+      this.promptWaits.delete(id);
+      if (w.timer) clearTimeout(w.timer);
+      w.resolve(res);
+    }
   }
 
   // ---------- the person's input --------------------------------------------------------------------------
@@ -724,7 +745,7 @@ export class AgySession {
    * A message of the person (or of the board): waits for startup or TUI handoff if needed, runs its prompt hook, then
    * sends the prompt — strictly in order, never losing messages or rejecting with «ещё запускается» / «открыт терминал».
    */
-  send(text: string, images: readonly string[]): Promise<void> {
+  send(text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void> {
     if (!this.acceptsInput()) return Promise.reject(new ChatRefusal(409, this.readyError ?? SEND_NOT_LIVE));
     // a message from the chat takes the conversation back from the terminal right away
     if ((this.readyResolved || this.initialized) && !this.serverPort) this.terminalDetached();
@@ -744,7 +765,7 @@ export class AgySession {
         await this.waitReadyForSend(cancelled);
         if (entry.cancelled) return;
         if (this.closed) throw new ChatRefusal(409, SEND_NOT_LIVE);
-        await this.sendNow(text, images);
+        await this.sendNow(text, images, opts);
       } finally {
         dropEntry();
         this.maybeOpenTerminal();
@@ -774,7 +795,7 @@ export class AgySession {
     });
   }
 
-  private async sendNow(text: string, images: readonly string[]): Promise<void> {
+  private async sendNow(text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void> {
     this.need();
     if (!this.sessionId) throw new ChatRefusal(409, 'Antigravity ещё не готов — подожди, пока запустится, и отправь снова');
     const handoff = this.ensureChatMode();
@@ -805,7 +826,7 @@ export class AgySession {
     const msgCtx = h.context.trim() ? [h.context] : [];
     // Keep per-message hook context on the parked message itself (not in shared `this.context`) so Esc drops it cleanly (В13).
     if (asleep && this.wait.holdMessage(text, { parts, context: msgCtx }, images.length)) return;
-    await this.deliver(parts, null, undefined, msgCtx);
+    await this.deliver(parts, null, undefined, msgCtx, opts);
   }
 
   /**
@@ -817,14 +838,20 @@ export class AgySession {
     note: string | null,
     mark?: Record<string, unknown>,
     extraContext: ReadonlyArray<string> = [],
+    opts?: DriverSendOptions,
   ): Promise<void> {
     const pendingCtx = [...this.context];
     const ctx = [...(note ? [note] : []), ...pendingCtx, ...extraContext];
     const prompt = [...ctx.filter((t) => t.trim()).map((t) => qedContextPart(t)), ...parts];
     if (!prompt.length) return;
-    await this.prompt(prompt, mark, () => {
-      if (pendingCtx.length) this.context.splice(0, pendingCtx.length);
-    });
+    await this.prompt(
+      prompt,
+      mark,
+      () => {
+        if (pendingCtx.length) this.context.splice(0, pendingCtx.length);
+      },
+      opts,
+    );
   }
 
   /** A turn without the person's words (a Stop's block, a sleep's end): only QED's words. */
@@ -832,7 +859,12 @@ export class AgySession {
     await this.deliver([], note ?? GO_ON_NOTE, { hidden: true, goOn: true });
   }
 
-  private async prompt(prompt: ReadonlyArray<Record<string, unknown>>, mark?: Record<string, unknown>, onBeforeSend?: () => void): Promise<void> {
+  private async prompt(
+    prompt: ReadonlyArray<Record<string, unknown>>,
+    mark?: Record<string, unknown>,
+    onBeforeSend?: () => void,
+    opts?: DriverSendOptions,
+  ): Promise<void> {
     const c = this.need();
     const sid = this.sessionId;
     if (!sid) return;
@@ -841,8 +873,27 @@ export class AgySession {
     const id = c.nextId();
     if (mark) c.mark({ ...mark, prompt: id });
     if (mark?.goOn) this.goingOn.add(id);
+    const waitAcceptance = !!opts?.onAccepted || !!opts?.strictDelivery;
+    let acceptPromise: Promise<{ accepted: boolean; error?: string }> | null = null;
+    if (waitAcceptance) {
+      acceptPromise = new Promise<{ accepted: boolean; error?: string }>((resolve) => {
+        const timer = setTimeout(() => {
+          this.promptWaits.delete(id);
+          resolve({ accepted: false, error: 'Antigravity не подтвердил принятие сообщения вовремя' });
+        }, 30_000);
+        timer.unref?.();
+        this.promptWaits.set(id, { resolve, timer });
+      });
+    }
     // the answer is the turn's end: it comes as a line of the journal (onEntry); a failed one too
-    c.requestAs(id, 'session/prompt', { sessionId: sid, prompt, ...(this.serverPort ? { shared: true } : {}) }, 0).catch(() => undefined);
+    c.requestAs(id, 'session/prompt', { sessionId: sid, prompt, ...(this.serverPort ? { shared: true } : {}) }, 0).catch((e: unknown) => {
+      this.settlePromptWait(id, { accepted: false, error: (e as Error)?.message || 'Antigravity не принял сообщение' });
+    });
+    if (acceptPromise) {
+      const outcome = await acceptPromise;
+      if (outcome.accepted) opts?.onAccepted?.();
+      else if (opts?.strictDelivery) throw new ChatRefusal(409, outcome.error || 'Antigravity не принял сообщение');
+    }
   }
 
   /** Esc of the chat: cancels queued messages waiting for startup/handoff or Antigravity's limit, and stops any turn under way. */
@@ -1773,7 +1824,11 @@ export class AgySession {
       if (method === 'session/prompt') {
         this.lastPrompt = e.s;
         this.sharedTurn = !!p.shared;
-        if (live && p.terminal) this.markRunning();
+        if (live && e.d === 'c' && !this.isShared()) this.settlePromptWait(id, { accepted: true });
+        if (live && p.terminal) {
+          this.markRunning();
+          this.app.onTerminalUserInput?.(this.id);
+        }
         const fresh = this.pending.size === 0;
         this.wait.turnStarted();
         this.stopSelfTurn();
@@ -1844,6 +1899,10 @@ export class AgySession {
         }
       }
       if (was === 'session/set_config_option' && !m.error) this.models.fromOptions(result.configOptions);
+      if (was === 'session/prompt') {
+        if (m.error) this.settlePromptWait(id, { accepted: false, error: agyFailure(m.error).text });
+        else this.settlePromptWait(id, { accepted: true });
+      }
       if (was !== 'session/prompt' || !this.pending.has(id)) return;
       this.pending.delete(id);
       if (m.error) {
@@ -2339,8 +2398,8 @@ export class AgySession {
         case 'stop': {
           const kinds = awaitedWork({ background_tasks: extra.background_tasks });
           const bg = kinds.length > 0;
-          info.state = bg ? 'background' : 'waiting';
-          if (bg) info.background_kinds = kinds;
+          info.state = this.isWorking() ? 'running' : bg ? 'background' : 'waiting';
+          if (bg && info.state === 'background') info.background_kinds = kinds;
           else delete info.background_kinds;
           if (typeof extra.last_assistant_message === 'string' && extra.last_assistant_message) {
             info.last_message = extra.last_assistant_message.slice(0, LIMITS.lastMessageChars);

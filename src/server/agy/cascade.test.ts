@@ -1371,4 +1371,28 @@ describe('agy server run', () => {
       await t.close();
     }
   }, 20_000);
+
+  it('T-390: shared-server SendUserCascadeMessage confirms acceptance immediately mid-turn and refuses on 503', async () => {
+    const t = await openHost(tmp());
+    try {
+      // 1) Mid-turn steer confirms acceptance as soon as SendUserCascadeMessage responds (without waiting for IDLE)
+      let accepted = 0;
+      await t.s.send('первый шаг', [], { onAccepted: () => accepted++ });
+      expect(accepted).toBe(1);
+      expect(t.s.isWorking()).toBe(true);
+
+      await t.s.send('уточнение на лету', [], { onAccepted: () => accepted++, strictDelivery: true });
+      expect(accepted).toBe(2);
+      expect(t.s.isWorking()).toBe(true);
+      expect(t.stops).toEqual([]);
+
+      // 2) Failed SendUserCascadeMessage (503) never calls onAccepted and rejects under strictDelivery
+      t.failedSteer = true;
+      await expect(t.s.send('отказ сервера', [], { onAccepted: () => accepted++, strictDelivery: true })).rejects.toThrow();
+      expect(accepted).toBe(2);
+      await check(() => expect(t.stops.at(-1)).toBe('final before error'));
+    } finally {
+      await t.close();
+    }
+  }, 20_000);
 });

@@ -522,6 +522,7 @@ export const CHAT_TOOL_LABEL: Record<string, string> = {
   mcp__qed__call_agent: 'Агент',
   mcp__qed__start_agent: 'Агент',
   mcp__qed__wait_agent: 'Ожидание агента',
+  mcp__qed__send_to_agent: 'Сообщение агенту',
   mcp__qed__list_agents: 'Список агентов',
   mcp__qed__close_chat: 'Закрытие чата',
   mcp__qed__attach_file: 'Файлы',

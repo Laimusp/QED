@@ -386,6 +386,7 @@ export class AgyHost {
         if (!this.cascade?.busy) this.refreshTuiModel();
       },
       idle: () => this.refreshTuiModel(),
+      accepted: id => this.sendPromptAccepted(id),
     }, this.spec.fullAccess === true);
   }
 
@@ -539,6 +540,15 @@ export class AgyHost {
     this.toAgy('h', { jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `QED не выполняет ${method}` } });
   }
 
+  private sendPromptAccepted(id: string): void {
+    if (!id || !this.live || !this.client) return;
+    try {
+      this.client.send(JSON.stringify({ qed: 'prompt-accepted', id }));
+    } catch {
+      /* the close drops it */
+    }
+  }
+
   private toAgy(d: AgyDir, m: Record<string, unknown>): void {
     this.write(d, m);
     if (this.cascade) {
@@ -546,7 +556,12 @@ export class AgyHost {
       return;
     }
     try {
-      this.agy?.stdin?.write(`${JSON.stringify(m)}\n`);
+      if (this.agy?.stdin && !this.agy.stdin.destroyed) {
+        this.agy.stdin.write(`${JSON.stringify(m)}\n`);
+        if (d === 'c' && m.method === 'session/prompt' && m.id !== undefined && m.id !== null) {
+          this.sendPromptAccepted(String(m.id));
+        }
+      }
     } catch {
       /* agy is gone: its exit ends the host */
     }

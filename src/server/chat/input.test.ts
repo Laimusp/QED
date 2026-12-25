@@ -6,6 +6,7 @@ import {
   CLEAR_WRITES,
   CONFIRM_MS,
   ChatInput,
+  DELIVERY_FALLBACK_EXTRA_MS,
   ESC_DOUBLE_MS,
   ENTER_DELAY_MAX_MS,
   ENTER_DELAY_MIN_MS,
@@ -17,6 +18,7 @@ import {
   imageDelayMs,
   messageKey,
   pasteText,
+  type ChatDeliveryOutcome,
 } from './input.js';
 
 /** A pty that records what is written; `live` false — the process is gone. */
@@ -320,6 +322,61 @@ describe('ChatInput: cleared, pasted, Enter; the word that it arrived, else Ente
     pty.live = false;
     await vi.advanceTimersByTimeAsync(400);
     expect((await failed).message).toBe(SEND_NOT_LIVE);
+  });
+
+  it('T-390: reports confirmed on delivered(), bounded ~2 s fallback when unheard, and failed on slash/window/dead', async () => {
+    const pty = fakePty();
+    const input = new ChatInput(pty.write, () => 400);
+    const outcomes: ChatDeliveryOutcome[] = [];
+
+    // 1) Immediate confirmation on UserPromptSubmit / journal user
+    const p1 = input.send('s1', 'привет', () => null, undefined, undefined, (o) => outcomes.push(o));
+    await vi.advanceTimersByTimeAsync(upToEnter(400));
+    await p1;
+    expect(outcomes).toEqual([]);
+    expect(input.delivered('s1', 'другой текст')).toBe(false);
+    expect(input.delivered('s1', 'привет')).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcomes).toEqual(['confirmed']);
+
+    // 2) Confirmation arriving after the second Enter within DELIVERY_FALLBACK_EXTRA_MS
+    const p2 = input.send('s1', 'второе', () => null, undefined, undefined, (o) => outcomes.push(o));
+    await vi.advanceTimersByTimeAsync(upToEnter(400));
+    await p2;
+    await vi.advanceTimersByTimeAsync(CONFIRM_MS);
+    expect(outcomes).toEqual(['confirmed']);
+    expect(input.delivered('s1', 'второе')).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcomes).toEqual(['confirmed', 'confirmed']);
+
+    // 3) Bounded fallback at CONFIRM_MS + DELIVERY_FALLBACK_EXTRA_MS (2 s) prevents deadlock while MCP blocks UserPromptSubmit
+    const p3 = input.send('s1', 'без хука', () => null, undefined, undefined, (o) => outcomes.push(o));
+    await vi.advanceTimersByTimeAsync(upToEnter(400));
+    await p3;
+    await vi.advanceTimersByTimeAsync(CONFIRM_MS + DELIVERY_FALLBACK_EXTRA_MS - 1);
+    expect(outcomes).toEqual(['confirmed', 'confirmed']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(outcomes).toEqual(['confirmed', 'confirmed', 'fallback']);
+
+    // 4) Slash command -> failed (never interrupts wait_agent)
+    const p4 = input.send('s1', '/status', () => null, undefined, undefined, (o) => outcomes.push(o));
+    await vi.advanceTimersByTimeAsync(upToEnter(400));
+    await p4;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcomes).toEqual(['confirmed', 'confirmed', 'fallback', 'failed']);
+
+    // 5) Window opens after Enter -> failed (no fallback interrupt)
+    let blocked = false;
+    const p5 = input.send('s1', 'окно', () => (blocked ? SEND_WINDOW_OPEN : null), undefined, undefined, (o) => outcomes.push(o));
+    await vi.advanceTimersByTimeAsync(upToEnter(400));
+    await p5;
+    blocked = true;
+    await vi.advanceTimersByTimeAsync(CONFIRM_MS + DELIVERY_FALLBACK_EXTRA_MS);
+    expect(outcomes).toEqual(['confirmed', 'confirmed', 'fallback', 'failed', 'failed']);
+
+    // 6) Refused before Enter -> rejects and reports failed once
+    await expect(input.send('s1', 'отказ', () => SEND_WINDOW_OPEN, undefined, undefined, (o) => outcomes.push(o))).rejects.toBeInstanceOf(ChatRefusal);
+    expect(outcomes).toEqual(['confirmed', 'confirmed', 'fallback', 'failed', 'failed', 'failed']);
   });
 });
 

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
 import { CHAT_PAGE, CHAT_RING, type ChatAgent, type ChatItem, type ChatJournalState, type ChatOp, type ChatToolItem, type ServerMessage } from '../../shared/api.js';
+import { CHAT_TOOL_LABEL } from '../../shared/labels.js';
 import { ChatRefusal, parseAskInput, parsePermissionInput, type AskInput, type HookAnswer } from './asks.js';
 import { ChatHub, parseDisplayInput, parseQedAgentTool, parseQedMcpTool } from './hub.js';
 import { toolDetail, toolTitle } from './parse.js';
@@ -1211,8 +1212,11 @@ describe('ChatHub: live inter-environment subagent projection (T-274)', () => {
       detach: true,
     });
     expect(parseQedMcpTool(mcpTool('m3', 'mcp__qed__wait_agent', { session_id: CHILD_ID }))).toBeNull();
+    expect(parseQedMcpTool(mcpTool('m3b', 'mcp__qed__send_to_agent', { session_id: CHILD_ID, message: 'проверь крайний случай' }))).toBeNull();
     expect(parseQedMcpTool(mcpTool('m4', 'mcp__qed__list_agents', {}))).toBeNull();
     expect(parseQedMcpTool(mcpTool('m5', 'mcp__qed__close_chat', {}))).toBeNull();
+    expect(CHAT_TOOL_LABEL.mcp__qed__send_to_agent).toBe('Сообщение агенту');
+    expect(toolTitle('mcp__qed__send_to_agent', { session_id: CHILD_ID, message: 'Проверь крайний случай\nдетали' }, 'C:/repo')).toBe('Проверь крайний случай');
 
     // 1) Direct tool_use_id match (Claude Code / Codex): upsertLiveAgent arrives BEFORE the journal tool, then tool arrives and replaces synthetic card
     hub.upsertLiveAgent(S, liveAgent({ id: CHILD_ID, session_id: CHILD_ID, tool_use: 'toolu_mcp_1', description: 'Первый аудит' }));
@@ -1226,15 +1230,18 @@ describe('ChatHub: live inter-environment subagent projection (T-274)', () => {
     expect(hub.snapshot(S)!.items.some((i) => i.id === `live-agent:${CHILD_ID}`)).toBe(false);
     expect(bound).toContainEqual([S, CHILD_ID, 'toolu_mcp_1']);
 
-    // 2) wait_agent and list_agents never hijack a live plaque
+    // 2) wait_agent, send_to_agent, list_agents and close_chat never hijack or duplicate a live plaque
     jf.push([
       { op: 'put', item: mcpTool('toolu_wait', 'mcp__qed__wait_agent', { session_id: CHILD_ID }, { status: 'ok', result: `ok [QED subagent: session_id=${CHILD_ID}]` }) },
+      { op: 'put', item: mcpTool('toolu_send', 'mcp__qed__send_to_agent', { session_id: CHILD_ID, message: 'Добавь тест' }, { status: 'ok', result: `Уточнение передано (session_id=${CHILD_ID})` }) },
       { op: 'put', item: mcpTool('toolu_list', 'mcp__qed__list_agents', {}, { status: 'ok', result: 'Модели' }) },
       { op: 'put', item: mcpTool('toolu_close', 'mcp__qed__close_chat', {}, { status: 'ok', result: 'Закрытие запланировано' }) },
     ]);
     expect(hub.snapshot(S)!.items.find((i) => i.id === 'toolu_wait')?.kind).toBe('tool');
+    expect(hub.snapshot(S)!.items.find((i) => i.id === 'toolu_send')?.kind).toBe('tool');
     expect(hub.snapshot(S)!.items.find((i) => i.id === 'toolu_list')?.kind).toBe('tool');
     expect(hub.snapshot(S)!.items.find((i) => i.id === 'toolu_close')?.kind).toBe('tool');
+    expect(hub.snapshot(S)!.items.filter((i) => i.kind === 'agent' && i.agent === CHILD_ID)).toHaveLength(1);
 
     // 3) Claude Code 120s MCP background transition: tool_result says "moved to the background as task kc7j94qnu" → plaque stays running, completion note is suppressed
     jf.push([

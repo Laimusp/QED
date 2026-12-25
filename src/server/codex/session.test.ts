@@ -469,6 +469,60 @@ describe('a session on Codex over a fake app-server', () => {
     s.close();
   });
 
+  it('T-390: turn/steer confirms acceptance on RPC success, falls back only on confirmed turn-end RPC error (never on lost reply), and guards late turnEnded', async () => {
+    const outcomes: Array<{ status: string; answer: string }> = [];
+    const terminalInputs: string[] = [];
+    const s = new CodexSession(
+      {
+        ...app(),
+        onTurnEnded: (_id, outcome) => outcomes.push({ status: outcome.status, answer: outcome.answer }),
+        onTerminalUserInput: (sid) => terminalInputs.push(sid),
+      },
+      id,
+      srv.port,
+    );
+    const chat: FakeChat = { items: [], notes: [], final: '', thread: null };
+    s.bindChat(fakeChat(chat) as never);
+    await s.connect();
+    await s.begin({ cwd: 'C:/repo', model: 'gpt-x' }, {});
+    try {
+      // 1) Successful turn/steer invokes onAccepted right after RPC result (without waiting for turn/completed)
+      srv.note('turn/started', { threadId: 'thr-1', turn: { id: 'turn-a', status: 'inProgress' } });
+      await waitFor(() => s.isWorking());
+      let accepted = 0;
+      await s.send('уточнение в ходе', [], { onAccepted: () => accepted++ });
+      expect(accepted).toBe(1);
+      expect(srv.of('turn/steer')).toHaveLength(1);
+      expect(srv.of('turn/start')).toHaveLength(0);
+
+      // 2) Confirmed turn-end RPC error from turn/steer falls back cleanly to turn/start and fires onAccepted
+      srv.rpcOverrides.set('turn/steer', () => ({ error: { code: -32600, message: 'no active turn to steer' } }));
+      await s.send('после конца хода', [], { onAccepted: () => accepted++ });
+      expect(accepted).toBe(2);
+      expect(srv.of('turn/start')).toHaveLength(1);
+      // Late turn/completed from superseded turn-a must NOT fire onTurnEnded while turn-1 is active
+      srv.note('turn/completed', { threadId: 'thr-1', turn: { id: 'turn-a', status: 'completed', error: null } });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(outcomes).toHaveLength(0);
+      expect(s.isWorking()).toBe(true);
+
+      // 3) Lost reply (socket disconnect while turn/steer is in flight) rejects without falling back to turn/start or calling onAccepted
+      srv.rpcOverrides.set('turn/steer', () => {
+        s.rpc?.close();
+        return 'hang';
+      });
+      const startsBefore = srv.of('turn/start').length;
+      const acceptedBefore = accepted;
+      await expect(s.send('потеря ответа', [], { onAccepted: () => accepted++ })).rejects.toThrow();
+      expect(accepted).toBe(acceptedBefore);
+      expect(srv.of('turn/start')).toHaveLength(startsBefore);
+      expect(terminalInputs).toEqual([]);
+    } finally {
+      srv.rpcOverrides.delete('turn/steer');
+      s.close();
+    }
+  });
+
   it('request_user_input_async stays non-blocking and sends native quick reply via turn/steer with clean hook prompt and echo (T-353)', async () => {
     const s = new CodexSession(app(), id, srv.port);
     const chat = new CodexChat({ file: 'codex:t353-async', cwd: 'C:/repo', onOps: () => undefined, source: s.source, thread: null });

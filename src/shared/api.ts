@@ -4309,7 +4309,7 @@ export function mcpDenyRules(names: readonly string[] = []): string[] {
 /** Built-in QED MCP server name exposed to Claude Code, Codex and Antigravity sessions (T-307). */
 export const QED_MCP_SERVER_NAME = 'qed';
 /** Tool names exposed by the built-in QED MCP bridge (`/mcp?session=<id>`). */
-export const QED_MCP_TOOLS = ['call_agent', 'start_agent', 'wait_agent', 'list_agents', 'close_chat', 'attach_file'] as const;
+export const QED_MCP_TOOLS = ['call_agent', 'start_agent', 'wait_agent', 'send_to_agent', 'list_agents', 'close_chat', 'attach_file'] as const;
 export type QedMcpTool = (typeof QED_MCP_TOOLS)[number];
 /** Full MCP tool name for a QED bridge tool (`mcp__qed__call_agent`, etc.). */
 export const qedMcpToolName = (tool: QedMcpTool): string => `mcp__${QED_MCP_SERVER_NAME}__${tool}`;

@@ -56,6 +56,10 @@ export const ENTER_DELAY_PER_KB_MS = 50;
 export const ENTER_DELAY_MAX_MS = 1_500;
 /** How long after Enter the word that the message arrived is waited for before Enter goes once more. */
 export const CONFIRM_MS = 1_500;
+/** Extra wait after the second Enter before firing the bounded delivery fallback (~2 s total after first Enter, T-390). */
+export const DELIVERY_FALLBACK_EXTRA_MS = 500;
+/** Outcome of Claude Code chat delivery confirmation (T-390). */
+export type ChatDeliveryOutcome = 'confirmed' | 'fallback' | 'failed';
 /** The pause between the paths of pictures and Enter: 400 ms (a 3.3 MB png is read in ~150 ms), +100 ms per MB, at most 3 s. */
 export const IMAGE_DELAY_MIN_MS = 400;
 export const IMAGE_DELAY_PER_MB_MS = 100;
@@ -151,21 +155,30 @@ export class ChatInput {
     private readonly log: (line: string) => void = () => {},
     private readonly imageDelay: (bytes: number) => number = imageDelayMs,
     private readonly now: () => number = () => Date.now(),
+    private readonly confirmMs: number = CONFIRM_MS,
+    private readonly fallbackExtraMs: number = DELIVERY_FALLBACK_EXTRA_MS,
   ) {}
 
   /**
    * Clears the input, pastes `text` (then the paths of `pictures`) and presses Enter once the messages before it
    * arrived. Settles when Enter is out; rejects with ChatRefusal (409) when the session takes no input. The wait for its
-   * arrival goes on in the queue.
+   * arrival goes on in the queue and reports `'confirmed'`, `'fallback'`, or `'failed'` to `onDelivery` once.
    */
-  send(session: string, text: string, check: () => string | null, pictures: Pictures = NO_PICTURES, onTurn?: () => void): Promise<void> {
+  send(
+    session: string,
+    text: string,
+    check: () => string | null,
+    pictures: Pictures = NO_PICTURES,
+    onTurn?: () => void,
+    onDelivery?: (outcome: ChatDeliveryOutcome) => void,
+  ): Promise<void> {
     const before = this.queues.get(session) ?? Promise.resolve();
     let entered!: () => void;
     const out = new Promise<void>((resolve) => (entered = resolve));
     // `onTurn` — its turn came (the messages before it arrived): what belongs to this message is set now (T-314)
     const run = before.then(() => {
       onTurn?.();
-      return this.deliver(session, text, check, entered, pictures);
+      return this.deliver(session, text, check, entered, pictures, onDelivery);
     });
     const tail = run.catch(() => undefined);
     this.queues.set(session, tail);
@@ -177,13 +190,14 @@ export class ChatInput {
 
   /**
    * A message of `session` reached Claude Code: its UserPromptSubmit, or its line in the journal (a person's message or
-   * one put in the queue). `text` — its prompt: another message's word does not count.
+   * one put in the queue). `text` — its prompt: another message's word does not count. Returns true when a waiting send matched.
    */
-  delivered(session: string, text?: string): void {
+  delivered(session: string, text?: string): boolean {
     const w = this.waiting.get(session);
-    if (!w || (text !== undefined && !sameMessage(text, w.key))) return;
+    if (!w || (text !== undefined && !sameMessage(text, w.key))) return false;
     this.waiting.delete(session);
     w.heard();
+    return true;
   }
 
   /**
@@ -243,35 +257,65 @@ export class ChatInput {
    * The clearing (a pause after each write), the paste of the text and its pause, the paste of the pictures' paths and
    * theirs, Enter; then the wait for the word of arrival.
    */
-  private async deliver(session: string, text: string, check: () => string | null, entered: () => void, pictures: Pictures): Promise<void> {
-    const body = pasteText(text);
-    for (let i = 0; i < CLEAR_WRITES; i++) {
+  private async deliver(
+    session: string,
+    text: string,
+    check: () => string | null,
+    entered: () => void,
+    pictures: Pictures,
+    onDelivery?: (outcome: ChatDeliveryOutcome) => void,
+  ): Promise<void> {
+    let settled = false;
+    const finishDelivery = (outcome: ChatDeliveryOutcome) => {
+      if (settled) return;
+      settled = true;
+      onDelivery?.(outcome);
+    };
+    try {
+      const body = pasteText(text);
+      for (let i = 0; i < CLEAR_WRITES; i++) {
+        this.ready(check);
+        if (!this.write(session, CLEAR_INPUT)) throw new ChatRefusal(409, SEND_NOT_LIVE);
+        await sleep(CLEAR_PAUSE_MS);
+      }
+      if (body || !pictures.paths.length) {
+        this.ready(check);
+        if (!this.write(session, `${PASTE_START}${body}${PASTE_END}`)) throw new ChatRefusal(409, SEND_NOT_LIVE);
+        await sleep(this.delay(body.length));
+      }
+      if (pictures.paths.length) {
+        this.ready(check);
+        if (!this.write(session, `${PASTE_START}${pictures.paths.map(pasteText).join(' ')}${PASTE_END}`)) throw new ChatRefusal(409, SEND_NOT_LIVE);
+        await sleep(this.imageDelay(pictures.bytes));
+      }
       this.ready(check);
-      if (!this.write(session, CLEAR_INPUT)) throw new ChatRefusal(409, SEND_NOT_LIVE);
-      await sleep(CLEAR_PAUSE_MS);
+      if (!this.write(session, ENTER)) throw new ChatRefusal(409, SEND_NOT_LIVE);
+      entered();
+      if (startsNoTurn(body)) return;
+      const key = messageKey(body.replace(/\r/g, '\n'));
+      if (await this.heard(session, key, this.confirmMs)) {
+        finishDelivery('confirmed');
+        return;
+      }
+      // no word: the Enter did not take (the text stays in the input) — once more; nothing into a window or a dead process
+      if (check() !== null) return;
+      if (!this.write(session, ENTER)) return;
+      this.log(`чат: сообщение не дошло до Claude Code за ${this.confirmMs / 1000} с после Enter — Enter нажат ещё раз`);
+      if (onDelivery) {
+        if (await this.heard(session, key, this.fallbackExtraMs)) {
+          finishDelivery('confirmed');
+          return;
+        }
+        if (check() === null) finishDelivery('fallback');
+      }
+    } finally {
+      finishDelivery('failed');
     }
-    if (body || !pictures.paths.length) {
-      this.ready(check);
-      if (!this.write(session, `${PASTE_START}${body}${PASTE_END}`)) throw new ChatRefusal(409, SEND_NOT_LIVE);
-      await sleep(this.delay(body.length));
-    }
-    if (pictures.paths.length) {
-      this.ready(check);
-      if (!this.write(session, `${PASTE_START}${pictures.paths.map(pasteText).join(' ')}${PASTE_END}`)) throw new ChatRefusal(409, SEND_NOT_LIVE);
-      await sleep(this.imageDelay(pictures.bytes));
-    }
-    this.ready(check);
-    if (!this.write(session, ENTER)) throw new ChatRefusal(409, SEND_NOT_LIVE);
-    entered();
-    if (startsNoTurn(body)) return;
-    if (await this.heard(session, messageKey(body.replace(/\r/g, '\n')))) return;
-    // no word: the Enter did not take (the text stays in the input) — once more; nothing into a window or a dead process
-    if (check() !== null) return;
-    if (this.write(session, ENTER)) this.log(`чат: сообщение не дошло до Claude Code за ${CONFIRM_MS / 1000} с после Enter — Enter нажат ещё раз`);
   }
 
-  /** Waits CONFIRM_MS for the word that the message arrived (`delivered`); false — none came. */
-  private heard(session: string, key: string): Promise<boolean> {
+  /** Waits `timeoutMs` for the word that the message arrived (`delivered`); false — none came. */
+  private heard(session: string, key: string, timeoutMs = this.confirmMs): Promise<boolean> {
+    if (timeoutMs <= 0) return Promise.resolve(false);
     return new Promise((resolve) => {
       const w = {
         key,
@@ -283,7 +327,7 @@ export class ChatInput {
       const timer = setTimeout(() => {
         if (this.waiting.get(session) === w) this.waiting.delete(session);
         resolve(false);
-      }, CONFIRM_MS);
+      }, timeoutMs);
       this.waiting.set(session, w);
     });
   }

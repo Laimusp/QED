@@ -33,6 +33,7 @@ import { PACKAGE_ROOT } from '../../shared/self.js';
 import { qedHome } from '../../shared/settings.js';
 import { qedProviderOf } from '../providers/codex.js';
 import { writeFileAtomic } from '../../shared/store.js';
+import type { DriverSendOptions } from '../agent/driver.js';
 import { ChatRefusal } from '../chat/asks.js';
 import { SEND_NOT_LIVE } from '../chat/input.js';
 import { relPath } from '../chat/parse.js';
@@ -433,6 +434,8 @@ export interface CodexApp {
   limitsUpdated?(params: unknown): void;
   /** main turn finished (T-274): lets live subagent waiters collect the final answer or interruption */
   onTurnEnded?(id: string, outcome: CodexTurnOutcome): void;
+  /** User submitted a message directly in Codex's native terminal (T-390). */
+  onTerminalUserInput?(id: string): void;
   /** current maximum sandbox allowed for this session by owner settings & read-only status (T-348) */
   policyCeiling?(info: SessionInfo): CodexSandbox;
   /** notified whenever the session's trusted sandbox changes or tightens so PtyMeta stays in sync (T-348) */
@@ -1207,13 +1210,13 @@ export class CodexSession {
    * the thread, then a turn — or, while one runs, into that very turn (Codex takes it in between two steps). One at a
    * time: the next waits for the one before it.
    */
-  send(text: string, images: readonly string[]): Promise<void> {
-    const run = this.queue.then(() => this.sendNow(text, images));
+  send(text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void> {
+    const run = this.queue.then(() => this.sendNow(text, images, opts));
     this.queue = run.catch(() => undefined);
     return run;
   }
 
-  private async sendNow(text: string, images: readonly string[]): Promise<void> {
+  private async sendNow(text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void> {
     const rpc = this.rpc;
     const thread = this.thread;
     if (!rpc || !thread || !this.threadLoaded) throw new ChatRefusal(409, 'Codex ещё не готов — подожди, пока запустится, и отправь снова');
@@ -1237,24 +1240,40 @@ export class CodexSession {
       this.holdMessage(text, input, clientUserMessageId, images.length);
       return;
     }
-    await this.deliver(input, clientUserMessageId);
+    await this.deliver(input, clientUserMessageId, opts);
+  }
+
+  /** True only when `turn/steer` received an explicit JSON-RPC error proving the expected turn is no longer active (T-390). */
+  private isConfirmedTurnEndedForSteer(e: unknown, expectedTurnId: string, rpc: CodexRpc): boolean {
+    if (!(e instanceof CodexRpcError)) return false;
+    if (this.rpc !== rpc || !rpc.isOpen()) return false;
+    if (/thread\s+not\s+loaded/i.test(e.message)) return false;
+    if (this.active !== expectedTurnId) return true;
+    return /\b(?:no active turn|expected(?:\s+active)?\s+turn|turn\s+(?:id\s+)?(?:mismatch|not\s+found|not\s+active|not\s+in\s+progress|already\s+(?:ended|completed|finished|interrupted)|ended|completed|finished))\b/i.test(
+      e.message,
+    );
   }
 
   /** A message into the turn under way (`turn/steer`), or a turn of its own. */
-  private async deliver(input: Array<Record<string, unknown>>, clientUserMessageId: string): Promise<void> {
+  private async deliver(input: Array<Record<string, unknown>>, clientUserMessageId: string, opts?: DriverSendOptions): Promise<void> {
     const rpc = this.rpc;
     const thread = this.thread;
     if (!rpc || !thread) return;
     if (this.active) {
       if (this.sandbox === 'read-only') await this.requireNoMcp(rpc);
+      const expectedTurnId = this.active;
       try {
-        await rpc.request('turn/steer', { threadId: thread, expectedTurnId: this.active, input, clientUserMessageId });
+        await rpc.request('turn/steer', { threadId: thread, expectedTurnId, input, clientUserMessageId });
+        opts?.onAccepted?.();
         return;
-      } catch {
-        // the turn ended meanwhile: a new one
+      } catch (e) {
+        // Distinguish a lost reply (disconnect/timeout) from a confirmed turn-end RPC error: never duplicate on lost reply (T-390).
+        if (!this.isConfirmedTurnEndedForSteer(e, expectedTurnId, rpc)) throw e;
+        if (this.active === expectedTurnId) this.active = null;
       }
     }
     await this.startTurn(input, clientUserMessageId);
+    opts?.onAccepted?.();
   }
 
   /**
@@ -2935,6 +2954,7 @@ export class CodexSession {
             .filter((c) => c.type === 'text' && typeof c.text === 'string')
             .map((c) => c.text as string)
             .join('\n');
+          this.app.onTerminalUserInput?.(this.id);
           this.lifecycle(() => this.hook('user-prompt-submit', { prompt: text }).then((h) => this.inject(h.context)));
         }
       }
@@ -3062,12 +3082,24 @@ export class CodexSession {
       const kind = failureKind(end.error);
       await this.hook('stop-failure', { error: kind, error_details: end.error?.message ?? '', last_assistant_message: end.error?.message ? `Ошибка Codex: ${end.error.message}` : '' });
       if (kind === 'rate_limit') await this.limitStopped();
-      this.app.onTurnEnded?.(this.id, { status: 'failed', answer: '', ...(end.error?.message ? { error: end.error.message } : {}) });
+      if (!this.active) {
+        this.app.onTurnEnded?.(this.id, { status: 'failed', answer: '', ...(end.error?.message ? { error: end.error.message } : {}) });
+      }
       return;
     }
     const last = end.status === 'interrupted' ? '' : answer;
     const agents = this.runningAgents();
     const h = await this.hook('stop', { last_assistant_message: last, stop_hook_active: goesOn || end.status === 'interrupted', background_tasks: agents });
+    if (this.active) {
+      // A newer turn already started while this completed turn waited in `this.queue` (T-390): do not overwrite `running` or fire stale `onTurnEnded`.
+      const info = this.app.info(this.id);
+      if (info && info.state === 'waiting' && !this.held.size && !this.heldPerms.size) {
+        info.state = 'running';
+        delete info.background_kinds;
+        this.app.changed(info);
+      }
+      return;
+    }
     if (h.block && end.status === 'completed' && !goesOn && !this.active) {
       await this.inject(h.block);
       // asleep at Codex's limit: the going on waits for the reset (the block is in the thread already)
@@ -3259,8 +3291,8 @@ export class CodexSession {
           break;
         case 'stop': {
           const bg = Array.isArray(extra.background_tasks) && extra.background_tasks.length > 0;
-          info.state = bg ? 'background' : 'waiting';
-          if (bg) info.background_kinds = ['subagent'];
+          info.state = this.active ? 'running' : bg ? 'background' : 'waiting';
+          if (bg && info.state === 'background') info.background_kinds = ['subagent'];
           else delete info.background_kinds;
           if (typeof extra.last_assistant_message === 'string' && extra.last_assistant_message) {
             info.last_message = extra.last_assistant_message.slice(0, LIMITS.lastMessageChars);
