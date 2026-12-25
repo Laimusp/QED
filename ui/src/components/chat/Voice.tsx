@@ -46,6 +46,17 @@ const jobs = createVoiceJobs({
   onVisibility: (fn) => document.addEventListener('visibilitychange', fn),
   wait: (ms) => new Promise((r) => setTimeout(r, ms)),
   newId,
+  onChunkEvent: (ev) => {
+    // Server already logs `?chunk=1` empty responses and `?fallback=1` upstream outcomes with latency; forward
+    // browser-only events (skipped tails, non-speech empty chunks, fallback start/cancel) without duplicating lines.
+    if (
+      ev.kind === 'tail_skipped' ||
+      (ev.kind === 'empty_chunk' && ev.may_speak === false) ||
+      (ev.kind === 'auto_fallback_whole' && (ev.outcome === 'started' || ev.outcome === 'cancelled'))
+    ) {
+      void rest.voiceChunkEvent(ev).catch(() => undefined);
+    }
+  },
 });
 blockBoardReload(jobs.blocksReload);
 

@@ -1,19 +1,21 @@
 import { describe, expect, it } from 'vitest';
+import type { VoiceChunkLogEvent } from '@shared/api';
 import { createPcmStream, wavSampleCount } from './audio';
-import { EMPTY_CHUNK_WORDS, NOT_HEARD, REASK_MAX, createVoiceJobs, type VoiceThen } from './jobs';
+import { EMPTY_CHUNK_WORDS, EMPTY_FALLBACK_WORDS, NOT_HEARD, REASK_MAX, createVoiceJobs, type VoiceThen } from './jobs';
 
 /** A request the test answers by hand. */
 interface Call {
   id: string;
   audio: Blob;
   signal: AbortSignal;
-  chunk?: { target: string };
+  chunk?: { target: string; fallback?: boolean };
   answer(text: string): void;
   refuse(status: number, message: string, body?: unknown): void;
 }
 
 function bench() {
   const calls: Call[] = [];
+  const events: VoiceChunkLogEvent[] = [];
   const page = { hidden: false, onVisibility: null as (() => void) | null };
   const waits: number[] = [];
   let n = 0;
@@ -39,6 +41,7 @@ function bench() {
       waits.push(ms);
     },
     newId: () => `rec-${String(++n).padStart(8, '0')}`,
+    onChunkEvent: (ev) => void events.push(ev),
   });
   const got: Array<[string, VoiceThen]> = [];
   const field = (w: string, then: VoiceThen) => void got.push([w, then]);
@@ -48,7 +51,7 @@ function bench() {
     page.hidden = hidden;
     page.onVisibility?.();
   };
-  return { jobs, calls, waits, got, field, kept, keep, setHidden };
+  return { jobs, calls, events, waits, got, field, kept, keep, setHidden };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -269,12 +272,11 @@ describe('the recognitions of the voice input by field (T-166)', () => {
   });
 });
 
-function speechStream(durationSec: number, dbFs = -22) {
+function customStream(durationSec: number, build: (buf: Float32Array, rate: number) => void) {
   const rate = 16000;
   const stream = createPcmStream({ inputRate: rate, targetRate: rate });
   const buf = new Float32Array(Math.round(durationSec * rate));
-  const amp = 10 ** (dbFs / 20) * Math.SQRT2;
-  for (let i = 0; i < buf.length; i++) buf[i] = amp * Math.sin((2 * Math.PI * 220 * i) / rate);
+  build(buf, rate);
   return {
     stream,
     buf,
@@ -293,6 +295,26 @@ function speechStream(durationSec: number, dbFs = -22) {
       return new Blob([stream.toWav()], { type: 'audio/wav' });
     },
   };
+}
+
+function addTone(buf: Float32Array, rate: number, startSec: number, endSec: number, dbFs: number, freq = 220) {
+  const amp = 10 ** (dbFs / 20) * Math.SQRT2;
+  const s = Math.max(0, Math.floor(startSec * rate));
+  const e = Math.min(buf.length, Math.floor(endSec * rate));
+  for (let i = s; i < e; i++) buf[i] += amp * Math.sin((2 * Math.PI * freq * i) / rate);
+}
+
+function addRoomNoise(buf: Float32Array, dbFs: number, seed = 42) {
+  const amp = 10 ** (dbFs / 20) * Math.sqrt(3);
+  let x = seed >>> 0;
+  for (let i = 0; i < buf.length; i++) {
+    x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+    buf[i] += ((x / 0xffffffff) * 2 - 1) * amp;
+  }
+}
+
+function speechStream(durationSec: number, dbFs = -22) {
+  return customStream(durationSec, (buf, rate) => addTone(buf, rate, 0, durationSec, dbFs, 220));
 }
 
 const chunkTarget = '0123456789abcdef01234567';
@@ -414,40 +436,44 @@ describe('chunked voice dictation jobs (T-359)', () => {
     expect(b.kept).toEqual([['начало середина конец', 'send']]);
   });
 
-  it('does not emit partial text on empty first chunk when recording continues, keeping retryWhole', async () => {
+  it('runs one automatic whole-recording fallback on empty first chunk when recording finishes, preserving then/keep and showing banner only if fallback also fails (T-388)', async () => {
     const b = bench();
     const audio = speechStream(12);
     const h = b.jobs.beginChunked('chat:s1', { seconds: 5, pauseSplit: false, target: chunkTarget }, b.keep);
 
-    // Chunk 0 fails with empty reply while recording is still ongoing (no chunk 1 cut yet)
+    // Chunk 0 returns empty while recording is still ongoing: stops early sends immediately without showing a banner
     audio.pushUpTo(5.2);
     h.feed(audio.source);
     await tick();
     b.calls[0].answer('   ');
     await tick();
+    expect(b.jobs.slot('chat:s1').chunked?.stoppedEarly).toBe(true);
+    expect(b.jobs.slot('chat:s1').problem).toBeNull();
 
-    // User keeps speaking to 12 s and stops
+    // User keeps speaking to 12 s and presses ↑ (send) while leaving the field
     audio.pushUpTo(12);
-    h.finish(audio.fullBlob(), 'field', b.keep);
+    h.feed(audio.source);
+    h.finish(audio.fullBlob(), 'send', b.keep);
     await tick();
+    // Strictly one automatic whole-recording fallback fires under a brand new id with fallback+target, no banner yet
     expect(b.kept).toEqual([]);
-    expect(b.jobs.slot('chat:s1').problem).toEqual({
-      text: EMPTY_CHUNK_WORDS,
-      retry: false,
-      retryWhole: true,
-      settings: false,
-    });
-
-    // Explicit whole-recording retry sends full 12 s under a brand new id without chunk flag
-    b.jobs.retryWhole('chat:s1', b.keep);
-    await tick();
+    expect(b.jobs.slot('chat:s1').busy).toBe('send');
+    expect(b.jobs.slot('chat:s1').problem).toBeNull();
     expect(b.calls).toHaveLength(2);
-    expect(b.calls[1].chunk).toBeUndefined();
+    expect(b.calls[1].chunk).toEqual({ target: chunkTarget, fallback: true });
     expect(b.calls[1].id).not.toBe(b.calls[0].id);
     expect(wavSampleCount(await b.calls[1].audio.arrayBuffer())).toBe(12 * 16_000);
+
+    // When automatic fallback succeeds, complete text is delivered via keep with original then='send' and zero banner
     b.calls[1].answer('полный текст');
     await tick();
-    expect(b.kept).toEqual([['полный текст', 'field']]);
+    expect(b.kept).toEqual([['полный текст', 'send']]);
+    expect(b.jobs.slot('chat:s1').problem).toBeNull();
+    expect(b.events.map((e) => [e.kind, e.outcome ?? e.may_speak])).toEqual([
+      ['empty_chunk', true],
+      ['auto_fallback_whole', 'started'],
+      ['auto_fallback_whole', 'ok'],
+    ]);
   });
 
   it('stops early sending on 429, keeps the remainder for retry so full text is delivered without loss', async () => {
@@ -490,7 +516,7 @@ describe('chunked voice dictation jobs (T-359)', () => {
     expect(b.kept).toEqual([['первая вторая третья', 'send']]);
   });
 
-  it('keeps retryWhole on a single full empty speech chunk and updates stoppedEarly immediately', async () => {
+  it('limits automatic whole-recording fallback to strictly one try and keeps manual retryWhole if fallback returns empty (T-388)', async () => {
     const b = bench();
     const audio = speechStream(6);
     const h = b.jobs.beginChunked('chat:s1', { seconds: 5, pauseSplit: false, target: chunkTarget }, b.keep);
@@ -503,23 +529,45 @@ describe('chunked voice dictation jobs (T-359)', () => {
     expect(b.jobs.slot('chat:s1').chunked?.stoppedEarly).toBe(true);
     h.finish(audio.fullBlob(), 'field', b.keep);
     await tick();
-    expect(b.jobs.slot('chat:s1').problem).toMatchObject({ text: EMPTY_CHUNK_WORDS, retry: false, retryWhole: true });
+    // One automatic fallback fires
+    expect(b.calls).toHaveLength(2);
+    expect(b.calls[1].chunk).toEqual({ target: chunkTarget, fallback: true });
+    // Fallback ALSO returns empty → strictly NO second auto-retry; error banner appears with retryWhole
+    b.calls[1].answer('   ');
+    await tick();
+    expect(b.calls).toHaveLength(2);
+    expect(b.jobs.slot('chat:s1').busy).toBeNull();
+    expect(b.jobs.slot('chat:s1').problem).toEqual({
+      text: EMPTY_FALLBACK_WORDS,
+      retry: false,
+      retryWhole: true,
+      settings: false,
+    });
+    expect(EMPTY_CHUNK_WORDS.length).toBeGreaterThan(0);
 
-    // Single full chunk returning empty speech still preserves retryWhole
+    // Explicit manual retryWhole still works under a fresh non-fallback id
+    b.jobs.retryWhole('chat:s1', b.keep);
+    await tick();
+    expect(b.calls).toHaveLength(3);
+    expect(b.calls[2].chunk).toBeUndefined();
+    b.calls[2].answer('распознано вручную');
+    await tick();
+    expect(b.kept).toEqual([['распознано вручную', 'field']]);
+
+    // Single full chunk (3 s) returning empty also performs exactly one auto-fallback then shows retryWhole if still empty
     const audio2 = speechStream(3);
     const h2 = b.jobs.beginChunked('chat:s2', { seconds: 5, pauseSplit: false, target: chunkTarget }, b.keep);
     h2.finish(audio2.fullBlob(), 'field', b.keep);
     await tick();
-    b.calls[1].answer('');
+    expect(b.calls).toHaveLength(4);
+    b.calls[3].answer('');
     await tick();
-    expect(b.jobs.slot('chat:s2').problem).toMatchObject({ text: EMPTY_CHUNK_WORDS, retry: false, retryWhole: true });
-    b.jobs.retryWhole('chat:s2', b.keep);
+    expect(b.calls).toHaveLength(5);
+    expect(b.calls[4].chunk).toEqual({ target: chunkTarget, fallback: true });
+    b.calls[4].answer('');
     await tick();
-    expect(b.calls).toHaveLength(3);
-    expect(b.calls[2].chunk).toBeUndefined();
-    b.calls[2].answer('распознано');
-    await tick();
-    expect(b.kept).toEqual([['распознано', 'field']]);
+    expect(b.calls).toHaveLength(5);
+    expect(b.jobs.slot('chat:s2').problem).toMatchObject({ text: EMPTY_FALLBACK_WORDS, retry: false, retryWhole: true });
   });
 
   it('does not let a stale deferred wait() wake up after manual retry() (generation check)', async () => {
@@ -702,5 +750,195 @@ describe('chunked voice dictation jobs (T-359)', () => {
     b.calls[2].answer('хвост');
     await tick();
     expect(b.kept).toEqual([['первая хвост', 'field']]);
+  });
+
+  it('skips room-noise and short-click final tail after pause cut without sending a tail request or breaking recognized chunks (T-388)', async () => {
+    const b = bench();
+    // Live case: 10 s speech + pause cut + 350 ms room-noise tail with 25 ms tap/click
+    const audio = customStream(10.6, (buf, rate) => {
+      addRoomNoise(buf, -42, 77);
+      addTone(buf, rate, 0, 10.0, -20, 220);
+      addTone(buf, rate, 10.45, 10.475, -10, 900);
+    });
+    const h = b.jobs.beginChunked('chat:s1', { seconds: 10, pauseSplit: true, target: chunkTarget }, b.keep);
+    audio.pushUpTo(10.4);
+    h.feed(audio.source);
+    await tick();
+    // Chunk 0 cut at midpoint of final pause and dispatched
+    expect(b.calls).toHaveLength(1);
+    b.calls[0].answer('длинная фраза без обрыва');
+    await tick();
+
+    // User finishes after a short room-noise + tap tail and presses ↑
+    audio.pushUpTo(10.6);
+    h.finish(audio.fullBlob(), 'send', b.keep);
+    await tick();
+
+    // Zero extra request sent for the empty/click tail; chunk 0 delivered immediately with then='send'
+    expect(b.calls).toHaveLength(1);
+    expect(b.kept).toEqual([['длинная фраза без обрыва', 'send']]);
+    expect(b.jobs.slot('chat:s1').problem).toBeNull();
+    expect(b.events).toHaveLength(1);
+    expect(b.events[0]).toMatchObject({
+      kind: 'tail_skipped',
+      chunk_index: 1,
+      pause_split: true,
+      reason: 'click',
+    });
+  });
+
+  it('skips noise tail in strict mode (pauseSplit=false) and accepts silent middle chunk without fallback (T-388)', async () => {
+    const b = bench();
+    // 0–5 s speech, 5–10 s room noise only, 10–11.2 s room noise tail
+    const audio = customStream(11.2, (buf, rate) => {
+      addRoomNoise(buf, -42, 88);
+      addTone(buf, rate, 0, 4.9, -20, 220);
+    });
+    const h = b.jobs.beginChunked('chat:s1', { seconds: 5, pauseSplit: false, target: chunkTarget }, b.keep);
+    audio.pushUpTo(5.1);
+    h.feed(audio.source);
+    await tick();
+    audio.pushUpTo(10.1);
+    h.feed(audio.source);
+    await tick();
+    expect(b.calls).toHaveLength(2);
+
+    h.finish(audio.fullBlob(), 'field', b.keep);
+    await tick();
+    // Tail (10–11.2 s) skipped without a 3rd request
+    expect(b.calls).toHaveLength(2);
+    expect(b.events.some((e) => e.kind === 'tail_skipped' && e.chunk_index === 2 && e.pause_split === false)).toBe(true);
+
+    // Middle noise chunk returns empty → accepted cleanly (may_speak=false), no fallback triggered
+    b.calls[0].answer('только начало');
+    b.calls[1].answer('');
+    await tick();
+    expect(b.calls).toHaveLength(2);
+    expect(b.kept).toEqual([['только начало', 'field']]);
+    expect(b.events.some((e) => e.kind === 'empty_chunk' && e.chunk_index === 1 && e.may_speak === false)).toBe(true);
+  });
+
+  it('triggers one-time auto-fallback after finish() when tail with real speech returns empty, and delivers to field or draft (T-388)', async () => {
+    const b = bench();
+    b.jobs.attach('chat:s1', b.field);
+    // 0–5 s speech + pause + 250 ms real trailing word at 5.5–5.75 s
+    const audio = customStream(5.8, (buf, rate) => {
+      addRoomNoise(buf, -42, 91);
+      addTone(buf, rate, 0, 5.0, -20, 220);
+      addTone(buf, rate, 5.5, 5.75, -22, 260);
+    });
+    const h = b.jobs.beginChunked('chat:s1', { seconds: 5, pauseSplit: true, target: chunkTarget }, b.keep);
+    audio.pushUpTo(5.4);
+    h.feed(audio.source);
+    await tick();
+    expect(b.calls).toHaveLength(1);
+    b.calls[0].answer('первая часть');
+    await tick();
+
+    h.finish(audio.fullBlob(), 'field', b.keep);
+    await tick();
+    // Tail has real speech → sent as chunk 1
+    expect(b.calls).toHaveLength(2);
+    // ChatGPT returns empty on chunk 1 → auto-fallback sends full WAV once under a new id
+    b.calls[1].answer('');
+    await tick();
+    expect(b.calls).toHaveLength(3);
+    expect(b.calls[2].chunk).toEqual({ target: chunkTarget, fallback: true });
+    expect(b.calls[2].id).not.toBe(b.calls[0].id);
+    expect(b.calls[2].id).not.toBe(b.calls[1].id);
+    expect(b.jobs.slot('chat:s1').busy).toBe('field');
+    expect(b.jobs.slot('chat:s1').problem).toBeNull();
+
+    b.calls[2].answer('первая часть да');
+    await tick();
+    expect(b.got).toEqual([['первая часть да', 'field']]);
+    expect(b.jobs.slot('chat:s1').busy).toBeNull();
+  });
+
+  it('respects cancellation, 429 and target/settings changes around auto-fallback (T-388)', async () => {
+    const b = bench();
+
+    // 1. Cancel BEFORE finish() prevents auto-fallback from firing
+    const a1 = speechStream(8);
+    const h1 = b.jobs.beginChunked('chat:s1', { seconds: 5, pauseSplit: false, target: chunkTarget }, b.keep);
+    a1.pushUpTo(5.2);
+    h1.feed(a1.source);
+    await tick();
+    b.calls[0].answer('');
+    await tick();
+    b.jobs.cancel('chat:s1');
+    h1.finish(a1.fullBlob(), 'send', b.keep);
+    await tick();
+    expect(b.calls).toHaveLength(1);
+
+    // 2. Cancel WHILE auto-fallback is in flight aborts it and drops late reply
+    const a2 = speechStream(6);
+    const h2 = b.jobs.beginChunked('chat:s2', { seconds: 5, pauseSplit: false, target: chunkTarget }, b.keep);
+    a2.pushUpTo(5.2);
+    h2.feed(a2.source);
+    await tick();
+    b.calls[1].answer('');
+    await tick();
+    h2.finish(a2.fullBlob(), 'send', b.keep);
+    await tick();
+    expect(b.calls).toHaveLength(3);
+    expect(b.calls[2].chunk).toEqual({ target: chunkTarget, fallback: true });
+    b.jobs.cancel('chat:s2');
+    expect(b.calls[2].signal.aborted).toBe(true);
+    b.calls[2].answer('слишком поздно');
+    await tick();
+    expect(b.kept).toEqual([]);
+    expect(b.events.some((e) => e.kind === 'auto_fallback_whole' && e.outcome === 'cancelled')).toBe(true);
+
+    // 3. 429 on chunk 0 followed by empty chunk 1 must NOT trigger auto-fallback
+    const a3 = speechStream(11);
+    const h3 = b.jobs.beginChunked('chat:s3', { seconds: 5, pauseSplit: false, target: chunkTarget }, b.keep);
+    a3.pushUpTo(10.2);
+    h3.feed(a3.source);
+    await tick();
+    expect(b.calls).toHaveLength(5);
+    b.calls[3].refuse(429, 'ChatGPT просит подождать', { code: 'chunk_rate_limited' });
+    await tick();
+    b.calls[4].answer('');
+    await tick();
+    h3.finish(a3.fullBlob(), 'send', b.keep);
+    await tick();
+    // Still 5 calls total — 429 kept, no auto-fallback launched
+    expect(b.calls).toHaveLength(5);
+    expect(b.jobs.slot('chat:s3').problem).toMatchObject({ retry: true, retryWhole: true });
+
+    // 4. Target/settings change during auto-fallback (409 chunk_target_changed) stops cleanly and keeps explicit retryWhole
+    const a4 = speechStream(6);
+    const h4 = b.jobs.beginChunked('chat:s4', { seconds: 5, pauseSplit: false, target: chunkTarget }, b.keep);
+    a4.pushUpTo(5.2);
+    h4.feed(a4.source);
+    await tick();
+    b.calls[5].answer('');
+    await tick();
+    h4.finish(a4.fullBlob(), 'send', b.keep);
+    await tick();
+    expect(b.calls).toHaveLength(7);
+    b.calls[6].refuse(409, 'маршрут или учётная запись изменились → ранняя отправка остановлена', { code: 'chunk_target_changed' });
+    await tick();
+    expect(b.calls).toHaveLength(7);
+    expect(b.jobs.slot('chat:s4').problem).toMatchObject({ retry: false, retryWhole: true, settings: false });
+    expect(b.events.some((e) => e.kind === 'auto_fallback_whole' && e.outcome === 'refused' && e.code === 'chunk_target_changed')).toBe(true);
+
+    // 5. Fallback 429/502 error does NOT auto-retry a second time
+    const a5 = speechStream(6);
+    const h5 = b.jobs.beginChunked('chat:s5', { seconds: 5, pauseSplit: false, target: chunkTarget }, b.keep);
+    a5.pushUpTo(5.2);
+    h5.feed(a5.source);
+    await tick();
+    b.calls[7].answer('');
+    await tick();
+    h5.finish(a5.fullBlob(), 'field', b.keep);
+    await tick();
+    expect(b.calls).toHaveLength(9);
+    b.calls[8].refuse(429, 'ChatGPT просит подождать', { code: 'chunk_rate_limited' });
+    await tick();
+    expect(b.calls).toHaveLength(9);
+    expect(b.jobs.slot('chat:s5').problem).toMatchObject({ retry: true, settings: false });
+    expect(b.events.some((e) => e.kind === 'auto_fallback_whole' && e.outcome === 'error' && e.status === 429)).toBe(true);
   });
 });

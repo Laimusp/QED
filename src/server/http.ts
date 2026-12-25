@@ -950,6 +950,7 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
       id: url.searchParams.get('id'),
       warm: url.searchParams.get('warm') === '1',
       chunk: url.searchParams.get('chunk') === '1',
+      fallback: url.searchParams.get('fallback') === '1',
       target: url.searchParams.get('target'),
     });
     sendJson(res, r.status, r.body);
@@ -1344,7 +1345,7 @@ function settingsRoute(p: string, method: string): boolean {
     p === ROUTES.update ||
     isHelpersPath(p) ||
     isProvidersPath(p) ||
-    (isVoicePath(p) && p !== ROUTES.voiceTranscribe) ||
+    (isVoicePath(p) && p !== ROUTES.voiceTranscribe && p !== ROUTES.voiceChunkEvent) ||
     p === ROUTES.roles ||
     p.startsWith(`${ROUTES.roles}/`) ||
     p === ROUTES.profiles ||

@@ -87,6 +87,7 @@ import {
   type UpdateState,
   type VoiceCheckRequest,
   type VoiceCheckResponse,
+  type VoiceChunkLogEvent,
   type VoiceModelsResponse,
   type VoiceStatus,
   type VoiceUpdate,
@@ -317,14 +318,16 @@ export const rest = {
    * A connection that broke (before the answer or in its middle) — ApiError 0; so is a 502–504 of a proxy on the way
    * (the dev server, the remote access) that lost the server: the server's own refusals are JSON with `error`.
    */
-  transcribe: async (audio: Blob, signal?: AbortSignal, id?: string, chunk?: { target: string }): Promise<TranscribeResponse> => {
+  voiceChunkEvent: (event: VoiceChunkLogEvent) => request<{ ok: boolean }>('POST', ROUTES.voiceChunkEvent, event),
+  transcribe: async (audio: Blob, signal?: AbortSignal, id?: string, chunk?: { target: string; fallback?: boolean }): Promise<TranscribeResponse> => {
     let res: Response;
     let text: string;
     try {
       const params = new URLSearchParams();
       if (id) params.set('id', id);
       if (chunk) {
-        params.set('chunk', '1');
+        if (chunk.fallback) params.set('fallback', '1');
+        else params.set('chunk', '1');
         params.set('target', chunk.target);
       }
       const qs = params.toString();

@@ -208,4 +208,137 @@ describe('streaming voice chunker and pause detector (T-359)', () => {
     wPcm.push(whisper);
     expect(pcmHasPossibleSpeech(wPcm.readPcm(0, wPcm.samples))).toBe(true);
   });
+
+  it('adaptive speech check rejects room-hum tail and short click after pause while keeping real short words (T-388)', () => {
+    // 0–10.0 s speech (-20 dBFS), 10.0–10.6 s room hum (-42 dBFS) with a 25 ms tap/click (-10 dBFS) at 10.45 s
+    const signal = new Float32Array(Math.round(10.6 * RATE));
+    addNoise(signal, -42, 11);
+    writeTone(signal, RATE, 0, 10.0, -20, 220);
+    writeTone(signal, RATE, 10.45, 10.475, -10, 900); // 25 ms screen tap click
+
+    const pcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    pcm.push(signal);
+    const reader = { samples: () => pcm.samples, readPcm: pcm.readPcm };
+    const chunker = createVoiceChunker({ seconds: 10, pauseSplit: true, sampleRate: RATE });
+    const cuts = chunker.nextCuts(reader, 0, 2);
+    expect(cuts).toHaveLength(1);
+    const cut = cuts[0];
+
+    // Main speech chunk has speech; trailing room noise + 25 ms click does NOT
+    const mainCheck = chunker.analyzeSpeech(0, cut);
+    expect(mainCheck.hasSpeech).toBe(true);
+
+    const tailCheck = chunker.analyzeSpeech(cut, pcm.samples);
+    expect(tailCheck.hasSpeech).toBe(false);
+    expect(tailCheck.reason).toBe('click');
+    expect(tailCheck.maxRunMs).toBeLessThan(60);
+
+    // Pure room-hum tail (-42 dBFS, no click) → noise
+    const humOnly = new Float32Array(Math.round(10.6 * RATE));
+    addNoise(humOnly, -42, 12);
+    writeTone(humOnly, RATE, 0, 10.0, -20, 220);
+    const humPcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    humPcm.push(humOnly);
+    const humChunker = createVoiceChunker({ seconds: 10, pauseSplit: true, sampleRate: RATE });
+    const humCuts = humChunker.nextCuts({ samples: () => humPcm.samples, readPcm: humPcm.readPcm }, 0, 2);
+    expect(humCuts).toHaveLength(1);
+    const humTail = humChunker.analyzeSpeech(humCuts[0], humPcm.samples);
+    expect(humTail.hasSpeech).toBe(false);
+    expect(humTail.reason).toBe('noise');
+
+    // Two separate 20 ms clicks in tail still do NOT count as sustained speech
+    const doubleClick = new Float32Array(Math.round(10.7 * RATE));
+    addNoise(doubleClick, -42, 13);
+    writeTone(doubleClick, RATE, 0, 10.0, -20, 220);
+    writeTone(doubleClick, RATE, 10.35, 10.37, -12, 800);
+    writeTone(doubleClick, RATE, 10.55, 10.57, -14, 700);
+    const dcPcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    dcPcm.push(doubleClick);
+    const dcChunker = createVoiceChunker({ seconds: 10, pauseSplit: true, sampleRate: RATE });
+    const dcCuts = dcChunker.nextCuts({ samples: () => dcPcm.samples, readPcm: dcPcm.readPcm }, 0, 2);
+    expect(dcCuts).toHaveLength(1);
+    const dcTail = dcChunker.analyzeSpeech(dcCuts[0], dcPcm.samples);
+    expect(dcTail.hasSpeech).toBe(false);
+    expect(dcTail.reason).toBe('click');
+
+    // Real short trailing word (120 ms at -24 dBFS) after pause IS detected as speech
+    const withWord = new Float32Array(Math.round(10.8 * RATE));
+    addNoise(withWord, -42, 14);
+    writeTone(withWord, RATE, 0, 10.0, -20, 220);
+    writeTone(withWord, RATE, 10.5, 10.62, -24, 260); // 120 ms word «да»
+    const wordPcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    wordPcm.push(withWord);
+    const wordChunker = createVoiceChunker({ seconds: 10, pauseSplit: true, sampleRate: RATE });
+    const wordCuts = wordChunker.nextCuts({ samples: () => wordPcm.samples, readPcm: wordPcm.readPcm }, 0, 2);
+    expect(wordCuts).toHaveLength(1);
+    const wordTail = wordChunker.analyzeSpeech(wordCuts[0], wordPcm.samples);
+    expect(wordTail.hasSpeech).toBe(true);
+  });
+
+  it('adaptive speech check works in strict mode (pauseSplit=false) for room noise, loud background and continuous speech (T-388)', () => {
+    // Strict 5 s: 0–5 s speech (-20 dBFS), 5–6.2 s room hum (-42 dBFS) + 20 ms click
+    const strict = new Float32Array(Math.round(6.2 * RATE));
+    addNoise(strict, -42, 21);
+    writeTone(strict, RATE, 0, 4.9, -20, 220);
+    writeTone(strict, RATE, 5.8, 5.82, -12, 850);
+    const pcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    pcm.push(strict);
+    const reader = { samples: () => pcm.samples, readPcm: pcm.readPcm };
+    const chunker = createVoiceChunker({ seconds: 5, pauseSplit: false, sampleRate: RATE });
+    const cuts = chunker.nextCuts(reader, 0, 2);
+    expect(cuts).toEqual([5 * RATE]);
+    expect(chunker.analyzeSpeech(0, cuts[0]).hasSpeech).toBe(true);
+    const tail = chunker.analyzeSpeech(cuts[0], pcm.samples);
+    expect(tail.hasSpeech).toBe(false);
+    expect(tail.reason).toBe('click');
+
+    // Strict 5 s with loud constant background (-30 dBFS) + speech (-18 dBFS): noise tail rejected, speech tail kept
+    const loudBg = new Float32Array(Math.round(6.0 * RATE));
+    addNoise(loudBg, -30, 22);
+    writeTone(loudBg, RATE, 0, 4.9, -18, 220);
+    const loudPcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    loudPcm.push(loudBg);
+    const loudChunker = createVoiceChunker({ seconds: 5, pauseSplit: false, sampleRate: RATE });
+    loudChunker.analyze({ samples: () => loudPcm.samples, readPcm: loudPcm.readPcm });
+    expect(loudChunker.analyzeSpeech(0, 5 * RATE).hasSpeech).toBe(true);
+    expect(loudChunker.analyzeSpeech(5 * RATE, loudPcm.samples).hasSpeech).toBe(false);
+
+    // Continuous speech without any pause in strict mode: every chunk and tail stays classified as speech
+    const cont = new Float32Array(Math.round(6.0 * RATE));
+    writeTone(cont, RATE, 0, 6.0, -22, 220);
+    const contPcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    contPcm.push(cont);
+    const contChunker = createVoiceChunker({ seconds: 5, pauseSplit: false, sampleRate: RATE });
+    contChunker.analyze({ samples: () => contPcm.samples, readPcm: contPcm.readPcm });
+    expect(contChunker.analyzeSpeech(0, 5 * RATE).hasSpeech).toBe(true);
+    expect(contChunker.analyzeSpeech(5 * RATE, contPcm.samples).hasSpeech).toBe(true);
+
+    // Quiet whispered speech (-38 dBFS) in quiet room (-65 dBFS): whisper kept, room hum rejected
+    const quiet = new Float32Array(Math.round(6.0 * RATE));
+    addNoise(quiet, -65, 23);
+    writeTone(quiet, RATE, 0, 4.8, -38, 240);
+    writeTone(quiet, RATE, 5.2, 5.4, -38, 240);
+    const quietPcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    quietPcm.push(quiet);
+    const quietChunker = createVoiceChunker({ seconds: 5, pauseSplit: false, sampleRate: RATE });
+    quietChunker.analyze({ samples: () => quietPcm.samples, readPcm: quietPcm.readPcm });
+    expect(quietChunker.analyzeSpeech(5 * RATE, quietPcm.samples).hasSpeech).toBe(true);
+    expect(quietChunker.analyzeSpeech(Math.round(5.5 * RATE), quietPcm.samples).hasSpeech).toBe(false);
+  });
+
+  it('findPauseCut ignores isolated clicks in room noise after an earlier pause cut (T-388)', () => {
+    const signal = new Float32Array(Math.round(12.0 * RATE));
+    addNoise(signal, -44, 31);
+    writeTone(signal, RATE, 0, 5.2, -20, 220);
+    // Pause 1: 5.2–5.7 s → cuts around 5.45 s; afterwards only room noise + one 20 ms desk tap at 8.0 s
+    writeTone(signal, RATE, 8.0, 8.02, -12, 900);
+    const pcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    pcm.push(signal);
+    const reader = { samples: () => pcm.samples, readPcm: pcm.readPcm };
+    const chunker = createVoiceChunker({ seconds: 5, pauseSplit: true, sampleRate: RATE });
+    const cut1 = chunker.nextCuts(reader, 0, 2);
+    expect(cut1).toHaveLength(1);
+    // Second interval (5.45–12.0 s) has only noise + 20 ms click → must NOT cut
+    expect(chunker.nextCuts(reader, cut1[0], 2)).toEqual([]);
+  });
 });

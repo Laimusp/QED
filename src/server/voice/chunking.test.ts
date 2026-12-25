@@ -336,4 +336,144 @@ describe('chunked voice dictation settings and server guards (T-359)', () => {
       await new Promise<void>((r) => slow.close(() => r()));
     }
   });
+
+  it('logs empty chunks, fallback outcomes and chunk-event diagnostics to server.log without speech text or audio (T-388)', async () => {
+    const patch = await fetch(`${base}${ROUTES.voice}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ engine: 'codex', chunking: { enabled: true, seconds: 10, pause_split: true } }),
+    });
+    const st = (await patch.json()) as { chunk_target: string };
+
+    // Build a valid canonical 16 kHz mono WAV (~400 ms) so duration & byte size are logged accurately
+    const dataBytes = 12_800; // 400 ms at 32 KB/s
+    const realWav = Buffer.alloc(44 + dataBytes);
+    realWav.write('RIFF', 0, 'ascii');
+    realWav.writeUInt32LE(36 + dataBytes, 4);
+    realWav.write('WAVE', 8, 'ascii');
+    realWav.write('fmt ', 12, 'ascii');
+    realWav.writeUInt32LE(16, 16);
+    realWav.writeUInt16LE(1, 20);
+    realWav.writeUInt16LE(1, 22);
+    realWav.writeUInt32LE(16_000, 24);
+    realWav.writeUInt32LE(32_000, 28);
+    realWav.writeUInt16LE(2, 32);
+    realWav.writeUInt16LE(16, 34);
+    realWav.write('data', 36, 'ascii');
+    realWav.writeUInt32LE(dataBytes, 40);
+
+    // 1. Empty ?chunk=1 answer logs chunk index, duration and size to server.log
+    logs.length = 0;
+    cg.answer = { status: 200, body: { text: '   ' } };
+    const emptyChunkRes = await fetch(
+      `${base}${ROUTES.voiceTranscribe}?id=dictation1_c001&chunk=1&target=${st.chunk_target}`,
+      { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: new Uint8Array(realWav) },
+    );
+    expect(emptyChunkRes.status).toBe(200);
+    expect(await emptyChunkRes.json()).toEqual({ text: '' });
+    expect(logs.some((l) => l.includes('пустой ответ ChatGPT на часть #1') && l.includes('400 мс') && l.includes('13 КБ'))).toBe(true);
+
+    // 2. ?fallback=1 verifies target/id, rejects chunk=1&fallback=1, and logs outcome WITHOUT speech text
+    const bothRes = await fetch(
+      `${base}${ROUTES.voiceTranscribe}?id=dictation2&chunk=1&fallback=1&target=${st.chunk_target}`,
+      { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: new Uint8Array(realWav) },
+    );
+    expect(bothRes.status).toBe(400);
+
+    logs.length = 0;
+    const secretSpeech = 'СЕКРЕТНАЯ_ФРАЗА_НЕ_В_ЛОГ_9911';
+    cg.answer = { status: 200, body: { text: secretSpeech } };
+    const fbOk = await fetch(
+      `${base}${ROUTES.voiceTranscribe}?id=fallback01&fallback=1&target=${st.chunk_target}`,
+      { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: new Uint8Array(realWav) },
+    );
+    expect(fbOk.status).toBe(200);
+    expect(await fbOk.json()).toEqual({ text: secretSpeech });
+    expect(logs.some((l) => l.includes('автооткат целиком — слова получены') && l.includes('400 мс'))).toBe(true);
+    expect(logs.join('\n')).not.toContain(secretSpeech);
+
+    // 3. ?fallback=1 returning empty logs 'снова пустой ответ'
+    logs.length = 0;
+    cg.answer = { status: 200, body: { text: '' } };
+    const fbEmpty = await fetch(
+      `${base}${ROUTES.voiceTranscribe}?id=fallback02&fallback=1&target=${st.chunk_target}`,
+      { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: new Uint8Array(realWav) },
+    );
+    expect(fbEmpty.status).toBe(200);
+    expect(logs.some((l) => l.includes('автооткат целиком — снова пустой ответ'))).toBe(true);
+
+    // 4. ?fallback=1 respects target/settings change without sending audio upstream
+    const sentBefore = cg.sent.length;
+    logs.length = 0;
+    voice.update({ chunking: { enabled: false } });
+    const fbDisabled = await fetch(
+      `${base}${ROUTES.voiceTranscribe}?id=fallback03&fallback=1&target=${st.chunk_target}`,
+      { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: new Uint8Array(realWav) },
+    );
+    expect(fbDisabled.status).toBe(409);
+    expect(await fbDisabled.json()).toMatchObject({ code: 'chunk_disabled' });
+    expect(cg.sent).toHaveLength(sentBefore);
+    expect(logs.some((l) => l.includes('автооткат целиком остановлен') && l.includes('chunk_disabled'))).toBe(true);
+
+    // 5. ?fallback=1 propagates 429 as chunk_rate_limited and logs refusal
+    voice.update({ chunking: { enabled: true } });
+    logs.length = 0;
+    cg.answer = { status: 429, body: { detail: 'rate limit' } };
+    const fb429 = await fetch(
+      `${base}${ROUTES.voiceTranscribe}?id=fallback04&fallback=1&target=${st.chunk_target}`,
+      { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: new Uint8Array(realWav) },
+    );
+    expect(fb429.status).toBe(429);
+    expect(await fb429.json()).toMatchObject({ code: 'chunk_rate_limited' });
+    expect(logs.some((l) => l.includes('автооткат целиком — отказ 429'))).toBe(true);
+
+    // 6. POST /api/voice/chunk-event writes tail_skipped, empty_chunk, auto_fallback_whole to server.log,
+    // rejects malformed payloads, and strips any stray speech/audio fields
+    logs.length = 0;
+    const ev1 = await fetch(`${base}${ROUTES.voiceChunkEvent}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'tail_skipped',
+        chunk_index: 1,
+        duration_ms: 350,
+        bytes: 11244,
+        pause_split: true,
+        reason: 'click',
+        max_run_ms: 20,
+        peak_db: -14,
+        threshold_db: -36,
+        text: 'НЕ_ПИСАТЬ_В_ЛОГ',
+        audio: 'UklGRg==',
+      }),
+    });
+    expect(ev1.status).toBe(200);
+    expect(logs.some((l) => l.includes('хвост #1 пропущен') && l.includes('щелчок') && l.includes('350 мс') && l.includes('11 КБ'))).toBe(true);
+    expect(logs.join('\n')).not.toContain('НЕ_ПИСАТЬ_В_ЛОГ');
+    expect(logs.join('\n')).not.toContain('UklGRg==');
+
+    const ev2 = await fetch(`${base}${ROUTES.voiceChunkEvent}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'auto_fallback_whole',
+        chunk_index: 0,
+        duration_ms: 5000,
+        bytes: 160044,
+        full_duration_ms: 10800,
+        full_bytes: 345644,
+        pause_split: false,
+        outcome: 'started',
+      }),
+    });
+    expect(ev2.status).toBe(200);
+    expect(logs.some((l) => l.includes('автооткат целиком запущен') && l.includes('часть #0') && l.includes('10,8 с'))).toBe(true);
+
+    const badEv = await fetch(`${base}${ROUTES.voiceChunkEvent}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'unknown_kind', chunk_index: 0, duration_ms: 100 }),
+    });
+    expect(badEv.status).toBe(400);
+  });
 });

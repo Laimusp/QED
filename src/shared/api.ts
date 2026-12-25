@@ -26,20 +26,30 @@ import type { VoiceChunking, VoiceChunkingUpdate } from './voice-chunking.js';
 export {
   DEFAULT_VOICE_CHUNKING,
   DEFAULT_VOICE_CHUNK_SECONDS,
+  VOICE_CHUNK_ERROR_CODES,
+  VOICE_CHUNK_EVENT_KINDS,
   VOICE_CHUNK_MAX_INFLIGHT,
   VOICE_CHUNK_MAX_SECONDS,
   VOICE_CHUNK_MIN_SECONDS,
   VOICE_CHUNK_TARGET_RE,
+  VOICE_FALLBACK_OUTCOMES,
+  VOICE_TAIL_SKIP_REASONS,
   chunkIdOf,
+  chunkIndexFromId,
   isDefaultVoiceChunking,
   isValidVoiceChunkSeconds,
   normalizeVoiceChunking,
   parseVoiceChunkSecondsInput,
+  validateVoiceChunkLogEvent,
   validateVoiceChunkSeconds,
   validateVoiceChunkingUpdate,
   type VoiceChunkErrorCode,
+  type VoiceChunkEventKind,
+  type VoiceChunkLogEvent,
   type VoiceChunking,
   type VoiceChunkingUpdate,
+  type VoiceFallbackOutcome,
+  type VoiceTailSkipReason,
 } from './voice-chunking.js';
 
 /**
@@ -152,6 +162,7 @@ export const ROUTES = {
   voiceCheck: '/api/voice/check', // POST VoiceCheckRequest → VoiceCheckResponse: the route, latency and recognition service
   voiceModels: '/api/voice/models', // GET → VoiceModelsResponse: OpenRouter's models of speech to text
   voiceTranscribe: '/api/voice/transcribe', // POST the recording (audio/*) [?id=] → TranscribeResponse
+  voiceChunkEvent: '/api/voice/chunk-event', // POST VoiceChunkLogEvent → { ok: true }: chunking diagnostics to server.log without text/audio (T-388)
   // /api/tasks/:id/review POST ReviewRequest → 202 ReviewRun («Второе мнение»; `after` — after the work: `queued`); DELETE → ReviewRun («Остановить», an order — cancelled)
   // ---- commands of the project's config.yaml allowed on this PC (T-185, src/shared/trust.ts) ----
   trust: '/api/trust', // POST TrustRequest → TrustResponse (PC): the commands of the open project the person allowed

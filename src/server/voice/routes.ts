@@ -21,6 +21,8 @@ export interface VoiceRequest {
   warm?: boolean;
   /** `?chunk=1`: early chunk of a chunked dictation (T-359) */
   chunk?: boolean;
+  /** `?fallback=1`: one-time automatic whole-recording fallback after an empty speech chunk (T-388) */
+  fallback?: boolean;
   /** `?target=` fingerprint confirming engine, account and route match the dictation start (T-359) */
   target?: string | null;
 }
@@ -45,7 +47,7 @@ export async function voiceRoute(voice: VoiceService, r: VoiceRequest): Promise<
   }
 }
 
-async function route(voice: VoiceService, { method, path: p, body, type, id, warm, chunk, target }: VoiceRequest): Promise<{ status: number; body: unknown }> {
+async function route(voice: VoiceService, { method, path: p, body, type, id, warm, chunk, fallback, target }: VoiceRequest): Promise<{ status: number; body: unknown }> {
   if (p === ROUTES.voice) {
     if (method === 'GET') {
       if (warm) void voice.warm();
@@ -62,16 +64,22 @@ async function route(voice: VoiceService, { method, path: p, body, type, id, war
     if (method !== 'GET') throw new HttpError(405, { error: 'только GET' });
     return { status: 200, body: await voice.models() };
   }
+  if (p === ROUTES.voiceChunkEvent) {
+    if (method !== 'POST') throw new HttpError(405, { error: 'только POST' });
+    voice.logChunkEvent(asObject(body));
+    return { status: 200, body: { ok: true } };
+  }
   if (p === ROUTES.voiceTranscribe) {
     if (method !== 'POST') throw new HttpError(405, { error: 'только POST' });
     if (!Buffer.isBuffer(body)) throw new HttpError(400, { error: 'тело — сама запись' });
     if (id != null && !VOICE_ID_RE.test(id)) throw new HttpError(400, { error: 'id записи: 8–64 латинских букв, цифр, «-» или «_»' });
-    if (chunk) {
-      if (!id) throw new HttpError(400, { error: 'для части записи нужен id' });
+    if (chunk && fallback) throw new HttpError(400, { error: 'нельзя одновременно передать режимы части и автоотката' });
+    if (chunk || fallback) {
+      if (!id) throw new HttpError(400, { error: fallback ? 'для автоотката записи нужен id' : 'для части записи нужен id' });
       if (!target || !VOICE_CHUNK_TARGET_RE.test(target)) {
-        throw new HttpError(400, { error: 'для части записи не указана цель распознавания' });
+        throw new HttpError(400, { error: fallback ? 'для автоотката записи не указана цель распознавания' : 'для части записи не указана цель распознавания' });
       }
-      return { status: 200, body: await voice.transcribe(body, type, id, { target }) };
+      return { status: 200, body: await voice.transcribe(body, type, id, { target, ...(fallback ? { fallback: true } : {}) }) };
     }
     return { status: 200, body: await voice.transcribe(body, type, id) };
   }

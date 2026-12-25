@@ -671,6 +671,10 @@ describe('the device listener', () => {
       expect((await dreq(r.port, 'POST', p, { cookie, body: { text: 'да', ask: 'x' } })).status, p).toBe(404);
       expect((await dreq(r.port, 'POST', p, { body: { text: 'да', ask: 'x' } })).status, p).toBe(401);
     }
+    // Chunked voice diagnostics are allowed from paired devices without the settings right (T-388); unpaired → 401
+    const chunkEv = { kind: 'tail_skipped', chunk_index: 1, duration_ms: 250, pause_split: true, reason: 'noise' };
+    expect((await dreq(r.port, 'POST', '/api/voice/chunk-event', { cookie, body: chunkEv })).status).toBe(200);
+    expect((await dreq(r.port, 'POST', '/api/voice/chunk-event', { body: chunkEv })).status).toBe(401);
     // the server still runs and no pairing window was opened by any of it
     const after = await pc<RemoteStatus>(r.srv.url, 'GET', '/api/remote');
     expect(after.status).toBe(200);
