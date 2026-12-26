@@ -3,6 +3,7 @@
  * serve, stop, open, close-chat, review, agent, notify, device, sessions (and the hidden provider-key). Implementation is imported lazily inside each action.
  */
 import { Option, type Command } from 'commander';
+import { SUBAGENT_EFFORT_HINT } from '../shared/labels.js';
 import { register as registerSetup } from './setup/commands.js';
 
 export function register(program: Command): void {
@@ -126,7 +127,8 @@ export function register(program: Command): void {
     )
     .option('--list', 'что можно выбрать: профили, модели провайдеров, модели Claude Code, Codex и Antigravity')
     .option('--agent <среда>', 'среда субагента: claude, codex или antigravity (по умолчанию claude)')
-    .option('--model <пункт>', 'номер или название пункта выбора модели (список — --list)')
+    .option('--model <пункт>', 'точный номер или название модели/профиля (список — --list)')
+    .option('--provider <провайдер>', 'идентификатор или точное название провайдера QED (указывается вместе с --model)')
     .option('--role <роль>', 'роль из настроек доски («Роли и субагенты»): сама выбирает среду, модель, глубину и права (список — --list)')
     .option('--desc <описание>', 'короткое описание работы для плашки в чате родителя')
     .option('--detach', 'запустить в фоне и сразу вернуть номер разговора (ждать потом — qed agent wait <номер>)')
@@ -134,7 +136,7 @@ export function register(program: Command): void {
     .option('--prompt-file <файл>', 'задача из UTF-8 файла (для длинных промптов без ограничений оболочки)')
     .option('--text <text>', 'задача текстом')
     .option('--no-prompt', 'без инструкций профиля — только его модель')
-    .option('--effort <уровень>', 'глубина размышлений агента: low, medium, high, xhigh, max (у моделей провайдеров ещё off, minimal)')
+    .option('--effort <уровень>', SUBAGENT_EFFORT_HINT)
     .option('--mode <режим>', 'уровень прав субагента: без флага или full — права из настроек доски; read-only — без инструментов записи, открыто чтение внешних путей и Python; sandbox (или plan) — строгая песочница в рабочей папке без Python; для Claude Code также default, acceptEdits, bypassPermissions, dontAsk')
     .option('--resume <разговор>', 'продолжить разговор агента: номер из строки «разговор агента …» прошлого запуска')
     .option('--timeout <мин>', 'сколько ждать ответа, минут (по умолчанию 60)')

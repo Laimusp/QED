@@ -1651,8 +1651,18 @@ export class ProvidersService {
     this.bridge = f;
   }
 
-  launchFor(p: Pick<ModelProfile, 'provider' | 'model' | 'name' | 'level'>, session: string): ProviderLaunch | { problem: string } | null {
-    return launchForProfile(p, session, { settingsFile: this.o.settingsFile, env: this.env, keyCommand: this.o.keyCommand, bridge: this.bridge?.() ?? null });
+  launchFor(
+    p: Pick<ModelProfile, 'provider' | 'model' | 'name' | 'level'>,
+    session: string,
+    opts?: { strictEffort?: boolean },
+  ): ProviderLaunch | { problem: string } | null {
+    return launchForProfile(p, session, {
+      settingsFile: this.o.settingsFile,
+      env: this.env,
+      keyCommand: this.o.keyCommand,
+      bridge: this.bridge?.() ?? null,
+      strictEffort: opts?.strictEffort,
+    });
   }
 
   /** Stops the documentation runs (the server's shutdown). */

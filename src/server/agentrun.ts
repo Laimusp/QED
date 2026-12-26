@@ -22,14 +22,15 @@ import path from 'node:path';
 import { ValidationFailure } from '../cli.js';
 import {
   DEFAULT_PORT,
+  EFFORT_LEVELS,
   ROUTES,
   SUBAGENT_READONLY_WARNING,
+  isAgyEffort,
   isEffortLevel,
   isModelValue,
   mcpDenyRules,
   isProfileLevel,
   isSubagentProgram,
-  isThinkLevel,
   profileAgent,
   profileUsesBackgroundPrompt,
   providerModelProfileId,
@@ -43,26 +44,43 @@ import {
   type CodexModel,
   type CodexModelsResponse,
   type CreateSubagentRequest,
+  type EffortLevel,
   type ModelOption,
   type ModelProfile,
   type PriceCurrency,
   type ProfileLevel,
   type Provider,
+  type ProviderModel,
   type SubagentProgram,
   type SubagentStartResponse,
   type SubagentWaitResponse,
-  type ThinkLevel,
 } from '../shared/api.js';
 import { ownKey, withoutCallerProvider } from '../shared/callerenv.js';
-import { AGENT_LABEL, ROLE_ACCESS_LABEL, ROLE_CALL_LABEL, ROLE_TRIGGER_LABEL, modelLabel, moneyLabel, THINK_LEVEL_LABEL, toolLabel } from '../shared/labels.js';
+import {
+  AGENT_LABEL,
+  LIST_AGENTS_EFFORT_LEGEND,
+  ROLE_ACCESS_LABEL,
+  ROLE_CALL_LABEL,
+  ROLE_TRIGGER_LABEL,
+  formatEffortCodesWithLabels,
+  formatModelEffortsText,
+  formatProfileLevelText,
+  modelLabel,
+  moneyLabel,
+  profileLevelLabel,
+  toolLabel,
+  unknownEffortError,
+  unsupportedModelEffortError,
+} from '../shared/labels.js';
 import { appendRoleCall, roleLogNextTo } from '../shared/rolelog.js';
 import { findRole, roleTarget, roleWhere } from '../shared/roles.js';
 import { profileFile, profilesDir, providerNameOf, readProfiles, readRoles, settingsPath } from '../shared/settings.js';
+import { agyModelOf, splitAgyLevel } from './agy/models.js';
 import { readClaudeModels } from './models.js';
 import { claudeLaunch, killChild } from './proc.js';
-import { agyTarget, providerAgyModels } from './providers/agy.js';
-import { codexTarget, providerCodexModels } from './providers/codex.js';
-import { bridgeBase, launchForProfile, profileTarget } from './providers/launch.js';
+import { agyEffortsOf, agyTarget, providerAgyModels } from './providers/agy.js';
+import { codexEffortOf, codexTarget, providerCodexModels } from './providers/codex.js';
+import { bridgeBase, launchForProfile, profileTarget, providerEffortProblem } from './providers/launch.js';
 import { serviceById } from './providers/services.js';
 import { readProviders } from './providers/store.js';
 import { networkForLaunch, type AgentNetwork } from './providers/agent-network.js';
@@ -103,8 +121,23 @@ export interface AgentChoice {
   kind: ChoiceKind;
   /** `--model` of Claude Code */
   model: string;
-  /** the provider's name; null — Claude Code's own (the subscription) */
+  /** resolved underlying Claude model id when different from `model` (e.g. `fable` -> `claude-fable-5-1`) */
+  resolvedModel?: string;
+  /** the provider's name; null — native subscription model */
   provider: string | null;
+  /** QED provider id; null — native subscription model */
+  providerId?: string | null;
+  /**
+   * Allowed reasoning levels of the underlying model:
+   * - non-empty array: supported levels;
+   * - empty array: model has no effort regulation;
+   * - undefined: catalog not loaded / model absent from loaded catalog.
+   */
+  efforts?: readonly ProfileLevel[];
+  /** default reasoning level of the underlying model when known */
+  defaultEffort?: ProfileLevel | null;
+  /** level saved on the profile itself (separate from the underlying model's allowed levels) */
+  profileLevel?: ProfileLevel;
   /** the choice brings instructions of its own (a profile with a prompt) */
   instructions: boolean;
   /** why the agent cannot start on it now («что не так → что сделать») */
@@ -119,37 +152,155 @@ const KIND_TITLE: Record<ChoiceKind, string> = {
   claude: 'Модели Claude Code по подписке (без инструкций)',
 };
 
+/** Looks up a Claude Code model entry by its `value` or concrete `resolved` model id (preferring non-`default`). */
+export function findClaudeModelOption(value: string, models: readonly ModelOption[] | null | undefined): ModelOption | undefined {
+  if (!value || !models?.length) return undefined;
+  const low = value.toLowerCase();
+  const byValue = models.find((m) => m.value.toLowerCase() === low);
+  if (byValue) return byValue;
+  const nonDefault = models.find((m) => m.value !== 'default' && m.resolved && m.resolved.toLowerCase() === low);
+  if (nonDefault) return nonDefault;
+  return models.find((m) => m.resolved && m.resolved.toLowerCase() === low);
+}
+
+const NATIVE_MODEL_ALIASES = new Set(['default', 'opus', 'sonnet', 'haiku', 'fable']);
+
+/**
+ * True when `raw` looks like a concrete model identifier (a Claude alias, or a single model token with version/vendor
+ * punctuation such as `-`, `/`, `:`, `.` or digits — e.g. `claude-opus-4-8`, `gpt-6.3-astra`, `gemini-4-neon`,
+ * `deepseek/deepseek-v4.1-flash`). Prevents a cold/empty catalog from fuzzy-hijacking an exact model request into a profile.
+ */
+export function looksLikeModelId(raw: string): boolean {
+  const s = raw.trim();
+  if (!s || /\s/.test(s)) return false;
+  if (NATIVE_MODEL_ALIASES.has(s.toLowerCase())) return true;
+  return isModelValue(s) && /[-/:.\d]/.test(s);
+}
+
+/**
+ * Resolves a user-supplied QED provider hint (exact provider id or unique display name) to its provider id.
+ * Returns `{ error }` when unknown or ambiguous so callers never silently fall back to another provider.
+ */
+export function resolveProviderId(hint: string, providers: readonly Provider[]): string | { error: string } {
+  const raw = hint.trim();
+  const q = norm(raw);
+  if (!q) return { error: 'провайдер не указан → укажи номер или название провайдера из списка (list_agents / qed agent --list)' };
+  const byId = providers.find((p) => p.id.toLowerCase() === q);
+  if (byId) return byId.id;
+  const byName = providers.filter((p) => norm(p.name) === q);
+  if (byName.length === 1) return byName[0].id;
+  if (byName.length > 1) {
+    return {
+      error: `провайдер «${raw}» подходит к нескольким провайдерам (${byName.map((p) => `${p.id} «${p.name}»`).join(', ')}) → укажи точный номер провайдера`,
+    };
+  }
+  return { error: `провайдер «${raw}» не найден в настройках доски → список провайдеров и моделей: list_agents / qed agent --list` };
+}
+
+/**
+ * Strict validation of an explicitly requested effort level for Claude Code (subscription model or QED provider model).
+ * Never downgrades or falls back silently; returns null when valid.
+ */
+export function validateClaudeEffort(
+  effort: ProfileLevel,
+  opts: {
+    isProvider: boolean;
+    providerModel?: Pick<ProviderModel, 'id' | 'name' | 'levels'> | null;
+    providerName?: string;
+    modelId?: string;
+    claudeModels?: readonly ModelOption[] | null;
+    claudeOption?: ModelOption | null;
+  },
+): string | null {
+  if (opts.isProvider) {
+    return providerEffortProblem(effort, opts.providerModel ?? null, opts.providerName, opts.modelId);
+  }
+  const opt = opts.claudeOption ?? (opts.modelId ? findClaudeModelOption(opts.modelId, opts.claudeModels) : undefined);
+  if (opt && !opt.efforts.length) {
+    return unsupportedModelEffortError(opt.name || opt.value, effort, []);
+  }
+  if (!isEffortLevel(effort)) {
+    return `уровень «${profileLevelLabel(effort)}» (${effort}) Claude Code не знает → допустимы: ${formatEffortCodesWithLabels(opt?.efforts ?? EFFORT_LEVELS)}`;
+  }
+  if (opt && !opt.efforts.includes(effort)) {
+    return unsupportedModelEffortError(opt.name || opt.value, effort, opt.efforts);
+  }
+  return null;
+}
+
 /**
  * The chat's model menu for Claude Code (`settingsFile` — `~/.qed/settings.json`): Claude profiles, the models of the
  * providers a session can start on, Claude Code's models (`claude` — its list; null — not read).
  */
 export function agentChoices(settingsFile: string, claude: readonly ModelOption[] | null, env: NodeJS.ProcessEnv = process.env): AgentChoice[] {
   const providers = readProviders(settingsFile);
-  const nameOf = (id: string | undefined) => (id ? (providers.find((p) => p.id === id)?.name ?? id) : null);
+  const providerById = (id: string | undefined) => (id ? providers.find((p) => p.id === id) : undefined);
+  const nameOf = (id: string | undefined) => (id ? (providerById(id)?.name ?? id) : null);
   const out: AgentChoice[] = [];
   for (const p of readProfiles(settingsFile)) {
     if (profileAgent(p) !== 'claude') continue;
     const t = p.provider ? profileTarget(p, providers, (sid) => serviceById(sid, env)) : null;
+    const prov = providerById(p.provider);
+    const pm = prov?.models.find((m) => m.id === p.model);
+    const opt = !p.provider ? findClaudeModelOption(p.model, claude) : undefined;
+    const efforts: readonly ProfileLevel[] | undefined = p.provider ? pm?.levels : opt?.efforts;
+    const defaultEffort: ProfileLevel | null | undefined = p.provider ? (pm ? pm.default_level : undefined) : undefined;
     out.push({
       id: p.id,
       name: p.name,
       kind: 'profile',
       model: p.model,
+      ...(opt?.resolved ? { resolvedModel: opt.resolved } : {}),
       provider: nameOf(p.provider),
+      providerId: p.provider ?? null,
+      ...(efforts !== undefined ? { efforts } : {}),
+      ...(defaultEffort !== undefined ? { defaultEffort } : {}),
+      ...(p.level ? { profileLevel: p.level } : {}),
       instructions: profileUsesBackgroundPrompt(p),
       ...(t && 'problem' in t ? { problem: t.problem } : {}),
       profile: p,
     });
   }
-  for (const p of providerModelProfiles(providers)) out.push({ id: p.id, name: p.name, model: p.model, kind: 'provider', provider: nameOf(p.provider), instructions: false, profile: p });
-  for (const m of claude ?? []) out.push({ id: m.value, name: modelLabel(m.value, claude ?? []), kind: 'claude', model: m.value, provider: null, instructions: false });
+  for (const p of providerModelProfiles(providers)) {
+    const pm = providerById(p.provider)?.models.find((m) => m.id === p.model);
+    out.push({
+      id: p.id,
+      name: p.name,
+      model: p.model,
+      kind: 'provider',
+      provider: nameOf(p.provider),
+      providerId: p.provider ?? null,
+      ...(pm ? { efforts: pm.levels, defaultEffort: pm.default_level } : {}),
+      instructions: false,
+      profile: p,
+    });
+  }
+  for (const m of claude ?? []) {
+    out.push({
+      id: m.value,
+      name: modelLabel(m.value, claude ?? []),
+      kind: 'claude',
+      model: m.value,
+      ...(m.resolved ? { resolvedModel: m.resolved } : {}),
+      provider: null,
+      providerId: null,
+      efforts: m.efforts,
+      instructions: false,
+    });
+  }
   return out;
 }
 
 /** Profiles created for Codex or Antigravity (T-283, T-303), shaped as `AgentChoice` for `--list` and `--model` matching. */
-export function agentProfileChoices(settingsFile: string, agent: Exclude<AgentKind, 'claude'>, env: NodeJS.ProcessEnv = process.env): AgentChoice[] {
+export function agentProfileChoices(
+  settingsFile: string,
+  agent: Exclude<AgentKind, 'claude'>,
+  env: NodeJS.ProcessEnv = process.env,
+  catalog?: readonly CodexModel[] | readonly AgyModel[] | null,
+): AgentChoice[] {
   const providers = readProviders(settingsFile);
-  const nameOf = (id: string | undefined) => (id ? (providers.find((p) => p.id === id)?.name ?? id) : null);
+  const providerById = (id: string | undefined) => (id ? providers.find((p) => p.id === id) : undefined);
+  const nameOf = (id: string | undefined) => (id ? (providerById(id)?.name ?? id) : null);
   const out: AgentChoice[] = [];
   for (const p of readProfiles(settingsFile)) {
     if (profileAgent(p) !== agent) continue;
@@ -160,12 +311,45 @@ export function agentProfileChoices(settingsFile: string, agent: Exclude<AgentKi
           : agyTarget(p.provider, p.model, providers)
         : null;
     const problem = t && 'problem' in t ? t.problem : t && !t.model ? `модели ${p.model} нет у провайдера ${t.provider.name}` : undefined;
+    let efforts: readonly ProfileLevel[] | undefined;
+    let defaultEffort: ProfileLevel | null | undefined;
+    let profileLevel: ProfileLevel | undefined = p.level;
+    if (p.provider) {
+      const pm = providerById(p.provider)?.models.find((m) => m.id === p.model);
+      if (pm) {
+        if (agent === 'codex') {
+          efforts = pm.levels.map(codexEffortOf);
+          defaultEffort = pm.default_level ? codexEffortOf(pm.default_level) : null;
+        } else {
+          const agyEff = agyEffortsOf(pm.levels);
+          efforts = agyEff;
+          defaultEffort = pm.default_level && isAgyEffort(pm.default_level) && agyEff.includes(pm.default_level) ? pm.default_level : null;
+        }
+      }
+    } else if (agent === 'codex') {
+      const cm = (catalog as readonly CodexModel[] | null | undefined)?.find((m) => !m.provider && m.value === p.model);
+      if (cm) {
+        efforts = cm.efforts;
+        defaultEffort = cm.default_effort;
+      }
+    } else {
+      if (!profileLevel) profileLevel = splitAgyLevel(p.model)?.level;
+      const am = catalog?.length ? agyModelOf(p.model, catalog as readonly AgyModel[], null) : undefined;
+      if (am) {
+        efforts = am.efforts;
+        defaultEffort = am.default_effort ?? null;
+      }
+    }
     out.push({
       id: p.id,
       name: p.name,
       kind: 'profile',
       model: p.model,
       provider: nameOf(p.provider),
+      providerId: p.provider ?? null,
+      ...(efforts !== undefined ? { efforts } : {}),
+      ...(defaultEffort !== undefined ? { defaultEffort } : {}),
+      ...(profileLevel ? { profileLevel } : {}),
       instructions: profileUsesBackgroundPrompt(p),
       ...(problem ? { problem } : {}),
       profile: p,
@@ -177,29 +361,122 @@ export function agentProfileChoices(settingsFile: string, agent: Exclude<AgentKi
 const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
 const words = (s: string) => norm(s).split(/[^\p{L}\p{N}.]+/u).filter(Boolean);
 
-/** A choice as one line: «8b8f3e0a «DeepSeek (STRICT)» — OpenRouter, deepseek/…, с инструкциями». */
+/** A choice as one line with real per-model effort limits (and separate profile level for profiles). */
 export function choiceLine(c: AgentChoice): string {
-  const where = c.provider ? `${c.provider}, ${c.model}` : c.kind === 'claude' ? '' : c.model;
-  const parts = [where, c.kind === 'profile' ? (c.instructions ? 'с инструкциями' : 'без инструкций') : ''].filter(Boolean);
-  return `${c.id} «${c.name}»${parts.length ? ` — ${parts.join(', ')}` : ''}${c.problem ? ` — не запустить: ${c.problem}` : ''}`;
+  if (c.kind === 'profile') {
+    const where = c.provider ? `${c.provider}, ${c.model}` : c.model;
+    const base = [where, c.instructions ? 'с инструкциями' : 'без инструкций'].filter(Boolean).join(', ');
+    const meta = [
+      formatProfileLevelText(c.profileLevel),
+      formatModelEffortsText(c.efforts, { defaultEffort: c.defaultEffort, prefix: 'уровни модели' }),
+    ].join(' · ');
+    return `${c.id} «${c.name}»${base ? ` — ${base}` : ''} · ${meta}${c.problem ? ` — не запустить: ${c.problem}` : ''}`;
+  }
+  if (c.kind === 'provider') {
+    const provText = c.provider ? `${c.provider}${c.providerId ? ` (provider: ${c.providerId})` : ''}, ${c.model}` : c.model;
+    const levels = formatModelEffortsText(c.efforts, { defaultEffort: c.defaultEffort });
+    return `${c.id} «${c.name}» — ${provText} · ${levels}${c.problem ? ` — не запустить: ${c.problem}` : ''}`;
+  }
+  const levels = formatModelEffortsText(c.efforts, { defaultEffort: c.defaultEffort });
+  return `${c.id} «${c.name}» — ${levels}${c.problem ? ` — не запустить: ${c.problem}` : ''}`;
+}
+
+export interface PickChoiceOptions {
+  /** Restrict selection strictly to non-profile provider models of this QED provider id. */
+  providerId?: string | null;
+  /** True when the native model catalog was not loaded / empty: blocks fuzzy profile hijack for model-like queries. */
+  catalogEmpty?: boolean;
+}
+
+function ambiguousChoiceLines(raw: string, found: readonly AgentChoice[]): string[] {
+  return [
+    `«${raw}» подходит к нескольким пунктам:`,
+    ...found.map((c) => `  ${choiceLine(c)}`),
+    'укажи один (флаг --model <номер из начала строки> или укажи провайдера --provider / provider)',
+  ];
 }
 
 /**
- * The choice `query` names: its id, else its whole name, else the one whose name, model and provider hold every word of
- * the query. None or several — the words why (ValidationFailure lines): Claude picks by the id from `qed agent --list`.
+ * The choice `query` names, with strict anti-hijack tier ordering (T-402):
+ * 1a) exact `provider:model` or exact choice `id`;
+ * 1b) exact non-profile `model` / `resolvedModel` (never hijacks a profile);
+ * 2) exact normalized `name` across all choices (models + profiles together; collisions ask to disambiguate);
+ * 3) fuzzy word match (profiles are searched ONLY on `c.name`, never on `c.model`/`c.provider`, and blocked when the
+ *    query is an exact model id or looks like a model id while the catalog is empty).
+ * When `opts.providerId` is set, restricts strictly to non-profile provider choices of that provider.
  */
-export function pickChoice(query: string, choices: readonly AgentChoice[]): AgentChoice | string[] {
-  const q = norm(query);
+export function pickChoice(query: string, choices: readonly AgentChoice[], opts?: PickChoiceOptions): AgentChoice | string[] {
+  const raw = query.trim();
+  const q = norm(raw);
   if (!q) return ['модель не названа → укажи пункт выбора модели (флаг --model, список — qed agent --list)'];
+
+  if (opts?.providerId) {
+    const pool = choices.filter((c) => c.kind === 'provider' && c.providerId === opts.providerId);
+    const byExact = pool.filter(
+      (c) => c.id.toLowerCase() === q || c.model.toLowerCase() === q || `${opts.providerId}:${c.model}`.toLowerCase() === q,
+    );
+    if (byExact.length === 1) return byExact[0];
+    if (byExact.length > 1) return ambiguousChoiceLines(raw, byExact);
+    const byName = pool.filter((c) => norm(c.name) === q);
+    if (byName.length === 1) return byName[0];
+    if (byName.length > 1) return ambiguousChoiceLines(raw, byName);
+    const want = words(q);
+    const fuzzy = pool.filter((c) => want.length > 0 && want.every((w) => norm(`${c.name} ${c.model}`).includes(w)));
+    if (fuzzy.length === 1) return fuzzy[0];
+    if (fuzzy.length > 1) return ambiguousChoiceLines(raw, fuzzy);
+    return [`модели «${raw}» нет у указанного провайдера → выбери пункт из списка (list_agents / qed agent --list)`];
+  }
+
+  // Tier 1a: exact `provider:model` or exact choice id
+  const byFull = choices.filter((c) => c.kind === 'provider' && c.providerId && `${c.providerId}:${c.model}`.toLowerCase() === q);
+  if (byFull.length === 1) return byFull[0];
+  if (byFull.length > 1) return ambiguousChoiceLines(raw, byFull);
+
   const byId = choices.filter((c) => c.id.toLowerCase() === q);
   if (byId.length === 1) return byId[0];
+  if (byId.length > 1) return ambiguousChoiceLines(raw, byId);
+
+  // Tier 1b: exact non-profile model id or resolved Claude model id (never hijacks a profile)
+  const nonProfiles = choices.filter((c) => c.kind !== 'profile');
+  const byModel = nonProfiles.filter((c) => c.model.toLowerCase() === q);
+  if (byModel.length === 1) return byModel[0];
+  if (byModel.length > 1) return ambiguousChoiceLines(raw, byModel);
+
+  const byResolved = nonProfiles.filter((c) => c.resolvedModel && c.resolvedModel.toLowerCase() === q);
+  if (byResolved.length === 1) return byResolved[0];
+  if (byResolved.length > 1) {
+    const concrete = byResolved.filter((c) => !(c.kind === 'claude' && c.id === 'default'));
+    if (concrete.length === 1) return concrete[0];
+    return ambiguousChoiceLines(raw, concrete.length ? concrete : byResolved);
+  }
+
+  // Tier 2: exact normalized name across ALL choices (models + profiles together)
   const byName = choices.filter((c) => norm(c.name) === q);
-  if (byName.length === 1) return byName[0];
+  const blockedColdName =
+    opts?.catalogEmpty === true &&
+    byName.length === 1 &&
+    byName[0].kind === 'profile' &&
+    (norm(byName[0].model) === q || looksLikeModelId(raw));
+  if (!blockedColdName) {
+    if (byName.length === 1) return byName[0];
+    if (byName.length > 1) return ambiguousChoiceLines(raw, byName);
+  }
+
+  // Tier 3: fuzzy words (profiles searched ONLY on `c.name`, never on `c.model`/`c.provider`)
   const want = words(q);
-  const found = byName.length > 1 ? byName : choices.filter((c) => want.length > 0 && want.every((w) => norm(`${c.name} ${c.model} ${c.provider ?? ''}`).includes(w)));
+  const allowProfilesFuzzy = !(opts?.catalogEmpty && looksLikeModelId(raw));
+  const found = choices.filter((c) => {
+    if (!want.length) return false;
+    if (c.kind === 'profile') {
+      if (!allowProfilesFuzzy) return false;
+      if (norm(c.model) === q || (c.resolvedModel && norm(c.resolvedModel) === q)) return false;
+      return want.every((w) => norm(c.name).includes(w));
+    }
+    return want.every((w) => norm(`${c.name} ${c.model} ${c.resolvedModel ?? ''} ${c.provider ?? ''}`).includes(w));
+  });
   if (found.length === 1) return found[0];
-  if (!found.length) return [`«${query.trim()}» нет в выборе модели чата → выбери пункт из списка (qed agent --list)`];
-  return [`«${query.trim()}» подходит к нескольким пунктам:`, ...found.map((c) => `  ${choiceLine(c)}`), 'укажи один (флаг --model <номер из начала строки>)'];
+  if (!found.length) return [`«${raw}» нет в выборе модели чата → выбери пункт из списка (qed agent --list)`];
+  return ambiguousChoiceLines(raw, found);
 }
 
 /**
@@ -224,7 +501,9 @@ export interface AgentLaunchOptions {
   /** the profile's model without its instructions */
   noPrompt?: boolean;
   /** the agent's thinking level over the profile's and the model's */
-  effort?: ThinkLevel;
+  effort?: ProfileLevel;
+  /** loaded Claude Code model catalog for strict per-model effort validation */
+  claudeModels?: readonly ModelOption[] | null;
   mode?: (typeof AGENT_MODES)[number];
   /** tests: the key command */
   keyCommand?: (id: string) => string;
@@ -259,13 +538,38 @@ export function agentLaunch(c: AgentChoice, o: AgentLaunchOptions): AgentLaunch 
   if (c.problem) return { problem: c.problem };
   let prof: ProfileEnv | null = null;
   const p = c.profile ? { ...c.profile, ...(o.effort ? { level: o.effort } : {}) } : null;
-  // off and minimal are levels of a provider's model only: Claude Code's own levels are low…max
-  if (o.effort && !isEffortLevel(o.effort) && !p?.provider) return { problem: `уровень «${THINK_LEVEL_LABEL[o.effort]}» Claude Code не знает → выбери от низкой до максимальной` };
+  if (o.effort) {
+    if (p?.provider) {
+      const providers = readProviders(o.settingsFile);
+      const prov = providers.find((x) => x.id === p.provider);
+      const pm = prov?.models.find((m) => m.id === p.model) ?? null;
+      const why = validateClaudeEffort(o.effort, { isProvider: true, providerModel: pm, providerName: prov?.name, modelId: p.model });
+      if (why) return { problem: why };
+    } else {
+      const syntheticOpt: ModelOption | null =
+        !o.claudeModels && c.efforts !== undefined
+          ? { value: c.model, name: c.name, resolved: c.resolvedModel ?? '', efforts: c.efforts.filter(isEffortLevel) as EffortLevel[] }
+          : null;
+      const why = validateClaudeEffort(o.effort, {
+        isProvider: false,
+        modelId: c.model,
+        claudeModels: o.claudeModels,
+        claudeOption: syntheticOpt,
+      });
+      if (why) return { problem: why };
+    }
+  }
   if (p) {
-    const launch = launchForProfile(p, o.session, { settingsFile: o.settingsFile, env: o.env, keyCommand: o.keyCommand, bridge: agentBridge(o.env) });
+    const launch = launchForProfile(p, o.session, {
+      settingsFile: o.settingsFile,
+      env: o.env,
+      keyCommand: o.keyCommand,
+      bridge: agentBridge(o.env),
+      strictEffort: Boolean(o.effort),
+    });
     if (launch && 'problem' in launch) return launch;
     prof = launch ?? (p.level && isEffortLevel(p.level) ? { env: { CLAUDE_CODE_EFFORT_LEVEL: p.level }, unset: [] } : null);
-  } else if (o.effort) prof = { env: { CLAUDE_CODE_EFFORT_LEVEL: o.effort }, unset: [] };
+  } else if (o.effort && isEffortLevel(o.effort)) prof = { env: { CLAUDE_CODE_EFFORT_LEVEL: o.effort }, unset: [] };
   const settings = readSettings(o.settingsFile);
   let env: NodeJS.ProcessEnv;
   try {
@@ -426,6 +730,8 @@ export interface AgentCommandOptions {
   /** start asynchronously and print session id (`--detach` / `start`) */
   detach?: boolean;
   model?: string;
+  /** QED provider id or display name (`--provider`) */
+  provider?: string;
   list?: boolean;
   stdin?: boolean;
   /** `--prompt-file <path>`: read UTF-8 prompt from file (T-306) */
@@ -486,9 +792,12 @@ async function fetchCodexModels(port: number | null, settingsFile: string, env: 
   return { models: providerCodexModels(providers, (sid) => serviceById(sid, env)) };
 }
 
-function codexChoiceLine(m: CodexModel): string {
-  const where = m.provider ? `${m.provider_name ?? m.provider}, ${m.value}` : m.value;
-  return `${m.value} «${m.name}»${where !== m.name ? ` — ${where}` : ''}`;
+/** One Codex model line for `list_agents` and `qed agent --list`, including provider id and real per-model efforts. */
+export function codexChoiceLine(m: CodexModel): string {
+  const where = m.provider ? `${m.provider_name ?? m.provider} (provider: ${m.provider}), ${m.value}` : m.value !== m.name ? m.value : '';
+  const levels = formatModelEffortsText(m.efforts, { defaultEffort: m.default_effort });
+  const tail = [where, levels].filter(Boolean).join(' · ');
+  return `${m.value} «${m.name}»${tail ? ` — ${tail}` : ''}`;
 }
 
 const AGY_PROBLEM_TEXT: Record<string, string> = {
@@ -517,9 +826,10 @@ async function fetchAgyModels(port: number | null, settingsFile: string): Promis
   return { models: providerAgyModels(readProviders(settingsFile)), ...(!port ? { problem: 'список моделей Antigravity доступен из сессии доски QED (нет QED_PORT)' } : {}) };
 }
 
-function agyChoiceLine(m: AgyModel): string {
-  const where = m.provider ? `${m.provider_name ?? m.provider}, ${m.id}` : '';
-  const levels = m.efforts.length ? `уровни: ${m.efforts.join(', ')}` : '';
+/** One Antigravity model line for `list_agents` and `qed agent --list`, including provider id and real per-model efforts. */
+export function agyChoiceLine(m: AgyModel): string {
+  const where = m.provider ? `${m.provider_name ?? m.provider} (provider: ${m.provider}), ${m.id}` : '';
+  const levels = formatModelEffortsText(m.efforts, { defaultEffort: m.default_effort });
   const tail = [where, levels].filter(Boolean).join(' · ');
   return `${m.id} «${m.name}»${tail ? ` — ${tail}` : ''}`;
 }
@@ -814,8 +1124,8 @@ export async function agentCommand(o: AgentCommandOptions): Promise<void> {
       showAgy ? fetchAgyModels(port, settingsFile) : Promise.resolve<{ models: AgyModel[]; problem?: string }>({ models: [] }),
     ]);
     const choices = showClaude ? agentChoices(settingsFile, claude.models, env) : [];
-    const codexProfiles = !wantAgent || wantAgent === 'codex' ? agentProfileChoices(settingsFile, 'codex', env) : [];
-    const agyProfiles = !wantAgent || wantAgent === 'antigravity' ? agentProfileChoices(settingsFile, 'antigravity', env) : [];
+    const codexProfiles = !wantAgent || wantAgent === 'codex' ? agentProfileChoices(settingsFile, 'codex', env, codex.models) : [];
+    const agyProfiles = !wantAgent || wantAgent === 'antigravity' ? agentProfileChoices(settingsFile, 'antigravity', env, agy.models) : [];
     if (o.json) {
       out(
         JSON.stringify({
@@ -866,6 +1176,7 @@ export async function agentCommand(o: AgentCommandOptions): Promise<void> {
       }
     }
     if (!lines.length) lines.push('выбирать не из чего: нет ни профилей, ни провайдеров, ни списка моделей');
+    else lines.push(LIST_AGENTS_EFFORT_LEGEND);
     out(lines.join('\n') + '\n');
     return;
   }
@@ -875,7 +1186,12 @@ export async function agentCommand(o: AgentCommandOptions): Promise<void> {
   const canUseServer = port !== null && parentSession !== '';
 
   const problems: string[] = [];
-  if (o.role !== undefined && (o.agent !== undefined || o.model !== undefined)) problems.push('роль сама выбирает среду и модель → укажи одно: --role или --agent/--model');
+  if (o.role !== undefined && (o.agent !== undefined || o.model !== undefined || o.provider !== undefined)) {
+    problems.push('роль сама выбирает среду и модель → укажи одно: --role или --agent/--model');
+  }
+  if (o.provider !== undefined && !o.model) {
+    problems.push('провайдер (--provider) указывается только вместе с моделью (--model)');
+  }
   if (!canUseServer && (agent === 'codex' || agent === 'antigravity')) {
     problems.push(`живые субагенты ${AGENT_LABEL[agent]} работают только из сессии доски QED (нужны QED_PORT и QED_SESSION)`);
   }
@@ -889,7 +1205,7 @@ export async function agentCommand(o: AgentCommandOptions): Promise<void> {
   if (sources > 1) problems.push('укажи одно: задачу --text, --stdin или --prompt-file');
   if (sources === 0) problems.push('задачи нет → передай её через stdin (--stdin), файл (--prompt-file) или текстом (--text)');
   if (o.promptFile !== undefined && !o.promptFile.trim()) problems.push('путь к файлу задачи пустой (флаг --prompt-file)');
-  if (o.effort !== undefined && !isProfileLevel(o.effort)) problems.push(`уровень размышлений «${o.effort}» не знаю → один из: low, medium, high, xhigh, max (у моделей провайдеров и Codex ещё none, off, minimal)`);
+  if (o.effort !== undefined && !isProfileLevel(o.effort)) problems.push(unknownEffortError(o.effort));
   if (o.mode !== undefined && !(AGENT_MODES as readonly string[]).includes(o.mode)) problems.push(`режим разрешений «${o.mode}» не знаю → один из: ${AGENT_MODES.join(', ')}`);
   if (o.resume !== undefined && !SESSION_ID_RE.test(o.resume)) problems.push('номер разговора агента не похож на номер сессии → возьми его из строки «разговор агента …» прошлого запуска');
   const minutes = o.timeout === undefined ? AGENT_TIMEOUT_MIN : Number(o.timeout);
@@ -919,6 +1235,7 @@ export async function agentCommand(o: AgentCommandOptions): Promise<void> {
       ...(wantAgent ? { agent: wantAgent } : {}),
       prompt: task,
       ...(o.model ? { model: o.model } : {}),
+      ...(o.provider ? { provider: o.provider } : {}),
       ...(o.role ? { role: o.role } : {}),
       ...(o.desc ? { desc: o.desc } : {}),
       ...(o.resume ? { resume: o.resume } : {}),
@@ -978,25 +1295,49 @@ export async function agentCommand(o: AgentCommandOptions): Promise<void> {
     }
     o = { ...o, mode: subagentAccessFromMode(o.mode) === 'sandbox' ? 'sandbox' : 'read-only' };
   }
-  let choices = agentChoices(settingsFile, null, env);
-  let picked = pickChoice(query, choices);
-  if (Array.isArray(picked)) {
-    const other = pickChoice(query, [...agentProfileChoices(settingsFile, 'codex', env), ...agentProfileChoices(settingsFile, 'antigravity', env)]);
-    if (!Array.isArray(other) && other.profile) {
-      const a = profileAgent(other.profile);
-      throw new ValidationFailure([`профиль «${other.name}» создан для ${AGENT_LABEL[a]} — живые субагенты ${AGENT_LABEL[a]} работают только из сессии доски QED (нужны QED_PORT и QED_SESSION)`]);
+  let providerId: string | null = null;
+  if (o.provider !== undefined) {
+    const resolved = resolveProviderId(o.provider, readProviders(settingsFile));
+    if (typeof resolved !== 'string') throw new ValidationFailure([resolved.error]);
+    providerId = resolved;
+  }
+  const q = norm(query);
+  const coldChoices = agentChoices(settingsFile, null, env);
+  // Check exact profile/synthetic ID first (never needs Claude catalog unless validating explicit native effort)
+  const exactColdId = !providerId ? coldChoices.filter((c) => c.id.toLowerCase() === q) : [];
+  let loadedClaude: ModelOption[] | null = null;
+  let picked: AgentChoice | string[];
+  if (exactColdId.length === 1) {
+    picked = exactColdId[0];
+    if (!picked.profile?.provider && o.effort !== undefined) {
+      loadedClaude = (await claudeModels(env, cwd)).models;
+    }
+  } else {
+    // Check Codex/Antigravity profiles before spawning `claude` when query clearly targets an offline non-Claude profile
+    if (!providerId && !coldChoices.some((c) => norm(c.name) === q || (c.kind !== 'profile' && c.model.toLowerCase() === q))) {
+      const other = pickChoice(query, [...agentProfileChoices(settingsFile, 'codex', env), ...agentProfileChoices(settingsFile, 'antigravity', env)], { catalogEmpty: true });
+      if (!Array.isArray(other) && other.profile) {
+        const a = profileAgent(other.profile);
+        throw new ValidationFailure([`профиль «${other.name}» создан для ${AGENT_LABEL[a]} — живые субагенты ${AGENT_LABEL[a]} работают только из сессии доски QED (нужны QED_PORT и QED_SESSION)`]);
+      }
     }
     const claude = await claudeModels(env, cwd);
-    choices = agentChoices(settingsFile, claude.models, env);
-    picked = pickChoice(query, choices);
-    // no list of Claude Code: a name of a model goes as it is, Claude Code itself refuses an unknown one
-    if (Array.isArray(picked) && !claude.models && isModelValue(query) && !choices.some((c) => words(query).every((w) => norm(`${c.name} ${c.model}`).includes(w))))
-      picked = { id: query, name: query, kind: 'claude', model: query, provider: null, instructions: false };
+    loadedClaude = claude.models;
+    const choices = agentChoices(settingsFile, claude.models, env);
+    picked = pickChoice(query, choices, { providerId, catalogEmpty: !claude.models?.length });
+    if (Array.isArray(picked) && !providerId) {
+      const other = pickChoice(query, [...agentProfileChoices(settingsFile, 'codex', env), ...agentProfileChoices(settingsFile, 'antigravity', env)], { catalogEmpty: true });
+      if (!Array.isArray(other) && other.profile) {
+        const a = profileAgent(other.profile);
+        throw new ValidationFailure([`профиль «${other.name}» создан для ${AGENT_LABEL[a]} — живые субагенты ${AGENT_LABEL[a]} работают только из сессии доски QED (нужны QED_PORT и QED_SESSION)`]);
+      }
+      // no list of Claude Code: a concrete model id goes as it is without hijacking profiles
+      if (!claude.models?.length && isModelValue(query.trim())) {
+        picked = { id: query.trim(), name: query.trim(), kind: 'claude', model: query.trim(), provider: null, providerId: null, instructions: false };
+      }
+    }
   }
   if (Array.isArray(picked)) throw new ValidationFailure(picked);
-  if (o.effort !== undefined && !isThinkLevel(o.effort)) {
-    throw new ValidationFailure([`уровень размышлений «${o.effort}» Claude Code не знает → выбери от low до max`]);
-  }
   const c = picked;
   const session = o.resume ?? randomUUID();
   const l = agentLaunch(c, {
@@ -1006,7 +1347,8 @@ export async function agentCommand(o: AgentCommandOptions): Promise<void> {
     session,
     resume: o.resume !== undefined,
     noPrompt: o.prompt === false,
-    effort: o.effort as ThinkLevel | undefined,
+    effort: o.effort as ProfileLevel | undefined,
+    claudeModels: loadedClaude,
     mode: o.mode as (typeof AGENT_MODES)[number] | undefined,
     keyCommand: o.keyCommand,
   });

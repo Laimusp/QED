@@ -18,8 +18,8 @@
  * server reaches the service through any proxy, SOCKS too. Only the level stays Claude Code's: `CLAUDE_CODE_EFFORT_LEVEL`
  * and the body of `off` / `minimal` reach the translator as Anthropic's fields, and it sends the service its own.
  */
-import { BRIDGE_UNFIT_SERVICES, profileThinkLevel, type ModelProfile, type Provider, type ProviderModel, type ThinkLevel } from '../../shared/api.js';
-import { PROVIDER_BRIDGE_UNFIT, PROVIDER_FORMAT_LABEL } from '../../shared/labels.js';
+import { BRIDGE_UNFIT_SERVICES, THINK_LEVELS, isThinkLevel, profileThinkLevel, type ModelProfile, type ProfileLevel, type Provider, type ProviderModel, type ThinkLevel } from '../../shared/api.js';
+import { PROVIDER_BRIDGE_UNFIT, PROVIDER_FORMAT_LABEL, formatEffortCodesWithLabels, profileLevelLabel, unsupportedModelEffortError } from '../../shared/labels.js';
 import type { Proxy } from '../voice/proxy.js';
 import type { ProxyKind } from '../../shared/api.js';
 import { selfCommandLine } from '../../shared/self.js';
@@ -173,6 +173,30 @@ export function sessionLevel(want: ThinkLevel | undefined, model: ProviderModel 
   return model?.default_level ?? null;
 }
 
+/**
+ * Strict check of an explicitly requested effort level against a QED provider model (T-402): refuses unsupported levels
+ * (including `ultra`, `none`, or any level when `model.levels` is empty) without silently downgrading or falling back
+ * to `default_level`.
+ */
+export function providerEffortProblem(
+  want: ProfileLevel,
+  model: Pick<ProviderModel, 'id' | 'name' | 'levels'> | null,
+  providerName?: string,
+  modelId?: string,
+): string | null {
+  if (model) {
+    if (!isThinkLevel(want) || !model.levels.includes(want)) {
+      return unsupportedModelEffortError(model.name || model.id, want, model.levels);
+    }
+    return null;
+  }
+  if (!isThinkLevel(want)) {
+    const label = modelId ? `модели ${modelId}${providerName ? ` (${providerName})` : ''}` : `провайдера${providerName ? ` ${providerName}` : ''}`;
+    return `у ${label} нет глубины «${profileLevelLabel(want)}» (${want}) → допустимы уровни провайдера: ${formatEffortCodesWithLabels(THINK_LEVELS)}`;
+  }
+  return null;
+}
+
 /** The translator's address for a provider (T-139): `bridge` — the server's `http://127.0.0.1:<port>/llm`. */
 export const bridgeUrl = (bridge: string, providerId: string): string => `${bridge.replace(/\/+$/, '')}/${providerId}`;
 
@@ -286,11 +310,15 @@ export function withKeyHelper(settingsJson: string, keyHelper: string): string {
 export function launchForProfile(
   p: Pick<ModelProfile, 'provider' | 'model' | 'name' | 'level'>,
   session: string,
-  o: { settingsFile: string; env?: NodeJS.ProcessEnv; keyCommand?: (id: string) => string; bridge?: string | null },
+  o: { settingsFile: string; env?: NodeJS.ProcessEnv; keyCommand?: (id: string) => string; bridge?: string | null; strictEffort?: boolean },
 ): ProviderLaunch | { problem: string } | null {
   const t = profileTarget(p, readProviders(o.settingsFile), (sid) => serviceById(sid, o.env ?? process.env));
   if (!t) return null;
   if ('problem' in t) return t;
+  if (o.strictEffort && p.level) {
+    const why = providerEffortProblem(p.level, t.model, t.provider.name, p.model);
+    if (why) return { problem: why };
+  }
   let network;
   try {
     network = savedNetwork(o.settingsFile, t.provider.proxy);

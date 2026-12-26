@@ -973,6 +973,66 @@ export function profileLevelLabel(level: ProfileLevel): string {
   return level in THINK_LEVEL_LABEL ? THINK_LEVEL_LABEL[level as ThinkLevel] : CODEX_EFFORT_LABEL[level as CodexEffort];
 }
 
+/** Код уровня вместе с русской подписью (единый источник для подсказок, списков и отказов): «ultra (предельная)». */
+export function effortCodeWithLabel(level: ProfileLevel): string {
+  return `${level} (${profileLevelLabel(level)})`;
+}
+
+/** Список кодов уровней с русскими подписями: «low (низкая), …, ultra (предельная)». */
+export function formatEffortCodesWithLabels(levels: readonly ProfileLevel[]): string {
+  return levels.map(effortCodeWithLabel).join(', ');
+}
+
+/** Явное соответствие верхних русских названий и кодов глубины (T-402). */
+export const EFFORT_SCALE_MAP_HINT = 'предельная=ultra, максимальная=max, очень высокая=xhigh';
+
+/** Единое описание параметра глубины размышлений для MCP, CLI и инструкций субагентов (T-402). */
+export const SUBAGENT_EFFORT_HINT =
+  'Глубина размышлений в пределах уровней выбранной модели (см. list_agents / qed agent --list): ' +
+  'low (низкая), medium (средняя), high (высокая), xhigh (очень высокая), max (максимальная); ' +
+  'у поддерживающих моделей Codex также ultra (предельная), none (без размышлений), minimal (минимальная); ' +
+  'у моделей провайдеров также off (без размышлений), minimal (минимальная). ' +
+  `Различие: ${EFFORT_SCALE_MAP_HINT}.`;
+
+/** Подсказка в конце списков list_agents и qed agent --list (без слов-маркеров закрытия задачи). */
+export const LIST_AGENTS_EFFORT_LEGEND =
+  `Глубина размышлений (effort): ${EFFORT_SCALE_MAP_HINT} — передавай код из строки «уровни: …» выбранной модели.`;
+
+/** Отказ на неизвестный код уровня размышлений (единый для CLI, HTTP и MCP). */
+export function unknownEffortError(raw: string): string {
+  return (
+    `уровень размышлений «${raw}» не знаю → передай код из уровней выбранной модели (list_agents / qed agent --list): ` +
+    'low (низкая), medium (средняя), high (высокая), xhigh (очень высокая), max (максимальная); ' +
+    'у Codex также ultra (предельная), none (без размышлений), minimal (минимальная); ' +
+    'у провайдеров также off (без размышлений), minimal (минимальная)'
+  );
+}
+
+/** Отказ на уровень, которого нет у конкретной модели (или у модели вовсе нет регулировки). */
+export function unsupportedModelEffortError(modelName: string, requested: ProfileLevel, supported: readonly ProfileLevel[]): string {
+  if (!supported.length) {
+    return `у модели ${modelName} нет регулировки глубины размышлений → убери параметр effort`;
+  }
+  return `у модели ${modelName} нет глубины «${profileLevelLabel(requested)}» (${requested}) → допустимы: ${formatEffortCodesWithLabels(supported)}`;
+}
+
+/** Строка уровней модели для list_agents и qed agent --list: реальные уровни, без регулировки или неизвестный каталог. */
+export function formatModelEffortsText(
+  efforts: readonly ProfileLevel[] | null | undefined,
+  opts?: { defaultEffort?: ProfileLevel | null; prefix?: string },
+): string {
+  const prefix = opts?.prefix ?? 'уровни';
+  if (efforts == null) return `${prefix}: каталог не загружен`;
+  if (!efforts.length) return `${prefix}: без регулировки`;
+  const def = opts?.defaultEffort && efforts.includes(opts.defaultEffort) ? ` (по умолчанию: ${opts.defaultEffort})` : '';
+  return `${prefix}: ${efforts.join(', ')}${def}`;
+}
+
+/** Строка настройки уровня самого профиля (отдельно от допустимых уровней его модели). */
+export function formatProfileLevelText(level: ProfileLevel | undefined): string {
+  return level ? `уровень профиля: ${effortCodeWithLabel(level)}` : 'уровень профиля: не задан';
+}
+
 /** Откуда взято поле модели — три уровня подключения и ручная правка. */
 export const FIELD_SOURCE_LABEL: Record<FieldSource, string> = {
   service: 'из описания сервиса',

@@ -88,8 +88,18 @@ export function parseRoleSave(body: unknown, ctx: RoleSaveContext = {}): RoleSav
   const effort = opt(b.effort);
   if (effort !== null && !isProfileLevel(effort)) return `уровень размышлений ${JSON.stringify(effort)} — нужен один из уровней модели или null`;
   if (effort !== null) {
-    const fits = agent === 'codex' ? isCodexEffort(effort) || effort === 'off' : agent === 'antigravity' ? isAgyEffort(effort) : provider ? isThinkLevel(effort) : isEffortLevel(effort);
-    if (!fits) return `уровень «${profileLevelLabel(effort)}» ${AGENT_LABEL[agent]} не знает → выбери другой`;
+    const effectiveProvider = profile && ctx.profiles ? (ctx.profiles.find((x) => x.id === profile)?.provider ?? null) : provider;
+    const fits =
+      agent === 'codex'
+        ? effectiveProvider
+          ? isThinkLevel(effort) || effort === 'none'
+          : isCodexEffort(effort) || effort === 'off'
+        : agent === 'antigravity'
+          ? isAgyEffort(effort)
+          : effectiveProvider
+            ? isThinkLevel(effort)
+            : isEffortLevel(effort);
+    if (!fits) return `уровень «${profileLevelLabel(effort)}» (${effort}) ${effectiveProvider ? 'у провайдера в ' : ''}${AGENT_LABEL[agent]} не знает → выбери другой`;
   }
   if (!isRoleTrigger(b.trigger)) return `когда звать ${JSON.stringify(b.trigger ?? null)} — нужен один из: ${ROLE_TRIGGERS.join(', ')}`;
   if (!isRoleCall(b.call)) return `как звать ${JSON.stringify(b.call ?? null)} — нужен один из: ${ROLE_CALLS.join(', ')}`;

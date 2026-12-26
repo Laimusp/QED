@@ -111,7 +111,7 @@ import { needsRelease } from '../shared/glob.js';
 import { acquireMergeLock } from '../shared/mainlock.js';
 import { claudeHomeDir, syncClaudeSkills } from '../shared/skills.js';
 import { TRUST_STEP, commandWords, projectCommands, trustCommands, untrustedCommands } from '../shared/trust.js';
-import { AGENT_LABEL, AGENT_WHO, CHAT_REF, CHAT_UNTITLED, LOOSE_REF, REVIEWED_LABEL, TASK_ACTION_LABEL, TASK_STATUS_LABEL, idleSleepDuration, oneLine, plural, shorten, taskRef } from '../shared/labels.js';
+import { AGENT_LABEL, AGENT_WHO, CHAT_REF, CHAT_UNTITLED, LOOSE_REF, REVIEWED_LABEL, TASK_ACTION_LABEL, TASK_STATUS_LABEL, idleSleepDuration, oneLine, plural, shorten, taskRef, unsupportedModelEffortError } from '../shared/labels.js';
 import {
   DEFAULT_CONFIG,
   LIMIT_ERROR,
@@ -5785,7 +5785,7 @@ export class App extends EventEmitter {
     if (!t.model) return `модели ${model} нет у провайдера ${t.provider.name} → выбери из списка`;
     const allowed = agyEffortsOf(t.model.levels);
     if (effort && allowed.length && !allowed.includes(effort)) {
-      return `у модели ${t.model.name} нет глубины «${effort}» → выбери из её уровней`;
+      return unsupportedModelEffortError(t.model.name || t.model.id, effort, allowed);
     }
     return null;
   }

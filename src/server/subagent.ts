@@ -12,6 +12,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { takeChildHook } from '../shared/subagent-hook.js';
 import {
   AGY_EFFORTS,
+  CODEX_EFFORTS,
   DEFAULT_SUBAGENT_WAKE_POLICY,
   SUBAGENT_DEPTH_MAX,
   SUBAGENT_PER_PARENT_MAX,
@@ -29,7 +30,6 @@ import {
   isSubagentPhase,
   isSubagentProgram,
   isSubagentWakePolicy,
-  isThinkLevel,
   narrowSubagentAccess,
   profileAgent,
   profileCodexEffort,
@@ -50,6 +50,7 @@ import {
   type CodexModel,
   type CreateSubagentRequest,
   type HookEvent,
+  type ModelOption,
   type ModelProfile,
   type ProfileLevel,
   type RoleCallEntry,
@@ -67,23 +68,48 @@ import {
   type SubagentStatus,
   type SubagentWaitResponse,
   type SubagentWakePolicy,
-  type ThinkLevel,
 } from '../shared/api.js';
-import { AGENT_LABEL, modelLabel, oneLine, profileLevelLabel, shorten } from '../shared/labels.js';
+import {
+  AGENT_LABEL,
+  formatEffortCodesWithLabels,
+  modelLabel,
+  oneLine,
+  profileLevelLabel,
+  shorten,
+  unknownEffortError,
+  unsupportedModelEffortError,
+} from '../shared/labels.js';
 import { LIMITS, SESSION_ID_RE, nowIso } from '../shared/schema.js';
 import { appendRoleCall, roleLogNextTo } from '../shared/rolelog.js';
 import { findRole, roleSameAsSession, roleTarget, roleWhere, type SessionChoice } from '../shared/roles.js';
 import { profileFile, profilesDir, providerNameOf, readProfiles, readProviderModelProfiles, readRoles } from '../shared/settings.js';
 import { writeFileAtomic } from '../shared/store.js';
-import { AGENT_MODES, childPermissionMode, agentChoices, agentProfileChoices, pickChoice, type AgentChoice } from './agentrun.js';
+import {
+  AGENT_MODES,
+  agyChoiceLine,
+  agentChoices,
+  agentProfileChoices,
+  childPermissionMode,
+  choiceLine,
+  codexChoiceLine,
+  looksLikeModelId,
+  pickChoice,
+  resolveProviderId,
+  validateClaudeEffort,
+  type AgentChoice,
+} from './agentrun.js';
 import { agyProfileText, type AgyDriver } from './agy/driver.js';
-import { agyChoiceProblem, agyModelOf, agySplitChoice, splitAgyLevel } from './agy/models.js';
+import { agyModelOf, agySplitChoice, splitAgyLevel } from './agy/models.js';
 import type { AgyTurnOutcome } from './agy/session.js';
 import { HttpError, type App } from './app.js';
 import { promptShown } from './chat/window.js';
 import { codexProfileText } from './codex/driver.js';
 import type { CodexTurnOutcome } from './codex/session.js';
 import { isLiveState } from './graph.js';
+import { agyEffortsOf, agyTarget, providerAgyModels } from './providers/agy.js';
+import { codexEffortOf, codexTarget, providerCodexModels } from './providers/codex.js';
+import { serviceById } from './providers/services.js';
+import { readProviders } from './providers/store.js';
 import { DEFAULT_COLS, DEFAULT_ROWS, profileEnv, spawnPty, subagentClaudeSettings } from './sessions.js';
 import type { ProfileEnv } from './sessionenv.js';
 import { launchAgentUnavailable, readSettings } from './settings.js';
@@ -444,6 +470,10 @@ interface SubagentRun {
   instructions: boolean;
   /** T-367: child was explicitly launched with `--no-prompt` (skip profile instructions on nested built-in subagents too) */
   noPrompt?: boolean;
+  /** T-402: effective Claude Code launch parameters for live `continueLive` change detection */
+  claudeModel?: string;
+  claudeProvider?: string | null;
+  claudeEffort?: ProfileLevel | null;
   background: boolean;
   /** T-313, T-393: true when child runs in a restricted (`read-only` or `sandbox`) mode */
   readOnly: boolean;
@@ -646,36 +676,100 @@ function latestTextSince(items: readonly ChatItem[], floor: number): string {
 const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
 const words = (s: string) => norm(s).split(/[^\p{L}\p{N}.]+/u).filter(Boolean);
 
-function pickCodexModel(
+const PROVIDER_SYNTHETIC_ID_RE = /^m-[0-9a-f]{8}-[0-9a-f]{8}$/i;
+
+type CodexPickResult =
+  | { kind: 'profile'; profile: ModelProfile; choice: AgentChoice }
+  | { kind: 'model'; model: string; provider: string | null; label: string; codexModel: CodexModel | null };
+
+function pickCodexChoice(
   query: string,
-  providerHint: string | undefined,
+  providerId: string | null,
+  profiles: readonly AgentChoice[],
   models: readonly CodexModel[],
-): { model: string; provider: string | null; label: string } | string[] {
-  const q = norm(query);
-  const pool = providerHint ? models.filter((m) => m.provider === providerHint) : models;
-  const byValue = pool.filter((m) => m.value.toLowerCase() === q);
-  if (byValue.length === 1) return { model: byValue[0].value, provider: byValue[0].provider ?? null, label: byValue[0].name || byValue[0].value };
-  const byFull = pool.filter((m) => m.provider && `${m.provider}:${m.value}`.toLowerCase() === q);
-  if (byFull.length === 1) return { model: byFull[0].value, provider: byFull[0].provider ?? null, label: byFull[0].name || byFull[0].value };
-  const byName = pool.filter((m) => norm(m.name) === q);
-  if (byName.length === 1) return { model: byName[0].value, provider: byName[0].provider ?? null, label: byName[0].name || byName[0].value };
+  opts: { allowColdFallback: boolean },
+): CodexPickResult | string[] {
+  const raw = query.trim();
+  const q = norm(raw);
+  if (!q) return ['модель не названа → выбери из списка (list_agents / qed agent --list --agent codex)'];
+  const hasNativeCatalog = models.some((m) => !m.provider);
+  const toModel = (m: CodexModel): CodexPickResult => ({
+    kind: 'model',
+    model: m.value,
+    provider: m.provider ?? null,
+    label: m.name || m.value,
+    codexModel: m,
+  });
+  const toProfile = (c: AgentChoice): CodexPickResult => ({ kind: 'profile', profile: c.profile!, choice: c });
+  const fmtAmbiguous = (items: readonly CodexPickResult[]): string[] => [
+    `«${raw}» подходит к нескольким ${items.every((it) => it.kind === 'model') ? 'моделям' : 'пунктам'} Codex:`,
+    ...items.map((it) => `  ${it.kind === 'profile' ? choiceLine(it.choice) : codexChoiceLine(it.codexModel!)}`),
+    'укажи точнее (точный id модели/профиля, provider или provider:model)',
+  ];
+
+  if (providerId) {
+    const pool = models.filter((m) => m.provider === providerId);
+    const byExact = pool.filter((m) => m.value.toLowerCase() === q || `${providerId}:${m.value}`.toLowerCase() === q);
+    if (byExact.length === 1) return toModel(byExact[0]);
+    if (byExact.length > 1) return fmtAmbiguous(byExact.map(toModel));
+    const byName = pool.filter((m) => norm(m.name) === q);
+    if (byName.length === 1) return toModel(byName[0]);
+    if (byName.length > 1) return fmtAmbiguous(byName.map(toModel));
+    const want = words(q);
+    const fuzzy = pool.filter((m) => want.length > 0 && want.every((w) => norm(`${m.name} ${m.value}`).includes(w)));
+    if (fuzzy.length === 1) return toModel(fuzzy[0]);
+    if (fuzzy.length > 1) return fmtAmbiguous(fuzzy.map(toModel));
+    return [`модели «${raw}» нет у указанного провайдера для Codex → выбери из списка (list_agents / qed agent --list --agent codex)`];
+  }
+
+  // Tier 1a: exact `provider:model` or exact profile id
+  const byFull = models.filter((m) => m.provider && `${m.provider}:${m.value}`.toLowerCase() === q);
+  if (byFull.length === 1) return toModel(byFull[0]);
+  if (byFull.length > 1) return fmtAmbiguous(byFull.map(toModel));
+
+  const byProfId = profiles.filter((c) => c.profile && c.id.toLowerCase() === q);
+  if (byProfId.length === 1) return toProfile(byProfId[0]);
+
+  // Tier 1b: exact non-profile model value (never hijacks a profile)
+  const byModel = models.filter((m) => m.value.toLowerCase() === q);
+  if (byModel.length === 1) return toModel(byModel[0]);
+  if (byModel.length > 1) return fmtAmbiguous(byModel.map(toModel));
+
+  // Tier 2: exact normalized display name across models + profiles together
+  const byName: CodexPickResult[] = [
+    ...models.filter((m) => norm(m.name) === q).map(toModel),
+    ...profiles.filter((c) => c.profile && norm(c.name) === q).map(toProfile),
+  ];
+  const blockedColdName =
+    !hasNativeCatalog &&
+    byName.length === 1 &&
+    byName[0].kind === 'profile' &&
+    (norm(byName[0].profile.model) === q || looksLikeModelId(raw));
+  if (!blockedColdName) {
+    if (byName.length === 1) return byName[0];
+    if (byName.length > 1) return fmtAmbiguous(byName);
+  }
+
+  // Tier 3: fuzzy words (profiles searched ONLY on `name`, blocked for exact model ids or cold catalog model-like queries)
   const want = words(q);
-  const found =
-    byName.length > 1
-      ? byName
-      : pool.filter((m) => want.length > 0 && want.every((w) => norm(`${m.name} ${m.value} ${m.provider_name ?? ''}`).includes(w)));
-  if (found.length === 1) return { model: found[0].value, provider: found[0].provider ?? null, label: found[0].name || found[0].value };
-  if (found.length > 1) {
-    return [
-      `«${query.trim()}» подходит к нескольким моделям Codex:`,
-      ...found.map((m) => `  ${m.value}${m.provider ? ` (${m.provider_name ?? m.provider})` : ''} «${m.name}»`),
-      'укажи точнее (флаг --model)',
-    ];
+  const allowProfilesFuzzy = hasNativeCatalog || !looksLikeModelId(raw);
+  const fuzzy: CodexPickResult[] = [
+    ...models
+      .filter((m) => want.length > 0 && want.every((w) => norm(`${m.name} ${m.value} ${m.provider_name ?? ''}`).includes(w)))
+      .map(toModel),
+    ...(allowProfilesFuzzy
+      ? profiles
+          .filter((c) => c.profile && norm(c.model) !== q && want.length > 0 && want.every((w) => norm(c.name).includes(w)))
+          .map(toProfile)
+      : []),
+  ];
+  if (fuzzy.length === 1) return fuzzy[0];
+  if (fuzzy.length > 1) return fmtAmbiguous(fuzzy);
+
+  if (opts.allowColdFallback && !hasNativeCatalog && isModelValue(raw)) {
+    return { kind: 'model', model: raw, provider: null, label: raw, codexModel: null };
   }
-  if (!models.length && !providerHint && isModelValue(query.trim())) {
-    return { model: query.trim(), provider: null, label: query.trim() };
-  }
-  return [`модели «${query.trim()}» нет в списке Codex → выбери из списка (qed agent --list --agent codex)`];
+  return [`модели «${raw}» нет в списке Codex → выбери из списка (list_agents / qed agent --list --agent codex)`];
 }
 
 function subagentProgramOf(info: Pick<SessionInfo, 'agent'>): SubagentProgram {
@@ -683,46 +777,191 @@ function subagentProgramOf(info: Pick<SessionInfo, 'agent'>): SubagentProgram {
   return a === 'codex' ? 'codex' : a === 'antigravity' ? 'antigravity' : 'claude';
 }
 
-function pickAgyModel(
+type AgyPickResult =
+  | { kind: 'profile'; profile: ModelProfile; choice: AgentChoice }
+  | { kind: 'model'; model: string; provider: string | null; effort?: AgyEffort; label: string; agyModel: AgyModel | null };
+
+function pickAgyChoice(
   query: string,
-  providerHint: string | undefined,
+  providerId: string | null,
+  profiles: readonly AgentChoice[],
   models: readonly AgyModel[],
-): { model: string; provider: string | null; effort?: AgyEffort; label: string } | string[] {
+  opts: { allowColdFallback: boolean },
+): AgyPickResult | string[] {
   const raw = query.trim();
   const q = norm(raw);
-  const pool = providerHint ? models.filter((m) => m.provider === providerHint) : models;
-  if (!providerHint) {
-    const exactOwn = agyModelOf(raw, pool, null) ?? agyModelOf(q.replace(/\s+/g, '-'), pool, null);
-    if (exactOwn) {
-      const split = agySplitChoice(raw, null, pool);
-      const level = split.effort ?? (exactOwn.id !== raw ? splitAgyLevel(raw)?.level : undefined);
-      return { model: exactOwn.id, provider: null, ...(level ? { effort: level } : {}), label: exactOwn.name || exactOwn.id };
+  if (!q) return ['модель не названа → выбери из списка (list_agents / qed agent --list --agent antigravity)'];
+  const own = models.filter((m) => !m.provider);
+  const hasNativeCatalog = own.length > 0;
+  const toModel = (m: AgyModel, effort?: AgyEffort): AgyPickResult => ({
+    kind: 'model',
+    model: m.id,
+    provider: m.provider ?? null,
+    ...(effort ? { effort } : {}),
+    label: m.name || m.id,
+    agyModel: m,
+  });
+  const toProfile = (c: AgentChoice): AgyPickResult => ({ kind: 'profile', profile: c.profile!, choice: c });
+  const fmtAmbiguous = (items: readonly AgyPickResult[]): string[] => [
+    `«${raw}» подходит к нескольким ${items.every((it) => it.kind === 'model') ? 'моделям' : 'пунктам'} Antigravity:`,
+    ...items.map((it) => `  ${it.kind === 'profile' ? choiceLine(it.choice) : agyChoiceLine(it.agyModel!)}`),
+    'укажи точнее (точный id модели/профиля, provider или provider:model)',
+  ];
+
+  if (providerId) {
+    const pool = models.filter((m) => m.provider === providerId);
+    const byExact = pool.filter((m) => m.id.toLowerCase() === q || `${providerId}:${m.id}`.toLowerCase() === q);
+    if (byExact.length === 1) return toModel(byExact[0]);
+    if (byExact.length > 1) return fmtAmbiguous(byExact.map((m) => toModel(m)));
+    const byName = pool.filter((m) => norm(m.name) === q);
+    if (byName.length === 1) return toModel(byName[0]);
+    if (byName.length > 1) return fmtAmbiguous(byName.map((m) => toModel(m)));
+    const want = words(q);
+    const fuzzy = pool.filter((m) => want.length > 0 && want.every((w) => norm(`${m.name} ${m.id}`).includes(w)));
+    if (fuzzy.length === 1) return toModel(fuzzy[0]);
+    if (fuzzy.length > 1) return fmtAmbiguous(fuzzy.map((m) => toModel(m)));
+    return [`модели «${raw}» нет у указанного провайдера для Antigravity → выбери из списка (list_agents / qed agent --list --agent antigravity)`];
+  }
+
+  // Tier 1a: exact `provider:model` or exact profile id
+  const byFull = models.filter((m) => m.provider && `${m.provider}:${m.id}`.toLowerCase() === q);
+  if (byFull.length === 1) return toModel(byFull[0]);
+  if (byFull.length > 1) return fmtAmbiguous(byFull.map((m) => toModel(m)));
+
+  const byProfId = profiles.filter((c) => c.profile && c.id.toLowerCase() === q);
+  if (byProfId.length === 1) return toProfile(byProfId[0]);
+
+  // Tier 1b: exact non-profile model id, or whole native Antigravity id `<family>-<effort>` (including explicit refusal on unsupported suffix like `gemini-4-carbon-xhigh`)
+  const byId = models.filter((m) => m.id.toLowerCase() === q);
+  if (byId.length === 1) return toModel(byId[0]);
+  if (byId.length > 1) return fmtAmbiguous(byId.map((m) => toModel(m)));
+
+  const splitRaw = splitAgyLevel(raw) ?? splitAgyLevel(q.replace(/\s+/g, '-'));
+  if (splitRaw) {
+    const fam = own.find((m) => m.id.toLowerCase() === splitRaw.base.toLowerCase());
+    if (fam) {
+      if (fam.efforts.includes(splitRaw.level)) return toModel(fam, splitRaw.level);
+      return [unsupportedModelEffortError(fam.name || fam.id, splitRaw.level, fam.efforts)];
     }
   }
-  const byId = pool.filter((m) => m.id.toLowerCase() === q);
-  if (byId.length === 1) return { model: byId[0].id, provider: byId[0].provider ?? null, label: byId[0].name || byId[0].id };
-  const byFull = pool.filter((m) => m.provider && `${m.provider}:${m.id}`.toLowerCase() === q);
-  if (byFull.length === 1) return { model: byFull[0].id, provider: byFull[0].provider ?? null, label: byFull[0].name || byFull[0].id };
-  const byName = pool.filter((m) => norm(m.name) === q);
-  if (byName.length === 1) return { model: byName[0].id, provider: byName[0].provider ?? null, label: byName[0].name || byName[0].id };
+
+  // Tier 2: exact normalized display name across models + profiles together
+  const byName: AgyPickResult[] = [
+    ...models.filter((m) => norm(m.name) === q).map((m) => toModel(m)),
+    ...profiles.filter((c) => c.profile && norm(c.name) === q).map(toProfile),
+  ];
+  const blockedColdName =
+    !hasNativeCatalog &&
+    byName.length === 1 &&
+    byName[0].kind === 'profile' &&
+    (norm(byName[0].profile.model) === q || looksLikeModelId(raw));
+  if (!blockedColdName) {
+    if (byName.length === 1) return byName[0];
+    if (byName.length > 1) return fmtAmbiguous(byName);
+  }
+
+  // Tier 3: fuzzy words (profiles searched ONLY on `name`, blocked for exact model ids or cold catalog model-like queries)
   const want = words(q);
-  const found =
-    byName.length > 1
-      ? byName
-      : pool.filter((m) => want.length > 0 && want.every((w) => norm(`${m.name} ${m.id} ${m.provider_name ?? ''}`).includes(w)));
-  if (found.length === 1) return { model: found[0].id, provider: found[0].provider ?? null, label: found[0].name || found[0].id };
-  if (found.length > 1) {
-    return [
-      `«${raw}» подходит к нескольким моделям Antigravity:`,
-      ...found.map((m) => `  ${m.id}${m.provider ? ` (${m.provider_name ?? m.provider})` : ''} «${m.name}»`),
-      'укажи точнее (флаг --model)',
-    ];
-  }
-  if (!models.length && !providerHint && isModelValue(raw)) {
+  const allowProfilesFuzzy = hasNativeCatalog || !looksLikeModelId(raw);
+  const fuzzy: AgyPickResult[] = [
+    ...models
+      .filter((m) => want.length > 0 && want.every((w) => norm(`${m.name} ${m.id} ${m.provider_name ?? ''}`).includes(w)))
+      .map((m) => toModel(m)),
+    ...(allowProfilesFuzzy
+      ? profiles
+          .filter(
+            (c) =>
+              c.profile &&
+              norm(c.model) !== q &&
+              (!splitRaw || c.model.toLowerCase() !== splitRaw.base.toLowerCase()) &&
+              want.length > 0 &&
+              want.every((w) => norm(c.name).includes(w)),
+          )
+          .map(toProfile)
+      : []),
+  ];
+  if (fuzzy.length === 1) return fuzzy[0];
+  if (fuzzy.length > 1) return fmtAmbiguous(fuzzy);
+
+  if (opts.allowColdFallback && !hasNativeCatalog && isModelValue(raw)) {
     const split = splitAgyLevel(raw);
-    return split ? { model: split.base, provider: null, effort: split.level, label: split.base } : { model: raw, provider: null, label: raw };
+    return split
+      ? { kind: 'model', model: split.base, provider: null, effort: split.level, label: split.base, agyModel: null }
+      : { kind: 'model', model: raw, provider: null, label: raw, agyModel: null };
   }
-  return [`модели «${raw}» нет в списке Antigravity → выбери из списка (qed agent --list --agent antigravity)`];
+  return [`модели «${raw}» нет в списке Antigravity → выбери из списка (list_agents / qed agent --list --agent antigravity)`];
+}
+
+function validateCodexExplicitEffort(
+  effort: ProfileLevel,
+  targetModel: string | undefined,
+  targetProvider: string | null,
+  codexModels: readonly CodexModel[],
+  settingsFile: string,
+): { effort: CodexEffort } | { error: string } {
+  if (targetProvider) {
+    const t = codexTarget(targetProvider, targetModel, readProviders(settingsFile), (sid) => serviceById(sid));
+    if ('problem' in t) return { error: t.problem };
+    if (!t.model) return { error: `модели ${targetModel ?? ''} нет у провайдера ${t.provider.name} → выбери из списка` };
+    const allowed = t.model.levels.map(codexEffortOf);
+    const mapped = profileCodexEffort(effort);
+    if (effort === 'ultra' || !allowed.includes(mapped)) {
+      return { error: unsupportedModelEffortError(t.model.name || t.model.id, effort, allowed) };
+    }
+    return { effort: mapped };
+  }
+  const cm = targetModel
+    ? codexModels.find((m) => !m.provider && m.value === targetModel)
+    : codexModels.find((m) => !m.provider && m.is_default);
+  if (!isCodexEffort(effort)) {
+    if (cm) return { error: unsupportedModelEffortError(cm.name || cm.value, effort, cm.efforts) };
+    return { error: `глубина «${profileLevelLabel(effort)}» (${effort}) для Codex не подходит → допустимы: ${formatEffortCodesWithLabels(CODEX_EFFORTS)}` };
+  }
+  if (cm && !cm.efforts.includes(effort)) {
+    return { error: unsupportedModelEffortError(cm.name || cm.value, effort, cm.efforts) };
+  }
+  return { effort };
+}
+
+function validateAgyExplicitEffort(
+  effort: ProfileLevel,
+  targetModel: string | undefined,
+  targetProvider: string | null,
+  agyModels: readonly AgyModel[],
+  agyDefaultModel: string | undefined,
+  settingsFile: string,
+): { effort: AgyEffort } | { error: string } {
+  if (targetProvider) {
+    const t = agyTarget(targetProvider, targetModel, readProviders(settingsFile));
+    if ('problem' in t) return { error: t.problem };
+    if (!t.model) return { error: `модели ${targetModel ?? ''} нет у провайдера ${t.provider.name} → выбери из списка` };
+    const allowed = agyEffortsOf(t.model.levels);
+    if (!isAgyEffort(effort) || !allowed.includes(effort)) {
+      return { error: unsupportedModelEffortError(t.model.name || t.model.id, effort, allowed) };
+    }
+    return { effort };
+  }
+  const effModel = targetModel || agyDefaultModel;
+  const own = agyModels.filter((m) => !m.provider);
+  const am = effModel ? agyModelOf(effModel, own, null) : undefined;
+  if (am) {
+    if (!am.efforts.length) {
+      return { error: unsupportedModelEffortError(am.name || am.id, effort, []) };
+    }
+    if (!isAgyEffort(effort)) {
+      return {
+        error: `глубина «${profileLevelLabel(effort)}» (${effort}) для Antigravity не подходит (у модели ${am.name || am.id} допустимы: ${formatEffortCodesWithLabels(am.efforts)})`,
+      };
+    }
+    if (!am.efforts.includes(effort)) {
+      return { error: unsupportedModelEffortError(am.name || am.id, effort, am.efforts) };
+    }
+    return { effort };
+  }
+  if (!isAgyEffort(effort)) {
+    return { error: `глубина «${profileLevelLabel(effort)}» (${effort}) для Antigravity не подходит → допустимы: ${formatEffortCodesWithLabels(AGY_EFFORTS)}` };
+  }
+  return { effort };
 }
 
 export class SubagentManager {
@@ -1373,13 +1612,9 @@ export class SubagentManager {
     // a call by a role (T-293): the role picks the agent, the model or profile, the level and the rights
     const role = req.role ? await this.applyRole(req, parentInfo, desc) : null;
     const parentProf = !req.resume && !role ? this.parentProfileOf(parentInfo) : null;
+    const parentAgent: SubagentProgram = parentProf ? profileAgent(parentProf) : subagentProgramOf(parentInfo);
     const agent: SubagentProgram =
-      req.agent ??
-      (!req.resume && req.model
-        ? this.inferAgentFromModel(req.model)
-        : parentProf
-          ? profileAgent(parentProf)
-          : subagentProgramOf(parentInfo));
+      req.agent ?? (!req.resume && req.model ? await this.inferAgentFromModel(req.model, req.provider, parentAgent) : parentAgent);
     if (role) this.roleCalls.set(req, role);
     const r = await this.startOrResume(req, parentInfo, depth, agent, desc);
     if (role) r.body.role = role.name;
@@ -2242,7 +2477,7 @@ export class SubagentManager {
     }
     const effort = typeof raw.effort === 'string' && raw.effort.trim() ? raw.effort.trim() : undefined;
     if (effort !== undefined && !isProfileLevel(effort)) {
-      throw new HttpError(400, { error: `уровень размышлений «${effort}» не знаю → один из: low, medium, high, xhigh, max (у провайдеров и Codex ещё none, off, minimal)` });
+      throw new HttpError(400, { error: unknownEffortError(effort) });
     }
     const mode = typeof raw.mode === 'string' && raw.mode.trim() ? raw.mode.trim() : undefined;
     if (mode !== undefined && !(AGENT_MODES as readonly string[]).includes(mode)) {
@@ -2253,12 +2488,18 @@ export class SubagentManager {
       throw new HttpError(400, { error: `политику пробуждения «${wakeRaw}» не знаю → укажи barrier, each или manual` });
     }
     const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+    const model = str(raw.model);
+    const provider = str(raw.provider);
+    const role = str(raw.role);
+    if (provider && !model && !role) {
+      throw new HttpError(400, { error: 'провайдер (provider) указывается только вместе с моделью (model)' });
+    }
     return {
       parent_session: parent,
       request_id: typeof raw.request_id === 'string' && SESSION_ID_RE.test(raw.request_id) ? raw.request_id : undefined,
       agent: isSubagentProgram(agentRaw) ? agentRaw : undefined,
-      model: str(raw.model),
-      provider: str(raw.provider),
+      model,
+      provider,
       desc: str(raw.desc),
       prompt,
       resume,
@@ -2268,7 +2509,7 @@ export class SubagentManager {
       cwd: str(raw.cwd),
       detach: raw.detach === true,
       wake_policy: wakeRaw,
-      role: str(raw.role),
+      role,
       tool_use_id: str(raw.tool_use_id),
     };
   }
@@ -2336,11 +2577,11 @@ export class SubagentManager {
     if (!req.resume) {
       if (role.profile) req.model = role.profile;
       else if (role.model) {
-        // a model of a provider in Claude Code is a choice by itself (`m-…`, T-141); Codex names its provider with the model
+        // a model of a provider in Claude Code is a choice by itself (`m-…`, T-141); Codex and Antigravity name their provider with the model
         if (target.agent === 'claude' && role.provider) req.model = providerModelProfileId(role.provider, role.model);
         else {
           req.model = role.model;
-          if (target.agent === 'codex' && role.provider) req.provider = role.provider;
+          if (role.provider) req.provider = role.provider;
         }
       }
       if (!req.effort && role.effort) req.effort = role.effort;
@@ -2402,14 +2643,257 @@ export class SubagentManager {
     appendRoleCall(entry, roleLogNextTo(sf));
   }
 
-  /** When `--agent` is omitted, route `--model` that uniquely matches a Codex or Antigravity profile to its agent (T-283). */
-  private inferAgentFromModel(model: string): SubagentProgram {
+  /**
+   * Resolves optional `req.provider` (exact id or unique display name) to its QED provider id; throws 400 on unknown/ambiguous.
+   */
+  private resolveProviderHint(provider: string | undefined): string | null {
+    if (!provider) return null;
+    const resolved = resolveProviderId(provider, readProviders(this.app.settingsFile));
+    if (typeof resolved !== 'string') throw new HttpError(400, { error: resolved.error });
+    return resolved;
+  }
+
+  /**
+   * When `agent` is omitted, infers the target environment from `model` without hijacking profiles or crossing engines
+   * unexpectedly (T-402):
+   * 1) exact synthetic `m-…` id -> `claude`; exact profile id -> that profile's agent;
+   * 2) explicit `provider` -> stays on `parentAgent` (never jumps engines behind the caller's back);
+   * 3) checks `parentAgent` first (loading its catalog if cold);
+   * 4) checks the other two environments (cached profiles/providers/catalogs first, then cold available catalogs);
+   *    if 2 other environments match -> 400 ambiguity error; if 0 match -> falls back to `parentAgent`.
+   */
+  private async inferAgentFromModel(model: string, provider: string | undefined, parentAgent: SubagentProgram): Promise<SubagentProgram> {
+    const providerId = this.resolveProviderHint(provider);
+    if (providerId) return parentAgent;
+    const raw = model.trim();
+    const q = norm(raw);
+    if (PROVIDER_SYNTHETIC_ID_RE.test(raw)) return 'claude';
     const sf = this.app.settingsFile;
-    const claudePick = pickChoice(model, agentChoices(sf, this.app.models.known()));
-    if (!Array.isArray(claudePick)) return 'claude';
-    const other = pickChoice(model, [...agentProfileChoices(sf, 'codex'), ...agentProfileChoices(sf, 'antigravity')]);
-    if (!Array.isArray(other) && other.profile) return profileAgent(other.profile);
-    return 'claude';
+    const exactProfile = readProfiles(sf).find((p) => p.id.toLowerCase() === q);
+    if (exactProfile) return profileAgent(exactProfile);
+
+    const matches = async (candidate: SubagentProgram, loadCatalog: boolean): Promise<boolean> => {
+      if (candidate === 'claude') {
+        let known = this.app.models.known();
+        if (loadCatalog && !known?.length) {
+          known = (await this.app.models.get()).models;
+        }
+        const res = pickChoice(raw, agentChoices(sf, known?.length ? known : null), { catalogEmpty: !known?.length });
+        return !Array.isArray(res) || res[0].includes('подходит к нескольким');
+      }
+      if (candidate === 'codex') {
+        let list: CodexModel[];
+        if (loadCatalog && !this.app.codexModels.known()?.length) {
+          list = (await this.app.codexModelList()).models;
+        } else {
+          const own = this.app.codexModels.known() ?? [];
+          list = [...own, ...providerCodexModels(readProviders(sf), (sid) => serviceById(sid))];
+        }
+        const profiles = agentProfileChoices(sf, 'codex', process.env, list);
+        const res = pickCodexChoice(raw, null, profiles, list, { allowColdFallback: false });
+        return !Array.isArray(res) || res[0].includes('подходит к нескольким');
+      }
+      let list: AgyModel[];
+      if (loadCatalog && !this.app.agyModels.known()?.length) {
+        list = (await this.app.agyModelList()).models;
+      } else {
+        const own = this.app.agyModels.known() ?? [];
+        list = [...own, ...providerAgyModels(readProviders(sf))];
+      }
+      const profiles = agentProfileChoices(sf, 'antigravity', process.env, list);
+      const res = pickAgyChoice(raw, null, profiles, list, { allowColdFallback: false });
+      return !Array.isArray(res) || res[0].includes('подходит к нескольким') || res[0].includes('нет глубины') || res[0].includes('нет регулировки');
+    };
+
+    if (await matches(parentAgent, true)) return parentAgent;
+
+    const others = (['claude', 'codex', 'antigravity'] as const).filter((a) => a !== parentAgent);
+    const cachedHits: SubagentProgram[] = [];
+    for (const other of others) {
+      if (await matches(other, false)) cachedHits.push(other);
+    }
+    if (cachedHits.length === 1) return cachedHits[0];
+    if (cachedHits.length > 1) {
+      throw new HttpError(400, {
+        error: `«${raw}» подходит для нескольких сред (${cachedHits.map((a) => AGENT_LABEL[a]).join(', ')}) → укажи agent (${cachedHits.join(' / ')}) или точный номер профиля`,
+      });
+    }
+
+    const isCold = (a: SubagentProgram): boolean =>
+      a === 'claude'
+        ? this.app.models.known() === null
+        : a === 'codex'
+          ? this.app.codexModels.known() === null
+          : this.app.agyModels.known() === null;
+    const coldOthers = others.filter((a) => isCold(a) && (a === 'claude' || this.app.agents.available(a)));
+    if (coldOthers.length) {
+      const checks = await Promise.all(coldOthers.map(async (a) => ((await matches(a, true)) ? a : null)));
+      const coldHits = checks.filter((a): a is SubagentProgram => a !== null);
+      if (coldHits.length === 1) return coldHits[0];
+      if (coldHits.length > 1) {
+        throw new HttpError(400, {
+          error: `«${raw}» подходит для нескольких сред (${coldHits.map((a) => AGENT_LABEL[a]).join(', ')}) → укажи agent (${coldHits.join(' / ')}) или точный номер профиля`,
+        });
+      }
+    }
+    return parentAgent;
+  }
+
+  /**
+   * Resolves & validates a Claude Code subagent's model, profile, provider, instructions and effort BEFORE any state
+   * mutation (shared by `spawnClaudeChild` and live `continueLive`).
+   */
+  private async resolveClaudeTarget(
+    sessionId: string,
+    parentInfo: SessionInfo | null,
+    prev: SessionInfo | null,
+    req: CreateSubagentRequest,
+    live?: {
+      profileId?: string;
+      model?: string;
+      provider?: string | null;
+      effort?: ProfileLevel | null;
+      instructions: boolean;
+      noPrompt: boolean;
+    },
+  ): Promise<{
+    choice: AgentChoice | null;
+    profile: ModelProfile | null;
+    prof: ProfileEnv | null;
+    modelArg: string | undefined;
+    providerId: string | null;
+    effort: ProfileLevel | null;
+    extraEnv: Record<string, string>;
+    instructions: boolean;
+    noPrompt: boolean;
+    modelLabelText: string;
+    choiceName: string | undefined;
+  }> {
+    const settingsFile = this.app.settingsFile;
+    const providerIdHint = this.resolveProviderHint(req.provider);
+    let claudeModels: ModelOption[] | null = this.app.models.known();
+    let choice: AgentChoice | null = null;
+    if (req.model) {
+      const raw = req.model.trim();
+      const q = norm(raw);
+      const coldChoices = agentChoices(settingsFile, claudeModels);
+      const exactColdId = !providerIdHint ? coldChoices.filter((c) => c.id.toLowerCase() === q) : [];
+      let picked: AgentChoice | string[];
+      if (exactColdId.length === 1) {
+        picked = exactColdId[0];
+      } else {
+        if (!claudeModels?.length) {
+          const list = await this.app.models.get();
+          claudeModels = list.models.length ? list.models : null;
+        }
+        const choices = agentChoices(settingsFile, claudeModels);
+        picked = pickChoice(raw, choices, { providerId: providerIdHint, catalogEmpty: !claudeModels?.length });
+        if (Array.isArray(picked) && !providerIdHint) {
+          const other = pickChoice(raw, [...agentProfileChoices(settingsFile, 'codex'), ...agentProfileChoices(settingsFile, 'antigravity')], {
+            catalogEmpty: true,
+          });
+          if (!Array.isArray(other) && other.profile && !picked[0].includes('подходит к нескольким')) {
+            const a = profileAgent(other.profile);
+            throw new HttpError(400, { error: `профиль «${other.name}» создан для ${AGENT_LABEL[a]}, а не для Claude Code → укажи --agent ${a}` });
+          }
+          if (!claudeModels?.length && isModelValue(raw) && !picked[0].includes('подходит к нескольким')) {
+            picked = { id: raw, name: raw, kind: 'claude', model: raw, provider: null, providerId: null, instructions: false };
+          }
+        }
+      }
+      if (Array.isArray(picked)) {
+        throw new HttpError(400, { error: picked[0], details: picked });
+      }
+      if (picked.problem) throw new HttpError(409, { error: `агент «${picked.name}» не запустить: ${picked.problem}` });
+      choice = picked;
+    }
+
+    let profile: ModelProfile | null = choice?.profile ?? null;
+    if (!choice) {
+      if (live) {
+        const curProf = live.profileId ? this.app.providers.findProfile(live.profileId) : null;
+        if (curProf && profileAgent(curProf) === 'claude') profile = curProf;
+      } else {
+        const prevProf = prev?.profile ? this.app.providers.findProfile(prev.profile) : null;
+        const parentProf = !prev && !req.role && parentInfo ? this.parentProfileOf(parentInfo) : null;
+        if (prevProf && profileAgent(prevProf) === 'claude') {
+          profile = prevProf;
+        } else if (parentProf && profileAgent(parentProf) === 'claude') {
+          profile = parentProf;
+        } else if (!prev) {
+          const defProfileId = readSettings(settingsFile).chat_profile;
+          const found = defProfileId ? this.app.providers.findProfile(defProfileId) : null;
+          if (found && profileAgent(found) === 'claude') profile = found;
+        }
+      }
+    }
+
+    const modelArg = choice?.model ?? profile?.model ?? (live && !req.model ? live.model : undefined);
+    const providerId = profile?.provider ?? null;
+
+    if (req.effort) {
+      if (providerId) {
+        const prov = readProviders(settingsFile).find((x) => x.id === providerId);
+        const pm = prov?.models.find((m) => m.id === modelArg) ?? null;
+        const why = validateClaudeEffort(req.effort, { isProvider: true, providerModel: pm, providerName: prov?.name, modelId: modelArg });
+        if (why) throw new HttpError(400, { error: why });
+      } else {
+        if (!claudeModels?.length) {
+          const list = await this.app.models.get();
+          claudeModels = list.models.length ? list.models : null;
+        }
+        const effectiveModelId =
+          modelArg ||
+          (live ? this.app.chat.snapshot(sessionId)?.model : parentInfo ? this.app.chat.snapshot(parentInfo.session_id)?.model : undefined) ||
+          readSettings(settingsFile).chat_model ||
+          'default';
+        const why = validateClaudeEffort(req.effort, {
+          isProvider: false,
+          modelId: effectiveModelId,
+          claudeModels,
+        });
+        if (why) throw new HttpError(400, { error: why });
+      }
+    }
+
+    const effectiveProfile = profile ? { ...profile, ...(req.effort ? { level: req.effort } : {}) } : null;
+    let prof: ProfileEnv | null = null;
+    if (effectiveProfile) {
+      const envRes = profileEnv(this.app, effectiveProfile, sessionId, { strictEffort: Boolean(req.effort) });
+      if (envRes && 'problem' in envRes) {
+        if (choice || req.effort || live) {
+          throw new HttpError(409, { error: `агент «${choice?.name ?? profile?.name ?? modelArg ?? 'Claude Code'}» не запустить: ${envRes.problem}` });
+        }
+        profile = null;
+      } else {
+        prof = envRes;
+      }
+    }
+
+    const effectiveEffort: ProfileLevel | null = req.effort ?? (choice ? (profile?.level ?? null) : (live ? live.effort ?? profile?.level ?? null : profile?.level ?? null));
+    const extraEnv: Record<string, string> = {};
+    if (!effectiveProfile && effectiveEffort && isEffortLevel(effectiveEffort)) {
+      extraEnv.CLAUDE_CODE_EFFORT_LEVEL = effectiveEffort;
+    }
+
+    const noPrompt = req.no_prompt === true || (!!live && !req.model && live.noPrompt);
+    const pFile = profile ? profileFile(profilesDir(settingsFile), profile.id) : '';
+    const instructions = !!profile && !noPrompt && profileUsesBackgroundPrompt(profile) && fs.existsSync(pFile);
+    const modelLabelText = choice?.name ?? (profile?.name || (modelArg ? modelLabel(modelArg, claudeModels ?? []) : 'Claude Code'));
+    const choiceName = choice?.name ?? profile?.name;
+    return {
+      choice,
+      profile,
+      prof,
+      modelArg,
+      providerId: profile?.provider ?? null,
+      effort: effectiveEffort,
+      extraEnv,
+      instructions,
+      noPrompt,
+      modelLabelText,
+      choiceName,
+    };
   }
 
   private async continueLive(
@@ -2419,19 +2903,232 @@ export class SubagentManager {
     desc: string,
   ): Promise<{ status: number; body: SubagentStartResponse }> {
     const id = info.session_id;
-    let run = this.runs.get(id);
-    if (run?.status === 'needs_input' || info.state === 'needs_input') {
+    const existingRun = this.runs.get(id);
+    if (existingRun?.status === 'needs_input' || info.state === 'needs_input') {
       throw new HttpError(409, { error: 'субагент ждёт подтверждения пользователя → открой его плашку в чате и ответь на запрос' });
     }
+    const sf = this.app.settingsFile;
+    const saved = existingRun ? null : this.store.getChild(id);
+    const savedAccess: SubagentAccessLevel = existingRun
+      ? existingRun.accessLevel
+      : saved?.access_level && isSubagentAccessLevel(saved.access_level)
+        ? saved.access_level
+        : saved?.read_only === true
+          ? 'sandbox'
+          : 'full';
+    const nextAccessLevel = existingRun ? existingRun.accessLevel : narrowSubagentAccess(savedAccess, subagentAccessFromMode(req.mode));
+    const nextReadOnly = nextAccessLevel !== 'full';
+
+    // Validate & plan ALL model/provider/effort/profile changes BEFORE mutating `run` or `info` (so errors never corrupt state).
+    let codexPlan: {
+      setModel?: { model: string | undefined; effort: CodexEffort | null | undefined };
+      nextProfileId?: string | null;
+      restyleNote?: string;
+      modelLabel?: string;
+      choiceName?: string;
+      instructions?: boolean;
+      noPrompt?: boolean;
+    } | null = null;
+    let agyPlan: {
+      setModel?: { model: string | undefined; effort: AgyEffort | null | undefined; provider?: string | null };
+      nextProfileId?: string | null;
+      restyleNote?: string;
+      modelLabel?: string;
+      choiceName?: string;
+      instructions?: boolean;
+      noPrompt?: boolean;
+    } | null = null;
+    let claudeRestartPlan: {
+      target: Awaited<ReturnType<SubagentManager['resolveClaudeTarget']>>;
+    } | null = null;
+
+    if (agent === 'codex' && (req.model || req.effort || req.provider)) {
+      const providerId = this.resolveProviderHint(req.provider);
+      const codexRes = await this.app.codexModelList();
+      const list = codexRes.models;
+      const profiles = agentProfileChoices(sf, 'codex', process.env, list);
+      if (req.model) {
+        const prevProf = info.profile ? (readProfiles(sf).find((p) => p.id === info.profile && profileAgent(p) === 'codex') ?? null) : null;
+        const picked = pickCodexChoice(req.model, providerId, profiles, list, { allowColdFallback: true });
+        if (Array.isArray(picked)) throw new HttpError(400, { error: picked[0], details: picked });
+        if (picked.kind === 'profile') {
+          if (picked.choice.problem) throw new HttpError(409, { error: `агент «${picked.choice.name}» не запустить: ${picked.choice.problem}` });
+          const prof = picked.profile;
+          if ((prof.provider ?? null) !== (info.codex_provider ?? null)) {
+            throw new HttpError(409, { error: 'Codex не меняет провайдера начатого разговора → запусти нового субагента без --resume' });
+          }
+          const whyModel = this.app.codexChoiceProblem(prof.model, prof.provider ?? null);
+          if (whyModel) throw new HttpError(400, { error: whyModel });
+          let effort: CodexEffort | null | undefined;
+          if (req.effort) {
+            const v = validateCodexExplicitEffort(req.effort, prof.model, prof.provider ?? null, list, sf);
+            if ('error' in v) throw new HttpError(400, { error: v.error });
+            effort = v.effort;
+          } else if (prof.level) {
+            effort = profileCodexEffort(prof.level);
+          } else if (info.codex_effort) {
+            const cm = list.find((m) => (m.provider ?? null) === (prof.provider ?? null) && m.value === prof.model);
+            if (cm && !cm.efforts.includes(info.codex_effort)) effort = cm.default_effort ?? null;
+          }
+          const allowSubagents = !nextReadOnly && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
+          const hadCustomDelivery = !!prevProf && (profileLayoutSwitch(prevProf) || profileSendMode(prevProf) === 'file');
+          const boardSubagents = readSettings(sf).board_subagents !== false;
+          const note = codexProfileText(prof, profileUsesBackgroundPrompt(prevProf), { hadCustomDelivery, noPrompt: req.no_prompt, allowSubagents, boardSubagents });
+          codexPlan = {
+            setModel: { model: prof.model, effort },
+            nextProfileId: prof.id,
+            restyleNote: note ?? undefined,
+            modelLabel: prof.name,
+            choiceName: prof.name,
+            instructions: !req.no_prompt && profileUsesBackgroundPrompt(prof),
+            noPrompt: req.no_prompt === true,
+          };
+        } else {
+          if ((picked.provider ?? null) !== (info.codex_provider ?? null)) {
+            throw new HttpError(409, { error: 'Codex не меняет провайдера начатого разговора → запусти нового субагента без --resume' });
+          }
+          const whyModel = this.app.codexChoiceProblem(picked.model, picked.provider);
+          if (whyModel) throw new HttpError(400, { error: whyModel });
+          let effort: CodexEffort | null | undefined;
+          if (req.effort) {
+            const v = validateCodexExplicitEffort(req.effort, picked.model, picked.provider, list, sf);
+            if ('error' in v) throw new HttpError(400, { error: v.error });
+            effort = v.effort;
+          } else if (info.codex_effort) {
+            const cm = picked.codexModel ?? list.find((m) => (m.provider ?? null) === picked.provider && m.value === picked.model);
+            if (cm && !cm.efforts.includes(info.codex_effort)) effort = cm.default_effort ?? null;
+          }
+          const hadCustomDelivery = !!prevProf && (profileLayoutSwitch(prevProf) || profileSendMode(prevProf) === 'file');
+          const note =
+            profileUsesBackgroundPrompt(prevProf) || hadCustomDelivery
+              ? codexProfileText(null, profileUsesBackgroundPrompt(prevProf), {
+                  hadCustomDelivery,
+                  boardSubagents: readSettings(sf).board_subagents !== false,
+                })
+              : null;
+          codexPlan = {
+            setModel: { model: picked.model, effort },
+            nextProfileId: null,
+            restyleNote: note ?? undefined,
+            modelLabel: picked.label,
+            choiceName: picked.label,
+            instructions: false,
+            noPrompt: req.no_prompt === true,
+          };
+        }
+      } else if (req.effort) {
+        const effModel = info.codex_model || readSettings(sf).codex_model || list.find((m) => !m.provider && m.is_default)?.value;
+        const v = validateCodexExplicitEffort(req.effort, effModel, info.codex_provider ?? null, list, sf);
+        if ('error' in v) throw new HttpError(400, { error: v.error });
+        codexPlan = { setModel: { model: undefined, effort: v.effort } };
+      }
+    }
+
+    if (agent === 'antigravity' && (req.model || req.effort || req.provider)) {
+      const providerId = this.resolveProviderHint(req.provider);
+      const agyRes = await this.app.agyModelList();
+      const list = agyRes.models;
+      const own = list.filter((m) => !m.provider);
+      const profiles = agentProfileChoices(sf, 'antigravity', process.env, list);
+      if (req.model) {
+        const prevProf = info.profile ? (readProfiles(sf).find((p) => p.id === info.profile && profileAgent(p) === 'antigravity') ?? null) : null;
+        const picked = pickAgyChoice(req.model, providerId, profiles, list, { allowColdFallback: true });
+        if (Array.isArray(picked)) throw new HttpError(400, { error: picked[0], details: picked });
+        if (picked.kind === 'profile') {
+          if (picked.choice.problem) throw new HttpError(409, { error: `агент «${picked.choice.name}» не запустить: ${picked.choice.problem}` });
+          const prof = picked.profile;
+          const prov = prof.provider ?? null;
+          const split = !prov && own.length ? agySplitChoice(prof.model, isAgyEffort(prof.level) ? prof.level : null, own) : { model: prof.model, effort: isAgyEffort(prof.level) ? prof.level : null };
+          const nextModel = split.model ?? prof.model;
+          const whyModel = this.app.agyChoiceProblem(nextModel, prov, null);
+          if (whyModel) throw new HttpError(400, { error: whyModel });
+          let nextEffort: AgyEffort | null | undefined;
+          if (req.effort) {
+            const v = validateAgyExplicitEffort(req.effort, nextModel, prov, list, agyRes.default?.model, sf);
+            if ('error' in v) throw new HttpError(400, { error: v.error });
+            nextEffort = v.effort;
+          } else if (split.effort) {
+            nextEffort = split.effort;
+          } else if (info.agy_effort) {
+            const am = prov ? list.find((m) => m.provider === prov && m.id === nextModel) : agyModelOf(nextModel, own, null);
+            if (am && (!am.efforts.length || !am.efforts.includes(info.agy_effort))) nextEffort = am.default_effort ?? null;
+          }
+          const note = agyProfileText(req.no_prompt ? null : prof, profileUsesBackgroundPrompt(prevProf));
+          agyPlan = {
+            setModel: { model: nextModel, effort: nextEffort, provider: prov },
+            nextProfileId: prof.id,
+            restyleNote: note ?? undefined,
+            modelLabel: prof.name,
+            choiceName: prof.name,
+            instructions: !req.no_prompt && profileUsesBackgroundPrompt(prof),
+            noPrompt: req.no_prompt === true,
+          };
+        } else {
+          const nextModel = picked.model;
+          const prov = picked.provider;
+          const whyModel = this.app.agyChoiceProblem(nextModel, prov, null);
+          if (whyModel) throw new HttpError(400, { error: whyModel });
+          let nextEffort: AgyEffort | null | undefined;
+          if (req.effort) {
+            const v = validateAgyExplicitEffort(req.effort, nextModel, prov, list, agyRes.default?.model, sf);
+            if ('error' in v) throw new HttpError(400, { error: v.error });
+            nextEffort = v.effort;
+          } else if (picked.effort) {
+            nextEffort = picked.effort;
+          } else if (info.agy_effort) {
+            const am = picked.agyModel ?? (prov ? list.find((m) => m.provider === prov && m.id === nextModel) : agyModelOf(nextModel, own, null));
+            if (am && (!am.efforts.length || !am.efforts.includes(info.agy_effort))) nextEffort = am.default_effort ?? null;
+          }
+          const note = profileUsesBackgroundPrompt(prevProf) ? agyProfileText(null, true) : null;
+          agyPlan = {
+            setModel: { model: nextModel, effort: nextEffort, provider: prov },
+            nextProfileId: null,
+            restyleNote: note ?? undefined,
+            modelLabel: picked.label,
+            choiceName: picked.label,
+            instructions: false,
+            noPrompt: req.no_prompt === true,
+          };
+        }
+      } else if (req.effort) {
+        const effModel = info.agy_model || readSettings(sf).agy_model || agyRes.default?.model;
+        const v = validateAgyExplicitEffort(req.effort, effModel, info.agy_provider ?? null, list, agyRes.default?.model, sf);
+        if ('error' in v) throw new HttpError(400, { error: v.error });
+        agyPlan = { setModel: { model: undefined, effort: v.effort } };
+      }
+    }
+
+    if (agent === 'claude' && (req.model !== undefined || req.effort !== undefined || req.no_prompt === true || req.provider !== undefined)) {
+      const prevProfileId = info.profile;
+      const prevProvider = existingRun?.claudeProvider ?? (prevProfileId ? (this.app.providers.findProfile(prevProfileId)?.provider ?? null) : null);
+      const liveState = {
+        profileId: prevProfileId,
+        model: existingRun?.claudeModel,
+        provider: prevProvider,
+        effort: existingRun?.claudeEffort ?? null,
+        instructions: existingRun?.instructions ?? saved?.instructions ?? false,
+        noPrompt: existingRun?.noPrompt ?? false,
+      };
+      const target = await this.resolveClaudeTarget(id, null, info, req, liveState);
+      const nextProfileId = target.profile?.id;
+      const needsRestart =
+        nextProfileId !== liveState.profileId ||
+        target.providerId !== liveState.provider ||
+        (req.model !== undefined && target.modelArg !== liveState.model) ||
+        (req.effort !== undefined && req.effort !== liveState.effort) ||
+        target.instructions !== liveState.instructions ||
+        target.noPrompt !== liveState.noPrompt;
+      if (needsRestart) {
+        if (existingRun && existingRun.status === 'running' && existingRun.phase === 'running') {
+          throw new HttpError(409, { error: 'субагент Claude Code сейчас выполняет ход → дождись ответа или запусти нового без --resume' });
+        }
+        claudeRestartPlan = { target };
+      }
+    }
+
+    // All validation passed — now safely create/reset `run` and apply the prepared plan.
+    let run = existingRun;
     if (!run) {
-      const saved = this.store.getChild(id);
-      const savedAccess: SubagentAccessLevel =
-        saved?.access_level && isSubagentAccessLevel(saved.access_level)
-          ? saved.access_level
-          : saved?.read_only === true
-            ? 'sandbox'
-            : 'full';
-      const accessLevel = narrowSubagentAccess(savedAccess, subagentAccessFromMode(req.mode));
       const wakePolicy: SubagentWakePolicy = req.wake_policy ?? (req.detach ? DEFAULT_SUBAGENT_WAKE_POLICY : 'manual');
       run = {
         id,
@@ -2439,11 +3136,11 @@ export class SubagentManager {
         agent,
         description: info.subagent_desc || desc,
         modelLabel: this.modelLabelOf(info, agent),
-        instructions: false,
+        instructions: saved?.instructions === true,
         background: req.detach === true,
-        readOnly: accessLevel !== 'full',
-        accessLevel,
-        fullAccess: saved?.read_full_access === true && readSettings(this.app.settingsFile).agent_permissions === 'full' && req.mode !== 'default',
+        readOnly: nextReadOnly,
+        accessLevel: nextAccessLevel,
+        fullAccess: saved?.read_full_access === true && readSettings(sf).agent_permissions === 'full' && req.mode !== 'default',
         startedIso: info.started,
         startedMs: Date.now(),
         status: 'running',
@@ -2508,114 +3205,98 @@ export class SubagentManager {
       run.role = roleCall;
       info.subagent_role = roleCall.name;
     }
-    if (agent === 'codex' && (req.model || req.effort)) {
-      const codex = this.app.codex.get(id);
-      let effort: CodexEffort | undefined = req.effort ? profileCodexEffort(req.effort) : undefined;
-      if (req.model) {
-        const sf = this.app.settingsFile;
-        const prevProf = info.profile ? (readProfiles(sf).find((p) => p.id === info.profile && profileAgent(p) === 'codex') ?? null) : null;
-        const profHit = !req.provider ? pickChoice(req.model, agentProfileChoices(sf, 'codex')) : [];
-        if (!Array.isArray(profHit) && profHit.profile) {
-          if (profHit.problem) throw new HttpError(409, { error: `агент «${profHit.name}» не запустить: ${profHit.problem}` });
-          const prof = profHit.profile;
-          if ((prof.provider ?? null) !== (info.codex_provider ?? null)) {
-            throw new HttpError(409, { error: 'Codex не меняет провайдера начатого разговора → запусти нового субагента без --resume' });
-          }
-          if (!effort && prof.level) effort = profileCodexEffort(prof.level);
-          info.profile = prof.id;
-          codex?.setModel(prof.model, effort);
-          const allowSubagents = !run.readOnly && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
-          const hadCustomDelivery = !!prevProf && (profileLayoutSwitch(prevProf) || profileSendMode(prevProf) === 'file');
-          const boardSubagents = readSettings(sf).board_subagents !== false;
-          const note = codexProfileText(prof, profileUsesBackgroundPrompt(prevProf), { hadCustomDelivery, noPrompt: req.no_prompt, allowSubagents, boardSubagents });
-          if (note && codex) await codex.restyle(note).catch(() => undefined);
-          run.modelLabel = prof.name;
-          run.choiceName = prof.name;
-          run.instructions = !req.no_prompt && profileUsesBackgroundPrompt(prof);
-          run.noPrompt = req.no_prompt === true;
-        } else {
-          const list = (await this.app.codexModelList()).models;
-          const picked = pickCodexModel(req.model, req.provider, list);
-          if (Array.isArray(picked)) throw new HttpError(400, { error: picked[0], details: picked });
-          if ((picked.provider ?? null) !== (info.codex_provider ?? null)) {
-            throw new HttpError(409, { error: 'Codex не меняет провайдера начатого разговора → запусти нового субагента без --resume' });
-          }
-          delete info.profile;
-          codex?.setModel(picked.model, effort);
-          const hadCustomDelivery = !!prevProf && (profileLayoutSwitch(prevProf) || profileSendMode(prevProf) === 'file');
-          if ((profileUsesBackgroundPrompt(prevProf) || hadCustomDelivery) && codex) {
-            const note = codexProfileText(null, profileUsesBackgroundPrompt(prevProf), {
-              hadCustomDelivery,
-              boardSubagents: readSettings(sf).board_subagents !== false,
+
+    if (claudeRestartPlan) {
+      const { target } = claudeRestartPlan;
+      if (target.profile) info.profile = target.profile.id;
+      else delete info.profile;
+      run.modelLabel = target.modelLabelText;
+      run.choiceName = target.choiceName;
+      run.instructions = target.instructions;
+      run.noPrompt = target.noPrompt;
+      run.claudeModel = target.modelArg;
+      run.claudeProvider = target.providerId;
+      run.claudeEffort = target.effort;
+      run.pendingPrompt = req.prompt;
+      run.startedSeen = false;
+      const root = this.app.sessions.rootOf(id) ?? this.app.sessions.rootOf(run.parent) ?? this.app.root ?? info.cwd;
+      const who = `субагент «${shorten(run.description, 40)}»`;
+      const fullNow = readSettings(sf).agent_permissions === 'full';
+      const permissionMode = childPermissionMode(fullNow && run.fullAccess, run.readOnly, req.mode);
+      const extraEnv: Record<string, string> = { ...target.extraEnv };
+      if (run.readOnly) extraEnv.QED_SUBAGENT_ACCESS = run.accessLevel;
+      const conv = this.app.conversationOf(id);
+      const settings = subagentClaudeSettings(this.app.port, run.readOnly, process.env, sf, permissionMode === 'bypassPermissions', 'default', run.accessLevel);
+      const args: string[] = [...claudeResumeArgs(conv, settings), '--system-prompt-snapshot', 'off'];
+      if (target.modelArg) args.push('--model', target.modelArg);
+      const pFile = target.profile ? profileFile(profilesDir(sf), target.profile.id) : '';
+      if (target.instructions && pFile) args.push('--append-system-prompt-file', pFile);
+      else if (run.accessLevel === 'read-only') args.push('--append-system-prompt', SUBAGENT_READONLY_WARNING);
+      args.push('--permission-mode', permissionMode);
+      if (permissionMode === 'bypassPermissions') ensureClaudeTrust(info.cwd, process.env, (l) => this.app.log(l));
+      this.syncParent(run, { persist: true });
+      try {
+        this.checkOpen();
+        await this.app.restartPty(
+          id,
+          async () => {
+            info.state = 'starting';
+            info.updated = nowIso();
+            delete info.pid;
+            await spawnPty(this.app, root, info, args, who, target.prof, false, {
+              extraEnv,
+              silent: true,
+              skipDefaultModel: !!target.modelArg,
+              readOnly: run.readOnly,
+              accessLevel: run.accessLevel,
             });
-            if (note) await codex.restyle(note).catch(() => undefined);
-          }
-          run.modelLabel = picked.label;
-          run.choiceName = picked.label;
-          run.instructions = false;
-          run.noPrompt = req.no_prompt === true;
-        }
-      } else if (effort) {
-        codex?.setModel(undefined, effort);
+          },
+          'параметры субагента не изменены',
+        );
+      } catch (e) {
+        this.finishRun(run, 'failed', '', (e as Error).message);
+        throw e;
       }
+      this.armStartTimer(run);
+      this.app.publish(info);
+      this.syncParent(run, { persist: true });
+      return {
+        status: 200,
+        body: {
+          session: info,
+          session_id: id,
+          agent: 'claude',
+          model: run.modelLabel,
+          ...(run.choiceName ? { choice_name: run.choiceName } : {}),
+          instructions: run.instructions,
+        },
+      };
     }
-    if (agent === 'antigravity' && (req.model || req.effort)) {
-      const sf = this.app.settingsFile;
-      const list = (await this.app.agyModelList()).models;
-      let nextModel: string | undefined;
-      let nextEffort: AgyEffort | undefined;
-      if (req.effort !== undefined) {
-        if (!isAgyEffort(req.effort)) {
-          throw new HttpError(400, { error: `глубина «${req.effort}» для Antigravity не подходит → выбери одну из: ${AGY_EFFORTS.join(', ')}` });
-        }
-        nextEffort = req.effort;
-      }
+
+    if (codexPlan) {
+      const codex = this.app.codex.get(id);
+      if (codexPlan.nextProfileId === null) delete info.profile;
+      else if (codexPlan.nextProfileId !== undefined) info.profile = codexPlan.nextProfileId;
+      if (codexPlan.setModel) codex?.setModel(codexPlan.setModel.model, codexPlan.setModel.effort);
+      if (codexPlan.restyleNote && codex) await codex.restyle(codexPlan.restyleNote).catch(() => undefined);
+      if (codexPlan.modelLabel !== undefined) run.modelLabel = codexPlan.modelLabel;
+      if (codexPlan.choiceName !== undefined) run.choiceName = codexPlan.choiceName;
+      if (codexPlan.instructions !== undefined) run.instructions = codexPlan.instructions;
+      if (codexPlan.noPrompt !== undefined) run.noPrompt = codexPlan.noPrompt;
+    }
+
+    if (agyPlan) {
       const agy = (this.app.agents.get('antigravity') as AgyDriver | undefined)?.sessions.get(id);
-      if (req.model) {
-        const prevProf = info.profile ? (readProfiles(sf).find((p) => p.id === info.profile && profileAgent(p) === 'antigravity') ?? null) : null;
-        const profHit = !req.provider ? pickChoice(req.model, agentProfileChoices(sf, 'antigravity')) : [];
-        if (!Array.isArray(profHit) && profHit.profile) {
-          if (profHit.problem) throw new HttpError(409, { error: `агент «${profHit.name}» не запустить: ${profHit.problem}` });
-          const prof = profHit.profile;
-          const prov = prof.provider ?? null;
-          const own = list.filter((m) => !m.provider);
-          const split = !prov && own.length ? agySplitChoice(prof.model, nextEffort ?? (isAgyEffort(prof.level) ? prof.level : null), own) : { model: prof.model, effort: nextEffort ?? (isAgyEffort(prof.level) ? prof.level : null) };
-          nextModel = split.model ?? prof.model;
-          nextEffort = split.effort ?? undefined;
-          const why = this.app.agyChoiceProblem(nextModel, prov, nextEffort ?? info.agy_effort ?? null);
-          if (why) throw new HttpError(400, { error: why });
-          info.profile = prof.id;
-          agy?.setModel(nextModel, nextEffort, prov);
-          const note = agyProfileText(req.no_prompt ? null : prof, profileUsesBackgroundPrompt(prevProf));
-          if (note && agy) await agy.restyle(note);
-          run.modelLabel = prof.name;
-          run.choiceName = prof.name;
-          run.instructions = !req.no_prompt && profileUsesBackgroundPrompt(prof);
-          run.noPrompt = req.no_prompt === true;
-        } else {
-          const picked = pickAgyModel(req.model, req.provider, list);
-          if (Array.isArray(picked)) throw new HttpError(400, { error: picked[0], details: picked });
-          nextModel = picked.model;
-          if (!nextEffort && picked.effort) nextEffort = picked.effort;
-          const why = this.app.agyChoiceProblem(nextModel, picked.provider, nextEffort ?? info.agy_effort ?? null);
-          if (why) throw new HttpError(400, { error: why });
-          delete info.profile;
-          agy?.setModel(nextModel, nextEffort, picked.provider);
-          if (profileUsesBackgroundPrompt(prevProf) && agy) {
-            const note = agyProfileText(null, true);
-            if (note) await agy.restyle(note);
-          }
-          run.modelLabel = picked.label;
-          run.choiceName = picked.label;
-          run.instructions = false;
-          run.noPrompt = req.no_prompt === true;
-        }
-      } else if (nextEffort) {
-        const why = info.agy_model ? this.app.agyChoiceProblem(info.agy_model, info.agy_provider ?? null, nextEffort) : agyChoiceProblem({ model: info.agy_model, effort: nextEffort }, list.length ? list : null);
-        if (why) throw new HttpError(400, { error: why });
-        agy?.setModel(undefined, nextEffort);
-      }
+      if (agyPlan.nextProfileId === null) delete info.profile;
+      else if (agyPlan.nextProfileId !== undefined) info.profile = agyPlan.nextProfileId;
+      if (agyPlan.setModel) agy?.setModel(agyPlan.setModel.model, agyPlan.setModel.effort, agyPlan.setModel.provider);
+      if (agyPlan.restyleNote && agy) await agy.restyle(agyPlan.restyleNote);
+      if (agyPlan.modelLabel !== undefined) run.modelLabel = agyPlan.modelLabel;
+      if (agyPlan.choiceName !== undefined) run.choiceName = agyPlan.choiceName;
+      if (agyPlan.instructions !== undefined) run.instructions = agyPlan.instructions;
+      if (agyPlan.noPrompt !== undefined) run.noPrompt = agyPlan.noPrompt;
     }
+
     this.syncParent(run, { persist: true });
     try {
       this.checkOpen();
@@ -2698,64 +3379,9 @@ export class SubagentManager {
     who: string,
   ): Promise<{ status: number; body: SubagentStartResponse }> {
     const settingsFile = this.app.settingsFile;
-    let choice: AgentChoice | null = null;
-    if (req.model) {
-      let choices = agentChoices(settingsFile, this.app.models.known());
-      let picked = pickChoice(req.model, choices);
-      if (Array.isArray(picked)) {
-        const list = await this.app.models.get();
-        choices = agentChoices(settingsFile, list.models.length ? list.models : null);
-        picked = pickChoice(req.model, choices);
-        if (Array.isArray(picked) && !list.models.length && isModelValue(req.model)) {
-          picked = { id: req.model, name: req.model, kind: 'claude', model: req.model, provider: null, instructions: false };
-        }
-      }
-      if (Array.isArray(picked)) {
-        const other = pickChoice(req.model, [...agentProfileChoices(settingsFile, 'codex'), ...agentProfileChoices(settingsFile, 'antigravity')]);
-        if (!Array.isArray(other) && other.profile) {
-          const a = profileAgent(other.profile);
-          throw new HttpError(400, { error: `профиль «${other.name}» создан для ${AGENT_LABEL[a]}, а не для Claude Code → укажи --agent ${a}` });
-        }
-        throw new HttpError(400, { error: picked[0], details: picked });
-      }
-      if (picked.problem) throw new HttpError(409, { error: `агент «${picked.name}» не запустить: ${picked.problem}` });
-      choice = picked;
-    }
-
-    let profile: ModelProfile | null = choice?.profile ?? null;
-    if (!choice) {
-      const prevProf = prev?.profile ? this.app.providers.findProfile(prev.profile) : null;
-      const parentProf = !prev && !req.role ? this.parentProfileOf(parentInfo) : null;
-      if (prevProf && profileAgent(prevProf) === 'claude') {
-        profile = prevProf;
-      } else if (parentProf && profileAgent(parentProf) === 'claude') {
-        profile = parentProf;
-      } else if (!prev) {
-        const defProfileId = readSettings(settingsFile).chat_profile;
-        const found = defProfileId ? this.app.providers.findProfile(defProfileId) : null;
-        if (found && profileAgent(found) === 'claude') profile = found;
-      }
-    }
-    if (req.effort && (!isThinkLevel(req.effort) || (!isEffortLevel(req.effort) && !profile?.provider))) {
-      throw new HttpError(400, { error: `уровень «${profileLevelLabel(req.effort)}» Claude Code не знает → выбери от low до max` });
-    }
-    const effectiveProfile = profile ? { ...profile, ...(req.effort ? { level: req.effort } : {}) } : null;
-    let prof: ProfileEnv | null = null;
-    if (effectiveProfile) {
-      const envRes = profileEnv(this.app, effectiveProfile, info.session_id);
-      if (envRes && 'problem' in envRes) {
-        if (choice) throw new HttpError(409, { error: `агент «${choice.name}» не запустить: ${envRes.problem}` });
-        profile = null;
-      } else {
-        prof = envRes;
-      }
-    }
-    if (profile) info.profile = profile.id;
-
-    const extraEnv: Record<string, string> = {};
-    if (!effectiveProfile && req.effort && isEffortLevel(req.effort)) {
-      extraEnv.CLAUDE_CODE_EFFORT_LEVEL = req.effort;
-    }
+    const target = await this.resolveClaudeTarget(info.session_id, parentInfo, prev, req);
+    if (target.profile) info.profile = target.profile.id;
+    const extraEnv: Record<string, string> = { ...target.extraEnv };
 
     const accessLevel = narrowSubagentAccess(subagentAccessFromMode(req.mode), this.accessLevelOf(info.session_id));
     const readOnly = accessLevel !== 'full';
@@ -2769,23 +3395,23 @@ export class SubagentManager {
     const permissionMode = childPermissionMode(fullNow, readOnly, req.mode);
     const settings = subagentClaudeSettings(this.app.port, readOnly, process.env, settingsFile, permissionMode === 'bypassPermissions', 'default', accessLevel);
     const args: string[] = resuming ? [...claudeResumeArgs(info.session_id, settings), '--system-prompt-snapshot', 'off'] : ['--session-id', info.session_id, '--settings', settings];
-    const modelArg = choice?.model ?? profile?.model;
-    if (modelArg) args.push('--model', modelArg);
-    const pFile = profile ? profileFile(profilesDir(settingsFile), profile.id) : '';
-    const instructions = !!profile && !req.no_prompt && profileUsesBackgroundPrompt(profile) && fs.existsSync(pFile);
-    if (instructions) args.push('--append-system-prompt-file', pFile);
+    if (target.modelArg) args.push('--model', target.modelArg);
+    const pFile = target.profile ? profileFile(profilesDir(settingsFile), target.profile.id) : '';
+    if (target.instructions && pFile) args.push('--append-system-prompt-file', pFile);
     else if (accessLevel === 'read-only') args.push('--append-system-prompt', SUBAGENT_READONLY_WARNING);
     args.push('--permission-mode', permissionMode);
     // T-302: never pass multi-line/long `req.prompt` via argv (Win32 CreateProcess / ConPTY hang); deliver via `sendChat` on `SessionStart`
     // A caller can supply a new working directory. Leave the owner's global trust list alone in safe mode.
     if (permissionMode === 'bypassPermissions') ensureClaudeTrust(info.cwd, process.env, (l) => this.app.log(l));
 
-    const modelName = choice?.name ?? (profile?.name || (modelArg ? modelLabel(modelArg, this.app.models.known() ?? []) : 'Claude Code'));
-    const run = this.createRun(info, 'claude', desc, modelName, choice?.name ?? profile?.name, instructions, req.detach === true, accessLevel, fullAccess, req);
+    const run = this.createRun(info, 'claude', desc, target.modelLabelText, target.choiceName, target.instructions, req.detach === true, accessLevel, fullAccess, req);
+    run.claudeModel = target.modelArg;
+    run.claudeProvider = target.providerId;
+    run.claudeEffort = target.effort;
     run.pendingPrompt = req.prompt;
     run.startedSeen = false;
     try {
-      await spawnPty(this.app, root, info, args, who, prof, true, { extraEnv, silent: true, skipDefaultModel: !!modelArg, readOnly, accessLevel });
+      await spawnPty(this.app, root, info, args, who, target.prof, true, { extraEnv, silent: true, skipDefaultModel: !!target.modelArg, readOnly, accessLevel });
     } catch (e) {
       this.finishRun(run, 'failed', '', (e as Error).message);
       throw e;
@@ -2801,7 +3427,7 @@ export class SubagentManager {
         agent: 'claude',
         model: run.modelLabel,
         ...(run.choiceName ? { choice_name: run.choiceName } : {}),
-        instructions,
+        instructions: target.instructions,
       },
     };
   }
@@ -2822,24 +3448,25 @@ export class SubagentManager {
     }
     info.agent = 'codex';
     const settingsFile = this.app.settingsFile;
+    const providerId = this.resolveProviderHint(req.provider);
+    const list = req.model || req.effort ? (await this.app.codexModelList()).models : [];
     let modelLabelText = '';
     let prof: ModelProfile | null = null;
     let inheritedParent = false;
     if (req.model) {
-      const profHit = !req.provider ? pickChoice(req.model, agentProfileChoices(settingsFile, 'codex')) : [];
-      if (!Array.isArray(profHit) && profHit.profile) {
-        if (profHit.problem) throw new HttpError(409, { error: `агент «${profHit.name}» не запустить: ${profHit.problem}` });
-        const why = this.app.codexChoiceProblem(profHit.profile.model, profHit.profile.provider ?? null);
+      const profiles = agentProfileChoices(settingsFile, 'codex', process.env, list);
+      const picked = pickCodexChoice(req.model, providerId, profiles, list, { allowColdFallback: true });
+      if (Array.isArray(picked)) throw new HttpError(400, { error: picked[0], details: picked });
+      if (picked.kind === 'profile') {
+        if (picked.choice.problem) throw new HttpError(409, { error: `агент «${picked.choice.name}» не запустить: ${picked.choice.problem}` });
+        const why = this.app.codexChoiceProblem(picked.profile.model, picked.profile.provider ?? null);
         if (why) throw new HttpError(400, { error: why });
-        prof = profHit.profile;
+        prof = picked.profile;
         info.profile = prof.id;
         info.codex_model = prof.model;
         if (prof.provider) info.codex_provider = prof.provider;
         modelLabelText = prof.name;
       } else {
-        const list = (await this.app.codexModelList()).models;
-        const picked = pickCodexModel(req.model, req.provider, list);
-        if (Array.isArray(picked)) throw new HttpError(400, { error: picked[0], details: picked });
         const why = this.app.codexChoiceProblem(picked.model, picked.provider);
         if (why) throw new HttpError(400, { error: why });
         info.codex_model = picked.model;
@@ -2888,12 +3515,13 @@ export class SubagentManager {
       }
     }
     if (req.effort) {
-      const e: CodexEffort = profileCodexEffort(req.effort);
-      if (!isCodexEffort(e)) throw new HttpError(400, { error: `глубина «${req.effort}» для Codex не подходит` });
-      info.codex_effort = e;
+      const effModel = info.codex_model || readSettings(settingsFile).codex_model || list.find((m) => !m.provider && m.is_default)?.value;
+      const v = validateCodexExplicitEffort(req.effort, effModel, info.codex_provider ?? null, list, settingsFile);
+      if ('error' in v) throw new HttpError(400, { error: v.error });
+      info.codex_effort = v.effort;
     } else if (prof?.level) {
       info.codex_effort = profileCodexEffort(prof.level);
-    } else if (prev?.codex_effort) {
+    } else if (prev?.codex_effort && !req.model) {
       info.codex_effort = prev.codex_effort;
     } else if (inheritedParent && parentInfo.codex_effort) {
       info.codex_effort = parentInfo.codex_effort;
@@ -2965,37 +3593,34 @@ export class SubagentManager {
     }
     info.agent = 'antigravity';
     const settingsFile = this.app.settingsFile;
+    const providerId = this.resolveProviderHint(req.provider);
+    const agyRes = req.model || req.effort ? await this.app.agyModelList() : null;
+    const list = agyRes?.models ?? [];
+    const own = list.filter((m) => !m.provider);
     let modelLabelText = '';
-    let pickedEffort: AgyEffort | undefined;
+    let implicitEffort: AgyEffort | undefined;
     let prof: ModelProfile | null = null;
-    const list = req.model || req.effort ? (await this.app.agyModelList()).models : [];
-    if (req.effort !== undefined) {
-      if (!isAgyEffort(req.effort)) {
-        throw new HttpError(400, { error: `глубина «${req.effort}» для Antigravity не подходит → выбери одну из: ${AGY_EFFORTS.join(', ')}` });
-      }
-      pickedEffort = req.effort;
-    }
     if (req.model) {
-      const profHit = !req.provider ? pickChoice(req.model, agentProfileChoices(settingsFile, 'antigravity')) : [];
-      if (!Array.isArray(profHit) && profHit.profile) {
-        if (profHit.problem) throw new HttpError(409, { error: `агент «${profHit.name}» не запустить: ${profHit.problem}` });
-        prof = profHit.profile;
+      const profiles = agentProfileChoices(settingsFile, 'antigravity', process.env, list);
+      const picked = pickAgyChoice(req.model, providerId, profiles, list, { allowColdFallback: true });
+      if (Array.isArray(picked)) throw new HttpError(400, { error: picked[0], details: picked });
+      if (picked.kind === 'profile') {
+        if (picked.choice.problem) throw new HttpError(409, { error: `агент «${picked.choice.name}» не запустить: ${picked.choice.problem}` });
+        prof = picked.profile;
         const prov = prof.provider ?? null;
-        const own = list.filter((m) => !m.provider);
-        const split = !prov && own.length ? agySplitChoice(prof.model, pickedEffort ?? (isAgyEffort(prof.level) ? prof.level : null), own) : { model: prof.model, effort: pickedEffort ?? (isAgyEffort(prof.level) ? prof.level : null) };
-        if (!pickedEffort && split.effort) pickedEffort = split.effort;
-        const why = this.app.agyChoiceProblem(split.model ?? prof.model, prov, pickedEffort ?? null);
-        if (why) throw new HttpError(400, { error: why });
+        const split = !prov && own.length ? agySplitChoice(prof.model, isAgyEffort(prof.level) ? prof.level : null, own) : { model: prof.model, effort: isAgyEffort(prof.level) ? prof.level : null };
+        const nextModel = split.model ?? prof.model;
+        const whyModel = this.app.agyChoiceProblem(nextModel, prov, null);
+        if (whyModel) throw new HttpError(400, { error: whyModel });
+        if (split.effort) implicitEffort = split.effort;
         info.profile = prof.id;
-        info.agy_model = split.model ?? prof.model;
+        info.agy_model = nextModel;
         if (prov) info.agy_provider = prov;
         modelLabelText = prof.name;
       } else {
-        const picked = pickAgyModel(req.model, req.provider, list);
-        if (Array.isArray(picked)) throw new HttpError(400, { error: picked[0], details: picked });
-        if (!pickedEffort && picked.effort) pickedEffort = picked.effort;
-        const why = this.app.agyChoiceProblem(picked.model, picked.provider, pickedEffort ?? null);
-        if (why) throw new HttpError(400, { error: why });
+        const whyModel = this.app.agyChoiceProblem(picked.model, picked.provider, null);
+        if (whyModel) throw new HttpError(400, { error: whyModel });
+        if (picked.effort) implicitEffort = picked.effort;
         info.agy_model = picked.model;
         if (picked.provider) info.agy_provider = picked.provider;
         modelLabelText = picked.label;
@@ -3020,24 +3645,23 @@ export class SubagentManager {
         const prov = parentProf.provider ?? null;
         const split = !prov ? splitAgyLevel(parentProf.model) : null;
         const modelId = split ? split.base : parentProf.model;
-        const eff = pickedEffort ?? (isAgyEffort(parentProf.level) ? parentProf.level : split?.level ?? parentInfo.agy_effort);
-        if (!this.app.agyChoiceProblem(modelId, prov, eff ?? null)) {
+        const eff = isAgyEffort(parentProf.level) ? parentProf.level : split?.level ?? parentInfo.agy_effort;
+        if (!this.app.agyChoiceProblem(modelId, prov, null)) {
           prof = parentProf;
           inheritedParentModel = true;
           info.profile = prof.id;
           info.agy_model = modelId;
           if (prov) info.agy_provider = prov;
-          if (!pickedEffort && eff) pickedEffort = eff;
+          if (eff) implicitEffort = eff;
           modelLabelText = prof.name;
         }
       } else if (!req.role && subagentProgramOf(parentInfo) === 'antigravity' && parentInfo.agy_model) {
         const prov = parentInfo.agy_provider ?? null;
-        const eff = pickedEffort ?? parentInfo.agy_effort;
-        if (!this.app.agyChoiceProblem(parentInfo.agy_model, prov, eff ?? null)) {
+        if (!this.app.agyChoiceProblem(parentInfo.agy_model, prov, null)) {
           inheritedParentModel = true;
           info.agy_model = parentInfo.agy_model;
           if (prov) info.agy_provider = prov;
-          if (!pickedEffort && eff) pickedEffort = eff;
+          if (parentInfo.agy_effort) implicitEffort = parentInfo.agy_effort;
           modelLabelText = parentInfo.agy_model;
         }
       }
@@ -3045,26 +3669,34 @@ export class SubagentManager {
         const defId = readSettings(settingsFile).agy_profile;
         if (defId) {
           const defProf = readProfiles(settingsFile).find((p) => p.id === defId && profileAgent(p) === 'antigravity') ?? null;
-          if (defProf && !this.app.agyChoiceProblem(defProf.model, defProf.provider ?? null)) {
+          if (defProf && !this.app.agyChoiceProblem(defProf.model, defProf.provider ?? null, null)) {
             prof = defProf;
             info.profile = prof.id;
             info.agy_model = prof.model;
             if (prof.provider) info.agy_provider = prof.provider;
-            if (!pickedEffort && isAgyEffort(prof.level)) pickedEffort = prof.level;
+            if (isAgyEffort(prof.level)) implicitEffort = prof.level;
             modelLabelText = prof.name;
           }
         }
       }
     }
-    if (pickedEffort) {
-      const why = !req.model
-        ? info.agy_model
-          ? this.app.agyChoiceProblem(info.agy_model, info.agy_provider ?? null, pickedEffort)
-          : agyChoiceProblem({ model: info.agy_model, effort: pickedEffort }, list.length ? list : null)
-        : null;
-      if (why) throw new HttpError(400, { error: why });
-      info.agy_effort = pickedEffort;
-    } else if (prev?.agy_effort) {
+
+    if (req.effort !== undefined) {
+      const effModel = info.agy_model || readSettings(settingsFile).agy_model || agyRes?.default?.model;
+      const v = validateAgyExplicitEffort(req.effort, effModel, info.agy_provider ?? null, list, agyRes?.default?.model, settingsFile);
+      if ('error' in v) throw new HttpError(400, { error: v.error });
+      info.agy_effort = v.effort;
+    } else if (implicitEffort) {
+      // Implicit (profile/inherited/suffix) effort: drop cleanly if incompatible with target model
+      const am = info.agy_model
+        ? info.agy_provider
+          ? list.find((m) => m.provider === info.agy_provider && m.id === info.agy_model)
+          : own.length
+            ? agyModelOf(info.agy_model, own, null)
+            : undefined
+        : undefined;
+      if (!am || (am.efforts.length && am.efforts.includes(implicitEffort))) info.agy_effort = implicitEffort;
+    } else if (prev?.agy_effort && !req.model) {
       info.agy_effort = prev.agy_effort;
     }
 

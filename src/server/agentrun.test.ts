@@ -355,9 +355,14 @@ describe('qed agent: the command over a fake Claude Code', () => {
 
   it('--list: the menu by groups, a line per choice', async () => {
     const r = await run({ list: true });
-    expect(r.out).toMatch(/^Профили \(модель и, если есть, свои инструкции\):\n {2}aa11bb22 «DeepSeek \(STRICT\)» — OpenRouter, deepseek\/deepseek-v4\.1-flash, с инструкциями\n/);
+    expect(r.out).toMatch(/^Профили \(модель и, если есть, свои инструкции\):\n {2}aa11bb22 «DeepSeek \(STRICT\)» — OpenRouter, deepseek\/deepseek-v4\.1-flash, с инструкциями · уровень профиля: не задан · уровни модели: off, low, high, max \(по умолчанию: high\)\n/);
+    expect(r.out).toContain('cc33dd44 «Opus чистый» — opus, без инструкций · уровень профиля: high (высокая) · уровни модели: low, medium, high, xhigh, max');
     expect(r.out).toMatch(/Модели провайдеров \(без инструкций\):\n {2}m-abcd1234-/);
+    expect(r.out).toContain('уровни: off, low, high, max (по умолчанию: high)');
     expect(r.out).toMatch(/Модели Claude Code по подписке \(без инструкций\):\n {2}default «По умолчанию/);
+    expect(r.out).toContain('claude-haiku-4-5-20251001 «Haiku 4.5» — уровни: без регулировки');
+    expect(r.out).toContain('claude-opus-4-6 «Opus 4.6» — уровни: low, medium, high, max');
+    expect(r.out).toContain('предельная=ultra, максимальная=max, очень высокая=xhigh');
     expect(r.out).not.toMatch(/готово|сделано|заверш|done/i);
   });
 

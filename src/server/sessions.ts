@@ -672,9 +672,14 @@ export function profileArgs(settingsFile: string, p: ModelProfile | null, fresh:
 const NO_PROFILE: { args: string[]; env: ProfileEnv | null } = { args: [], env: null };
 
 /** The environment of a launch on `p`, or why the session cannot go to its provider («что не так → что сделать»). */
-export function profileEnv(app: App, p: ModelProfile | null, session: string): ProfileEnv | { problem: string } | null {
+export function profileEnv(
+  app: App,
+  p: ModelProfile | null,
+  session: string,
+  opts?: { strictEffort?: boolean },
+): ProfileEnv | { problem: string } | null {
   if (!p) return null;
-  const launch = app.providers.launchFor(p, session);
+  const launch = app.providers.launchFor(p, session, opts);
   if (launch) return launch;
   return p.level && isEffortLevel(p.level) ? { env: { CLAUDE_CODE_EFFORT_LEVEL: p.level }, unset: [] } : null;
 }

@@ -30,7 +30,15 @@ import {
   type SubagentProgram,
   type SubagentWaitResponse,
 } from '../../shared/api.js';
-import { AGENT_LABEL, ROLE_ACCESS_LABEL, ROLE_CALL_LABEL, ROLE_TRIGGER_LABEL, toolLabel } from '../../shared/labels.js';
+import {
+  AGENT_LABEL,
+  LIST_AGENTS_EFFORT_LEGEND,
+  ROLE_ACCESS_LABEL,
+  ROLE_CALL_LABEL,
+  ROLE_TRIGGER_LABEL,
+  SUBAGENT_EFFORT_HINT,
+  toolLabel,
+} from '../../shared/labels.js';
 import { roleWhere } from '../../shared/roles.js';
 import { SESSION_ID_RE, nowIso } from '../../shared/schema.js';
 import { providerNameOf, readProfiles, readRoles } from '../../shared/settings.js';
@@ -38,9 +46,11 @@ import {
   AGENT_MODES,
   AGENT_TIMEOUT_MAX_MIN,
   AGENT_TIMEOUT_MIN,
+  agyChoiceLine,
   agentChoices,
   agentProfileChoices,
   choiceLine,
+  codexChoiceLine,
   tokensLine,
 } from '../agentrun.js';
 import { HttpError, packageVersion, type App } from '../app.js';
@@ -111,11 +121,11 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
         prompt: { type: 'string', description: 'Самодостаточный текст задачи для субагента (UTF-8, до 500 000 символов). Взаимоисключающе с prompt_file.' },
         prompt_file: { type: 'string', description: 'Путь к UTF-8 файлу с текстом задачи (относительно рабочей папки или абсолютный). Взаимоисключающе с prompt.' },
         agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Среда субагента: claude, codex или antigravity. Если не указывать, берётся среда текущей сессии. Не указывай вместе с role.' },
-        model: { type: 'string', description: 'Идентификатор или название модели/профиля из list_agents. Если не указывать, наследуются модель и профиль текущей сессии. Не указывай вместе с role.' },
-        provider: { type: 'string', description: 'Идентификатор провайдера QED (когда модель принадлежит провайдеру).' },
+        model: { type: 'string', description: 'Точный идентификатор или название модели/профиля из list_agents (точное имя/id модели запускает чистую модель, а не профиль). Если не указывать, наследуются модель и профиль текущей сессии. Не указывай вместе с role.' },
+        provider: { type: 'string', description: 'Идентификатор или точное название провайдера QED (указывается вместе с model, когда модель принадлежит провайдеру).' },
         role: { type: 'string', description: 'Название или id роли из настроек доски («Роли и субагенты»): сама выбирает среду, модель, глубину и права.' },
         desc: { type: 'string', description: 'Короткое описание работы для плашки субагента в чате родителя.' },
-        effort: { type: 'string', description: 'Глубина размышлений: low, medium, high, xhigh, max (у Codex и провайдеров ещё none, off, minimal).' },
+        effort: { type: 'string', description: SUBAGENT_EFFORT_HINT },
         mode: {
           type: 'string',
           enum: [...AGENT_MODES],
@@ -141,11 +151,11 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
         prompt: { type: 'string', description: 'Самодостаточный текст задачи для субагента (UTF-8, до 500 000 символов). Взаимоисключающе с prompt_file.' },
         prompt_file: { type: 'string', description: 'Путь к UTF-8 файлу с текстом задачи. Взаимоисключающе с prompt.' },
         agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Среда субагента: claude, codex или antigravity. Если не указывать, берётся среда текущей сессии. Не указывай вместе с role.' },
-        model: { type: 'string', description: 'Идентификатор или название модели/профиля из list_agents. Если не указывать, наследуются модель и профиль текущей сессии. Не указывай вместе с role.' },
-        provider: { type: 'string', description: 'Идентификатор провайдера QED.' },
+        model: { type: 'string', description: 'Точный идентификатор или название модели/профиля из list_agents (точное имя/id модели запускает чистую модель, а не профиль). Если не указывать, наследуются модель и профиль текущей сессии. Не указывай вместе с role.' },
+        provider: { type: 'string', description: 'Идентификатор или точное название провайдера QED (указывается вместе с model, когда модель принадлежит провайдеру).' },
         role: { type: 'string', description: 'Название или id роли из настроек доски («Роли и субагенты»).' },
         desc: { type: 'string', description: 'Короткое описание работы для плашки субагента в чате родителя.' },
-        effort: { type: 'string', description: 'Глубина размышлений: low, medium, high, xhigh, max (у Codex и провайдеров ещё none, off, minimal).' },
+        effort: { type: 'string', description: SUBAGENT_EFFORT_HINT },
         mode: {
           type: 'string',
           enum: [...AGENT_MODES],
@@ -354,18 +364,6 @@ function acceptsSse(req: http.IncomingMessage): boolean {
   const accept = req.headers.accept;
   const raw = Array.isArray(accept) ? accept.join(',') : (accept ?? '');
   return /\btext\/event-stream\b/i.test(raw);
-}
-
-function codexChoiceLine(m: CodexModel): string {
-  const where = m.provider ? `${m.provider_name ?? m.provider}, ${m.value}` : m.value;
-  return `${m.value} «${m.name}»${where !== m.name ? ` — ${where}` : ''}`;
-}
-
-function agyChoiceLine(m: AgyModel): string {
-  const where = m.provider ? `${m.provider_name ?? m.provider}, ${m.id}` : '';
-  const levels = m.efforts.length ? `уровни: ${m.efforts.join(', ')}` : '';
-  const tail = [where, levels].filter(Boolean).join(' · ');
-  return `${m.id} «${m.name}»${tail ? ` — ${tail}` : ''}`;
 }
 
 function formatBytes(bytes: number): string {
@@ -812,8 +810,8 @@ export class QedMcpBridge {
     ]);
 
     const choices = showClaude ? agentChoices(sf, claudeRes.models.length ? claudeRes.models : null) : [];
-    const codexProfiles = showCodex ? agentProfileChoices(sf, 'codex') : [];
-    const agyProfiles = showAgy ? agentProfileChoices(sf, 'antigravity') : [];
+    const codexProfiles = showCodex ? agentProfileChoices(sf, 'codex', process.env, codexRes.models) : [];
+    const agyProfiles = showAgy ? agentProfileChoices(sf, 'antigravity', process.env, agyRes.models) : [];
 
     const lines: string[] = [];
     const enabledRoles = roles.filter((r) => r.enabled);
@@ -856,6 +854,7 @@ export class QedMcpBridge {
       }
     }
     if (!lines.length) lines.push('выбирать не из чего: нет ни профилей, ни провайдеров, ни списка моделей');
+    else lines.push(LIST_AGENTS_EFFORT_LEGEND);
     return okTool(lines.join('\n'));
   }
 
