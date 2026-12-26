@@ -397,9 +397,11 @@ describe('the setup changes while the server runs: the folder is watched', () =>
 
   it('another port → the listener moves there; the `https` part gone → the port is let go, the certificate and the notifications stop', async () => {
     const p1 = await freePort();
-    const p2 = await freePort();
     const s = await serve({ setup: { listen: p1 }, filePort: true });
     expect(s.remote.listenerPort()).toBe(p1);
+    // Pick p2 while p1 is still bound so the OS cannot recycle p1 as p2 (WATCH_DEBOUNCE_MS = 500 ms skipped if p2 === p1).
+    const p2 = await freePort();
+    expect(p2).not.toBe(p1);
     writeSetup(s.home, { listen: p2 });
     await until(() => s.remote.listenerPort() === p2);
     expect(await portFree(p1)).toBe(true);

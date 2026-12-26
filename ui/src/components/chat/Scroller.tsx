@@ -21,27 +21,56 @@ interface Anchor {
   id: string;
   /** px from the top of the visible area to the entry's top */
   off: number;
+  /** last child index in `.chat-list` to check locally before binary search */
+  idx: number;
 }
 
-/** The first entry whose bottom is below the top of the visible area: binary search, the entries are in order. */
-function findAnchor(el: HTMLElement, list: HTMLElement): Anchor | null {
+/** The first entry whose bottom is below the top of the visible area: local check around the previous hit, then binary search. */
+function findAnchor(el: HTMLElement, list: HTMLElement, hint = -1): Anchor | null {
   const kids = list.children;
-  let lo = 0;
-  let hi = kids.length - 1;
-  let hit = -1;
+  const len = kids.length;
+  if (len === 0) return null;
   const top = el.scrollTop;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const k = kids[mid] as HTMLElement;
-    if (k.offsetTop + k.offsetHeight > top) {
-      hit = mid;
-      hi = mid - 1;
-    } else lo = mid + 1;
+  let hit = -1;
+  if (hint >= 0 && hint < len) {
+    const cur = kids[hint] as HTMLElement;
+    if (cur.offsetTop + cur.offsetHeight > top) {
+      let j = hint;
+      for (let step = 0; step < 4 && j > 0; step++) {
+        const prev = kids[j - 1] as HTMLElement;
+        if (prev.offsetTop + prev.offsetHeight > top) j--;
+        else {
+          hit = j;
+          break;
+        }
+      }
+      if (hit < 0 && j === 0) hit = 0;
+    } else {
+      for (let step = 1; step <= 4 && hint + step < len; step++) {
+        const next = kids[hint + step] as HTMLElement;
+        if (next.offsetTop + next.offsetHeight > top) {
+          hit = hint + step;
+          break;
+        }
+      }
+    }
+  }
+  if (hit < 0) {
+    let lo = 0;
+    let hi = len - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const k = kids[mid] as HTMLElement;
+      if (k.offsetTop + k.offsetHeight > top) {
+        hit = mid;
+        hi = mid - 1;
+      } else lo = mid + 1;
+    }
   }
   if (hit < 0) return null;
   const k = kids[hit] as HTMLElement;
   const id = k.dataset.id;
-  return id ? { id, off: k.offsetTop - top } : null;
+  return id ? { id, off: k.offsetTop - top, idx: hit } : null;
 }
 
 export interface ScrollerProps {
@@ -191,7 +220,7 @@ export function Scroller({ entries, agents, more = false, loadingOlder = false, 
       setFresh(false);
       seen.current = live.current.lastId;
     }
-    anchor.current = atBottom ? null : findAnchor(el, ul);
+    anchor.current = atBottom ? null : findAnchor(el, ul, anchor.current?.idx ?? -1);
     const l = live.current;
     // the older entries held here first: the server is asked only when all of them are built
     if (el.scrollTop < OLDER_PX && l.start > 0) l.reveal();
@@ -241,7 +270,10 @@ export function Scroller({ entries, agents, more = false, loadingOlder = false, 
       if (stuck.current) toBottom();
       else if (!nativeAnchor && anchor.current) {
         const node = ul.querySelector<HTMLElement>(`:scope > [data-id="${CSS.escape(anchor.current.id)}"]`);
-        if (node) el.scrollTop = node.offsetTop - anchor.current.off;
+        if (node) {
+          const want = node.offsetTop - anchor.current.off;
+          if (Math.abs(el.scrollTop - want) > 1) el.scrollTop = want;
+        }
       }
       focusCard(el, ul);
     });

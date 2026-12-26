@@ -2,7 +2,7 @@
  * Winter appearance components and Settings → «Внешний вид» panel (T-377, T-379, ui/design/winter.md).
  * All decorative layers skip rendering completely when disabled so the default look pays zero DOM or paint cost.
  */
-import { memo, useContext, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { memo, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { IcCheck, IcChevronDown, IcChevronLeft, IcChevronRight } from '../icons2';
 import { SettingsNavContext, useExpandOnJump } from './settingsNav';
 import { PHONE_QUERY } from '../lib/mobile';
@@ -23,6 +23,7 @@ import {
   type WinterKey,
   type WinterSceneId,
 } from '../lib/winter';
+import { attachSnowCanvas, syncWinterSnow, type SnowVariant } from '../lib/winterSnow';
 import { useStore } from '../store';
 import { Brand } from './Brand';
 import { Switch } from './Switch';
@@ -100,41 +101,28 @@ export function WinterSpacer({ phone }: { phone: boolean }) {
   );
 }
 
-function random(seed: number): () => number {
-  let s = seed;
-  return () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296);
-}
+const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
-type FlakeStyle = CSSProperties & { '--wind': string; '--still': string };
+const SnowCanvas = memo(function SnowCanvas({ variant, className }: { variant: SnowVariant; className: string }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useIsoLayoutEffect(() => {
+    const canvas = ref.current;
+    if (!canvas) return;
+    return attachSnowCanvas(canvas, variant);
+  }, [variant]);
+  return <canvas ref={ref} className={className} aria-hidden="true" />;
+});
 
 const WinterDustLayer = memo(function WinterDustLayer({ edges = false, phone = false }: { edges?: boolean; phone?: boolean }) {
-  const r = random(edges ? 302 : 338);
-  const count = edges ? 24 : phone ? 44 : 94;
-  return (
-    <div className={`wn-dust${edges ? ' wn-edges' : ''}`} aria-hidden="true">
-      {Array.from({ length: count }, (_, i) => {
-        const big = i % 11 === 2;
-        const dim = i % 3 === 0;
-        const sz = big ? 7 + r() * 4 : dim ? 1 + r() : 1.6 + r() * 1.9;
-        const light = big ? 0.78 : dim ? 0.46 : 0.73;
-        const x = edges ? 1 + r() * 10 : phone ? (i % 3 === 1 ? r() * 100 : (i % 2 === 0 ? 0.1 : 97.8) + r() * 1.5) : i % 3 === 0 ? r() * 100 : (i % 4) * 32.85 + r() * 1.5;
-        const d = 15 + r() * 17 + (dim ? 10 : 0);
-        const style: FlakeStyle = {
-          [edges && i % 2 ? 'right' : 'left']: `${x}${edges ? 'px' : '%'}`,
-          opacity: light * (0.43 + 0.57 * r()),
-          '--wind': `${edges ? 2 : r() * 15 - 7}px`,
-          animationDuration: `${d}s`,
-          animationDelay: `${-r() * d}s`,
-          '--still': `${r() * 100}%`,
-        };
-        return (
-          <i key={i} style={style}>
-            <b style={{ width: sz, height: sz, animationDelay: `${-r() * 7}s` }}>{big ? <Crystal size={sz} /> : null}</b>
-          </i>
-        );
-      })}
-    </div>
-  );
+  if (edges) {
+    return (
+      <>
+        <SnowCanvas variant="edge-left" className="wn-dust wn-edges wn-edge-left" />
+        <SnowCanvas variant="edge-right" className="wn-dust wn-edges wn-edge-right" />
+      </>
+    );
+  }
+  return <SnowCanvas variant={phone ? 'compact' : 'board'} className="wn-dust" />;
 });
 
 export function WinterDust({ edges = false, phone = false, active = true }: { edges?: boolean; phone?: boolean; active?: boolean }) {
@@ -196,6 +184,7 @@ export function WinterRuntime() {
   useLayoutEffect(() => {
     if (typeof document === 'undefined') return;
     applyWinterDataset(document.documentElement, prefs, { reduced, narrowHat: short || phone });
+    syncWinterSnow();
   }, [prefs, reduced, short, phone]);
   return null;
 }

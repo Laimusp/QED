@@ -109,7 +109,7 @@ describe('стили доски', () => {
     expect(agentRow).not.toMatch(/38px/);
   });
 
-  it('зимний режим не перехватывает клики и выделение, уважает reduced-motion и крепит шапку к cap-высоте D (T-377, T-379)', () => {
+  it('зимний режим не перехватывает клики и выделение, уважает reduced-motion и крепит шапку к cap-высоте D (T-377, T-379, T-403)', () => {
     const raw = fs.readFileSync(path.join(styles, 'winter.css'), 'utf8');
     const winter = rules(raw);
     const passthrough = winter.find((r) => r.selector.includes('.wn-world') && r.selector.includes('.wn-dust'))?.body ?? '';
@@ -121,12 +121,21 @@ describe('стили доски', () => {
     const land = winter.find((r) => r.selector === '.wn-land')?.body ?? '';
     expect(land).toMatch(/width:\s*100%;/);
     expect(land).toMatch(/height:\s*100%;/);
+    // Canvas 2D snowfall: no full-panel CSS mask-image and no per-flake DOM animation rules (T-403)
+    const dust = winter.find((r) => r.selector === '.wn-dust')?.body ?? '';
+    expect(dust).not.toMatch(/mask-image/);
+    expect(winter.filter((r) => /\.wn-dust\s+[ib]\b/.test(r.selector))).toEqual([]);
+    expect(raw).not.toMatch(/@keyframes\s+wn-(?:drop|drift)\b/);
+    const edges = winter.find((r) => r.selector === '.wn-dust.wn-edges')?.body ?? '';
+    expect(edges).toMatch(/width:\s*2[4-8]px;/);
+    expect(winter.find((r) => r.selector === '.wn-dust.wn-edge-left')?.body ?? '').toMatch(/left:\s*1px;/);
+    expect(winter.find((r) => r.selector === '.wn-dust.wn-edge-right')?.body ?? '').toMatch(/right:\s*1px;/);
     const originCap = winter.find((r) => r.selector === '.wn-origin > .wn-cap')?.body ?? '';
     expect(originCap).toMatch(/bottom:\s*calc\(1cap - 0\.235em\);/);
     const leftCap = winter.find((r) => r.selector === "[data-wnside='left'] .wn-origin > .wn-cap")?.body ?? '';
     expect(leftCap).toMatch(/bottom:\s*calc\(1cap - 0\.21em\);/);
     expect(raw).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
-    expect(raw).toMatch(/\[data-wnmotion='off'\]\s*\.wn-dust\s+i\s*\{\s*top:\s*var\(--still\);/);
+    expect(raw).toMatch(/\[data-wnmotion='off'\]\s*\.wn-lights\s+i\s*\{\s*animation:\s*none;/);
   });
 
   it('сугробы на полях ввода остаются статичными при смене фокуса и переключении сессий (T-387)', () => {

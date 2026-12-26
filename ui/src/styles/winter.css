@@ -174,57 +174,38 @@ html:not([data-winter~='bulbs']) .board.phone .wn-lights {
 .wn-dust {
   position: absolute;
   inset: 0;
-  overflow: hidden;
-  mask-image: linear-gradient(transparent, #000 6%, #000 97%, transparent);
-  -webkit-mask-image: linear-gradient(transparent, #000 6%, #000 97%, transparent);
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 .board:not(.phone) > .wn-world > .wn-dust {
   top: var(--colhead-h);
+  height: calc(100% - var(--colhead-h));
 }
 .sess-list > .wn-world > .wn-dust {
   top: calc(var(--dockbar-h) + 1px);
+  height: calc(100% - var(--dockbar-h) - 1px);
 }
 [data-winter~='wood'] .sess-head,
 [data-winter~='snow'] .sess-head {
   background: var(--bg-1);
   position: relative;
 }
-.wn-edges {
-  inset: 0 1px 110px;
+.wn-dust.wn-edges {
+  top: 0;
+  bottom: 110px;
+  width: 28px;
+  height: calc(100% - 110px);
   z-index: 1;
   opacity: 0.84;
 }
-.wn-dust i {
-  position: absolute;
-  display: block;
-  top: -14px;
-  height: calc(100% + 24px);
-  width: 0;
-  animation: wn-drop linear infinite;
-  color: #ebf8ff;
-  line-height: 0;
+.wn-dust.wn-edge-left {
+  left: 1px;
+  right: auto;
 }
-.wn-dust b {
-  display: block;
-  animation: wn-drift 5.2s ease-in-out infinite alternate;
-}
-.wn-dust b:empty {
-  border-radius: 100%;
-  background: #dfedf7;
-  box-shadow: 0 0 3px #a5d5ff44;
-}
-@keyframes wn-drop {
-  to {
-    transform: translateY(100%);
-  }
-}
-@keyframes wn-drift {
-  from {
-    transform: translateX(calc(-1 * var(--wind))) rotate(-12deg);
-  }
-  to {
-    transform: translateX(var(--wind)) rotate(90deg);
-  }
+.wn-dust.wn-edge-right {
+  left: auto;
+  right: 1px;
 }
 
 html:not([data-winter~='wood']) .wn-land:not(.wn-thumb),
@@ -233,11 +214,8 @@ html:not([data-winter~='snow']) .wn-dust {
 }
 
 /* Motion off (explicit switch or system reduced motion) */
-[data-wnmotion='off'] :is(.wn-dust i, .wn-dust b, .wn-lights i) {
+[data-wnmotion='off'] .wn-lights i {
   animation: none;
-}
-[data-wnmotion='off'] .wn-dust i {
-  top: var(--still);
 }
 [data-wnmotion='off'] :is(.wf-scene, .wf-scene-check) {
   transition: none !important;
@@ -257,13 +235,8 @@ html:not([data-winter~='snow']) .wn-dust {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .wn-dust i,
-  .wn-dust b,
   .wn-lights i {
     animation: none;
-  }
-  .wn-dust i {
-    top: var(--still);
   }
   :is(.wf-scene, .wf-scene-check) {
     transition: none !important;

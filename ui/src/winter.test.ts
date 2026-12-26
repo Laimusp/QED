@@ -31,10 +31,21 @@ import {
   winterTokens,
 } from './lib/winter';
 import { WINTER_BOARD_FADE, WINTER_SESSION_FADE } from './lib/winterArt';
+import {
+  SNOW_EDGE_WIDTH,
+  SNOW_MAX_DPR,
+  SNOW_MAX_DT_MS,
+  buildSnowFlakes,
+  clampSnowDpr,
+  clampSnowDt,
+  createSnowDriver,
+  snowEdgeFade,
+  snowFlakePose,
+} from './lib/winterSnow';
 import { Brand } from './components/Brand';
 import { Header } from './components/Header';
 import { SETTINGS_THEMES, ThemesView } from './components/Settings';
-import { WinterAppearance, WinterWorld } from './components/Winter';
+import { WinterAppearance, WinterDust, WinterWorld } from './components/Winter';
 import { resetStore } from './store';
 
 beforeEach(() => {
@@ -220,19 +231,46 @@ describe('winter components SSR markup', () => {
     expect(header).toContain('wn-lights');
   });
 
-  it('WinterWorld skips canvas when off and mounts canvas backdrop for Board and Sessions when enabled', () => {
+  it('WinterWorld skips canvas when off and mounts landscape and snowfall canvases independently when enabled', () => {
     expect(renderToStaticMarkup(createElement(WinterWorld))).toBe('');
     expect(renderToStaticMarkup(createElement(WinterWorld, { sessions: true }))).toBe('');
 
     setWinterEnabled(true);
     const board = renderToStaticMarkup(createElement(WinterWorld));
     expect(board).toContain('<canvas class="wn-land"');
+    expect(board).toContain('<canvas class="wn-dust"');
+    expect(board).not.toContain('<i>');
     const sess = renderToStaticMarkup(createElement(WinterWorld, { sessions: true }));
     expect(sess).toContain('<canvas class="wn-land"');
+    expect(sess).toContain('<canvas class="wn-dust"');
 
+    // Landscape off: wn-land unmounts while snowfall canvas stays mounted
     toggleWinterBit(16);
+    const snowOnlyBoard = renderToStaticMarkup(createElement(WinterWorld));
+    expect(snowOnlyBoard).not.toContain('wn-land');
+    expect(snowOnlyBoard).toContain('<canvas class="wn-dust"');
+
+    // Snowfall off too: zero canvases mounted
+    toggleWinterBit(4);
     expect(renderToStaticMarkup(createElement(WinterWorld))).not.toContain('<canvas');
     expect(renderToStaticMarkup(createElement(WinterWorld, { sessions: true }))).not.toContain('<canvas');
+  });
+
+  it('WinterDust renders zero nodes when disabled/inactive, one canvas on panels, and two narrow strips in chat', () => {
+    expect(renderToStaticMarkup(createElement(WinterDust))).toBe('');
+    expect(renderToStaticMarkup(createElement(WinterDust, { edges: true }))).toBe('');
+
+    setWinterEnabled(true);
+    expect(renderToStaticMarkup(createElement(WinterDust, { edges: true, active: false }))).toBe('');
+
+    const full = renderToStaticMarkup(createElement(WinterDust));
+    expect((full.match(/<canvas\b/g) ?? []).length).toBe(1);
+    expect(full).toContain('class="wn-dust"');
+
+    const chatEdges = renderToStaticMarkup(createElement(WinterDust, { edges: true, active: true }));
+    expect((chatEdges.match(/<canvas\b/g) ?? []).length).toBe(2);
+    expect(chatEdges).toContain('class="wn-dust wn-edges wn-edge-left"');
+    expect(chatEdges).toContain('class="wn-dust wn-edges wn-edge-right"');
   });
 
   it('WinterAppearance starts collapsed with live preview, four landscape cards and no demo controls', () => {
@@ -286,5 +324,216 @@ describe('winter components SSR markup', () => {
     expect(phoneOpen).toContain('aria-label="Назад к разделам настроек"');
     expect(phoneOpen).toContain('Зимний режим');
     expect(phoneOpen).toContain('Звук, когда сессия ждёт');
+  });
+});
+
+interface MockCanvasHandle {
+  canvas: HTMLCanvasElement;
+  setSize: (w: number, h: number) => void;
+  clearCount: () => number;
+  drawImageCalls: () => { x: number; y: number; w: number; h: number }[];
+  resetLog: () => void;
+}
+
+function makeMockCanvas(w: number, h: number): MockCanvasHandle {
+  let cw = w;
+  let ch = h;
+  let clears = 0;
+  let draws: { x: number; y: number; w: number; h: number }[] = [];
+  const ctx = {
+    globalAlpha: 1,
+    fillStyle: '',
+    setTransform: () => {},
+    clearRect: () => {
+      clears++;
+    },
+    save: () => {},
+    restore: () => {},
+    translate: () => {},
+    rotate: () => {},
+    drawImage: (_img: unknown, x: number, y: number, dw: number, dh: number) => {
+      draws.push({ x, y, w: dw, h: dh });
+    },
+    beginPath: () => {},
+    arc: () => {},
+    fill: () => {},
+  };
+  const canvas = {
+    width: 0,
+    height: 0,
+    get clientWidth() {
+      return cw;
+    },
+    get clientHeight() {
+      return ch;
+    },
+    getContext: (id: string) => (id === '2d' ? ctx : null),
+  } as unknown as HTMLCanvasElement;
+  return {
+    canvas,
+    setSize: (nw: number, nh: number) => {
+      cw = nw;
+      ch = nh;
+    },
+    clearCount: () => clears,
+    drawImageCalls: () => draws,
+    resetLog: () => {
+      clears = 0;
+      draws = [];
+    },
+  };
+}
+
+describe('Canvas 2D snowfall engine (T-403)', () => {
+  it('generates deterministic flake sets with 94/44/24 density and edge symmetry', () => {
+    const board = buildSnowFlakes('board');
+    const compact = buildSnowFlakes('compact');
+    const left = buildSnowFlakes('edge-left');
+    const right = buildSnowFlakes('edge-right');
+
+    expect(board.length).toBe(94);
+    expect(compact.length).toBe(44);
+    expect(left.length).toBe(12);
+    expect(right.length).toBe(12);
+    expect(board.filter((f) => f.big).length).toBe(9);
+    expect(compact.filter((f) => f.big).length).toBe(4);
+    expect(left.filter((f) => f.big).length).toBe(1);
+    expect(right.filter((f) => f.big).length).toBe(1);
+
+    for (const f of [...left, ...right]) {
+      expect(f.x).toBeGreaterThanOrEqual(1);
+      expect(f.x).toBeLessThanOrEqual(11);
+      expect(f.wind).toBe(2);
+      // Both static and moving edge poses stay inside the narrow strip
+      const poseL = snowFlakePose(f, 'edge-left', SNOW_EDGE_WIDTH, 600, 0, true);
+      const poseR = snowFlakePose(f, 'edge-right', SNOW_EDGE_WIDTH, 600, 0, true);
+      expect(poseL.x).toBeGreaterThan(0);
+      expect(poseL.x).toBeLessThan(SNOW_EDGE_WIDTH);
+      expect(poseR.x).toBeGreaterThan(0);
+      expect(poseR.x).toBeLessThan(SNOW_EDGE_WIDTH);
+    }
+  });
+
+  it('computes 6% top and 3% bottom alpha fades and clamps dpr <= 2 and dt <= 50 ms', () => {
+    expect(snowEdgeFade(0, 1000)).toBe(0);
+    expect(snowEdgeFade(-5, 1000)).toBe(0);
+    expect(snowEdgeFade(30, 1000)).toBeCloseTo(0.5, 5);
+    expect(snowEdgeFade(60, 1000)).toBe(1);
+    expect(snowEdgeFade(500, 1000)).toBe(1);
+    expect(snowEdgeFade(970, 1000)).toBe(1);
+    expect(snowEdgeFade(985, 1000)).toBeCloseTo(0.5, 5);
+    expect(snowEdgeFade(1000, 1000)).toBe(0);
+    expect(snowEdgeFade(1005, 1000)).toBe(0);
+
+    expect(clampSnowDpr(0.5)).toBe(1);
+    expect(clampSnowDpr(1)).toBe(1);
+    expect(clampSnowDpr(1.5)).toBe(1.5);
+    expect(clampSnowDpr(3)).toBe(SNOW_MAX_DPR);
+    expect(clampSnowDpr(Number.NaN)).toBe(1);
+
+    expect(clampSnowDt(-10)).toBe(0);
+    expect(clampSnowDt(16)).toBe(16);
+    expect(clampSnowDt(5000)).toBe(SNOW_MAX_DT_MS);
+  });
+
+  it('shared rAF driver caps dpr/dt, pauses on motion-off, hidden tab, and 0x0 size, and paints deterministic still frames', () => {
+    let hidden = false;
+    let motionOff = false;
+    let dpr = 3;
+    let nextId = 1;
+    const hooks: { frame: ((ts: number) => void) | null; env: (() => void) | null } = { frame: null, env: null };
+    let pendingId = 0;
+    let cancelled = 0;
+    let unsubCalled = 0;
+    const fakeSprites = { crystal: {} as CanvasImageSource, dot: {} as CanvasImageSource };
+
+    const driver = createSnowDriver({
+      isHidden: () => hidden,
+      isMotionOff: () => motionOff,
+      getDpr: () => dpr,
+      requestFrame: (cb) => {
+        pendingId = nextId++;
+        hooks.frame = cb;
+        return pendingId;
+      },
+      cancelFrame: (id) => {
+        if (id === pendingId) {
+          hooks.frame = null;
+          pendingId = 0;
+          cancelled++;
+        }
+      },
+      getSprites: () => fakeSprites,
+      subscribeEnv: (onChange) => {
+        hooks.env = onChange;
+        return () => {
+          unsubCalled++;
+        };
+      },
+    });
+
+    const board = makeMockCanvas(1000, 600);
+    const detachBoard = driver.attach(board.canvas, 'board');
+    expect(driver.surfaceCount()).toBe(1);
+    expect(driver.isRunning()).toBe(true);
+    // dpr=3 capped at 2
+    expect(board.canvas.width).toBe(2000);
+    expect(board.canvas.height).toBe(1200);
+    expect(board.clearCount()).toBe(1);
+
+    // First frame establishes baseline (dt = 0); second frame after 5000 ms jump is clamped to 50 ms
+    hooks.frame?.(1000);
+    expect(driver.getElapsed()).toBe(0);
+    hooks.frame?.(6000);
+    expect(driver.getElapsed()).toBeCloseTo(0.05, 6);
+
+    // Turning motion off cancels rAF and paints deterministic still frame
+    board.resetLog();
+    motionOff = true;
+    hooks.env?.();
+    expect(driver.isRunning()).toBe(false);
+    expect(cancelled).toBe(1);
+    expect(board.clearCount()).toBe(1);
+    const stillDraws1 = board.drawImageCalls();
+    expect(stillDraws1.length).toBeGreaterThan(50);
+
+    // Repeating still sync yields exact same flake coordinates
+    board.resetLog();
+    driver.sync();
+    expect(board.drawImageCalls()).toEqual(stillDraws1);
+    expect(driver.isRunning()).toBe(false);
+
+    // Re-enabling motion resumes rAF; hiding tab pauses rAF without jumping elapsed on return
+    motionOff = false;
+    hooks.env?.();
+    expect(driver.isRunning()).toBe(true);
+    hidden = true;
+    hooks.env?.();
+    expect(driver.isRunning()).toBe(false);
+    hidden = false;
+    hooks.env?.();
+    expect(driver.isRunning()).toBe(true);
+    hooks.frame?.(99000);
+    expect(driver.getElapsed()).toBeCloseTo(0.05, 6); // first frame after resume has dt = 0
+
+    // Resizing canvas to 0x0 releases backing store and pauses rAF
+    board.setSize(0, 0);
+    driver.resize(board.canvas);
+    expect(board.canvas.width).toBe(0);
+    expect(board.canvas.height).toBe(0);
+    expect(driver.isRunning()).toBe(false);
+
+    // Restoring non-zero size resumes rAF and redraws
+    board.setSize(800, 500);
+    driver.resize(board.canvas);
+    expect(board.canvas.width).toBe(1600);
+    expect(board.canvas.height).toBe(1000);
+    expect(driver.isRunning()).toBe(true);
+
+    // Detaching last surface stops rAF and removes global listeners
+    detachBoard();
+    expect(driver.surfaceCount()).toBe(0);
+    expect(driver.isRunning()).toBe(false);
+    expect(unsubCalled).toBe(1);
   });
 });
