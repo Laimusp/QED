@@ -529,4 +529,56 @@ describe('Antigravity profile serialization, cache and subagent isolation (T-275
       dropServerProfile(serverHome, env);
     }
   }, 45_000);
+
+  it('T-393: read-only subagent profile enables non-workspace read and disables terminal sandbox while enforcing hooks.json and blocking writes/secrets', async () => {
+    const repo = path.join(tmp, 'proj-t393');
+    const outside = path.join(tmp, 'outside-t393');
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    const outsideFile = path.join(outside, 'notes.txt');
+    const envFile = path.join(repo, '.env');
+    fs.writeFileSync(outsideFile, 'external notes\n');
+    fs.writeFileSync(envFile, 'SECRET=1\n');
+
+    const ro = await prepareSubagentProfile('sub-t393-ro', { cwd: repo, ownerGemini, qedSkills, env, readOnly: true, accessLevel: 'read-only' });
+    const settings = JSON.parse(fs.readFileSync(path.join(ro.dataDir, 'settings.json'), 'utf8')) as Record<string, unknown>;
+    const cfg = JSON.parse(fs.readFileSync(path.join(ro.geminiDir, 'config', 'config.json'), 'utf8')) as { userSettings: Record<string, unknown> };
+    expect(settings.toolPermission).toBeUndefined();
+    expect(settings.allowNonWorkspaceAccess).toBe(true);
+    expect(cfg.userSettings.permissionPreset).toBe('AGENT_PERMISSION_PRESET_REQUEST_REVIEW');
+    expect(cfg.userSettings.autoExecutionPolicy).toBe('CASCADE_COMMANDS_AUTO_EXECUTION_OFF');
+    expect(cfg.userSettings.nonWorkspaceFileAccessPolicy).toBe('AGENT_SETTING_POLICY_ALLOW');
+    expect(cfg.userSettings.enableTerminalSandbox).toBe(false);
+    expect(JSON.parse(fs.readFileSync(path.join(ro.geminiDir, 'config', 'mcp_config.json'), 'utf8'))).toEqual({ mcpServers: {} });
+    expect(() => requireReadOnlyHooks(ro.geminiDir)).not.toThrow();
+
+    // Real installed readonly-hook switches cleanly on QED_SUBAGENT_ACCESS=read-only vs sandbox
+    const command: string = JSON.parse(fs.readFileSync(path.join(ro.geminiDir, 'config', 'hooks.json'), 'utf8'))['qed-readonly'].PreToolUse[0].hooks[0].command;
+    const run = (name: string, args: Record<string, unknown>, extraEnv: NodeJS.ProcessEnv) =>
+      new Promise<{ decision?: string; reason?: string }>((resolve, reject) => {
+        const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+        delete cleanEnv.QED_CWD;
+        delete cleanEnv.QED_REPO;
+        delete cleanEnv.QED_READ_AUTO_EXEC;
+        delete cleanEnv.QED_SUBAGENT_ACCESS;
+        const child = exec(
+          command,
+          { cwd: repo, env: { ...cleanEnv, ...extraEnv }, encoding: 'utf8', windowsHide: true, timeout: 20_000 },
+          (err, stdout) => (err ? reject(err) : resolve(JSON.parse(stdout) as { decision?: string; reason?: string })),
+        );
+        child.stdin!.end(JSON.stringify({ hookEventName: 'PreToolUse', toolCall: { name, args } }));
+      });
+
+    const res = await Promise.all([
+      run('read_file', { AbsolutePath: outsideFile }, { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'read-only' }),
+      run('run_command', { CommandLine: 'python -c "print(1)"' }, { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'read-only', QED_READ_AUTO_EXEC: '1' }),
+      run('run_command', { CommandLine: 'python -c "print(1)"' }, { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'read-only', QED_READ_AUTO_EXEC: '0' }),
+      run('write_file', { TargetFile: outsideFile, Content: 'no' }, { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'read-only', QED_READ_AUTO_EXEC: '1' }),
+      run('read_file', { AbsolutePath: envFile }, { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'read-only' }),
+      run('run_command', { CommandLine: 'python -c "open(\'.env\').read()"' }, { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'read-only', QED_READ_AUTO_EXEC: '1' }),
+      run('read_file', { AbsolutePath: outsideFile }, { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'sandbox' }),
+      run('run_command', { CommandLine: 'python -c "print(1)"' }, { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'sandbox', QED_READ_AUTO_EXEC: '1' }),
+    ]);
+    expect(res.map((r) => r.decision)).toEqual(['allow', 'allow', 'deny', 'deny', 'deny', 'deny', 'deny', 'deny']);
+  }, 45_000);
 });

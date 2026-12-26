@@ -13,7 +13,7 @@ import type { SessionPermission } from '../../shared/api.js';
 import { checkCodexApprovalWrite, type HomeGuardContext, type HomeGuardResult } from '../../shared/homeguard.js';
 import { shorten } from '../../shared/labels.js';
 import { TITLE_MAX, clip, relPath, toolTitle } from '../chat/parse.js';
-import { isReadOnlyCodexCommand } from '../readonly-policy.js';
+import { isReadOnlyCodexCommand, isSafeCodexReadOnlyCommand, isSafeExternalReadPath, type RestrictedSubagentAccess } from '../readonly-policy.js';
 import { unwrapShell } from './items.js';
 import type { CodexSandbox } from './policy.js';
 import type { ServerRequest } from './rpc.js';
@@ -181,10 +181,14 @@ export function checkCodexApprovalHomeGuard(
 }
 
 /**
- * Strict read-only auto-approval check: only allowlisted read-only commands without stdin input,
- * network escalation, or additional permissions may pass in `read-only` mode.
+ * Strict read-only auto-approval check (Level 3 `sandbox` / legacy `plan`): only allowlisted read-only commands
+ * inside `cwd` (when provided) without stdin input, network escalation, or additional permissions may pass.
  */
-export function canAutoApproveInReadOnly(method: CodexApprovalMethod, params: unknown): boolean {
+export function canAutoApproveInReadOnly(
+  method: CodexApprovalMethod,
+  params: unknown,
+  opts: { cwd?: string } = {},
+): boolean {
   if (method !== 'item/commandExecution/requestApproval' && method !== 'execCommandApproval') return false;
   const p = obj(params);
   if (method === 'item/commandExecution/requestApproval') {
@@ -194,7 +198,72 @@ export function canAutoApproveInReadOnly(method: CodexApprovalMethod, params: un
     if (p.additionalPermissions && !sanitizeGrantedPermissions(p.additionalPermissions).empty) return false;
     if (!hasAcceptDecision(p)) return false;
   }
-  return isReadOnlyCodexCommand(p);
+  return isReadOnlyCodexCommand(p, opts.cwd);
+}
+
+/** True when a requested `PermissionProfile` (`additionalPermissions` / `permissions`) only asks for safe non-sensitive read access. */
+function isReadOnlyPermissionProfile(raw: unknown, cwd?: string): { allowed: boolean; empty: boolean } {
+  const { granted, empty } = sanitizeGrantedPermissions(raw);
+  if (empty) return { allowed: true, empty: true };
+  if (granted.network !== undefined) return { allowed: false, empty: false };
+  const fs = obj(granted.fileSystem);
+  if (Array.isArray(fs.write) && fs.write.length > 0) return { allowed: false, empty: false };
+  const reads = Array.isArray(fs.read) ? (fs.read as string[]) : [];
+  for (const r of reads) {
+    if (!isSafeExternalReadPath(r, cwd, { allowGlob: true })) return { allowed: false, empty: false };
+  }
+  const entries = Array.isArray(fs.entries) ? (fs.entries as Array<Record<string, unknown>>) : [];
+  for (const e of entries) {
+    if (e.access === 'write') return { allowed: false, empty: false };
+    if (e.access === 'read') {
+      const po = obj(e.path);
+      const target = po.type === 'path' ? str(po.path) : po.type === 'glob_pattern' ? str(po.pattern) : '';
+      if (!target || !isSafeExternalReadPath(target, cwd, { allowGlob: true })) return { allowed: false, empty: false };
+    }
+  }
+  return { allowed: true, empty: false };
+}
+
+/**
+ * Evaluates a Codex approval request under a restricted subagent level (T-393):
+ * - Level 3 (`sandbox`): allows ONLY clean allowlisted read-only commands inside `cwd`; denies everything else.
+ * - Level 2 (`read-only`): ALWAYS denies `apply_patch` / file changes, write/network permissions, and commands
+ *   targeting sensitive secret files; allows Python/analysis commands and non-sensitive read permissions automatically
+ *   when owner policy is `full` (`allowFull: true`), or holds them for human approval (`ask`) in `safe` mode.
+ */
+export function classifyCodexReadOnlyApproval(
+  method: CodexApprovalMethod,
+  params: unknown,
+  opts: { level: RestrictedSubagentAccess; cwd?: string; allowFull: boolean },
+): 'approve' | 'ask' | 'deny' {
+  if (opts.level === 'sandbox') {
+    return canAutoApproveInReadOnly(method, params, { cwd: opts.cwd }) ? 'approve' : 'deny';
+  }
+  // Level 2 (`read-only`): direct file edits / apply_patch are unconditionally blocked.
+  if (method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval') {
+    return 'deny';
+  }
+  const p = obj(params);
+  if (method === 'item/permissions/requestApproval') {
+    const check = isReadOnlyPermissionProfile(p.permissions, opts.cwd);
+    if (check.empty || !check.allowed) return 'deny';
+    return opts.allowFull ? 'approve' : 'ask';
+  }
+  if (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval') {
+    if (method === 'item/commandExecution/requestApproval') {
+      const kind = str(p.kind);
+      if (kind && kind !== 'command') return 'deny';
+      if (p.networkApprovalContext) return 'deny';
+      if (p.additionalPermissions) {
+        const extra = isReadOnlyPermissionProfile(p.additionalPermissions, opts.cwd);
+        if (!extra.allowed) return 'deny';
+      }
+      if (!hasAcceptDecision(p)) return 'deny';
+    }
+    if (!isSafeCodexReadOnlyCommand(p, opts.cwd)) return 'deny';
+    return opts.allowFull ? 'approve' : 'ask';
+  }
+  return 'deny';
 }
 
 /** Extracts file paths and diffs from a v2 `fileChange` item or `item/fileChange/patchUpdated` changes array. */

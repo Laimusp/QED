@@ -3,7 +3,7 @@
  * (`qed codex-host` in the pty, the thread once the app-server answers) and what the App asks of a live one — the
  * code app.ts and sessions.ts ran for `agent === 'codex'` before, with no change of behaviour.
  */
-import { SUBAGENT_DEPTH_MAX, isCodexEffort, profileAgent, profileCodexEffort, profileLayoutSwitch, profileSendMode, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
+import { SUBAGENT_DEPTH_MAX, isCodexEffort, profileAgent, profileCodexEffort, profileLayoutSwitch, profileSendMode, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
 import { resolveStorageDirs } from '../../shared/homeguard.js';
 import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
 import type { SessionFile } from '../../shared/schema.js';
@@ -89,7 +89,8 @@ export class CodexDriver implements AgentDriver {
   async spawn(app: App, root: string, info: SessionInfo, opts: DrivenLaunch, who: string): Promise<boolean> {
     const id = info.session_id;
     const chosen = readSettings(app.settingsFile);
-    const sandbox = allowedCodexSandbox(chosen, opts.sandbox === 'read-only');
+    const accessLevel: SubagentAccessLevel = opts.accessLevel ?? (opts.sandbox === 'read-only' ? 'sandbox' : 'full');
+    const sandbox = allowedCodexSandbox(chosen, accessLevel !== 'full');
     const full = sandbox === 'danger-full-access';
     info.agent = 'codex';
     const was = opts.was ?? null;
@@ -164,7 +165,7 @@ export class CodexDriver implements AgentDriver {
       }
     }
     app.sessions.register(info, root);
-    this.sessions.create(id, port, { sandbox });
+    this.sessions.create(id, port, { sandbox, ...(info.parent_session ? { accessLevel } : {}) });
     try {
       const launch = hostLaunch(spec);
       const { pid } = app.pty.spawn({ id, file: launch.file, args: launch.args, cwd: info.cwd, env, cols: info.cols, rows: info.rows, meta: app.ptyMeta(id) });
@@ -197,6 +198,7 @@ export class CodexDriver implements AgentDriver {
         customDelivery,
         boardSubagents,
         { dirs: typeof app.storageDirs === 'function' ? app.storageDirs(chosen) : resolveStorageDirs(chosen), protectHomeRoot: chosen.protect_home_root !== false },
+        info.parent_session ? accessLevel : undefined,
       ),
       { thread, prompt: out?.text, onPromptFailed: out?.rollback },
     ).catch((e: unknown) => {
@@ -311,8 +313,8 @@ export class CodexDriver implements AgentDriver {
     await this.sessions.get(id)?.hook(event, extra);
   }
 
-  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void; sandbox?: CodexSandbox }): void {
-    const opts = o.sandbox ? { sandbox: o.sandbox } : undefined;
+  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void; sandbox?: CodexSandbox; accessLevel?: SubagentAccessLevel }): void {
+    const opts = o.sandbox || o.accessLevel ? { ...(o.sandbox ? { sandbox: o.sandbox } : {}), ...(o.accessLevel ? { accessLevel: o.accessLevel } : {}) } : undefined;
     // the session first: the chat opened next binds to it, and the rejoin carries the chat over to its connection
     this.sessions.create(id, port, opts);
     o.openChat();

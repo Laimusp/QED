@@ -34,6 +34,7 @@ export const SCRUB_ENV_KEYS = [
   // …nor pass subagent flags of a parent child session to unrelated sessions
   'QED_SUBAGENT',
   'QED_SUBAGENT_DEPTH',
+  'QED_SUBAGENT_ACCESS',
   // …nor tie a chat without a task to its own task (a task session gets QED_TASK anew from sessionEnvFor)
   'QED_TASK',
   'QED_CWD',

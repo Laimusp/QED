@@ -8,6 +8,10 @@ import { fileURLToPath } from 'node:url';
 
 const DENY_REASON =
   'Разрешено только чтение. Используй read_file, grep_search или простую команду чтения без блоков { } и перенаправлений.';
+const READONLY_DENY_REASON =
+  'Режим «только чтение»: правка, запись и удаление файлов, инструменты MCP и чтение секретных файлов запрещены. Используй инструменты чтения или скрипты анализа строго на чтение.';
+const READONLY_NO_SHELL_REASON =
+  'Режим «только чтение»: запуск команд оболочки отключён без полного доступа в настройках доски. Используй инструменты чтения файлов.';
 
 export interface AgyReadOnlyHookOutput {
   decision: 'allow' | 'deny';
@@ -34,23 +38,38 @@ export function resolveReadOnlyHookCwd(
   return env.QED_CWD?.trim() || env.QED_REPO?.trim() || payloadCwd(payload) || processCwd;
 }
 
-/** Evaluates one Antigravity PreToolUse JSON payload in fail-closed read-only mode. */
+/** Evaluates one Antigravity PreToolUse JSON payload in fail-closed read-only or sandbox mode (T-336, T-380, T-393). */
 export async function evaluateAgyReadOnlyHook(
   stdinText: string,
   env: NodeJS.ProcessEnv = process.env,
   processCwd: string = process.cwd(),
 ): Promise<AgyReadOnlyHookOutput> {
+  const accessLevel: 'read-only' | 'sandbox' = env.QED_SUBAGENT_ACCESS === 'read-only' ? 'read-only' : 'sandbox';
+  const allowShell = env.QED_READ_AUTO_EXEC !== '0';
   let allow = false;
+  let toolName = '';
   try {
     const { isReadOnlyAgyTool } = await import('../readonly-policy.js');
     const payload = JSON.parse(stdinText.replace(/^\u{FEFF}/u, '')) as unknown;
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const tc = (payload as Record<string, unknown>).toolCall;
+      if (tc && typeof tc === 'object' && !Array.isArray(tc) && typeof (tc as Record<string, unknown>).name === 'string') {
+        toolName = ((tc as Record<string, unknown>).name as string).trim();
+      }
+    }
     const cwd = resolveReadOnlyHookCwd(payload, env, processCwd);
-    const allowShell = env.QED_READ_AUTO_EXEC !== '0';
-    allow = isReadOnlyAgyTool(payload, cwd, { allowShell });
+    allow = isReadOnlyAgyTool(payload, cwd, { allowShell, accessLevel });
   } catch {
     // Invalid input, a broken pipe or an unavailable policy must never grant access.
   }
-  return allow ? { decision: 'allow' } : { decision: 'deny', reason: DENY_REASON };
+  if (allow) return { decision: 'allow' };
+  const reason =
+    accessLevel === 'read-only'
+      ? toolName === 'run_command' && !allowShell
+        ? READONLY_NO_SHELL_REASON
+        : READONLY_DENY_REASON
+      : DENY_REASON;
+  return { decision: 'deny', reason };
 }
 
 function isMainModule(metaUrl: string): boolean {

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { SUBAGENT_READONLY_WARNING } from '../../shared/api.js';
 import { QED_RULES, SUBAGENT_READONLY_RULE, SUBAGENT_RULES, agyMcpServersFor, dropHostFiles, hostEnv, portFile, qedAgyMcpServers, readHostPort, sessionParams, systemPrompt, writeHostSpec } from './launch.js';
 import { hostTokenHash, readSpec } from './host.js';
 import { prepareSubagentProfile } from './profile.js';
@@ -162,5 +163,36 @@ describe('Antigravity launch systemPrompt and style priority (T-276)', () => {
     dropHostFiles(id, qedEnv);
     expect(fs.existsSync(spec2Path)).toBe(false);
     expect(fs.existsSync(spec2.portFile!)).toBe(false);
+  });
+
+  it('T-393: Level 2 (read-only) omits --sandbox and --dangerously-skip-permissions while keeping hooks requirement and Python warning', async () => {
+    const qedEnv = { ...process.env, QED_HOME: dir };
+    const roParams = sessionParams({ cwd, answer_style: 'adhd', parent_session: 'parent-1' }, home, { readOnly: true, accessLevel: 'read-only' });
+    expect(roParams.readOnly).toBe(true);
+    expect(roParams.accessLevel).toBe('read-only');
+    expect(roParams.systemPrompt).toContain(SUBAGENT_READONLY_WARNING);
+    expect(roParams.systemPrompt).not.toContain(SUBAGENT_READONLY_RULE);
+
+    const sbParams = sessionParams({ cwd, answer_style: 'adhd', parent_session: 'parent-1' }, home, { readOnly: true, accessLevel: 'sandbox' });
+    expect(sbParams.readOnly).toBe(true);
+    expect(sbParams.accessLevel).toBe('sandbox');
+    expect(sbParams.systemPrompt).toContain(SUBAGENT_READONLY_RULE);
+
+    const { geminiDir } = await prepareSubagentProfile('test-sub-l2', { cwd, env: qedEnv, ownerGemini: home, qedSkills: home, readOnly: true, accessLevel: 'read-only' });
+    const l2SpecPath = writeHostSpec('test-sub-l2', 45125, cwd, qedEnv, undefined, { geminiDir, headless: true, readOnly: true, accessLevel: 'read-only', readAutoExec: true });
+    try {
+      const l2Spec = readSpec(l2SpecPath);
+      expect(l2Spec.readOnly).toBe(true);
+      expect(l2Spec.accessLevel).toBe('read-only');
+      expect(l2Spec.readAutoExec).toBe(true);
+      expect(l2Spec.acp.args).not.toContain('--sandbox');
+      expect(l2Spec.acp.args).not.toContain('--dangerously-skip-permissions');
+      expect(l2Spec.acp.args).toContain(geminiDir);
+      // Missing readonly hooks still fails closed even in Level 2
+      fs.writeFileSync(path.join(geminiDir, 'config', 'hooks.json'), '{}');
+      expect(() => writeHostSpec('test-sub-l2', 45125, cwd, qedEnv, undefined, { geminiDir, readOnly: true, accessLevel: 'read-only' })).toThrow(/Проверка команд/);
+    } finally {
+      fs.rmSync(l2SpecPath, { force: true });
+    }
   });
 });

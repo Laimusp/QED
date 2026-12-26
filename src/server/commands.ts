@@ -144,7 +144,7 @@ export function register(program: Command): void {
     .option('--text <text>', 'задача текстом')
     .option('--no-prompt', 'без инструкций профиля — только его модель')
     .option('--effort <уровень>', 'глубина размышлений агента: low, medium, high, xhigh, max (у моделей провайдеров ещё off, minimal)')
-    .option('--mode <режим>', 'права из настроек, если не указано иначе: default, acceptEdits, plan, bypassPermissions, dontAsk (у Codex и Antigravity plan — только чтение)')
+    .option('--mode <режим>', 'уровень прав субагента: без флага или full — права из настроек доски; read-only — без инструментов записи, открыто чтение внешних путей и Python; sandbox (или plan) — строгая песочница в рабочей папке без Python; для Claude Code также default, acceptEdits, bypassPermissions, dontAsk')
     .option('--resume <разговор>', 'продолжить разговор агента: номер из строки «разговор агента …» прошлого запуска')
     .option('--timeout <мин>', 'сколько ждать ответа, минут (по умолчанию 60)')
     .option('--json', 'итог в JSON')

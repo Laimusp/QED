@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { QED_BOARD_SUBAGENT_RULE, QED_MCP_SERVER_NAME, QED_MCP_TOOLS, SUBAGENT_DEPTH_MAX, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
+import { QED_BOARD_SUBAGENT_RULE, QED_MCP_SERVER_NAME, QED_MCP_TOOLS, SUBAGENT_DEPTH_MAX, SUBAGENT_READONLY_WARNING, SUBAGENT_SANDBOX_RULE, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
 import { storageRoutingRule, type ResolvedStorageDirs } from '../../shared/homeguard.js';
 import { selfCommand } from '../../shared/self.js';
 import { writeFileAtomic } from '../../shared/store.js';
@@ -245,10 +245,18 @@ export function threadParams(
   customDelivery = false,
   boardSubagents = true,
   storage?: CodexStorageInstructionOptions,
+  accessLevel?: SubagentAccessLevel,
 ): ThreadParams {
   // live child subagents return detailed technical answers to their parent rather than owner-facing answer styles
   const canSubagent = sandbox !== 'read-only' && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
+  const accessRule =
+    info.parent_session && accessLevel === 'read-only'
+      ? SUBAGENT_READONLY_WARNING
+      : info.parent_session && accessLevel === 'sandbox'
+        ? SUBAGENT_SANDBOX_RULE
+        : undefined;
   const parts = [
+    accessRule,
     info.parent_session
       ? boardSubagents && canSubagent
         ? QED_BOARD_SUBAGENT_RULE

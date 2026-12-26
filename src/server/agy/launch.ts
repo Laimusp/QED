@@ -6,7 +6,7 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { QED_MCP_SERVER_NAME, QED_BOARD_SUBAGENT_RULE, SUBAGENT_DEPTH_MAX, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
+import { QED_MCP_SERVER_NAME, QED_BOARD_SUBAGENT_RULE, SUBAGENT_DEPTH_MAX, SUBAGENT_READONLY_WARNING, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
 import { QED_OWNER_HOME_ENV, realUserHome } from '../../shared/homeguard.js';
 import { AGY_APP_DATA_DIR, agyMainGeminiDir, agyMainHome } from '../../shared/agypaths.js';
 import { selfCommand } from '../../shared/self.js';
@@ -65,15 +65,27 @@ export function agyLogFile(id: string, env: NodeJS.ProcessEnv = process.env): st
 }
 
 /** In agy 1.6 even reject_once cancels sibling reads. Filter calls inside the child before ACP approval. */
-export function acpArgs(env: NodeJS.ProcessEnv = process.env, geminiDir?: string, opts?: { readOnly?: boolean; fullAccess?: boolean }): string[] {
-  if (opts?.readOnly && geminiDir) requireReadOnlyHooks(geminiDir);
+export function acpArgs(
+  env: NodeJS.ProcessEnv = process.env,
+  geminiDir?: string,
+  opts?: { readOnly?: boolean; fullAccess?: boolean; accessLevel?: SubagentAccessLevel },
+): string[] {
+  const level: SubagentAccessLevel = opts?.accessLevel ?? (opts?.readOnly ? 'sandbox' : 'full');
+  const readOnly = level !== 'full';
+  if (readOnly && geminiDir) requireReadOnlyHooks(geminiDir);
+  const modeArgs =
+    level === 'full' && opts?.fullAccess
+      ? ['--dangerously-skip-permissions']
+      : level === 'read-only'
+        ? []
+        : ['--sandbox'];
   return [
     'acp',
     '--gemini-dir',
     geminiDir ?? agyMainGeminiDir(env),
     '--app-data-dir',
     AGY_APP_DATA_DIR,
-    opts?.fullAccess && !opts.readOnly ? '--dangerously-skip-permissions' : '--sandbox',
+    ...modeArgs,
   ];
 }
 
@@ -99,15 +111,19 @@ export interface HostSpecOptions {
   headless?: boolean;
   /** Keep the host's read-only policy as a second check for unexpected ACP requests. */
   readOnly?: boolean;
-  /** T-349: true only when owner policy is `full`, permitting verified in-scope read-only shell commands in `readOnly` mode. */
+  /** T-393: three-level access mode (`full`, `read-only`, `sandbox`); `readOnly: true` without this defaults to `sandbox`. */
+  accessLevel?: SubagentAccessLevel;
+  /** T-349: true only when owner policy is `full`, permitting allowed shell commands in restricted mode. */
   readAutoExec?: boolean;
 }
 
 /** Writes the host's spec with a fresh 32-byte auth token (0600 on POSIX): returns its path. */
 export function writeHostSpec(id: string, port: number, cwd: string, env: NodeJS.ProcessEnv = process.env, conversation?: string, opts: HostSpecOptions = {}): string {
   const c = agyCommand(env);
-  const home = !opts.headless && !opts.readOnly ? opts.serverHome : undefined;
-  const fullAccess = opts.fullAccess === true && !opts.readOnly;
+  const accessLevel: SubagentAccessLevel = opts.accessLevel ?? (opts.readOnly ? 'sandbox' : 'full');
+  const readOnly = accessLevel !== 'full';
+  const home = !opts.headless && !readOnly ? opts.serverHome : undefined;
+  const fullAccess = opts.fullAccess === true && !readOnly;
   const spec: AgyHostSpec = {
     fullAccess,
     port,
@@ -117,11 +133,11 @@ export function writeHostSpec(id: string, port: number, cwd: string, env: NodeJS
     conversation,
     log: agyLogFile(id, env),
     cwd,
-    acp: { file: c.file, args: [...c.pre, ...acpArgs(env, opts.geminiDir, { readOnly: opts.readOnly, fullAccess })] },
-    tui: opts.headless || opts.readOnly ? null : tuiCommand(env, home ?? opts.homeDir, fullAccess),
+    acp: { file: c.file, args: [...c.pre, ...acpArgs(env, opts.geminiDir, { readOnly, fullAccess, accessLevel })] },
+    tui: opts.headless || readOnly ? null : tuiCommand(env, home ?? opts.homeDir, fullAccess),
     ...(home ? { server: { home, args: [...c.pre, ...(fullAccess ? ['--dangerously-skip-permissions'] : []), 'server', 'run'], provider: !!opts.provider } } : {}),
-    ...(opts.readOnly ? { readOnly: true } : {}),
-    ...(opts.readOnly && opts.readAutoExec ? { readAutoExec: true } : {}),
+    ...(readOnly ? { readOnly: true, accessLevel } : {}),
+    ...(readOnly && opts.readAutoExec ? { readAutoExec: true } : {}),
   };
   const dir = agyHostDir(env);
   fs.mkdirSync(dir, { recursive: true, ...(process.platform !== 'win32' ? { mode: 0o700 } : {}) });
@@ -235,16 +251,23 @@ export const SUBAGENT_READONLY_RULE =
 export function systemPrompt(
   info: Pick<SessionInfo, 'cwd' | 'answer_style' | 'parent_session' | 'subagent_depth'>,
   home?: string,
-  opts?: { readOnly?: boolean; profilePrompt?: string; rolesPrompt?: string; disabledSkills?: readonly OptionalSkillName[]; boardSubagents?: boolean },
+  opts?: { readOnly?: boolean; accessLevel?: SubagentAccessLevel; profilePrompt?: string; rolesPrompt?: string; disabledSkills?: readonly OptionalSkillName[]; boardSubagents?: boolean },
 ): string {
   const rules = projectRules(info.cwd);
   const profileBlock = opts?.profilePrompt?.trim() ? `Дополнительные инструкции профиля (QED):\n${opts.profilePrompt.trim()}` : '';
   const boardSubagents = opts?.boardSubagents !== false;
   if (info.parent_session) {
-    const canSubagent = !opts?.readOnly && boardSubagents && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
+    const level: SubagentAccessLevel = opts?.accessLevel ?? (opts?.readOnly ? 'sandbox' : 'full');
+    const canSubagent = level === 'full' && boardSubagents && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
+    const accessRule =
+      level === 'read-only'
+        ? SUBAGENT_READONLY_WARNING
+        : level === 'sandbox'
+          ? SUBAGENT_READONLY_RULE
+          : '';
     return [
       SUBAGENT_RULES,
-      opts?.readOnly ? SUBAGENT_READONLY_RULE : '',
+      accessRule,
       canSubagent ? QED_BOARD_SUBAGENT_RULE : '',
       rules && `Правила проекта (CLAUDE.md в корне папки):\n${rules}`,
       profileBlock,
@@ -278,12 +301,14 @@ export function agyMcpServersFor(
 export function sessionParams(
   info: Pick<SessionInfo, 'cwd' | 'answer_style' | 'parent_session' | 'subagent_depth'>,
   home?: string,
-  opts?: { readOnly?: boolean; profilePrompt?: string; rolesPrompt?: string; mcpServers?: readonly AgyMcpServer[]; disabledSkills?: readonly OptionalSkillName[]; boardSubagents?: boolean },
+  opts?: { readOnly?: boolean; accessLevel?: SubagentAccessLevel; profilePrompt?: string; rolesPrompt?: string; mcpServers?: readonly AgyMcpServer[]; disabledSkills?: readonly OptionalSkillName[]; boardSubagents?: boolean },
 ): AgySessionParams {
+  const level: SubagentAccessLevel = opts?.accessLevel ?? (opts?.readOnly ? 'sandbox' : 'full');
+  const readOnly = level !== 'full';
   return {
     cwd: info.cwd,
-    systemPrompt: systemPrompt(info, home, opts),
-    ...(opts?.readOnly ? { readOnly: true } : {}),
+    systemPrompt: systemPrompt(info, home, { ...opts, readOnly, accessLevel: level }),
+    ...(readOnly ? { readOnly: true, accessLevel: level } : {}),
     ...(opts?.mcpServers?.length ? { mcpServers: [...opts.mcpServers] } : {}),
   };
 }

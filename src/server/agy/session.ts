@@ -23,7 +23,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { AgyEffort, AgyModel, HookEvent, SessionAgyRequest, SessionInfo } from '../../shared/api.js';
+import type { AgyEffort, AgyModel, HookEvent, SessionAgyRequest, SessionInfo, SubagentAccessLevel } from '../../shared/api.js';
 import { agyMainData } from '../../shared/agypaths.js';
 import { AGY_EFFORT_LABEL, oneLine, shorten } from '../../shared/labels.js';
 import { LIMITS, awaitedWork, nowIso, stopAsk } from '../../shared/schema.js';
@@ -74,6 +74,8 @@ export interface AgySessionParams {
   systemPrompt?: string;
   /** Read-only child sessions enforce this in the isolated profile, independently of ACP mode. */
   readOnly?: boolean;
+  /** T-393: three-level subagent access level (`full`, `read-only`, `sandbox`). */
+  accessLevel?: SubagentAccessLevel;
   /** T-307: per-session MCP servers (QED built-in HTTP MCP bridge `/mcp?session=<id>`) */
   mcpServers?: readonly AgyMcpServer[];
 }
@@ -90,7 +92,7 @@ export interface AgyApp extends AgentHost {
   /** the env of the session's `qed hook` runs */
   hookEnv(info: SessionInfo): NodeJS.ProcessEnv;
   /** what a conversation of the session starts with now (launch.ts `sessionParams`) */
-  sessionParams(info: SessionInfo, readOnly?: boolean): AgySessionParams;
+  sessionParams(info: SessionInfo, readOnly?: boolean, accessLevel?: SubagentAccessLevel): AgySessionParams;
   /** agy named the conversation (its `session_info_update`): the chat's name is QED's to decide (T-253) */
   titled?(id: string, title: string): void;
   /** main turn finished (T-275): lets live subagent waiters collect the final answer, interruption or failure */
@@ -257,6 +259,7 @@ export class AgySession {
   /** T-363: single-flight in-session model refresh (`qed/refresh_models`) */
   private modelRefreshInflight: Promise<{ ok: true } | { ok: false; error: string }> | null = null;
   private readonly readOnly: boolean;
+  private readonly accessLevel: SubagentAccessLevel;
 
   constructor(
     private readonly app: AgyApp,
@@ -266,6 +269,7 @@ export class AgySession {
       token: string;
       bridgeToken?: string;
       readOnly?: boolean;
+      accessLevel?: SubagentAccessLevel;
       selfTurnSettleMs?: number;
       selfTurnIdleMs?: number;
       agyData?: string | null;
@@ -280,7 +284,8 @@ export class AgySession {
     this.onPort = opts.onPort;
     this.token = opts.token;
     this.bridgeToken = opts.bridgeToken ?? '';
-    this.readOnly = opts.readOnly === true;
+    this.accessLevel = opts.accessLevel ?? (opts.readOnly ? 'sandbox' : 'full');
+    this.readOnly = this.accessLevel !== 'full';
     this.selfTurnSettleMs = opts.selfTurnSettleMs ?? SELF_TURN_SETTLE_MS;
     this.selfTurnIdleMs = opts.selfTurnIdleMs ?? SELF_TURN_IDLE_MS;
     const data = opts.agyData === undefined ? agyMainData() : opts.agyData;
@@ -1001,7 +1006,7 @@ export class AgySession {
     const c = this.need();
     const info = this.app.info(this.id);
     if (!info) return;
-    const r = await c.request<Record<string, unknown>>('session/new', { ...sessionRequest(this.app.sessionParams(info, this.readOnly)), ...(this.serverPort ? { qedStart: true } : {}) });
+    const r = await c.request<Record<string, unknown>>('session/new', { ...sessionRequest(this.app.sessionParams(info, this.readOnly, this.accessLevel)), ...(this.serverPort ? { qedStart: true } : {}) });
     const sid = isObj(r) ? str(r.sessionId) : '';
     if (!sid) return;
     this.models.fromSession(r);
@@ -1351,7 +1356,7 @@ export class AgySession {
   async restyle(text: string, slot: 'style' | 'profile' | 'start' = 'style', next?: Partial<SessionInfo>): Promise<void> {
     if (this.serverPort && this.sessionId) {
       const info = this.app.info(this.id);
-      const system = next && info ? this.app.sessionParams({ ...info, ...next }).systemPrompt : undefined;
+      const system = next && info ? this.app.sessionParams({ ...info, ...next }, this.readOnly, this.accessLevel).systemPrompt : undefined;
       await this.need().request('qed/context', {
         sessionId: this.sessionId, slot, system,
         text: text.trim() && system === undefined ? qedContextPart(text).text : '',
@@ -1417,7 +1422,7 @@ export class AgySession {
     try {
       await this.chatRef?.readNow();
       const loadsBefore = this.chatRef?.loadCount() ?? 0;
-      const r = await c.request<Record<string, unknown>>('session/load', sessionRequest(this.app.sessionParams(info, this.readOnly), sid));
+      const r = await c.request<Record<string, unknown>>('session/load', sessionRequest(this.app.sessionParams(info, this.readOnly, this.accessLevel), sid));
       this.models.fromSession(isObj(r) ? r : {});
       if (this.readOnly) await this.syncPlanMode();
       this.notifySessionModels();
@@ -1547,7 +1552,7 @@ export class AgySession {
       const loadsBefore = this.chatRef?.loadCount() ?? 0;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const r = await c.request<Record<string, unknown>>('session/load', sessionRequest(this.app.sessionParams(info, this.readOnly), sid));
+          const r = await c.request<Record<string, unknown>>('session/load', sessionRequest(this.app.sessionParams(info, this.readOnly, this.accessLevel), sid));
           this.models.fromSession(isObj(r) ? r : {});
           if (this.readOnly) await this.syncPlanMode();
           this.notifySessionModels();

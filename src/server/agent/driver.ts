@@ -8,7 +8,7 @@
  * Methods take the session's id: the driver finds its live session itself; a session it does not know (ended, not
  * connected yet) — `ready` false, a call refuses with `ChatRefusal` or answers nothing, as Codex did.
  */
-import type { AgentKind, AnswerStyle, CommandsResponse, DrivenAgent, HookEvent, SessionInfo } from '../../shared/api.js';
+import type { AgentKind, AnswerStyle, CommandsResponse, DrivenAgent, HookEvent, SessionInfo, SubagentAccessLevel } from '../../shared/api.js';
 import { sessionProgramInstalled } from './programs.js';
 import type { SessionFile } from '../../shared/schema.js';
 import type { App } from '../app.js';
@@ -73,8 +73,10 @@ export interface DrivenLaunch {
   gone?: () => boolean;
   /** live child subagent (T-274): run headless without spawning a TUI */
   headless?: boolean;
-  /** sandbox override for subagents (e.g. `read-only` for `--mode plan`) */
+  /** sandbox override for subagents (e.g. `read-only` for Level 2 `read-only` and Level 3 `sandbox` / legacy `plan`) */
   sandbox?: 'danger-full-access' | 'read-only';
+  /** T-393: three-level subagent access level (`full`, `read-only`, `sandbox`) */
+  accessLevel?: SubagentAccessLevel;
   /** skip profile custom instructions when launching a subagent with `--no-prompt` (T-283) */
   noPrompt?: boolean;
 }
@@ -160,7 +162,7 @@ export interface AgentDriver {
    * its chat, which binds to it), then connect to its host on `port` and follow its conversation; a failure — a line of
    * `log` (the App puts who in front).
    */
-  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void; sandbox?: CodexSandbox; onPort?: () => void }): void;
+  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void; sandbox?: CodexSandbox; accessLevel?: SubagentAccessLevel; onPort?: () => void }): void;
   /** Its pty exited: close the driver session and drop host files (`App.onPtyExit` records the exit state and writes the session file). */
   ended(id: string): void;
   /** Disconnect intentionally before stopping the host; `App.onPtyExit` still records the exit state and reason. */

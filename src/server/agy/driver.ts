@@ -7,7 +7,7 @@
  * skills and the owner's MCP servers) and any configured local proxy is checked (env.ts): one that does not
  * answer refuses the start with the reason and how to bring it up — not agy's own error minutes later.
  */
-import { isAgyEffort, profileAgent, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type OptionalSkillName, type SessionInfo } from '../../shared/api.js';
+import { isAgyEffort, profileAgent, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
 import { agySubagentData } from '../../shared/agypaths.js';
 import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
 import type { SessionFile } from '../../shared/schema.js';
@@ -92,13 +92,16 @@ export class AgyDriver implements AgentDriver {
     const app: AgyApp = {
       ...host,
       hookEnv: (info) => hostEnv(info, host.port(), process.env, host.settingsFile),
-      sessionParams: (info, readOnly) => {
+      sessionParams: (info, readOnly, accessLevel) => {
         const s = readSettings(host.settingsFile);
+        const level: SubagentAccessLevel = accessLevel ?? (readOnly ? 'sandbox' : 'full');
+        const restricted = level !== 'full';
         return sessionParams(info, undefined, {
-          readOnly,
+          readOnly: restricted,
+          accessLevel: level,
           profilePrompt: host.profilePrompt?.(info),
           rolesPrompt: host.rolesPrompt?.(info),
-          mcpServers: agyMcpServersFor(info, host.port(), readOnly),
+          mcpServers: agyMcpServersFor(info, host.port(), restricted),
           disabledSkills: s.disabled_skills,
           boardSubagents: s.board_subagents !== false,
         });
@@ -157,7 +160,8 @@ export class AgyDriver implements AgentDriver {
         throw new HttpError(409, { error: `${who}: Antigravity не запущен — ${geo}` });
       }
     }
-    const readOnly = opts.sandbox === 'read-only';
+    const accessLevel: SubagentAccessLevel = opts.accessLevel ?? (opts.sandbox === 'read-only' ? 'sandbox' : 'full');
+    const readOnly = accessLevel !== 'full';
     const fullAccess = !readOnly && chosen.agent_permissions === 'full';
     const readAutoExec = readOnly && chosen.agent_permissions === 'full';
     const policy = { fullAccess, blockedMcps: chosen.blocked_mcps, disabledSkills: chosen.disabled_skills };
@@ -173,9 +177,12 @@ export class AgyDriver implements AgentDriver {
         : await networkForLaunch(app.settingsFile, 'antigravity');
       if (opts.gone?.()) return false;
       env = hostEnv(info, app.port, process.env, network);
-      if (readOnly) env.QED_READ_AUTO_EXEC = readAutoExec ? '1' : '0';
+      if (readOnly) {
+        env.QED_READ_AUTO_EXEC = readAutoExec ? '1' : '0';
+        env.QED_SUBAGENT_ACCESS = accessLevel;
+      }
       if (isSubagent) {
-        const prof = await prepareSubagentProfile(id, { ...policy, cwd: info.cwd, readOnly, log: (l) => app.log(`${who}: ${l}`) });
+        const prof = await prepareSubagentProfile(id, { ...policy, cwd: info.cwd, readOnly, accessLevel, log: (l) => app.log(`${who}: ${l}`) });
         agyData = prof.dataDir;
         spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, {
           fullAccess,
@@ -183,6 +190,7 @@ export class AgyDriver implements AgentDriver {
           homeDir: prof.homeDir,
           headless: opts.headless ?? true,
           readOnly,
+          accessLevel,
           readAutoExec,
         });
       } else if (!opts.headless && !readOnly && await supportsSharedServer(agyCommand(), line => app.log(`${who}: ${line}`))) {
@@ -190,7 +198,7 @@ export class AgyDriver implements AgentDriver {
         spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, { fullAccess, serverHome, provider: !!info.agy_provider });
       } else {
         await prepareMainProfileSerialized({ ...policy, cwd: info.cwd, log: (l) => app.log(`${who}: ${l}`) });
-        spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, { fullAccess, headless: opts.headless, readOnly, readAutoExec });
+        spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, { fullAccess, headless: opts.headless, readOnly, accessLevel, readAutoExec });
       }
       token = readSpec(spec).token;
     } catch (e) {
@@ -221,7 +229,7 @@ export class AgyDriver implements AgentDriver {
       onPort: () => {
         if (app.pty.isLive(id)) app.pty.setMeta?.(id, app.ptyMeta(id));
       },
-      ...(readOnly ? { readOnly: true } : {}),
+      ...(readOnly ? { readOnly: true, accessLevel } : {}),
       ...(agyData ? { agyData } : {}),
     });
     try {
@@ -242,6 +250,7 @@ export class AgyDriver implements AgentDriver {
     app.startChat(info);
     const params = sessionParams(info, undefined, {
       readOnly,
+      accessLevel,
       profilePrompt: opts.noPrompt || !profileUsesBackgroundPrompt(prof) ? undefined : prof?.prompt,
       rolesPrompt: app.rolesPromptOf(info),
       mcpServers: agyMcpServersFor(info, app.port, readOnly),
@@ -377,7 +386,7 @@ export class AgyDriver implements AgentDriver {
     this.live(id).openTerminal();
   }
 
-  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void; onPort?: () => void }): void {
+  adopt(id: string, port: number, info: SessionInfo, o: { log: (line: string) => void; openChat: () => void; accessLevel?: SubagentAccessLevel; onPort?: () => void }): void {
     const spec = readHostSpec(id);
     if (!spec) {
       o.log('Antigravity не подхвачен — не найден файл параметров держателя с токеном');
@@ -386,12 +395,15 @@ export class AgyDriver implements AgentDriver {
     const agyData = info.parent_session ? agySubagentData(id) : undefined;
     const resolvePort = () => (spec.port > 0 ? spec.port : readHostPort(id, spec.token));
     const initialPort = port > 0 ? port : (resolvePort() ?? 0);
+    const accessLevel: SubagentAccessLevel =
+      o.accessLevel ?? (spec.readOnly ? (spec.accessLevel ?? 'sandbox') : 'full');
+    const readOnly = accessLevel !== 'full';
     const opts = {
       token: spec.token,
       bridgeToken: agyBridgeToken(spec.token),
       resolvePort,
       ...(o.onPort ? { onPort: () => o.onPort!() } : {}),
-      ...(spec.readOnly ? { readOnly: true } : {}),
+      ...(readOnly ? { readOnly: true, accessLevel } : {}),
       ...(agyData ? { agyData } : {}),
     };
     this.sessions.create(id, initialPort, opts);

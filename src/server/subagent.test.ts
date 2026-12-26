@@ -1769,4 +1769,167 @@ describe('live inter-environment subagents (T-274, T-275)', () => {
       if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
     }
   }, 30_000);
+
+  it('T-393: enforces 3 access levels (full/default, read-only, sandbox/plan), never escalates safe mode, preserves monotonic caps across children/resume, and routes all 3 engines', async () => {
+    const parentId = await openParent();
+    const postAsk = (childId: string, body: Record<string, unknown>) =>
+      fetch(`${base}${ROUTES.hookAsk}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', [CHAT_SESSION_HEADER]: childId },
+        body: JSON.stringify(body),
+      }).then(async (res) => ({ status: res.status, json: (await res.json()) as Record<string, unknown> }));
+
+    const codexDriver = srv.app.agents.get('codex')!;
+    const agyDriver = srv.app.agents.get('antigravity')!;
+    const driverSpawns: Array<{ agent: string; sandbox?: string; accessLevel?: string }> = [];
+    const codexSpy = vi.spyOn(codexDriver, 'spawn').mockImplementation(async (app, r, info, opts) => {
+      driverSpawns.push({ agent: 'codex', sandbox: opts.sandbox, accessLevel: opts.accessLevel });
+      info.agent = 'codex';
+      info.state = 'running';
+      app.sessions.register(info, r);
+      app.pty.spawn({ id: info.session_id, file: process.execPath, args: ['-e', 'setTimeout(() => {}, 30000)'], cwd: info.cwd, env: process.env, cols: 80, rows: 24 });
+      app.startChat(info);
+      return true;
+    });
+    const agySpy = vi.spyOn(agyDriver, 'spawn').mockImplementation(async (app, r, info, opts) => {
+      driverSpawns.push({ agent: 'antigravity', sandbox: opts.sandbox, accessLevel: opts.accessLevel });
+      info.agent = 'antigravity';
+      info.state = 'running';
+      app.sessions.register(info, r);
+      app.pty.spawn({ id: info.session_id, file: process.execPath, args: ['-e', 'setTimeout(() => {}, 30000)'], cwd: info.cwd, env: process.env, cols: 80, rows: 24 });
+      app.startChat(info);
+      return true;
+    });
+    const availSpy = vi.spyOn(srv.app.agents, 'available').mockReturnValue(true);
+
+    const extDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-t393-ext-'));
+    const extFile = path.join(extDir, 'notes.txt');
+    fs.writeFileSync(extFile, 'external data\n');
+
+    try {
+      // 1) Level 1 (`full` / omitted) under `agent_permissions: 'safe'` MUST NOT escalate to full/bypassPermissions
+      fs.writeFileSync(srv.app.settingsFile, JSON.stringify({ agent_permissions: 'safe' }));
+      const logFile = path.join(extDir, 'claude.log');
+      process.env.QED_FAKE_LOG = logFile;
+      const safeFull = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, {
+        parent_session: parentId,
+        agent: 'claude',
+        mode: 'full',
+        detach: true,
+        prompt: 'анализ без ограничений',
+      });
+      expect(safeFull.status, safeFull.text).toBe(201);
+      expect(srv.app.subagents.accessLevelOf(safeFull.body.session_id)).toBe('full');
+      expect(srv.app.subagents.isReadOnly(safeFull.body.session_id)).toBe(false);
+      await vi.waitFor(() => expect(fs.existsSync(logFile) && fs.readFileSync(logFile, 'utf8').includes(safeFull.body.session_id)).toBe(true));
+      const safeLaunch = fs
+        .readFileSync(logFile, 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l) as { argv: string[] })
+        .find((c) => c.argv.includes(safeFull.body.session_id))!;
+      expect(safeLaunch.argv[safeLaunch.argv.indexOf('--permission-mode') + 1]).toBe('default');
+
+      // 2) Live tightening from `full` -> `read-only` or `sandbox` is refused with 409
+      const tightenFullToRo = await api<ErrorResponse>(base, 'POST', ROUTES.subagents, {
+        parent_session: parentId,
+        agent: 'claude',
+        resume: safeFull.body.session_id,
+        mode: 'read-only',
+        prompt: 'сузить',
+      });
+      expect(tightenFullToRo.status).toBe(409);
+
+      // 3) Level 2 (`read-only`) on Claude under `agent_permissions: 'full'`:
+      //    PreToolUse allows external Read + Python Bash, denies Write + .env + python reading .env;
+      //    PermissionRequest auto-allows external Read + Python Bash under full, holds under safe.
+      fs.writeFileSync(srv.app.settingsFile, JSON.stringify({ agent_permissions: 'full' }));
+      const roClaude = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, {
+        parent_session: parentId,
+        agent: 'claude',
+        mode: 'read-only',
+        detach: true,
+        prompt: 'только чтение',
+      });
+      expect(roClaude.status, roClaude.text).toBe(201);
+      const roId = roClaude.body.session_id;
+      expect(srv.app.subagents.accessLevelOf(roId)).toBe('read-only');
+      expect(srv.app.subagents.isReadOnly(roId)).toBe(true);
+
+      const preExtRead = await postAsk(roId, { hook_event_name: 'PreToolUse', session_id: roId, tool_name: 'Read', tool_input: { file_path: extFile } });
+      expect(preExtRead.json).toEqual({});
+      const prePy = await postAsk(roId, { hook_event_name: 'PreToolUse', session_id: roId, tool_name: 'Bash', tool_input: { command: 'python -c "print(1)"' } });
+      expect(prePy.json).toEqual({});
+      const preWrite = await postAsk(roId, { hook_event_name: 'PreToolUse', session_id: roId, tool_name: 'Write', tool_input: { file_path: 'a.txt', content: 'x' } });
+      expect(JSON.stringify(preWrite.json)).toContain('"permissionDecision":"deny"');
+      const preEnv = await postAsk(roId, { hook_event_name: 'PreToolUse', session_id: roId, tool_name: 'Read', tool_input: { file_path: '.env' } });
+      expect(JSON.stringify(preEnv.json)).toContain('"permissionDecision":"deny"');
+      const prePyEnv = await postAsk(roId, { hook_event_name: 'PreToolUse', session_id: roId, tool_name: 'Bash', tool_input: { command: 'python -c "open(\'.env\').read()"' } });
+      expect(JSON.stringify(prePyEnv.json)).toContain('"permissionDecision":"deny"');
+
+      const permExtRead = await postAsk(roId, { hook_event_name: 'PermissionRequest', session_id: roId, tool_name: 'Read', tool_input: { file_path: extFile } });
+      expect(permExtRead.json).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } });
+      const permPy = await postAsk(roId, { hook_event_name: 'PermissionRequest', session_id: roId, tool_name: 'Bash', tool_input: { command: 'python -c "print(1)"' } });
+      expect(permPy.json).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } });
+
+      // Live tightening from `read-only` -> `sandbox` is refused with 409
+      const tightenRoToSb = await api<ErrorResponse>(base, 'POST', ROUTES.subagents, {
+        parent_session: parentId,
+        agent: 'claude',
+        resume: roId,
+        mode: 'sandbox',
+        prompt: 'в песочницу',
+      });
+      expect(tightenRoToSb.status).toBe(409);
+
+      // 4) Level 3 (`sandbox`) blocks external Read and Python at PreToolUse
+      const sbClaude = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, {
+        parent_session: parentId,
+        agent: 'claude',
+        mode: 'sandbox',
+        detach: true,
+        prompt: 'только своя папка',
+      });
+      expect(sbClaude.status, sbClaude.text).toBe(201);
+      const sbId = sbClaude.body.session_id;
+      expect(srv.app.subagents.accessLevelOf(sbId)).toBe('sandbox');
+      const sbPreExt = await postAsk(sbId, { hook_event_name: 'PreToolUse', session_id: sbId, tool_name: 'Read', tool_input: { file_path: extFile } });
+      expect(JSON.stringify(sbPreExt.json)).toContain('"permissionDecision":"deny"');
+      const sbPrePy = await postAsk(sbId, { hook_event_name: 'PreToolUse', session_id: sbId, tool_name: 'Bash', tool_input: { command: 'python -c "print(1)"' } });
+      expect(JSON.stringify(sbPrePy.json)).toContain('"permissionDecision":"deny"');
+
+      // Clean up the 3 Claude children before spawning 4 per-engine checks (respects SUBAGENT_PER_PARENT_MAX = 6)
+      for (const cid of [safeFull.body.session_id, roId, sbId]) {
+        await api(base, 'DELETE', `${ROUTES.sessions}/${cid}`);
+      }
+
+      // 5) Codex and Antigravity receive exact accessLevel for all 3 modes (`full`, `read-only`, `sandbox`, legacy `plan`)
+      for (const agent of ['codex', 'antigravity'] as const) {
+        driverSpawns.length = 0;
+        const rFull = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, agent, detach: true, prompt: 'l1' });
+        const rRo = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, agent, mode: 'read-only', detach: true, prompt: 'l2' });
+        const rSb = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, agent, mode: 'sandbox', detach: true, prompt: 'l3' });
+        const rPlan = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, agent, mode: 'plan', detach: true, prompt: 'legacy' });
+        expect([rFull.status, rRo.status, rSb.status, rPlan.status]).toEqual([201, 201, 201, 201]);
+        expect(driverSpawns).toEqual([
+          { agent, sandbox: undefined, accessLevel: undefined },
+          { agent, sandbox: 'read-only', accessLevel: 'read-only' },
+          { agent, sandbox: 'read-only', accessLevel: 'sandbox' },
+          { agent, sandbox: 'read-only', accessLevel: 'sandbox' },
+        ]);
+        expect(srv.app.subagents.accessLevelOf(rFull.body.session_id)).toBe('full');
+        expect(srv.app.subagents.accessLevelOf(rRo.body.session_id)).toBe('read-only');
+        expect(srv.app.subagents.accessLevelOf(rSb.body.session_id)).toBe('sandbox');
+        expect(srv.app.subagents.accessLevelOf(rPlan.body.session_id)).toBe('sandbox');
+        for (const r of [rFull, rRo, rSb, rPlan]) await api(base, 'DELETE', `${ROUTES.sessions}/${r.body.session_id}`);
+      }
+    } finally {
+      codexSpy.mockRestore();
+      agySpy.mockRestore();
+      availSpy.mockRestore();
+      fs.rmSync(extDir, { recursive: true, force: true });
+      fs.rmSync(srv.app.settingsFile, { force: true });
+      if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
+    }
+  }, 30_000);
 });

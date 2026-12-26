@@ -67,9 +67,11 @@ export interface AgyHostSpec {
   acp: { file: string; args: string[] };
   /** the terminal: the program and its arguments before `--conversation <id>`, its own variables (agy's profile) */
   tui: { file: string; args: string[]; env: Record<string, string> } | null;
-  /** true for `--mode plan` subagents (T-279 H1, T-306): allow only safe read-only permissions, reject writes/mutating commands with `reject_once` */
+  /** true for restricted (`read-only` / `sandbox`) subagents (T-279 H1, T-306, T-393): allow only permitted reads/commands, reject writes with `reject_once` */
   readOnly?: boolean;
-  /** T-349: true only when owner enabled `agent_permissions === 'full'` at launch so read-only shell commands inside cwd may auto-execute */
+  /** T-393: restricted level when `readOnly` is true (`read-only` vs `sandbox`); absent defaults to `sandbox` (fail-closed). */
+  accessLevel?: 'read-only' | 'sandbox';
+  /** T-349: true only when owner enabled `agent_permissions === 'full'` at launch so permitted shell commands may auto-execute */
   readAutoExec?: boolean;
   fullAccess?: boolean;
 }
@@ -115,7 +117,7 @@ export function readSpec(file: string): AgyHostSpec {
       ? { server: { home: raw.server.home, args: raw.server.args.map(String), provider: raw.server.provider === true } } : {}),
     tui,
     ...(raw.fullAccess === true && !raw.readOnly ? { fullAccess: true } : {}),
-    ...(raw.readOnly === true ? { readOnly: true } : {}),
+    ...(raw.readOnly === true ? { readOnly: true, ...(raw.accessLevel === 'read-only' ? { accessLevel: 'read-only' as const } : raw.accessLevel === 'sandbox' ? { accessLevel: 'sandbox' as const } : {}) } : {}),
     ...(raw.readOnly === true && raw.readAutoExec === true ? { readAutoExec: true } : {}),
   };
 }
@@ -528,7 +530,11 @@ export class AgyHost {
       const full = !this.spec.readOnly && this.spec.fullAccess === true;
       const read =
         this.spec.readOnly === true &&
-        isReadOnlyAgyPermission(params, { cwd: this.spec.cwd, allowShell: this.spec.readAutoExec === true });
+        isReadOnlyAgyPermission(params, {
+          cwd: this.spec.cwd,
+          allowShell: this.spec.readAutoExec === true,
+          accessLevel: this.spec.accessLevel === 'read-only' ? 'read-only' : 'sandbox',
+        });
       const option = full || read
         ? options.find(o => o?.kind === 'allow_once') ?? (full ? options.find(o => o?.kind === 'allow_always') : undefined)
         : options.find(o => o?.kind === 'reject_once');

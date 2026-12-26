@@ -15,6 +15,7 @@ import {
   SUBAGENT_DEPTH_MAX,
   SUBAGENT_PER_PARENT_MAX,
   SUBAGENT_PROMPT_MAX,
+  SUBAGENT_READONLY_WARNING,
   agentOf,
   claudeResumeArgs,
   isAgyEffort,
@@ -23,14 +24,17 @@ import {
   isIdleAsleep,
   isModelValue,
   isProfileLevel,
+  isSubagentAccessLevel,
   isSubagentProgram,
   isThinkLevel,
+  narrowSubagentAccess,
   profileAgent,
   profileCodexEffort,
   profileLayoutSwitch,
   profileSendMode,
   profileUsesBackgroundPrompt,
   providerModelProfileId,
+  subagentAccessFromMode,
   type AgentRole,
   type AgyEffort,
   type AgyModel,
@@ -49,6 +53,7 @@ import {
   type RoleCallStatus,
   type SessionInfo,
   type SessionPermission,
+  type SubagentAccessLevel,
   type SubagentPermission,
   type SubagentProgram,
   type SubagentStartResponse,
@@ -307,6 +312,8 @@ export interface KeptSubagent {
   startedMs: number;
   status: SubagentStatus;
   readOnly: boolean;
+  /** T-393: three-level access mode (`full`, `read-only`, `sandbox`); absent on pre-T-393 metadata (fails closed to `sandbox` if `readOnly`). */
+  accessLevel?: SubagentAccessLevel;
   startedSeen: boolean;
   requestId?: string;
   toolUses?: string[];
@@ -322,6 +329,7 @@ export function isKeptSubagent(value: unknown): value is KeptSubagent {
   const s = value as Partial<KeptSubagent>;
   const stop = s.pendingStop;
   return Number.isFinite(s.startedMs) && typeof s.readOnly === 'boolean' && typeof s.startedSeen === 'boolean' &&
+    (s.accessLevel === undefined || isSubagentAccessLevel(s.accessLevel)) &&
     !!s.status && ['running', 'needs_input', 'done', 'interrupted', 'failed', 'stopped'].includes(s.status) &&
     [s.pendingPrompt, s.pendingAgyAnswer, s.result, s.error, s.requestId].every((v) => v === undefined || typeof v === 'string') &&
     (s.toolUses === undefined || (Array.isArray(s.toolUses) && s.toolUses.every((v) => typeof v === 'string'))) &&
@@ -351,8 +359,10 @@ interface SubagentRun {
   /** T-367: child was explicitly launched with `--no-prompt` (skip profile instructions on nested built-in subagents too) */
   noPrompt?: boolean;
   background: boolean;
-  /** T-313: true when child runs in read-only (`mode: 'plan'`) mode */
+  /** T-313, T-393: true when child runs in a restricted (`read-only` or `sandbox`) mode */
   readOnly: boolean;
+  /** T-393: three-level access mode (`full`, `read-only`, `sandbox`) */
+  accessLevel: SubagentAccessLevel;
   /** T-349: true only when owner policy was `full` at launch (and caller did not pass `mode: 'default'`) */
   fullAccess: boolean;
   startedIso: string;
@@ -730,8 +740,14 @@ export class SubagentManager {
 
   private async launch(req: CreateSubagentRequest, parentInfo: SessionInfo, depth: number) {
     const parentId = parentInfo.session_id;
-    // A read-only child cannot delegate a write to its own children, even through an editing role.
-    if ((parentInfo.parent_session && this.isReadOnly(parentId)) || (req.resume && this.isReadOnly(req.resume))) req.mode = 'plan';
+    // Monotonic cap (T-393): a restricted child cannot widen rights for nested children or resumed runs, even via an editing role.
+    const parentCap: SubagentAccessLevel = parentInfo.parent_session ? this.accessLevelOf(parentId) : 'full';
+    const resumeCap: SubagentAccessLevel = req.resume ? this.accessLevelOf(req.resume) : 'full';
+    const cap = narrowSubagentAccess(parentCap, resumeCap);
+    const reqLevel = subagentAccessFromMode(req.mode);
+    if (narrowSubagentAccess(reqLevel, cap) !== reqLevel) {
+      req.mode = cap;
+    }
     const desc = req.desc ? shorten(oneLine(req.desc), DESC_MAX) : defaultDesc(req.prompt);
     // a call by a role (T-293): the role picks the agent, the model or profile, the level and the rights
     const role = req.role ? await this.applyRole(req, parentInfo, desc) : null;
@@ -771,9 +787,15 @@ export class SubagentManager {
           throw new HttpError(409, { error: `разговор ${req.resume} идёт в ${AGENT_LABEL[existingAgent]}, а не в ${AGENT_LABEL[req.agent]}` });
         }
         if (this.app.pty.isLive(existing.session_id)) {
-          // A live process already has its launch-time permissions and tools.
-          if (req.mode === 'plan' && !this.isReadOnly(existing.session_id)) {
-            throw new HttpError(409, { error: `У этого субагента ${AGENT_LABEL[existingAgent]} есть право записи → для чтения запусти нового без --resume` });
+          // A live process already has its launch-time permissions and tools: cannot tighten live.
+          const existingLevel = this.accessLevelOf(existing.session_id);
+          const wantLevel = subagentAccessFromMode(req.mode);
+          if (narrowSubagentAccess(existingLevel, wantLevel) !== existingLevel) {
+            if (existingLevel === 'full') {
+              const targetLabel = wantLevel === 'sandbox' ? 'только своя папка' : 'только чтение';
+              throw new HttpError(409, { error: `У этого субагента ${AGENT_LABEL[existingAgent]} есть право записи → для режима «${targetLabel}» запусти нового без --resume` });
+            }
+            throw new HttpError(409, { error: `Этот субагент ${AGENT_LABEL[existingAgent]} запущен в режиме «только чтение» → для жёсткой песочницы запусти нового без --resume` });
           }
           return this.continueLive(existing, existingAgent, req, desc);
         }
@@ -800,12 +822,20 @@ export class SubagentManager {
     return this.runs.has(this.app.sessions.resolve(id));
   }
 
-  /** Whether child `id` runs in read-only (`mode: 'plan'`) mode (T-313). */
-  isReadOnly(id: string): boolean {
+  /** Exact access level of child `id` (`full`, `read-only`, `sandbox`); legacy `read_only: true` fails closed to `sandbox` (T-393). */
+  accessLevelOf(id: string): SubagentAccessLevel {
     const sid = this.app.sessions.resolve(id);
     const run = this.runs.get(sid);
-    if (run) return run.readOnly;
-    return this.store.getChild(sid)?.read_only === true;
+    if (run) return run.accessLevel;
+    const saved = this.store.getChild(sid);
+    if (!saved) return 'full';
+    if (saved.access_level && isSubagentAccessLevel(saved.access_level)) return saved.access_level;
+    return saved.read_only === true ? 'sandbox' : 'full';
+  }
+
+  /** Whether child `id` runs in a restricted (`read-only` or `sandbox`) mode (T-313, T-393). */
+  isReadOnly(id: string): boolean {
+    return this.accessLevelOf(id) !== 'full';
   }
 
   /** Whether child `id` was launched with explicit `no_prompt: true` (T-367). */
@@ -987,7 +1017,7 @@ export class SubagentManager {
     if (!r) return;
     return {
       startedMs: r.startedMs,
-      status: r.status, readOnly: r.readOnly, startedSeen: r.startedSeen,
+      status: r.status, readOnly: r.readOnly, accessLevel: r.accessLevel, startedSeen: r.startedSeen,
       requestId: r.requestId, toolUses: [...r.toolUses],
       pendingPrompt: r.pendingPrompt, pendingStop: r.pendingStop, pendingAgyAnswer: r.pendingAgyAnswer,
       result: r.result, error: r.error,
@@ -1052,7 +1082,11 @@ export class SubagentManager {
     else status = 'running';
     const active = isActiveSubagentStatus(status);
     const needsInput = status === 'needs_input';
-    const readOnly = kept?.readOnly === true || saved?.read_only === true;
+    const accessLevel: SubagentAccessLevel =
+      kept?.accessLevel ??
+      (saved?.access_level && isSubagentAccessLevel(saved.access_level) ? saved.access_level : undefined) ??
+      (kept?.readOnly === true || saved?.read_only === true ? 'sandbox' : 'full');
+    const readOnly = accessLevel !== 'full';
     const ended = saved?.agent.ended || info.ended || info.updated;
     const priorResult = previous === status ? (kept?.result ?? saved?.agent.result) : undefined;
     if (!active && !exited && (info.state === 'starting' || info.state === 'running' || info.state === 'needs_input')) {
@@ -1080,6 +1114,7 @@ export class SubagentManager {
       instructions: saved?.instructions ?? false,
       background: saved?.agent.background ?? false,
       readOnly,
+      accessLevel,
       fullAccess: saved?.read_full_access === true,
       startedIso: saved?.agent.started || info.started,
       startedMs: kept?.startedMs ?? (Date.parse(saved?.agent.started || info.started) || Date.now()),
@@ -1495,8 +1530,17 @@ export class SubagentManager {
       throw new HttpError(400, { error: `роли «${req.role}» нет в настройках → ${on.length ? `включены: ${on.join(', ')}` : 'включи роль в настройках доски («Роли и субагенты»)'}` });
     }
     if (req.agent || req.model || req.provider) throw new HttpError(400, { error: `роль «${role.name}» сама выбирает среду и модель → убери --agent и --model` });
-    const mode: 'plan' | 'edit' = role.access === 'advice' ? 'plan' : req.mode === 'plan' ? 'plan' : 'edit';
-    if (role.access === 'advice' && req.mode && req.mode !== 'plan') throw new HttpError(400, { error: `роль «${role.name}» только советует → без --mode или --mode plan` });
+    const reqLevel = subagentAccessFromMode(req.mode);
+    if (role.access === 'advice' && req.mode && reqLevel === 'full') {
+      throw new HttpError(400, { error: `роль «${role.name}» только советует → без --mode или --mode read-only / sandbox` });
+    }
+    const targetAccess: SubagentAccessLevel =
+      role.access === 'advice'
+        ? reqLevel === 'sandbox'
+          ? 'sandbox'
+          : 'read-only'
+        : reqLevel;
+    const mode: 'plan' | 'edit' = targetAccess !== 'full' ? 'plan' : 'edit';
     const info: RoleCallInfo = {
       id: role.id,
       name: role.name,
@@ -1543,7 +1587,7 @@ export class SubagentManager {
       }
       if (!req.effort && role.effort) req.effort = role.effort;
     }
-    if (mode === 'plan') req.mode = 'plan';
+    if (targetAccess !== 'full') req.mode = targetAccess;
     return info;
   }
 
@@ -1623,6 +1667,13 @@ export class SubagentManager {
     }
     if (!run) {
       const saved = this.store.getChild(id);
+      const savedAccess: SubagentAccessLevel =
+        saved?.access_level && isSubagentAccessLevel(saved.access_level)
+          ? saved.access_level
+          : saved?.read_only === true
+            ? 'sandbox'
+            : 'full';
+      const accessLevel = narrowSubagentAccess(savedAccess, subagentAccessFromMode(req.mode));
       run = {
         id,
         parent: info.parent_session!,
@@ -1631,7 +1682,8 @@ export class SubagentManager {
         modelLabel: this.modelLabelOf(info, agent),
         instructions: false,
         background: req.detach === true,
-        readOnly: saved?.read_only === true || req.mode === 'plan',
+        readOnly: accessLevel !== 'full',
+        accessLevel,
         fullAccess: saved?.read_full_access === true && readSettings(this.app.settingsFile).agent_permissions === 'full' && req.mode !== 'default',
         startedIso: info.started,
         startedMs: Date.now(),
@@ -1934,29 +1986,35 @@ export class SubagentManager {
       extraEnv.CLAUDE_CODE_EFFORT_LEVEL = req.effort;
     }
 
-    const readOnly = req.mode === 'plan' || this.isReadOnly(info.session_id);
+    const accessLevel = narrowSubagentAccess(subagentAccessFromMode(req.mode), this.accessLevelOf(info.session_id));
+    const readOnly = accessLevel !== 'full';
     const fullNow = readSettings(settingsFile).agent_permissions === 'full';
-    const prevFull = resuming ? (this.runs.get(info.session_id)?.fullAccess ?? this.store.getChild(info.session_id)?.read_full_access === true) : true;
+    const prevRec = resuming ? this.store.getChild(info.session_id) : null;
+    const prevFull = resuming && (this.runs.has(info.session_id) || prevRec?.read_only === true)
+      ? (this.runs.get(info.session_id)?.fullAccess ?? prevRec?.read_full_access === true)
+      : true;
     const fullAccess = fullNow && prevFull && req.mode !== 'default';
+    if (readOnly) extraEnv.QED_SUBAGENT_ACCESS = accessLevel;
     const permissionMode = childPermissionMode(fullNow, readOnly, req.mode);
-    const settings = subagentClaudeSettings(this.app.port, readOnly, process.env, settingsFile, permissionMode === 'bypassPermissions');
+    const settings = subagentClaudeSettings(this.app.port, readOnly, process.env, settingsFile, permissionMode === 'bypassPermissions', 'default', accessLevel);
     const args: string[] = resuming ? [...claudeResumeArgs(info.session_id, settings), '--system-prompt-snapshot', 'off'] : ['--session-id', info.session_id, '--settings', settings];
     const modelArg = choice?.model ?? profile?.model;
     if (modelArg) args.push('--model', modelArg);
     const pFile = profile ? profileFile(profilesDir(settingsFile), profile.id) : '';
     const instructions = !!profile && !req.no_prompt && profileUsesBackgroundPrompt(profile) && fs.existsSync(pFile);
     if (instructions) args.push('--append-system-prompt-file', pFile);
+    else if (accessLevel === 'read-only') args.push('--append-system-prompt', SUBAGENT_READONLY_WARNING);
     args.push('--permission-mode', permissionMode);
     // T-302: never pass multi-line/long `req.prompt` via argv (Win32 CreateProcess / ConPTY hang); deliver via `sendChat` on `SessionStart`
     // A caller can supply a new working directory. Leave the owner's global trust list alone in safe mode.
     if (permissionMode === 'bypassPermissions') ensureClaudeTrust(info.cwd, process.env, (l) => this.app.log(l));
 
     const modelName = choice?.name ?? (profile?.name || (modelArg ? modelLabel(modelArg, this.app.models.known() ?? []) : 'Claude Code'));
-    const run = this.createRun(info, 'claude', desc, modelName, choice?.name ?? profile?.name, instructions, req.detach === true, readOnly, fullAccess, req);
+    const run = this.createRun(info, 'claude', desc, modelName, choice?.name ?? profile?.name, instructions, req.detach === true, accessLevel, fullAccess, req);
     run.pendingPrompt = req.prompt;
     run.startedSeen = false;
     try {
-      await spawnPty(this.app, root, info, args, who, prof, true, { extraEnv, silent: true, skipDefaultModel: !!modelArg, readOnly });
+      await spawnPty(this.app, root, info, args, who, prof, true, { extraEnv, silent: true, skipDefaultModel: !!modelArg, readOnly, accessLevel });
     } catch (e) {
       this.finishRun(run, 'failed', '', (e as Error).message);
       throw e;
@@ -2071,10 +2129,16 @@ export class SubagentManager {
     }
 
     const instructions = !!prof && !req.no_prompt && profileUsesBackgroundPrompt(prof);
-    const readOnly = req.mode === 'plan' || this.isReadOnly(info.session_id);
-    const fullAccess = readSettings(settingsFile).agent_permissions === 'full' && req.mode !== 'default';
+    const accessLevel = narrowSubagentAccess(subagentAccessFromMode(req.mode), this.accessLevelOf(info.session_id));
+    const readOnly = accessLevel !== 'full';
+    const fullNow = readSettings(settingsFile).agent_permissions === 'full';
+    const prevRec = prev ? this.store.getChild(info.session_id) : null;
+    const prevFull = prev && (this.runs.has(info.session_id) || prevRec?.read_only === true)
+      ? (this.runs.get(info.session_id)?.fullAccess ?? prevRec?.read_full_access === true)
+      : true;
+    const fullAccess = fullNow && prevFull && req.mode !== 'default';
     const sandbox = readOnly ? 'read-only' : undefined;
-    const run = this.createRun(info, 'codex', desc, modelLabelText || info.codex_model || 'Codex', modelLabelText || undefined, instructions, req.detach === true, readOnly, fullAccess, req);
+    const run = this.createRun(info, 'codex', desc, modelLabelText || info.codex_model || 'Codex', modelLabelText || undefined, instructions, req.detach === true, accessLevel, fullAccess, req);
     try {
       const spawned = await driver.spawn(
         this.app,
@@ -2087,6 +2151,7 @@ export class SubagentManager {
           was: info,
           headless: true,
           sandbox,
+          ...(readOnly ? { accessLevel } : {}),
           ...(req.no_prompt ? { noPrompt: true } : {}),
         },
         who,
@@ -2233,8 +2298,14 @@ export class SubagentManager {
     }
 
     const instructions = !!prof && !req.no_prompt && profileUsesBackgroundPrompt(prof);
-    const readOnly = req.mode === 'plan' || this.isReadOnly(info.session_id);
-    const fullAccess = readSettings(settingsFile).agent_permissions === 'full' && req.mode !== 'default';
+    const accessLevel = narrowSubagentAccess(subagentAccessFromMode(req.mode), this.accessLevelOf(info.session_id));
+    const readOnly = accessLevel !== 'full';
+    const fullNow = readSettings(settingsFile).agent_permissions === 'full';
+    const prevRec = prev ? this.store.getChild(info.session_id) : null;
+    const prevFull = prev && (this.runs.has(info.session_id) || prevRec?.read_only === true)
+      ? (this.runs.get(info.session_id)?.fullAccess ?? prevRec?.read_full_access === true)
+      : true;
+    const fullAccess = fullNow && prevFull && req.mode !== 'default';
     const sandbox = readOnly ? 'read-only' : undefined;
     // A second cold resume can race model lookup and profile preparation. Do not replace a reader's gate.
     const existingStatus = this.runs.get(info.session_id)?.status;
@@ -2249,7 +2320,7 @@ export class SubagentManager {
       modelLabelText || undefined,
       instructions,
       req.detach === true,
-      readOnly,
+      accessLevel,
       fullAccess,
       req,
     );
@@ -2265,6 +2336,7 @@ export class SubagentManager {
           was: info,
           headless: true,
           sandbox,
+          ...(readOnly ? { accessLevel } : {}),
           ...(req.no_prompt ? { noPrompt: true } : {}),
         },
         who,
@@ -2359,13 +2431,13 @@ export class SubagentManager {
       return { outcome: 'steered', wait: this.waitPayload(curRun) };
     }
 
-    const readOnly = this.isReadOnly(sid);
+    const accessLevel = this.accessLevelOf(sid);
     const resumeReq: CreateSubagentRequest = {
       parent_session: ownerParent,
       prompt: text,
       resume: sid,
       detach: true,
-      ...(readOnly ? { mode: 'plan' } : {}),
+      ...(accessLevel !== 'full' ? { mode: accessLevel } : {}),
     };
 
     if (curInfo && this.app.pty.isLive(sid)) {
@@ -2477,7 +2549,7 @@ export class SubagentManager {
     choiceName: string | undefined,
     instructions: boolean,
     background: boolean,
-    readOnly: boolean,
+    accessLevel: SubagentAccessLevel,
     fullAccess: boolean,
     req?: CreateSubagentRequest,
   ): SubagentRun {
@@ -2503,7 +2575,8 @@ export class SubagentManager {
       instructions,
       ...(req?.no_prompt ? { noPrompt: true } : {}),
       background,
-      readOnly,
+      readOnly: accessLevel !== 'full',
+      accessLevel,
       fullAccess,
       startedIso: info.started,
       startedMs: Date.now(),
@@ -2819,7 +2892,7 @@ export class SubagentManager {
       ...(run.choiceName ? { choice_name: run.choiceName } : {}),
       ...(run.instructions ? { instructions: true } : {}),
       read_only: run.readOnly,
-      ...(run.readOnly ? { read_full_access: run.fullAccess } : {}),
+      ...(run.readOnly ? { access_level: run.accessLevel, read_full_access: run.fullAccess } : {}),
       updated: nowIso(),
     };
     this.store.upsert(rec);

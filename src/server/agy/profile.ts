@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { QED_MCP_SERVER_NAME, isOptionalSkill, qedMcpUrl, type OptionalSkillName } from '../../shared/api.js';
+import { QED_MCP_SERVER_NAME, isOptionalSkill, qedMcpUrl, type OptionalSkillName, type SubagentAccessLevel } from '../../shared/api.js';
 import { AGY_APP_DATA_DIR, agyMainConfig, agyMainData, agyMainGeminiDir, agyMainHome, agySubagentGeminiDir, agySubagentHome, agySubagentsDir } from '../../shared/agypaths.js';
 import { cmdSafeLine, PACKAGE_ROOT, shellToken } from '../../shared/self.js';
 import { writeFileAtomic } from '../../shared/store.js';
@@ -144,6 +144,13 @@ interface AccessOptions {
   blockedMcps?: readonly string[];
   disabledSkills?: readonly OptionalSkillName[];
   readOnly?: boolean;
+  /** T-393: three-level access mode (`full`, `read-only`, `sandbox`); `readOnly: true` without this defaults to `sandbox`. */
+  accessLevel?: SubagentAccessLevel;
+}
+
+function effectiveAgyAccess(opts?: AccessOptions): SubagentAccessLevel {
+  if (opts?.accessLevel) return opts.accessLevel;
+  return opts?.readOnly ? 'sandbox' : 'full';
 }
 
 export interface ProfileOptions extends AccessOptions {
@@ -226,7 +233,14 @@ export function mainSettings(was: Record<string, unknown>, cwd: string, owner: R
   const list = trusted.some((t) => key(t) === key(cwd)) ? trusted : [...trusted, cwd].slice(-200);
   // the terminal asks for a colour scheme on a profile without one (its first start): the owner's, else dark
   const colorScheme = typeof was.colorScheme === 'string' ? was.colorScheme : typeof owner.colorScheme === 'string' ? owner.colorScheme : 'dark';
-  if (opts?.fullAccess !== true || opts.readOnly) {
+  const access = effectiveAgyAccess(opts);
+  if (access === 'read-only') {
+    // Level 2 («только чтение»): allow reading files outside cwd (Desktop, scratch, other projects),
+    // while keeping PreToolUse + ACP permission checks active (never `always-proceed`).
+    const { toolPermission: _tp, ...rest } = was;
+    return { ...rest, colorScheme, allowNonWorkspaceAccess: true, trustedWorkspaces: list };
+  }
+  if (opts?.fullAccess !== true || access !== 'full') {
     const { toolPermission: _tp, ...rest } = was;
     return { ...rest, colorScheme, allowNonWorkspaceAccess: false, trustedWorkspaces: list };
   }
@@ -239,7 +253,21 @@ export const ONBOARDED = { consumerOnboardingComplete: true, enterpriseOnboardin
 /** Only an explicit opt-in enables command auto-execution outside the sandbox. */
 export function mainConfig(was: Record<string, unknown>, opts?: AccessOptions): Record<string, unknown> {
   const user = was.userSettings && typeof was.userSettings === 'object' && !Array.isArray(was.userSettings) ? (was.userSettings as Record<string, unknown>) : {};
-  if (opts?.fullAccess !== true || opts.readOnly) {
+  const access = effectiveAgyAccess(opts);
+  if (access === 'read-only') {
+    // Level 2 («только чтение»): non-workspace reads & analysis scripts allowed under PreToolUse + ACP review gate.
+    return {
+      ...was,
+      userSettings: {
+        ...user,
+        permissionPreset: 'AGENT_PERMISSION_PRESET_REQUEST_REVIEW',
+        autoExecutionPolicy: 'CASCADE_COMMANDS_AUTO_EXECUTION_OFF',
+        nonWorkspaceFileAccessPolicy: 'AGENT_SETTING_POLICY_ALLOW',
+        enableTerminalSandbox: false,
+      },
+    };
+  }
+  if (opts?.fullAccess !== true || access !== 'full') {
     return {
       ...was,
       userSettings: {
@@ -422,7 +450,7 @@ export function filterMcpConfig(raw: string, names: readonly string[] = []): str
 
 function mcpConfig(owner: string, opts: AccessOptions): string {
   const src = path.join(owner, 'config', 'mcp_config.json');
-  if (opts.readOnly || !fs.statSync(src, { throwIfNoEntry: false })) return '{"mcpServers":{}}\n';
+  if (effectiveAgyAccess(opts) !== 'full' || !fs.statSync(src, { throwIfNoEntry: false })) return '{"mcpServers":{}}\n';
   return filterMcpConfig(fs.readFileSync(src, 'utf8'), opts.blockedMcps);
 }
 
@@ -538,7 +566,7 @@ function prepareProfileFiles(opts: AccessOptions & {
   const config = path.join(opts.config, 'config.json');
   writeIfChanged(config, JSON.stringify(mainConfig(readJson(config), opts), null, 2) + '\n');
   writeIfChanged(path.join(opts.config, 'mcp_config.json'), mcpConfig(opts.owner, opts));
-  if (!opts.readOnly) {
+  if (effectiveAgyAccess(opts) === 'full') {
     step('hooks.json', () => writeIfChanged(path.join(opts.config, 'hooks.json'), writableAgyHooks(opts.owner)));
   }
   if (opts.cachedSkills) return [...opts.cachedSkills];
@@ -739,8 +767,10 @@ export function prepareSubagentProfile(
     const configDir = path.join(geminiDir, 'config');
     const owner = o.ownerGemini ?? path.join(os.homedir(), '.gemini');
     // Mandatory, outside the best-effort profile steps. A cold resume may reuse the same id.
+    const access = effectiveAgyAccess(o);
+    const readOnly = access !== 'full';
     const hooks = path.join(configDir, 'hooks.json');
-    writeIfChanged(hooks, o.readOnly ? readOnlyHooks() : writableAgyHooks(owner));
+    writeIfChanged(hooks, readOnly ? readOnlyHooks() : writableAgyHooks(owner));
     const qedSkills = o.qedSkills ?? path.join(PACKAGE_ROOT, 'skills');
     const skills = prepareProfileFiles({
       data: dataDir,
@@ -748,7 +778,8 @@ export function prepareSubagentProfile(
       cwd: o.cwd,
       owner,
       log: o.log,
-      readOnly: o.readOnly,
+      readOnly,
+      accessLevel: access,
       fullAccess: o.fullAccess,
       blockedMcps: o.blockedMcps,
       disabledSkills: o.disabledSkills,

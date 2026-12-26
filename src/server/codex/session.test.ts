@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { ChatItem, SessionInfo } from '../../shared/api.js';
 import type { HookEvent } from '../../shared/api.js';
+import { SUBAGENT_READONLY_WARNING, SUBAGENT_SANDBOX_RULE } from '../../shared/api.js';
 import { formatCodexQuestionReply } from '../../shared/quick-reply.js';
 import type { HookOutput } from './hooks.js';
 import { LimitSleepGate } from '../sleep.js';
@@ -1474,6 +1475,12 @@ describe('Codex child subagent isolation, headless spec and turn callbacks (T-27
     const childParams = threadParams({ cwd: 'C:/repo', answer_style: 'adhd', parent_session: 'p1' }, undefined, 'read-only');
     expect(childParams.developerInstructions).toBeUndefined();
     expect(childParams.sandbox).toBe('read-only');
+
+    // T-393: explicit accessLevel injects Level 2 Python warning or Level 3 sandbox rule
+    const roChild = threadParams({ cwd: 'C:/repo', answer_style: 'adhd', parent_session: 'p1' }, undefined, 'read-only', undefined, undefined, undefined, undefined, false, true, undefined, 'read-only');
+    expect(roChild.developerInstructions).toContain(SUBAGENT_READONLY_WARNING);
+    const sbChild = threadParams({ cwd: 'C:/repo', answer_style: 'adhd', parent_session: 'p1' }, undefined, 'read-only', undefined, undefined, undefined, undefined, false, true, undefined, 'sandbox');
+    expect(sbChild.developerInstructions).toContain(SUBAGENT_SANDBOX_RULE);
 
     // T-306: disabledMcpArgs disables only selected MCPs actually present in config.toml (never unconfigured codex)
     const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-codex-mcp-'));
@@ -3612,6 +3619,129 @@ describe('T-348: Codex permission restoration, tightening, and interactive appro
         await appInstance.shutdown({ keep: true });
       }
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('T-393: CodexSession enforces Level 2 (read-only) vs Level 3 (sandbox) approvals live across full and safe owner policies', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-t393-codex-'));
+    const srv = new FakeAppServer();
+    await srv.ready();
+    try {
+      let allowFull = true;
+      const makeSession = (sid: string, level: 'read-only' | 'sandbox') => {
+        const sInfo: SessionInfo = {
+          session_id: sid,
+          task: null,
+          agent: 'codex',
+          parent_session: 'parent-1',
+          state: 'running',
+          started: new Date().toISOString(),
+          updated: new Date().toISOString(),
+          cwd: dir,
+          cols: 120,
+          rows: 30,
+          worktree: false,
+        };
+        const app: CodexApp = {
+          log: () => undefined,
+          version: '1.0.0',
+          info: () => sInfo,
+          changed: () => undefined,
+          hookEnv: () => ({}),
+          live: () => true,
+          markIdle: () => undefined,
+          runHook: async () => ({ context: '', block: null }),
+          threadParams: () => ({ cwd: dir, sandbox: 'read-only' }),
+          policyCeiling: () => 'read-only',
+          accessLevel: () => level,
+          canAutoAllowReadOnly: () => allowFull,
+        };
+        return { sInfo, session: new CodexSession(app, sid, srv.port, { sandbox: 'read-only', accessLevel: level }) };
+      };
+
+      // 1) Level 2 (`read-only`) under full owner policy: auto-approves Python, denies apply_patch/fileChange and .env reads
+      const l2 = makeSession('t393-codex-ro', 'read-only');
+      await l2.session.connect();
+      await l2.session.begin({ cwd: dir, sandbox: 'read-only' }, {});
+
+      srv.answers.length = 0;
+      srv.request(101, 'item/commandExecution/requestApproval', {
+        threadId: l2.session.thread,
+        turnId: 't1',
+        itemId: 'py-1',
+        kind: 'command',
+        command: 'python -c "print(123)"',
+        availableDecisions: ['accept', 'decline', 'cancel'],
+      });
+      srv.request(102, 'item/fileChange/requestApproval', {
+        threadId: l2.session.thread,
+        turnId: 't1',
+        itemId: 'fc-1',
+        availableDecisions: ['accept', 'decline', 'cancel'],
+      });
+      srv.request(103, 'item/commandExecution/requestApproval', {
+        threadId: l2.session.thread,
+        turnId: 't1',
+        itemId: 'sec-1',
+        kind: 'command',
+        command: 'python -c "print(open(\'.env\').read())"',
+        availableDecisions: ['accept', 'decline', 'cancel'],
+      });
+      expect(await waitFor(() => srv.answers.length >= 3, 5000)).toBe(true);
+      expect(srv.answers.find((a) => a.id === 101)?.result).toEqual({ decision: 'accept' });
+      expect(srv.answers.find((a) => a.id === 102)?.result).toEqual({ decision: 'decline' });
+      expect(srv.answers.find((a) => a.id === 103)?.result).toEqual({ decision: 'decline' });
+
+      // 2) Level 2 (`read-only`) under safe owner policy: holds Python command on board (`needs_input`) until owner clicks Allow
+      allowFull = false;
+      srv.answers.length = 0;
+      srv.request(104, 'item/commandExecution/requestApproval', {
+        threadId: l2.session.thread,
+        turnId: 't1',
+        itemId: 'py-safe',
+        kind: 'command',
+        command: 'python -c "print(456)"',
+        availableDecisions: ['accept', 'decline', 'cancel'],
+      });
+      expect(await waitFor(() => l2.sInfo.state === 'needs_input', 5000)).toBe(true);
+      expect(l2.sInfo.permission?.tool).toBe('Bash');
+      expect(srv.answers.find((a) => a.id === 104)).toBeUndefined();
+      // Owner approves -> delivered as accept
+      const askId = l2.sInfo.permission!.ask;
+      expect(l2.session.permit(askId, true)).toBe(true);
+      expect(await waitFor(() => srv.answers.some((a) => a.id === 104), 5000)).toBe(true);
+      expect(srv.answers.find((a) => a.id === 104)?.result).toEqual({ decision: 'accept' });
+      l2.session.close();
+
+      // 3) Level 3 (`sandbox`): immediately denies Python even when allowFull=true, approves allowlisted git status
+      allowFull = true;
+      const l3 = makeSession('t393-codex-sb', 'sandbox');
+      await l3.session.connect();
+      await l3.session.begin({ cwd: dir, sandbox: 'read-only' }, {});
+      srv.answers.length = 0;
+      srv.request(201, 'item/commandExecution/requestApproval', {
+        threadId: l3.session.thread,
+        turnId: 't2',
+        itemId: 'py-sb',
+        kind: 'command',
+        command: 'python -c "print(123)"',
+        availableDecisions: ['accept', 'decline', 'cancel'],
+      });
+      srv.request(202, 'item/commandExecution/requestApproval', {
+        threadId: l3.session.thread,
+        turnId: 't2',
+        itemId: 'git-sb',
+        kind: 'command',
+        command: 'git status -s',
+        availableDecisions: ['accept', 'decline', 'cancel'],
+      });
+      expect(await waitFor(() => srv.answers.length >= 2, 5000)).toBe(true);
+      expect(srv.answers.find((a) => a.id === 201)?.result).toEqual({ decision: 'decline' });
+      expect(srv.answers.find((a) => a.id === 202)?.result).toEqual({ decision: 'accept' });
+      l3.session.close();
+    } finally {
+      await srv.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { HookEvent, HookIngest, LinkWaitResponse, OptionalSkillName, SessionOriginResponse } from '../shared/api.js';
-import { DEFAULT_AGENT, LINK_WAIT_MAX_SEC, MANAGED_END_REASONS, ROUTES, SKILL_DONE, SKILL_TASK, agentOf, qedSubagentRule, type AgentKind } from '../shared/api.js';
+import { DEFAULT_AGENT, LINK_WAIT_MAX_SEC, MANAGED_END_REASONS, ROUTES, SKILL_DONE, SKILL_TASK, SUBAGENT_READONLY_WARNING, SUBAGENT_SANDBOX_RULE, agentOf, qedSubagentRule, type AgentKind } from '../shared/api.js';
 import { answerOnPrompt, answerOnStop, readAnswer, writeAnswer, type AnswerFile } from '../shared/answer.js';
 import { saveChildHook } from '../shared/subagent-hook.js';
 import {
@@ -1698,6 +1698,13 @@ export async function runHook(eventName: string, stdinText: string, env: NodeJS.
         ...(lastMessage ? { last_message: lastMessage } : {}),
         ...(state === 'background' && kinds?.length ? { background_kinds: kinds } : {}),
       });
+      if (event === 'session-start') {
+        const access = env.QED_SUBAGENT_ACCESS?.trim();
+        const rule = access === 'read-only' ? SUBAGENT_READONLY_WARNING : access === 'sandbox' ? SUBAGENT_SANDBOX_RULE : '';
+        if (rule) {
+          out.stdout = JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: rule } }) + '\n';
+        }
+      }
       return out;
     }
     const root = resolveRoot(cwd, env);

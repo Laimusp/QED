@@ -167,6 +167,17 @@ describe('built-in HTTP MCP bridge (/mcp, T-307)', () => {
       expect(claimsDone(def.description), def.name).toBe(false);
     }
 
+    // T-393: call_agent / start_agent expose all 3 levels (full, read-only, sandbox + legacy plan) and never auto-recommend plan for reading
+    for (const name of ['call_agent', 'start_agent']) {
+      const def = QED_MCP_TOOL_DEFS.find((d) => d.name === name)!;
+      const modeProp = (def.inputSchema.properties as Record<string, { enum?: string[]; description?: string }>).mode;
+      expect(modeProp.enum).toEqual(expect.arrayContaining(['full', 'read-only', 'sandbox', 'plan']));
+      expect(modeProp.description).toContain('read-only');
+      expect(modeProp.description).toContain('sandbox');
+      expect(modeProp.description).toContain('Python');
+      expect(claimsDone(modeProp.description ?? ''), `${name}.mode`).toBe(false);
+    }
+
     // initialize + protocolVersion echo
     const init = await mcpPost(base, 'any', { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } });
     expect(init.status).toBe(200);
@@ -179,7 +190,11 @@ describe('built-in HTTP MCP bridge (/mcp, T-307)', () => {
         serverInfo: { name: QED_MCP_SERVER_NAME },
       },
     });
-    expect(claimsDone((init.json as { result: { instructions: string } }).result.instructions)).toBe(false);
+    const instructions = (init.json as { result: { instructions: string } }).result.instructions;
+    expect(claimsDone(instructions)).toBe(false);
+    expect(instructions).not.toContain('чтение — mode: "plan"');
+    expect(instructions).toContain('mode: "read-only"');
+    expect(instructions).toContain('mode: "sandbox"');
 
     // notifications/initialized → 202 Accepted
     const notif = await mcpPost(base, 'any', { jsonrpc: '2.0', method: 'notifications/initialized' });

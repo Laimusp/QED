@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   canAutoAllowReadOnlyClaudePermission,
+  commandTargetsSensitivePath,
   isPathWithinScope,
   isReadOnlyAgyPermission,
   isReadOnlyAgyTool,
@@ -11,6 +12,8 @@ import {
   isReadOnlyCodexCommand,
   isReadOnlyShellCommand,
   isReadOnlyShellCommandInScope,
+  isSafeCodexReadOnlyCommand,
+  isSafeExternalReadPath,
 } from './readonly-policy.js';
 import { evaluateAgyReadOnlyHook, resolveReadOnlyHookCwd } from './agy/readonly-hook.js';
 
@@ -406,6 +409,146 @@ describe('read-only policy for --mode plan subagents (T-306)', () => {
       } catch {
         /* ignore */
       }
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('T-393: Level 2 (read-only) allows external non-secret reads and Python analysis while blocking writes, MCP, and secrets across Claude, Codex and Antigravity', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-t393-ro-'));
+    const repo = path.join(tmp, 'repo');
+    const desktop = path.join(tmp, 'Desktop');
+    const otherRepo = path.join(tmp, 'other-repo');
+    const fakeHome = path.join(tmp, 'home');
+    try {
+      fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+      fs.mkdirSync(desktop, { recursive: true });
+      fs.mkdirSync(otherRepo, { recursive: true });
+      fs.mkdirSync(path.join(fakeHome, '.ssh'), { recursive: true });
+      fs.mkdirSync(path.join(fakeHome, 'qed-files', 'scratch'), { recursive: true });
+
+      const envFile = path.join(repo, '.env');
+      const desktopNotes = path.join(desktop, 'notes.txt');
+      const scratchCsv = path.join(fakeHome, 'qed-files', 'scratch', 'data.csv');
+      const otherTs = path.join(otherRepo, 'index.ts');
+      const sshKey = path.join(fakeHome, '.ssh', 'id_ed25519');
+      fs.writeFileSync(envFile, 'SECRET=1\n');
+      fs.writeFileSync(desktopNotes, 'hello\n');
+      fs.writeFileSync(scratchCsv, 'a,b\n1,2\n');
+      fs.writeFileSync(otherTs, 'export const x = 1;\n');
+      fs.writeFileSync(sshKey, 'PRIVATE\n');
+      const secretLink = path.join(desktop, 'harmless-link.txt');
+      fs.symlinkSync(envFile, secretLink);
+
+      // 1) isSafeExternalReadPath: allows Desktop, scratch, other repos, ~/..., rejects secrets, symlinks to secrets, UNC, PS providers
+      expect(isSafeExternalReadPath(desktopNotes, repo, { home: fakeHome })).toBe(true);
+      expect(isSafeExternalReadPath(otherTs, repo, { home: fakeHome })).toBe(true);
+      expect(isSafeExternalReadPath('~/qed-files/scratch/data.csv', repo, { home: fakeHome })).toBe(true);
+      expect(isSafeExternalReadPath('../other-repo/index.ts', repo, { home: fakeHome })).toBe(true);
+      expect(isSafeExternalReadPath('.env.example', repo, { home: fakeHome })).toBe(true);
+
+      for (const bad of [
+        envFile,
+        '.env',
+        '.env.local',
+        sshKey,
+        '~/.ssh/id_ed25519',
+        '~/.aws/credentials',
+        '~/.qed/provider-keys.json',
+        secretLink,
+        '\\\\server\\share\\file.txt',
+        'env:OPENAI_API_KEY',
+        '$HOME/Desktop/notes.txt',
+        '%USERPROFILE%\\notes.txt',
+      ]) {
+        expect(isSafeExternalReadPath(bad, repo, { home: fakeHome }), bad).toBe(false);
+      }
+
+      // 2) commandTargetsSensitivePath: catches secret reads & symlinks without false-positiving on Python/Node code
+      for (const okCmd of [
+        `python -c "import json; print(len(open(r'${desktopNotes}').read()))"`,
+        'python -c "d = {\'a\': 1}; print(d.keys(), item.key)"',
+        'node -e "console.log(process.env.NODE_ENV)"',
+        'cat .env.example',
+        `python analyze.py "${scratchCsv}"`,
+      ]) {
+        expect(commandTargetsSensitivePath(okCmd, repo, fakeHome), okCmd).toBe(false);
+      }
+      for (const badCmd of [
+        'cat .env',
+        'python -c "print(open(\'.env\').read())"',
+        `python -c "print(open(r'${secretLink}').read())"`,
+        'cat ~/.ssh/id_ed25519',
+        'type C:\\Users\\dev\\.aws\\credentials',
+        'cat .git/config',
+        'Get-Content provider-keys.json',
+        'Get-ChildItem env:',
+        'cat certs/server.pem',
+      ]) {
+        expect(commandTargetsSensitivePath(badCmd, repo, fakeHome), badCmd).toBe(true);
+      }
+
+      // 3) Claude Code: Level 2 (read-only) vs Level 3 (sandbox)
+      const pyCall = { tool_name: 'Bash', tool_input: { command: `python -c "print(open(r'${desktopNotes}').read())"` } };
+      const pySecretCall = { tool_name: 'Bash', tool_input: { command: 'python -c "print(open(\'.env\').read())"' } };
+      const extRead = { tool_name: 'Read', tool_input: { file_path: desktopNotes } };
+      const envRead = { tool_name: 'Read', tool_input: { file_path: envFile } };
+      const writeCall = { tool_name: 'Write', tool_input: { file_path: 'x.txt', content: 'hi' } };
+
+      expect(isReadOnlyClaudeTool(pyCall, { accessLevel: 'read-only', cwd: repo, checkReadPaths: true })).toEqual({ allow: true });
+      expect(isReadOnlyClaudeTool(pyCall, { accessLevel: 'sandbox', cwd: repo, checkReadPaths: true }).allow).toBe(false);
+      expect(isReadOnlyClaudeTool(pySecretCall, { accessLevel: 'read-only', cwd: repo, checkReadPaths: true }).allow).toBe(false);
+      expect(isReadOnlyClaudeTool(extRead, { accessLevel: 'read-only', cwd: repo, checkReadPaths: true })).toEqual({ allow: true });
+      expect(isReadOnlyClaudeTool(extRead, { accessLevel: 'sandbox', cwd: repo, checkReadPaths: true }).allow).toBe(false);
+      expect(isReadOnlyClaudeTool(envRead, { accessLevel: 'read-only', cwd: repo, checkReadPaths: true }).allow).toBe(false);
+      expect(isReadOnlyClaudeTool(writeCall, { accessLevel: 'read-only', cwd: repo, checkReadPaths: true }).allow).toBe(false);
+      expect(isReadOnlyClaudeTool({ tool_name: 'WebFetch', tool_input: { url: 'https://example.test' } }, { accessLevel: 'read-only', cwd: repo })).toEqual({ allow: true });
+      expect(isReadOnlyClaudeTool({ tool_name: 'WebFetch', tool_input: { url: 'https://example.test' } }, { accessLevel: 'sandbox', cwd: repo }).allow).toBe(false);
+
+      // PermissionRequest auto-allow respects full vs safe in read-only too
+      expect(canAutoAllowReadOnlyClaudePermission(extRead, { cwd: repo, allowFull: true, accessLevel: 'read-only' })).toBe(true);
+      expect(canAutoAllowReadOnlyClaudePermission(pyCall, { cwd: repo, allowFull: true, accessLevel: 'read-only' })).toBe(true);
+      expect(canAutoAllowReadOnlyClaudePermission(pyCall, { cwd: repo, allowFull: false, accessLevel: 'read-only' })).toBe(false);
+      expect(canAutoAllowReadOnlyClaudePermission(envRead, { cwd: repo, allowFull: true, accessLevel: 'read-only' })).toBe(false);
+      expect(canAutoAllowReadOnlyClaudePermission(extRead, { cwd: repo, allowFull: true, accessLevel: 'sandbox' })).toBe(false);
+
+      // 4) Codex: isSafeCodexReadOnlyCommand
+      expect(isSafeCodexReadOnlyCommand({ command: `python -c "print(1)"` }, repo)).toBe(true);
+      expect(isSafeCodexReadOnlyCommand({ command: ['python', 'analyze.py', desktopNotes] }, repo)).toBe(true);
+      expect(isSafeCodexReadOnlyCommand({ command: 'cat .env' }, repo)).toBe(false);
+      expect(isSafeCodexReadOnlyCommand({ command: 'python -c "print(1)"', cwd: path.join(fakeHome, '.ssh') }, repo)).toBe(false);
+      expect(isSafeCodexReadOnlyCommand({ command: '' }, repo)).toBe(false);
+
+      // 5) Antigravity PreToolUse & ACP permission gate: read-only vs sandbox
+      const agyExtRead = { hookEventName: 'PreToolUse', toolCall: { name: 'read_file', kind: 'read', args: { AbsolutePath: desktopNotes } } };
+      const agyEnvRead = { hookEventName: 'PreToolUse', toolCall: { name: 'read_file', kind: 'read', args: { AbsolutePath: envFile } } };
+      const agyPyCmd = { hookEventName: 'PreToolUse', toolCall: { name: 'run_command', kind: 'execute', args: { CommandLine: `python -c "print(1)"` } } };
+      const agyPyEnv = { hookEventName: 'PreToolUse', toolCall: { name: 'run_command', kind: 'execute', args: { CommandLine: 'python -c "open(\'.env\').read()"' } } };
+      const agyWrite = { hookEventName: 'PreToolUse', toolCall: { name: 'write_file', kind: 'edit', args: { Path: desktopNotes, Content: 'x' } } };
+
+      expect(isReadOnlyAgyTool(agyExtRead, repo, { accessLevel: 'read-only' })).toBe(true);
+      expect(isReadOnlyAgyTool(agyExtRead, repo, { accessLevel: 'sandbox' })).toBe(false);
+      expect(isReadOnlyAgyTool(agyEnvRead, repo, { accessLevel: 'read-only' })).toBe(false);
+      expect(isReadOnlyAgyTool(agyPyCmd, repo, { accessLevel: 'read-only', allowShell: true })).toBe(true);
+      expect(isReadOnlyAgyTool(agyPyCmd, repo, { accessLevel: 'read-only', allowShell: false })).toBe(false);
+      expect(isReadOnlyAgyTool(agyPyCmd, repo, { accessLevel: 'sandbox', allowShell: true })).toBe(false);
+      expect(isReadOnlyAgyTool(agyPyEnv, repo, { accessLevel: 'read-only', allowShell: true })).toBe(false);
+      expect(isReadOnlyAgyTool(agyWrite, repo, { accessLevel: 'read-only', allowShell: true })).toBe(false);
+
+      expect(isReadOnlyAgyPermission(agyExtRead, { cwd: repo, accessLevel: 'read-only', allowShell: true })).toBe(true);
+      expect(isReadOnlyAgyPermission(agyExtRead, { cwd: repo, accessLevel: 'sandbox', allowShell: true })).toBe(false);
+      expect(isReadOnlyAgyPermission(agyPyCmd, { cwd: repo, accessLevel: 'read-only', allowShell: true })).toBe(true);
+      expect(isReadOnlyAgyPermission(agyPyCmd, { cwd: repo, accessLevel: 'read-only', allowShell: false })).toBe(false);
+      expect(isReadOnlyAgyPermission(agyWrite, { cwd: repo, accessLevel: 'read-only', allowShell: true })).toBe(false);
+
+      // evaluateAgyReadOnlyHook reads QED_SUBAGENT_ACCESS (read-only vs sandbox vs unset fail-closed)
+      expect((await evaluateAgyReadOnlyHook(JSON.stringify(agyExtRead), { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'read-only' })).decision).toBe('allow');
+      expect((await evaluateAgyReadOnlyHook(JSON.stringify(agyPyCmd), { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'read-only', QED_READ_AUTO_EXEC: '1' })).decision).toBe('allow');
+      expect((await evaluateAgyReadOnlyHook(JSON.stringify(agyPyCmd), { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'read-only', QED_READ_AUTO_EXEC: '0' })).decision).toBe('deny');
+      expect((await evaluateAgyReadOnlyHook(JSON.stringify(agyWrite), { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'read-only', QED_READ_AUTO_EXEC: '1' })).decision).toBe('deny');
+      expect((await evaluateAgyReadOnlyHook(JSON.stringify(agyEnvRead), { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'read-only' })).decision).toBe('deny');
+      expect((await evaluateAgyReadOnlyHook(JSON.stringify(agyExtRead), { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'sandbox' })).decision).toBe('deny');
+      expect((await evaluateAgyReadOnlyHook(JSON.stringify(agyExtRead), { QED_CWD: repo })).decision).toBe('deny');
+    } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

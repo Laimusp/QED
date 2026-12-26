@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentKind, AnswerStyle, CreateSessionRequest, LaunchAgentSetting, ModelProfile, SessionInfo } from '../shared/api.js';
+import type { AgentKind, AnswerStyle, CreateSessionRequest, LaunchAgentSetting, ModelProfile, SessionInfo, SubagentAccessLevel } from '../shared/api.js';
 import { CLAUDE_READONLY_DENY_TOOLS, CLAUDE_READONLY_SHELL_TOOLS, CLAUDE_SUBAGENT_DENY_TOOLS } from './readonly-policy.js';
 import { AGENT_CAPS, CHAT_SESSION_HEADER, DEFAULT_HOST, ROUTES, ANSWER_STYLES, LINK_WAIT_MAX_SEC, PROFILE_ID_RE, QED_MCP_SERVER_NAME, SKILL_TASK, SUBAGENT_DEPTH_MAX, agentOf, claudeArgsFor, claudeChatArgs, claudeResumeArgs, isAnswerStyle, isDrivenAgent, isEffortLevel, isIdleAsleep, isModelValue, launchAgent, profileAgent, profileUsesBackgroundPrompt, qedMcpUrl, sessionEnvFor, sessionSettings, taskAgentSetting } from '../shared/api.js';
 import { AGENT_LABEL, AGENT_WHO, ANSWER_STYLE_LABEL, CHAT_REF, LOOSE_REF, taskRef } from '../shared/labels.js';
@@ -109,23 +109,33 @@ export function boardSessionSettings(port?: number, style?: AnswerStyle, env: No
 }
 
 /**
- * `--settings` for a live child Claude Code subagent (T-313):
- * always denies `EnterPlanMode` / `ExitPlanMode` so subagents never hang on
- * interactive plan approval; when `readOnly` (`mode: 'plan'`), also denies file-writing/mutating tools and routes
- * `Bash` / `PowerShell` `PreToolUse` calls through `ROUTES.hookAsk` for synchronous read-only allowlist filtering.
+ * `--settings` for a live child Claude Code subagent (T-313, T-393):
+ * always denies `EnterPlanMode` / `ExitPlanMode` so subagents never hang on interactive plan approval;
+ * when restricted (`read-only` or `sandbox`), also denies file-writing/mutating tools and routes read/shell
+ * `PreToolUse` calls through `ROUTES.hookAsk` for synchronous policy filtering (`read-only` allows WebFetch/WebSearch
+ * and Python/external reads without secrets; `sandbox` keeps strict cwd & allowlist filtering).
  */
-export function subagentClaudeSettings(port: number | undefined, readOnly: boolean, env: NodeJS.ProcessEnv = process.env, settingsFile = settingsPath(env), bypass = false, style: AnswerStyle = 'default'): string {
+export function subagentClaudeSettings(
+  port: number | undefined,
+  readOnly: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+  settingsFile = settingsPath(env),
+  bypass = false,
+  style: AnswerStyle = 'default',
+  accessLevel: SubagentAccessLevel = readOnly ? 'sandbox' : 'full',
+): string {
+  const effectiveLevel: SubagentAccessLevel = readOnly ? (accessLevel === 'read-only' ? 'read-only' : 'sandbox') : 'full';
   const raw = JSON.parse(boardSessionSettings(port, style, env, settingsFile)) as Record<string, unknown>;
   const perms =
     raw.permissions && typeof raw.permissions === 'object' && !Array.isArray(raw.permissions)
       ? { ...(raw.permissions as Record<string, unknown>) }
       : {};
   const prevDeny = Array.isArray(perms.deny) ? perms.deny.filter((x): x is string => typeof x === 'string') : [];
-  const extraDeny: readonly string[] = readOnly ? [...CLAUDE_SUBAGENT_DENY_TOOLS, ...CLAUDE_READONLY_DENY_TOOLS] : [...CLAUDE_SUBAGENT_DENY_TOOLS];
+  const extraDeny: readonly string[] = effectiveLevel !== 'full' ? [...CLAUDE_SUBAGENT_DENY_TOOLS, ...CLAUDE_READONLY_DENY_TOOLS] : [...CLAUDE_SUBAGENT_DENY_TOOLS];
   perms.deny = [...new Set([...prevDeny, ...extraDeny])];
   raw.permissions = perms;
   // T-313: never stall headless/live child PTY on Claude Code's one-time Bypass Permissions confirmation prompt
-  if (bypass && !readOnly) raw.skipDangerousModePermissionPrompt = true;
+  if (bypass && effectiveLevel === 'full') raw.skipDangerousModePermissionPrompt = true;
 
   if (port && raw.hooks && typeof raw.hooks === 'object' && !Array.isArray(raw.hooks)) {
     const hooks = { ...(raw.hooks as Record<string, unknown>) };
@@ -138,9 +148,12 @@ export function subagentClaudeSettings(port: number | undefined, readOnly: boole
         allowedEnvVars: ['QED_SESSION'],
       };
       // One matcher per tool, never `|` (Windows cmd shim safety, matching `chatHooks` in shared/api.ts)
-      const extraMatchers: readonly string[] = readOnly
-        ? ['EnterPlanMode', 'mcp__.*', 'Agent', 'Task', 'WebFetch', 'WebSearch', ...CLAUDE_READONLY_SHELL_TOOLS, ...CLAUDE_READONLY_DENY_TOOLS]
-        : ['EnterPlanMode'];
+      const extraMatchers: readonly string[] =
+        effectiveLevel === 'sandbox'
+          ? ['EnterPlanMode', 'mcp__.*', 'Agent', 'Task', 'WebFetch', 'WebSearch', 'Read', 'Grep', 'Glob', ...CLAUDE_READONLY_SHELL_TOOLS, ...CLAUDE_READONLY_DENY_TOOLS]
+          : effectiveLevel === 'read-only'
+            ? ['EnterPlanMode', 'mcp__.*', 'Agent', 'Task', 'Read', 'Grep', 'Glob', ...CLAUDE_READONLY_SHELL_TOOLS, ...CLAUDE_READONLY_DENY_TOOLS]
+            : ['EnterPlanMode'];
       const existing = hooks.PreToolUse as Array<Record<string, unknown>>;
       const hasAsk = new Set(
         existing
@@ -1283,7 +1296,7 @@ export async function spawnPty(
   who: string,
   prof: ProfileEnv | null = null,
   chat = true,
-  opts: { extraEnv?: Record<string, string>; silent?: boolean; skipDefaultModel?: boolean; readOnly?: boolean } = {},
+  opts: { extraEnv?: Record<string, string>; silent?: boolean; skipDefaultModel?: boolean; readOnly?: boolean; accessLevel?: SubagentAccessLevel } = {},
 ): Promise<void> {
   const id = info.session_id;
   // the effort chosen in the board's settings (a task session and a chat alike); read here, so a change applies to
@@ -1301,12 +1314,22 @@ export async function spawnPty(
   }
   app.sessions.register(info, root);
   // Style/profile changes, wake-up and retries also come here. A restart cannot discard the child's launch policy.
-  const readOnly = !!info.parent_session && (opts.readOnly === true || app.subagents.isReadOnly(id));
-  if (info.parent_session && (opts.readOnly === undefined || readOnly !== opts.readOnly)) {
+  const storedAccess: SubagentAccessLevel = info.parent_session ? app.subagents.accessLevelOf(id) : 'full';
+  const reqAccess: SubagentAccessLevel = opts.accessLevel ?? (opts.readOnly === true ? 'sandbox' : 'full');
+  const accessLevel: SubagentAccessLevel = !info.parent_session
+    ? 'full'
+    : storedAccess === 'sandbox' || reqAccess === 'sandbox'
+      ? 'sandbox'
+      : storedAccess === 'read-only' || reqAccess === 'read-only'
+        ? 'read-only'
+        : 'full';
+  const readOnly = accessLevel !== 'full';
+  if (info.parent_session && readOnly) subEnv.QED_SUBAGENT_ACCESS = accessLevel;
+  if (info.parent_session && (opts.readOnly === undefined || readOnly !== opts.readOnly || (opts.accessLevel !== undefined && accessLevel !== opts.accessLevel))) {
     const at = claudeArgs.indexOf('--settings');
     if (at < 0 || !claudeArgs[at + 1]) throw new HttpError(409, { error: 'Не удалось сохранить ограничения субагента → запусти новый разговор' });
     claudeArgs = [...claudeArgs];
-    claudeArgs[at + 1] = subagentClaudeSettings(app.port, readOnly, process.env, app.settingsFile, false, info.answer_style);
+    claudeArgs[at + 1] = subagentClaudeSettings(app.port, readOnly, process.env, app.settingsFile, false, info.answer_style, accessLevel);
     const mode = claudeArgs.indexOf('--permission-mode');
     if (mode === -1) claudeArgs.push('--permission-mode', 'default');
     else claudeArgs[mode + 1] = 'default';
@@ -1316,7 +1339,7 @@ export async function spawnPty(
     claudeArgs = ['--strict-mcp-config', ...claudeArgs];
   }
   // T-307: attach built-in QED MCP bridge before `--session-id`/`--resume` (variadic `--mcp-config` stops at the next `--` flag).
-  // Skip for read-only child subagents (`--mode plan`) and children already at `SUBAGENT_DEPTH_MAX`.
+  // Skip for restricted child subagents (`read-only` / `sandbox`) and children already at `SUBAGENT_DEPTH_MAX`.
   const attachMcp =
     app.port > 0 &&
     !claudeArgs.includes('--mcp-config') &&

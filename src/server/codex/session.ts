@@ -23,8 +23,8 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ChatQuestion, ChatQuestionItem, ChatUserItem, CodexEffort, HookEvent, OptionalSkillName, SessionInfo, SessionPermission } from '../../shared/api.js';
-import { PERMISSION_HOOK_TIMEOUT_S, isCodexEffort, isOptionalSkill } from '../../shared/api.js';
+import type { ChatQuestion, ChatQuestionItem, ChatUserItem, CodexEffort, HookEvent, OptionalSkillName, SessionInfo, SessionPermission, SubagentAccessLevel } from '../../shared/api.js';
+import { PERMISSION_HOOK_TIMEOUT_S, isCodexEffort, isOptionalSkill, narrowSubagentAccess } from '../../shared/api.js';
 import { codexHome } from '../../shared/journal.js';
 import { shorten } from '../../shared/labels.js';
 import { parseCodexQuestionReplyText } from '../../shared/quick-reply.js';
@@ -49,8 +49,8 @@ import {
   approvalTurnId,
   approvalWireResponse,
   buildApprovalView,
-  canAutoApproveInReadOnly,
   checkCodexApprovalHomeGuard,
+  classifyCodexReadOnlyApproval,
   extractFileChangesFromItem,
   hasAcceptDecision,
   isCodexApprovalMethod,
@@ -438,6 +438,10 @@ export interface CodexApp {
   onTerminalUserInput?(id: string): void;
   /** current maximum sandbox allowed for this session by owner settings & read-only status (T-348) */
   policyCeiling?(info: SessionInfo): CodexSandbox;
+  /** T-393: three-level subagent access level (`full`, `read-only`, `sandbox`) */
+  accessLevel?(info: SessionInfo): SubagentAccessLevel;
+  /** T-393: true when owner policy is `full` so Level 2 (`read-only`) may auto-approve safe analysis commands */
+  canAutoAllowReadOnly?(info: SessionInfo): boolean;
   /** notified whenever the session's trusted sandbox changes or tightens so PtyMeta stays in sync (T-348) */
   onPolicyChanged?(id: string, sandbox: CodexSandbox): void;
   /** extra writable roots granted in `workspace-write` sandbox mode (e.g. `artifactsDir`, T-376) */
@@ -451,6 +455,8 @@ export interface CodexApp {
 export interface CodexSessionOptions {
   /** trusted initial sandbox mode (from spawn or verified PtyMeta on adopt; never from untrusted disk files) */
   sandbox?: CodexSandbox;
+  /** T-393: trusted three-level subagent access level (`full`, `read-only`, `sandbox`) */
+  accessLevel?: SubagentAccessLevel;
   /** override interactive approval wait limit, ms (tests) */
   approvalTimeoutMs?: number;
 }
@@ -692,6 +698,8 @@ export class CodexSession {
   model: string | null = null;
   /** sandbox mode of this session's turns (`read-only` / `workspace-write` / `danger-full-access`, strictly monotonic) */
   private sandbox: CodexSandbox = 'workspace-write';
+  /** T-393: three-level subagent access level (`full` / `read-only` / `sandbox`, strictly monotonic) */
+  private accessLevel: SubagentAccessLevel = 'full';
   /** last final answer text when waiting for nested Codex subagents to settle */
   private pendingAnswer = '';
   /** the connection broke while the pty lives: one reconnection at a time */
@@ -737,6 +745,8 @@ export class CodexSession {
     this.id = id;
     this.port = port;
     if (opts.sandbox) this.sandbox = opts.sandbox;
+    if (opts.accessLevel) this.accessLevel = opts.accessLevel;
+    else if (this.sandbox === 'read-only') this.accessLevel = 'sandbox';
     const timeoutMs = opts.approvalTimeoutMs ?? app.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
     this.approvalTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_APPROVAL_TIMEOUT_MS;
     this.startedPromise = new Promise<void>((resolve, reject) => {
@@ -749,6 +759,24 @@ export class CodexSession {
   /** Current effective trusted sandbox mode of this session (for `PtyMeta` persistence and diagnostics). */
   currentSandbox(): CodexSandbox {
     return this.sandbox;
+  }
+
+  /** Current effective three-level subagent access level of this session (strictly monotonic, T-393). */
+  private effectiveAccessLevel(): SubagentAccessLevel {
+    const info = this.app.info(this.id);
+    if (info && this.app.accessLevel) {
+      this.accessLevel = narrowSubagentAccess(this.accessLevel, this.app.accessLevel(info));
+    }
+    if (this.sandbox === 'read-only' && this.accessLevel === 'full') {
+      // Fail closed: any read-only sandbox without an explicit Level 2 (`read-only`) level stays in strict `sandbox`.
+      this.accessLevel = 'sandbox';
+    }
+    return this.accessLevel;
+  }
+
+  private canAutoAllowReadOnlyNow(): boolean {
+    const info = this.app.info(this.id);
+    return !!(info && this.app.canAutoAllowReadOnly?.(info));
   }
 
   /** Most recent settled outcome recorded for a logical approval key (diagnostics and tests). */
@@ -786,10 +814,14 @@ export class CodexSession {
   tightenPolicy(): void {
     const prev = this.sandbox;
     const next = this.effectiveSandbox();
-    if (next !== prev && next === 'read-only') {
+    const prevLevel = this.accessLevel;
+    const nextLevel = this.effectiveAccessLevel();
+    if ((next !== prev || nextLevel !== prevLevel) && next === 'read-only') {
       const rpc = this.rpc;
+      const restricted = nextLevel === 'read-only' ? 'read-only' : 'sandbox';
+      const cwd = this.app.info(this.id)?.cwd;
       for (const p of [...this.heldPerms.values()]) {
-        if (canAutoApproveInReadOnly(p.method, p.req.params)) continue;
+        if (classifyCodexReadOnlyApproval(p.method, p.req.params, { level: restricted, cwd, allowFull: false }) !== 'deny') continue;
         this.heldPerms.delete(p.ask);
         this.heldPermByKey.delete(p.key);
         if (p.timer) clearTimeout(p.timer);
@@ -997,6 +1029,7 @@ export class CodexSession {
         this.sandbox = initial;
         this.app.onPolicyChanged?.(this.id, this.sandbox);
       }
+      this.effectiveAccessLevel();
       const effectiveParams: ThreadParams = { ...params, sandbox: this.sandbox };
       const catalog = info?.codex_provider && !effectiveParams.config?.model_catalog_json ? this.app.providerCatalog?.(info) : undefined;
       const common = threadStartParams(withCatalog(effectiveParams, catalog));
@@ -1068,6 +1101,7 @@ export class CodexSession {
         threadApprovalPolicy: r.approvalPolicy,
       }),
     );
+    this.effectiveAccessLevel();
     this.threadLoaded = true;
     this.setThread(thread, typeof r.model === 'string' ? r.model : undefined);
     // An already-loaded live thread ignores looser/tighter overrides in `thread/resume`: actively push tightening (T-348).
@@ -2426,15 +2460,19 @@ export class CodexSession {
       return false;
     }
     const sandbox = this.effectiveSandbox();
-    if (approve && sandbox === 'read-only' && !canAutoApproveInReadOnly(p.method, p.req.params)) {
-      this.heldPerms.delete(ask);
-      this.heldPermByKey.delete(p.key);
-      if (p.timer) clearTimeout(p.timer);
-      if (this.rpc) this.sendApprovalWire(this.rpc, p.req.id, p.method, p.req.params, 'policy_denied', sandbox);
-      this.rememberSettled(p.key, 'policy_denied', p.reqIds, false);
-      this.rememberClosedAsk(ask, 'policy_denied');
-      this.syncAskState();
-      throw new ChatRefusal(409, approvalClosedMessage('policy_denied'));
+    if (approve && sandbox === 'read-only') {
+      const restricted = this.effectiveAccessLevel() === 'read-only' ? 'read-only' : 'sandbox';
+      const cwd = this.app.info(this.id)?.cwd;
+      if (classifyCodexReadOnlyApproval(p.method, p.req.params, { level: restricted, cwd, allowFull: false }) === 'deny') {
+        this.heldPerms.delete(ask);
+        this.heldPermByKey.delete(p.key);
+        if (p.timer) clearTimeout(p.timer);
+        if (this.rpc) this.sendApprovalWire(this.rpc, p.req.id, p.method, p.req.params, 'policy_denied', sandbox);
+        this.rememberSettled(p.key, 'policy_denied', p.reqIds, false);
+        this.rememberClosedAsk(ask, 'policy_denied');
+        this.syncAskState();
+        throw new ChatRefusal(409, approvalClosedMessage('policy_denied'));
+      }
     }
     if (approve && (p.method === 'item/commandExecution/requestApproval' || p.method === 'item/fileChange/requestApproval') && !hasAcceptDecision(p.req.params)) {
       this.heldPerms.delete(ask);
@@ -2773,14 +2811,40 @@ export class CodexSession {
       }
     }
 
-    // 3. Enforce strict read-only policy: only allowlisted read commands pass; everything else is policy_denied.
+    // 3. Enforce restricted subagent policy (T-393: Level 2 `read-only` vs Level 3 `sandbox`).
     if (sandbox === 'read-only') {
-      if (canAutoApproveInReadOnly(method, req.params)) {
-        this.settleImmediate(rpc, req, method, key, 'approved', sandbox);
-      } else {
+      const restricted = this.effectiveAccessLevel() === 'read-only' ? 'read-only' : 'sandbox';
+      const cwd = this.app.info(this.id)?.cwd;
+      const decision = classifyCodexReadOnlyApproval(method, req.params, {
+        level: restricted,
+        cwd,
+        allowFull: this.canAutoAllowReadOnlyNow(),
+      });
+      if (decision === 'deny') {
         this.settleImmediate(rpc, req, method, key, 'policy_denied', sandbox);
+        return;
       }
-      return;
+      if (decision === 'approve') {
+        if (restricted === 'read-only') {
+          const itemIdRo = approvalItemId(req.params);
+          const cachedRo = itemIdRo ? this.fileChanges.get(itemIdRo) : undefined;
+          const guardCwd = cwd ?? process.cwd();
+          const guard = this.app.homeGuard?.(guardCwd) ?? null;
+          if (guard) {
+            const verdict = checkCodexApprovalHomeGuard(method, req.params, cachedRo, guardCwd, guard);
+            if (!verdict.allow) {
+              this.settleImmediate(rpc, req, method, key, 'policy_denied', sandbox);
+              this.app.log(`сессия ${this.id}: запрос Codex (${method}) запрещён защитой домашней папки (${verdict.target})`);
+              void this.inject(verdict.reason);
+              return;
+            }
+          }
+        }
+        this.settleImmediate(rpc, req, method, key, 'approved', sandbox);
+        return;
+      }
+      // decision === 'ask' (Level 2 `read-only` under `safe` owner policy): fall through to steps 4 / 4.5 / 6
+      // so the board holds the request (`needs_input`) and waits for the owner's decision.
     }
 
     // 4. Reject non-approvable / empty permission requests as `unavailable` (distinct from user/policy denial).

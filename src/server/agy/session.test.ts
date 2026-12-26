@@ -158,13 +158,13 @@ describe('AgySession over the host and a fake agy acp', () => {
     t.info.parent_session = 'parent';
     const outcomes: AgyTurnOutcome[] = [];
     t.app.onTurnEnded = (_, outcome) => outcomes.push(outcome);
-    t.app.sessionParams = vi.fn((info, readOnly) => ({ cwd: info.cwd, readOnly }));
+    t.app.sessionParams = vi.fn((info, readOnly, accessLevel) => ({ cwd: info.cwd, readOnly, accessLevel }));
     await t.s.begin({ cwd: t.dir, systemPrompt: 'Чтение', readOnly: true }, { prompt: 'batch: empty' });
     await until(() => outcomes.length === 1);
     expect(outcomes[0]).toMatchObject({ status: 'failed', answer: '', error: expect.stringContaining('не вернул ответ') });
     await t.s.fresh();
     await t.s.reloadAround(async () => {});
-    expect(t.app.sessionParams).toHaveBeenCalledWith(t.info, true);
+    expect(t.app.sessionParams).toHaveBeenCalledWith(t.info, true, 'sandbox');
     expect(t.received().some(m => m.method === 'session/set_config_option' && (m.params as { configId?: string }).configId === 'mode')).toBe(false);
     await t.s.send('batch: cancelled', []);
     await until(() => outcomes.length === 2);

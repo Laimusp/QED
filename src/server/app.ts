@@ -89,6 +89,7 @@ import {
   type RoleRulesRequest,
   type RoleRulesResponse,
   type SessionInfo,
+  type SubagentAccessLevel,
   type SessionOrder,
   type SessionOrderUpdate,
   type SubagentCallDeliveryRequest,
@@ -3784,7 +3785,10 @@ export class App extends EventEmitter {
       if (driver && port !== null) {
         // a session of a driven agent (T-229, T-249, T-348): its host runs on in the pty — connect again, then the chat follows its conversation.
         // Restore sandbox strictly from trusted ptyhost metadata intersected with current owner & read-only caps.
-        const readOnly = !!info.parent_session && (m.child?.readOnly === true || this.subagents.isReadOnly(info.session_id));
+        const childAccess: SubagentAccessLevel = info.parent_session
+          ? (m.child?.accessLevel ?? (m.child?.readOnly === true ? 'sandbox' : this.subagents.accessLevelOf(info.session_id)))
+          : 'full';
+        const readOnly = childAccess !== 'full';
         const ownerCap = allowedCodexSandbox(readSettings(this.settingsFile), readOnly);
         const sandbox =
           driver.agent === 'codex'
@@ -3798,6 +3802,7 @@ export class App extends EventEmitter {
             if (this.pty.isLive(a.id)) this.pty.setMeta?.(a.id, this.ptyMeta(a.id));
           },
           ...(sandbox ? { sandbox } : {}),
+          ...(info.parent_session ? { accessLevel: childAccess } : {}),
         });
         if ((sandbox && sandbox !== m.agent_sandbox) || (port > 0 && !m.agent_port && !m.codex_port)) this.pty.setMeta?.(a.id, this.ptyMeta(a.id));
       } else
@@ -4615,13 +4620,16 @@ export class App extends EventEmitter {
         const readOnly = !!info.parent_session && this.subagents.isReadOnly(info.session_id);
         return allowedCodexSandbox(readSettings(this.settingsFile), readOnly);
       },
+      accessLevel: (info) => (info.parent_session ? this.subagents.accessLevelOf(info.session_id) : 'full'),
+      canAutoAllowReadOnly: (info) => (info.parent_session ? this.subagents.canAutoAllowReadOnly(info.session_id) : false),
       onPolicyChanged: (id) => {
         if (this.pty.isLive(id)) this.pty.setMeta?.(id, this.ptyMeta(id));
       },
       writableRoots: () => [this.storageDirs().artifactsDir],
       homeGuard: (cwd) => this.homeGuardContext(cwd),
       threadParams: (info) => {
-        const readOnly = !!info.parent_session && this.subagents.isReadOnly(info.session_id);
+        const childAccess: SubagentAccessLevel = info.parent_session ? this.subagents.accessLevelOf(info.session_id) : 'full';
+        const readOnly = childAccess !== 'full';
         const settings = readSettings(this.settingsFile);
         const sandbox = allowedCodexSandbox(settings, readOnly);
         return threadParams(
@@ -4635,6 +4643,7 @@ export class App extends EventEmitter {
           this.profileUsesCustomDelivery(info),
           settings.board_subagents !== false,
           { dirs: this.storageDirs(settings), protectHomeRoot: settings.protect_home_root !== false },
+          info.parent_session ? childAccess : undefined,
         );
       },
       skillRoots: () => {
@@ -4756,17 +4765,18 @@ export class App extends EventEmitter {
       return deny('Дочерний субагент работает без режима плана — выполни задачу напрямую и верни итоговый ответ текстом.');
     }
 
-    if (this.subagents.isReadOnly(childId)) {
+    const accessLevel = this.subagents.accessLevelOf(childId);
+    if (accessLevel !== 'full') {
+      const cwd = this.sessions.get(childId)?.cwd ?? '';
       if (event === 'PreToolUse') {
         if (tool === 'AskUserQuestion') return null;
-        const verdict = isReadOnlyClaudeTool(b);
+        const verdict = isReadOnlyClaudeTool(b, { accessLevel, cwd, checkReadPaths: true });
         return verdict.allow ? LET_GO : deny(verdict.reason);
       }
       if (event === 'PermissionRequest') {
-        const verdict = isReadOnlyClaudeTool(b);
+        const verdict = isReadOnlyClaudeTool(b, { accessLevel, cwd });
         if (!verdict.allow) return deny(verdict.reason);
-        const cwd = this.sessions.get(childId)?.cwd ?? '';
-        if (canAutoAllowReadOnlyClaudePermission(b, { cwd, allowFull: this.subagents.canAutoAllowReadOnly(childId) })) {
+        if (canAutoAllowReadOnlyClaudePermission(b, { cwd, allowFull: this.subagents.canAutoAllowReadOnly(childId), accessLevel })) {
           return permissionAllowedBody();
         }
         return null;

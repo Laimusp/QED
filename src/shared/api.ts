@@ -1876,7 +1876,7 @@ export const ROLE_CALLS = ['auto', 'ask'] as const;
 export type RoleCall = (typeof ROLE_CALLS)[number];
 export const isRoleCall = (v: unknown): v is RoleCall => typeof v === 'string' && (ROLE_CALLS as readonly string[]).includes(v);
 
-/** `edit` — the role changes files; `advice` — only advice: `qed agent --mode plan`, nothing written. */
+/** `edit` — the role changes files; `advice` — only advice: `qed agent --mode read-only` (or tighter `sandbox`), nothing written. */
 export const ROLE_ACCESS = ['edit', 'advice'] as const;
 export type RoleAccess = (typeof ROLE_ACCESS)[number];
 export const isRoleAccess = (v: unknown): v is RoleAccess => typeof v === 'string' && (ROLE_ACCESS as readonly string[]).includes(v);
@@ -3771,6 +3771,54 @@ export const SUBAGENT_PER_PARENT_MAX = 6;
 
 export type SubagentStatus = 'running' | 'needs_input' | 'done' | 'interrupted' | 'failed' | 'stopped';
 
+/**
+ * Three-level access restriction model for live QED subagents (T-393):
+ * - `'full'` (Level 1, default): runs with board `agent_permissions` settings without extra restriction (never escalates `safe` to `full`).
+ * - `'read-only'` (Level 2, «только чтение»): denies file-writing/editing/deleting tools, allows reading paths outside `cwd`
+ *   (still blocking sensitive secret files) and running analysis scripts such as Python, with an explicit read-only warning.
+ * - `'sandbox'` (Level 3, «только своя папка»): strict `cwd` isolation (`allowNonWorkspaceAccess: false`, `isPathWithinScope`)
+ *   and allowlisted simple read-only shell commands only (no Python, no paths outside `cwd`). Legacy `mode: "plan"` maps here.
+ */
+export const SUBAGENT_ACCESS_LEVELS = ['full', 'read-only', 'sandbox'] as const;
+export type SubagentAccessLevel = (typeof SUBAGENT_ACCESS_LEVELS)[number];
+export const isSubagentAccessLevel = (v: unknown): v is SubagentAccessLevel =>
+  typeof v === 'string' && (SUBAGENT_ACCESS_LEVELS as readonly string[]).includes(v);
+
+const SUBAGENT_ACCESS_RANK: Record<SubagentAccessLevel, number> = {
+  sandbox: 0,
+  'read-only': 1,
+  full: 2,
+};
+
+/** Returns the stricter (more restricted) of two subagent access levels: `sandbox < read-only < full`. */
+export function narrowSubagentAccess(a: SubagentAccessLevel, b: SubagentAccessLevel): SubagentAccessLevel {
+  return SUBAGENT_ACCESS_RANK[a] <= SUBAGENT_ACCESS_RANK[b] ? a : b;
+}
+
+/** Maps a requested `--mode` / MCP `mode` string to its canonical `SubagentAccessLevel` (fail-closed for legacy `plan`). */
+export function subagentAccessFromMode(mode?: string): SubagentAccessLevel {
+  if (mode === 'sandbox' || mode === 'plan') return 'sandbox';
+  if (mode === 'read-only') return 'read-only';
+  return 'full';
+}
+
+/**
+ * Explicit system warning injected into Level 2 (`read-only`) subagents across Claude Code, Codex and Antigravity (T-393).
+ * Free of `CMD_UNSAFE_RE` characters and `DONE_MARKER_RE` words.
+ */
+export const SUBAGENT_READONLY_WARNING =
+  'Режим «только чтение» QED: инструменты прямой правки, записи и удаления файлов отключены. ' +
+  'Чтение файлов вне рабочей папки с защитой секретных файлов и запуск скриптов анализа вроде Python разрешены. ' +
+  'Предупреждение: Python и команды оболочки технически могут изменять файлы на диске — используй их аккуратно и строго на чтение, не создавай, не изменяй и не удаляй никаких файлов.';
+
+/**
+ * Strict sandbox system instruction for Level 3 (`sandbox`) subagents (T-393).
+ * Free of `CMD_UNSAFE_RE` characters and `DONE_MARKER_RE` words.
+ */
+export const SUBAGENT_SANDBOX_RULE =
+  'Режим «только своя папка» — жёсткая песочница QED: разрешено только чтение строго внутри рабочей папки без выхода наружу и без запуска Python и других интерпретаторов. ' +
+  'Используй инструменты чтения файлов и простые безопасные команды чтения без блоков { } и перенаправлений. Верни итоговый ответ текстом.';
+
 /** POST /api/sessions/subagent (PC only, `qed agent`): start or continue a live child subagent session. */
 export interface CreateSubagentRequest {
   parent_session: string;
@@ -3795,8 +3843,9 @@ export interface CreateSubagentRequest {
   /** start asynchronously (`qed agent start`) */
   detach?: boolean;
   /**
-   * T-293: a role of the settings (`AgentRole.id` or its name, `qed agent --role`): its agent, model or profile, level and
-   * rights — `agent`, `model`, `provider` then are refused; `effort` goes over the role's; `mode` only `plan` for a role of advice
+   * T-293, T-393: a role of the settings (`AgentRole.id` or its name, `qed agent --role`): its agent, model or profile,
+   * level and rights — `agent`, `model`, `provider` then are refused; `effort` goes over the role's; for a role of
+   * `advice`, defaults to `read-only` (and accepts `sandbox` / legacy `plan`, refusing writable modes)
    */
   role?: string;
   /** T-307: exact parent `tool_use_id` / Codex `callId` from the built-in MCP bridge for direct LiveAgentLayer plaque binding */
@@ -4320,10 +4369,12 @@ export const qedMcpUrl = (port: number, sessionId: string): string => `http://${
 export const QED_SUBAGENT_RULE =
   'Чтобы открыть субагента в отдельном чате доски QED, используй MCP `qed` (`call_agent`, `start_agent`, `wait_agent`, `list_agents`) или команду `qed agent` (список — `qed agent --list`).';
 
-/** Mandatory board-subagent rule injected when `board_subagents` is enabled (default, T-373). */
+/** Mandatory board-subagent rule injected when `board_subagents` is enabled (default, T-373, T-393). */
 export const QED_BOARD_SUBAGENT_RULE =
   'В настройках доски QED включён приоритет субагентов доски: всех обычных субагентов (включая свою модель и свою среду) обязательно запускай через живых субагентов доски — MCP `qed` (`call_agent`, `start_agent`, `wait_agent`, `list_agents`) или команду `qed agent` (список — `qed agent --list`), а не встроенные субагенты программы (`Agent`/`Task`, `invoke_subagent`, `spawn_agent`). ' +
-  'Если не указывать `agent` и `model`, откроется живой субагент текущей среды и модели с наследованием профиля; для чтения передай `mode: "plan"`. ' +
+  'Если не указывать `agent` и `model`, откроется живой субагент текущей среды и модели с наследованием профиля. ' +
+  'По умолчанию (без `mode`) субагент получает права из настроек доски без урезания — даже для анализа и чтения; не ограничивай его по своей инициативе. ' +
+  'Ограничивай `mode` только по прямой просьбе пользователя (или для роли «только совет»): «только чтение / без правок / ничего не меняй» → `mode: "read-only"` (инструменты записи, правки и удаления отключены, но разрешены чтение вне рабочей папки с защитой секретов и скрипты анализа вроде Python; предупреждение: Python и shell-скрипты технически могут менять диск — использовать аккуратно и строго на чтение); «только своя папка / в песочнице / из папки не выходи» → `mode: "sandbox"` (строго своя папка и белый список простых команд чтения без Python). ' +
   'Специальные встроенные субагенты, которые текстовый субагент не заменит (например, `image-generator` в Antigravity), оставляй встроенными.';
 
 /** Returns the session subagent routing rule according to `board_subagents`. */
@@ -4349,18 +4400,18 @@ export function isClaudeBuiltinSubagentException(subagentType: string | undefine
   return !!norm && (CLAUDE_BUILTIN_SUBAGENT_EXCEPTIONS as readonly string[]).includes(norm);
 }
 
-/** Denial explanation for ordinary Antigravity `invoke_subagent` calls when `board_subagents` is enabled (T-373). */
+/** Denial explanation for ordinary Antigravity `invoke_subagent` calls when `board_subagents` is enabled (T-373, T-393). */
 export const AGY_BOARD_SUBAGENT_DENY_REASON =
   'В настройках доски QED включён приоритет субагентов доски: обычные встроенные субагенты отключены. ' +
   'Запусти живого субагента доски через MCP `qed`: `call_agent` (один запуск с ожиданием), `start_agent` + `wait_agent` (параллельно или в фоне), `list_agents` (модели и роли). ' +
-  'Если не указывать `agent` и `model`, откроется субагент текущей среды и модели с наследованием профиля; для чтения передай `mode: "plan"`. ' +
+  'Если не указывать `agent` и `model`, откроется субагент текущей среды и модели с наследованием профиля; по умолчанию (без `mode`) он получает права из настроек доски без урезания — ограничивай через `mode: "read-only"` или `mode: "sandbox"` только по прямой просьбе пользователя. ' +
   'Если MCP `qed` недоступен, используй команду `qed agent`. Специальные встроенные субагенты (например, `image-generator`) остаются доступны как обычно.';
 
-/** Denial explanation for ordinary Claude Code `Agent`/`Task` calls when `board_subagents` is enabled (T-373). */
+/** Denial explanation for ordinary Claude Code `Agent`/`Task` calls when `board_subagents` is enabled (T-373, T-393). */
 export const CLAUDE_BOARD_SUBAGENT_DENY_REASON =
   'В настройках доски QED включён приоритет субагентов доски: обычные встроенные субагенты (`Agent`/`Task`) отключены. ' +
   'Запусти живого субагента доски через MCP `qed`: `mcp__qed__call_agent` (запуск с ожиданием), `mcp__qed__start_agent` + `mcp__qed__wait_agent` (параллельно или в фоне), `mcp__qed__list_agents` (модели и роли; при отложенной загрузке найди их через `ToolSearch` по `mcp__qed__`). ' +
-  'Если не указывать `agent` и `model`, откроется субагент текущей среды и модели с наследованием профиля; для чтения передай `mode: "plan"`. Запасной вариант — команда `qed agent`.';
+  'Если не указывать `agent` и `model`, откроется субагент текущей среды и модели с наследованием профиля; по умолчанию (без `mode`) он получает права из настроек доски без урезания — ограничивай через `mode: "read-only"` или `mode: "sandbox"` только по прямой просьбе пользователя. Запасной вариант — команда `qed agent`.';
 
 /** Denial explanation when a child subagent already reached `SUBAGENT_DEPTH_MAX` (no MCP bridge attached, T-373). */
 export const BOARD_SUBAGENT_DEPTH_DENY_REASON =

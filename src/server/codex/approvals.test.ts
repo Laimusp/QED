@@ -7,6 +7,7 @@ import {
   approvalWireResponse,
   buildApprovalView,
   canAutoApproveInReadOnly,
+  classifyCodexReadOnlyApproval,
   extractFileChangesFromItem,
   extractFileChangesFromLegacy,
   hasAcceptDecision,
@@ -410,5 +411,47 @@ describe('codex/approvals (T-348)', () => {
       expect(s.trim().length).toBeGreaterThan(0);
       expect(s).not.toMatch(/таймаут|мерж|хук|деплой/i);
     }
+  });
+
+  it('T-393: classifyCodexReadOnlyApproval separates Level 2 (read-only) from Level 3 (sandbox) and respects full vs safe', () => {
+    const pyReq = {
+      kind: 'command',
+      command: 'python -c "print(42)"',
+      availableDecisions: ['accept', 'decline', 'cancel'],
+    };
+    const secretReq = {
+      kind: 'command',
+      command: 'python -c "print(open(\'.env\').read())"',
+      availableDecisions: ['accept', 'decline', 'cancel'],
+    };
+    const gitStatusReq = {
+      kind: 'command',
+      command: 'git status -s',
+      availableDecisions: ['accept', 'decline', 'cancel'],
+    };
+    const extReadPerm = { permissions: { fileSystem: { read: ['C:/Users/dev/Desktop/notes.txt'], write: null } } };
+    const writePerm = { permissions: { fileSystem: { read: null, write: ['/repo/out'] } } };
+    const secretReadPerm = { permissions: { fileSystem: { read: ['/repo/.env'], write: null } } };
+    const netPerm = { permissions: { network: { enabled: true } } };
+
+    // Level 2 (read-only): always denies file edits, apply_patch, writes, network, and secrets
+    expect(classifyCodexReadOnlyApproval('item/fileChange/requestApproval', { itemId: 'fc1' }, { level: 'read-only', allowFull: true })).toBe('deny');
+    expect(classifyCodexReadOnlyApproval('applyPatchApproval', { callId: 'p1' }, { level: 'read-only', allowFull: true })).toBe('deny');
+    expect(classifyCodexReadOnlyApproval('item/commandExecution/requestApproval', secretReq, { level: 'read-only', allowFull: true })).toBe('deny');
+    expect(classifyCodexReadOnlyApproval('item/commandExecution/requestApproval', { ...pyReq, kind: 'writeStdin' }, { level: 'read-only', allowFull: true })).toBe('deny');
+    expect(classifyCodexReadOnlyApproval('item/permissions/requestApproval', writePerm, { level: 'read-only', allowFull: true })).toBe('deny');
+    expect(classifyCodexReadOnlyApproval('item/permissions/requestApproval', secretReadPerm, { level: 'read-only', allowFull: true })).toBe('deny');
+    expect(classifyCodexReadOnlyApproval('item/permissions/requestApproval', netPerm, { level: 'read-only', allowFull: true })).toBe('deny');
+
+    // Level 2 (read-only): auto-approves Python & external read permissions when allowFull=true, asks in safe mode (allowFull=false)
+    expect(classifyCodexReadOnlyApproval('item/commandExecution/requestApproval', pyReq, { level: 'read-only', allowFull: true })).toBe('approve');
+    expect(classifyCodexReadOnlyApproval('item/commandExecution/requestApproval', pyReq, { level: 'read-only', allowFull: false })).toBe('ask');
+    expect(classifyCodexReadOnlyApproval('item/permissions/requestApproval', extReadPerm, { level: 'read-only', allowFull: true })).toBe('approve');
+    expect(classifyCodexReadOnlyApproval('item/permissions/requestApproval', extReadPerm, { level: 'read-only', allowFull: false })).toBe('ask');
+
+    // Level 3 (sandbox): denies Python and external read permissions, approves only allowlisted in-scope reads
+    expect(classifyCodexReadOnlyApproval('item/commandExecution/requestApproval', pyReq, { level: 'sandbox', allowFull: true })).toBe('deny');
+    expect(classifyCodexReadOnlyApproval('item/permissions/requestApproval', extReadPerm, { level: 'sandbox', allowFull: true })).toBe('deny');
+    expect(classifyCodexReadOnlyApproval('item/commandExecution/requestApproval', gitStatusReq, { level: 'sandbox', allowFull: true })).toBe('approve');
   });
 });

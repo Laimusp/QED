@@ -1,12 +1,15 @@
 /**
- * Strict read-only policy for `--mode plan` live subagents (T-306, T-313, T-349):
- * allows safe code-inspection tools and allowlisted read-only shell commands (git status/diff/log,
- * Get-Content, Select-String, rg, ls, cat, head, tail, etc.) while denying writes, edits, deletions,
- * file redirections, command substitutions, scriptblocks, non-allowlisted executables,
- * out-of-workspace paths, symlink escapes, and sensitive secret files.
+ * Read-only and sandbox access policies for live QED subagents (T-306, T-313, T-349, T-393):
+ * - Level 2 (`read-only`, «только чтение»): denies file-writing/editing/deleting tools, allows reading paths outside
+ *   `cwd` (preserving sensitive secret-file protection) and running analysis scripts like Python.
+ * - Level 3 (`sandbox` / legacy `plan`, «только своя папка»): strict `cwd` isolation (`isPathWithinScope`) and
+ *   allowlisted simple read-only shell commands only (no Python, no paths outside `cwd`, no redirections/scriptblocks).
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { realUserHome } from '../shared/homeguard.js';
+
+export type RestrictedSubagentAccess = 'read-only' | 'sandbox';
 
 /** Interactive plan-mode tools denied for every child Claude Code subagent (T-313): never hang waiting for plan approval. */
 export const CLAUDE_SUBAGENT_DENY_TOOLS = ['EnterPlanMode', 'ExitPlanMode'] as const;
@@ -742,6 +745,7 @@ const SENSITIVE_BASENAMES = new Set([
   'auth.json',
   'token.json',
   '.htpasswd',
+  'provider-keys.json',
 ]);
 
 const SENSITIVE_DOTENV_SAFE_SUFFIXES = new Set(['example', 'sample', 'template', 'schema', 'dist']);
@@ -844,6 +848,169 @@ export function isPathWithinScope(rawPath: string, cwd: string, opts: { allowGlo
     if (isSensitiveReadPath(realTarget)) return false;
   }
   return true;
+}
+
+/**
+ * True iff `rawPath` is safe to read in Level 2 (`read-only`) mode (T-393):
+ * allows paths both inside and outside `cwd` (Desktop, `qed-files/scratch`, `reports`, other repos, `~/…`),
+ * while rejecting control characters, UNC/device paths, PowerShell providers (`env:`, `hklm:`), drive-relative paths,
+ * shell variable references, and any sensitive secret file or symlink pointing to one.
+ */
+export function isSafeExternalReadPath(
+  rawPath: string,
+  cwd?: string,
+  opts: { allowGlob?: boolean; home?: string } = {},
+): boolean {
+  const raw = rawPath.trim();
+  if (!raw) return false;
+  if (/[\0\r\n]/.test(raw)) return false;
+  if (ENV_OR_VAR_RE.test(raw)) return false;
+  if (raw.startsWith('\\\\') || raw.startsWith('//')) return false;
+  if (PS_PROVIDER_RE.test(raw) || WIN_DRIVE_RELATIVE_RE.test(raw)) return false;
+  if (raw.startsWith('~') && raw !== '~' && !raw.startsWith('~/') && !raw.startsWith('~\\')) return false;
+
+  const globIdx = raw.search(/[*?[\]]/);
+  if (globIdx >= 0 && !opts.allowGlob) return false;
+
+  const home = opts.home ?? realUserHome();
+  const expanded =
+    raw === '~'
+      ? home
+      : raw.startsWith('~/') || raw.startsWith('~\\')
+        ? path.join(home, raw.slice(2))
+        : raw;
+
+  const checkRaw = globIdx >= 0 ? (expanded.slice(0, expanded.search(/[*?[\]]/)).replace(/[^/\\]+$/, '') || '.') : expanded;
+  const baseRoot = cwd?.trim() ? path.resolve(cwd.trim()) : undefined;
+  const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : baseRoot ? path.resolve(baseRoot, expanded) : path.resolve(expanded);
+  const resolvedBase = path.isAbsolute(checkRaw) ? path.resolve(checkRaw) : baseRoot ? path.resolve(baseRoot, checkRaw) : path.resolve(checkRaw);
+
+  if (isSensitiveReadPath(raw) || isSensitiveReadPath(expanded) || isSensitiveReadPath(resolved) || isSensitiveReadPath(resolvedBase)) {
+    return false;
+  }
+
+  // Canonicalize via deepest existing ancestor so symlinks/junctions to sensitive secret files are still blocked
+  const realTarget = realpathDeepest(resolvedBase);
+  if (realTarget && isSensitiveReadPath(realTarget)) return false;
+  return true;
+}
+
+const UNAMBIGUOUS_SENSITIVE_CMD_BASENAMES = new Set([
+  '.env',
+  '.npmrc',
+  '.yarnrc',
+  '.yarnrc.yml',
+  '.pypirc',
+  '.netrc',
+  '_netrc',
+  '.git-credentials',
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519',
+  'credentials.json',
+  'secrets.json',
+  'service-account.json',
+  'auth.json',
+  'token.json',
+  '.htpasswd',
+  'provider-keys.json',
+]);
+
+const UNAMBIGUOUS_SENSITIVE_CMD_EXTENSIONS = new Set(['.pem', '.p12', '.pfx', '.jks', '.keystore', '.kdbx']);
+
+const DIRECT_FILE_READ_CMDS = new Set([
+  'cat',
+  'type',
+  'head',
+  'tail',
+  'get-content',
+  'gc',
+  'less',
+  'more',
+  'strings',
+  'base64',
+  'certutil',
+  'openssl',
+]);
+
+const PS_ENV_DUMP_RE = /\b(?:get-childitem|gci|get-item|gi|get-content|gc|dir|ls|cat|type)\s+(?:-[a-z]+\s+)*env:/i;
+
+function isSensitiveCommandCandidate(rawTok: string, directFileReader: boolean, cwd: string | undefined, home: string): boolean {
+  const tok = rawTok.trim().replace(/^[,;:()[\]{}]+|[,;:()[\]{}]+$/g, '');
+  if (!tok || tok.length > 512) return false;
+  // Normalize Python escaped backslashes (`C:\\Users\\dev\\.env`) and Windows backslashes
+  const norm = tok.replace(/\\\\/g, '/').replace(/\\/g, '/');
+  const parts = norm.split('/').filter(Boolean).map((p) => p.toLowerCase());
+  if (!parts.length) return false;
+
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (SENSITIVE_DIR_SEGMENTS.has(seg)) return true;
+    if (seg === '.git' && (parts[i + 1] === 'config' || parts[i + 1] === 'credentials')) return true;
+  }
+
+  const base = parts[parts.length - 1] ?? '';
+  if (UNAMBIGUOUS_SENSITIVE_CMD_BASENAMES.has(base)) return true;
+  if (base === 'credentials' && parts.length >= 2) return true;
+  if (base.startsWith('.env.')) {
+    const suffix = base.slice('.env.'.length);
+    if (suffix && /^[a-z0-9._-]+$/.test(suffix) && !SENSITIVE_DOTENV_SAFE_SUFFIXES.has(suffix)) return true;
+  }
+  const ext = path.extname(base);
+  if (ext && UNAMBIGUOUS_SENSITIVE_CMD_EXTENSIONS.has(ext)) return true;
+  if (ext === '.key' && (parts.length >= 2 || base.startsWith('.') || directFileReader)) return true;
+
+  // Catch symlinks on disk pointing to sensitive secret files
+  if (cwd && !/[\0\r\n*?[\]]/.test(tok) && !PS_PROVIDER_RE.test(tok) && !tok.startsWith('\\\\') && !tok.startsWith('//')) {
+    const expanded =
+      tok === '~'
+        ? home
+        : tok.startsWith('~/') || tok.startsWith('~\\')
+          ? path.join(home, tok.slice(2))
+          : tok.replace(/\\\\/g, path.sep);
+    const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(cwd, expanded);
+    try {
+      fs.lstatSync(resolved);
+      const real = realpathDeepest(resolved);
+      if (real && isSensitiveReadPath(real)) return true;
+    } catch {
+      /* path does not exist on disk */
+    }
+  }
+  return false;
+}
+
+/**
+ * True iff a shell/script command explicitly targets sensitive secret files or PowerShell `env:` dumps (T-393).
+ * Designed to protect secrets in Level 2 (`read-only`) without false positives on Python/JS attributes (`item.key`, `process.env.NODE_ENV`, `.env.example`).
+ */
+export function commandTargetsSensitivePath(raw: string, cwd?: string, home: string = realUserHome()): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (PS_ENV_DUMP_RE.test(trimmed)) return true;
+
+  const firstTok = trimmed.split(/\s+/)[0] ?? '';
+  const firstCmd = shellWrapperBase(firstTok);
+  const directFileReader = DIRECT_FILE_READ_CMDS.has(firstCmd);
+
+  const candidates = new Set<string>();
+  // 1. Quoted substrings (preserves Windows paths with spaces and catches nested quotes like python -c "open('.env')")
+  for (const re of [/'([^'\r\n]+)'/g, /"([^"\r\n]+)"/g]) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(trimmed)) !== null) {
+      if (m[1]) candidates.add(m[1]);
+    }
+  }
+  // 2. Delimiter-split tokens across the entire command
+  for (const part of trimmed.split(/[\s'"`(),;|&=<>[\]{}]+/)) {
+    if (part) candidates.add(part);
+  }
+
+  for (const cand of candidates) {
+    if (isSensitiveCommandCandidate(cand, directFileReader, cwd, home)) return true;
+  }
+  return false;
 }
 
 const CD_COMMANDS = new Set(['cd', 'set-location', 'sl', 'push-location', 'pushd']);
@@ -1228,38 +1395,62 @@ function agyToolPathsInScope(args: Record<string, unknown>, cwd: string | undefi
   return true;
 }
 
+function agyToolPathsSafeExternal(args: Record<string, unknown>, cwd: string | undefined): boolean {
+  for (const key of AGY_PATH_KEYS) {
+    const v = args[key];
+    if (typeof v === 'string' && v.trim()) {
+      if (!isSafeExternalReadPath(v, cwd, { allowGlob: key === 'SearchPath' || key === 'path' })) return false;
+    }
+  }
+  return true;
+}
+
 /** agy PreToolUse sends toolCall.{name,args}. Never infer permission from a generic ACP kind here. */
-export function isReadOnlyAgyTool(body: unknown, cwd?: string, opts: { allowShell?: boolean } = {}): boolean {
+export function isReadOnlyAgyTool(
+  body: unknown,
+  cwd?: string,
+  opts: { allowShell?: boolean; accessLevel?: RestrictedSubagentAccess } = {},
+): boolean {
+  const level: RestrictedSubagentAccess = opts.accessLevel ?? 'sandbox';
   const event = asObj(body);
   if (event.hookEventName !== undefined && event.hookEventName !== 'PreToolUse') return false;
   const call = asObj(event.toolCall);
   if (typeof call.name !== 'string') return false;
   const args = asObj(call.args);
   if (AGY_READ_TOOLS.has(call.name)) {
-    return agyToolPathsInScope(args, cwd);
+    return level === 'read-only' ? agyToolPathsSafeExternal(args, cwd) : agyToolPathsInScope(args, cwd);
   }
   if (call.name !== 'run_command') return false;
   if (opts.allowShell === false) return false;
-  if (typeof args.CommandLine !== 'string') return false;
+  if (typeof args.CommandLine !== 'string' || !args.CommandLine.trim()) return false;
   const reqCwds = [args.Cwd, args.cwd].filter((v): v is string => typeof v === 'string' && !!v.trim()).map((v) => v.trim());
+  if (level === 'read-only') {
+    if (reqCwds.some((c) => !isSafeExternalReadPath(c, cwd))) return false;
+    const effectiveCwd = reqCwds[0] ? (cwd ? path.resolve(cwd, reqCwds[0]) : reqCwds[0]) : cwd;
+    return !commandTargetsSensitivePath(args.CommandLine, effectiveCwd);
+  }
   if (cwd && reqCwds.some((c) => !isPathWithinScope(c, cwd))) return false;
   const effectiveCwd = reqCwds[0] ? (cwd ? path.resolve(cwd, reqCwds[0]) : reqCwds[0]) : cwd;
   return effectiveCwd ? isReadOnlyShellCommandInScope(args.CommandLine, effectiveCwd) : isReadOnlyShellCommand(args.CommandLine);
 }
 
 export interface ReadOnlyAgyPermissionOptions {
-  /** Workspace root to confine read tools and shell commands to. */
+  /** Workspace root to confine read tools and shell commands to (Level 3 `sandbox`) or resolve relative paths against (Level 2 `read-only`). */
   cwd?: string;
-  /** Whether owner policy (`agent_permissions === 'full'`) permits auto-approving verified read-only shell commands. */
+  /** Whether owner policy (`agent_permissions === 'full'`) permits auto-approving shell commands. */
   allowShell?: boolean;
+  /** Restricted subagent level: `'sandbox'` (strict cwd + simple shell allowlist, default) or `'read-only'` (external reads + Python/scripts, no writes/secrets). */
+  accessLevel?: RestrictedSubagentAccess;
 }
 
 /**
- * True iff an Antigravity ACP `session/request_permission` payload is safe to allow in `--mode plan` (read-only).
- * Never trusts a bare ACP `kind` without a verified read tool name, enforces directory scope when `cwd` is given,
+ * True iff an Antigravity ACP `session/request_permission` payload is safe to allow in a restricted child (`read-only` or `sandbox`).
+ * Never trusts a bare ACP `kind` without a verified read tool name, denies all write/edit/delete tools,
+ * enforces directory scope in `'sandbox'` or sensitive-secret exclusion in `'read-only'`,
  * and requires explicit shell auto-approval policy (`allowShell: true`) for `run_command`.
  */
 export function isReadOnlyAgyPermission(params: unknown, opts: ReadOnlyAgyPermissionOptions = {}): boolean {
+  const level: RestrictedSubagentAccess = opts.accessLevel ?? 'sandbox';
   const p = asObj(params);
   const tc = asObj(p.toolCall);
   if (!Object.keys(tc).length) return false;
@@ -1282,22 +1473,27 @@ export function isReadOnlyAgyPermission(params: unknown, opts: ReadOnlyAgyPermis
       (typeof rawInput.CommandLine === 'string' && rawInput.CommandLine) ||
       (typeof rawInput.command === 'string' && rawInput.command) ||
       '';
-    if (!cmd) return false;
+    if (!cmd.trim()) return false;
     const reqCwds = [args.Cwd, args.cwd, rawInput.Cwd, rawInput.cwd]
       .filter((v): v is string => typeof v === 'string' && !!v.trim())
       .map((v) => v.trim());
+    if (level === 'read-only') {
+      if (reqCwds.some((c) => !isSafeExternalReadPath(c, opts.cwd))) return false;
+      const effectiveCwd = reqCwds[0] ? (opts.cwd ? path.resolve(opts.cwd, reqCwds[0]) : reqCwds[0]) : opts.cwd;
+      return !commandTargetsSensitivePath(cmd, effectiveCwd);
+    }
     if (opts.cwd && reqCwds.some((c) => !isPathWithinScope(c, opts.cwd!))) return false;
     const effectiveCwd = reqCwds[0] ? (opts.cwd ? path.resolve(opts.cwd, reqCwds[0]) : reqCwds[0]) : opts.cwd;
     return effectiveCwd ? isReadOnlyShellCommandInScope(cmd, effectiveCwd) : isReadOnlyShellCommand(cmd);
   }
 
   if (AGY_READ_TOOLS.has(name)) {
-    return agyToolPathsInScope(mergedArgs, opts.cwd);
+    return level === 'read-only' ? agyToolPathsSafeExternal(mergedArgs, opts.cwd) : agyToolPathsInScope(mergedArgs, opts.cwd);
   }
   return false;
 }
 
-/** True iff a Codex `item/commandExecution/requestApproval` or `execCommandApproval` payload is safe in `--mode plan`. */
+/** True iff a Codex `item/commandExecution/requestApproval` or `execCommandApproval` payload is safe in Level 3 (`sandbox` / legacy `plan`). */
 export function isReadOnlyCodexCommand(params: unknown, cwd?: string): boolean {
   const p = asObj(params);
   const reqCwd = typeof p.cwd === 'string' && p.cwd.trim() ? p.cwd.trim() : '';
@@ -1326,8 +1522,35 @@ export function isReadOnlyCodexCommand(params: unknown, cwd?: string): boolean {
   return false;
 }
 
-/** Evaluates a Claude Code `PreToolUse` / `PermissionRequest` payload for a read-only (`mode: 'plan'`) child subagent (T-313). */
-export function isReadOnlyClaudeTool(body: unknown): { allow: true } | { allow: false; reason: string } {
+/**
+ * True iff a Codex `item/commandExecution/requestApproval` or `execCommandApproval` payload is allowed in Level 2
+ * (`read-only`, «только чтение»): allows Python/analysis scripts and external paths while rejecting empty commands
+ * and references to sensitive secret files or directories (T-393).
+ */
+export function isSafeCodexReadOnlyCommand(params: unknown, cwd?: string): boolean {
+  const p = asObj(params);
+  const reqCwd = typeof p.cwd === 'string' && p.cwd.trim() ? p.cwd.trim() : '';
+  if (reqCwd && !isSafeExternalReadPath(reqCwd, cwd)) return false;
+  const effectiveCwd = reqCwd ? (cwd ? path.resolve(cwd, reqCwd) : reqCwd) : cwd || '';
+  const cmd = p.command;
+  if (typeof cmd === 'string') {
+    return !!cmd.trim() && !commandTargetsSensitivePath(cmd, effectiveCwd || undefined);
+  }
+  if (Array.isArray(cmd) && cmd.length > 0 && cmd.every((x) => typeof x === 'string')) {
+    const list = cmd as string[];
+    const unwrapped = unwrapOuterShellTokens(list);
+    const text = unwrapped ?? list.map((t) => (/\s/.test(t) ? JSON.stringify(t) : t)).join(' ');
+    return !!text.trim() && !commandTargetsSensitivePath(text, effectiveCwd || undefined);
+  }
+  return false;
+}
+
+/** Evaluates a Claude Code `PreToolUse` / `PermissionRequest` payload for a restricted (`read-only` or `sandbox`) child subagent (T-313, T-393). */
+export function isReadOnlyClaudeTool(
+  body: unknown,
+  opts: { accessLevel?: RestrictedSubagentAccess; cwd?: string; checkReadPaths?: boolean } = {},
+): { allow: true } | { allow: false; reason: string } {
+  const level: RestrictedSubagentAccess = opts.accessLevel ?? 'sandbox';
   const b = asObj(body);
   const name = typeof b.tool_name === 'string' ? b.tool_name.trim().toLowerCase() : '';
   if (name.startsWith('mcp__')) return { allow: false, reason: 'В режиме чтения инструменты MCP недоступны.' };
@@ -1343,48 +1566,114 @@ export function isReadOnlyClaudeTool(body: unknown): { allow: true } | { allow: 
       reason: 'Субагент запущен в режиме только чтения: запись и изменение файлов запрещены.',
     };
   }
+  const input = asObj(b.tool_input);
   if (CLAUDE_SHELL_TOOL_SET.has(name)) {
-    const input = asObj(b.tool_input);
     const cmd = typeof input.command === 'string' ? input.command : '';
+    if (level === 'read-only') {
+      if (!cmd.trim()) {
+        return { allow: false, reason: 'Команда оболочки пустая.' };
+      }
+      if (commandTargetsSensitivePath(cmd, opts.cwd)) {
+        return { allow: false, reason: 'Чтение чувствительных секретных файлов запрещено в режиме только чтения.' };
+      }
+      return { allow: true };
+    }
     if (isReadOnlyShellCommand(cmd)) return { allow: true };
     return {
       allow: false,
       reason:
-        'Субагент запущен в режиме только чтения: эта команда не входит в белый список безопасного чтения. Используй Read, Grep, Glob или безопасные команды чтения.',
+        'Субагент запущен в режиме «только своя папка» (жёсткая песочница): эта команда не входит в белый список безопасного чтения. Используй Read, Grep, Glob или безопасные команды чтения без Python.',
     };
   }
-  if (['read', 'grep', 'glob', 'askuserquestion', 'toolsearch'].includes(name)) return { allow: true };
+  if (name === 'read') {
+    if (opts.checkReadPaths) {
+      const filePath = typeof input.file_path === 'string' ? input.file_path.trim() : '';
+      if (filePath) {
+        if (level === 'read-only') {
+          if (!isSafeExternalReadPath(filePath, opts.cwd)) {
+            return { allow: false, reason: 'Чтение чувствительных секретных файлов запрещено в режиме только чтения.' };
+          }
+        } else if (opts.cwd ? !isPathWithinScope(filePath, opts.cwd) : isSensitiveReadPath(filePath)) {
+          return {
+            allow: false,
+            reason: 'Субагент запущен в режиме «только своя папка» (жёсткая песочница): чтение вне рабочей папки и секретных файлов запрещено.',
+          };
+        }
+      }
+    }
+    return { allow: true };
+  }
+  if (name === 'grep' || name === 'glob' || name === 'ls') {
+    if (name === 'ls' && level !== 'read-only') {
+      return { allow: false, reason: 'Этот инструмент не разрешён в режиме чтения. Используй Read, Grep или Glob.' };
+    }
+    if (opts.checkReadPaths) {
+      const dir = typeof input.path === 'string' && input.path.trim() ? input.path.trim() : '';
+      const glob = typeof input.glob === 'string' ? input.glob : '';
+      const pat = typeof input.pattern === 'string' ? input.pattern : '';
+      if (level === 'read-only') {
+        if (dir && !isSafeExternalReadPath(dir, opts.cwd, { allowGlob: true })) {
+          return { allow: false, reason: 'Чтение чувствительных секретных файлов запрещено в режиме только чтения.' };
+        }
+        if ((glob && isSensitiveReadPath(glob)) || (name === 'glob' && pat && isSensitiveReadPath(pat))) {
+          return { allow: false, reason: 'Чтение чувствительных секретных файлов запрещено в режиме только чтения.' };
+        }
+      } else {
+        if (dir && (opts.cwd ? !isPathWithinScope(dir, opts.cwd, { allowGlob: true }) : isSensitiveReadPath(dir))) {
+          return {
+            allow: false,
+            reason: 'Субагент запущен в режиме «только своя папка» (жёсткая песочница): чтение вне рабочей папки и секретных файлов запрещено.',
+          };
+        }
+        if ((glob && isSensitiveReadPath(glob)) || (name === 'glob' && pat && isSensitiveReadPath(pat))) {
+          return { allow: false, reason: 'Чтение чувствительных секретных файлов запрещено в режиме чтения.' };
+        }
+      }
+    }
+    return { allow: true };
+  }
+  if (name === 'askuserquestion' || name === 'toolsearch') return { allow: true };
+  if (level === 'read-only' && (name === 'webfetch' || name === 'websearch')) return { allow: true };
   return { allow: false, reason: 'Этот инструмент не разрешён в режиме чтения. Используй Read, Grep или Glob.' };
 }
 
 /**
- * True iff a read-only child Claude Code `PermissionRequest` has PROVEN read permission and may be auto-allowed
- * without prompting the owner (T-349):
- * - Real policy must allow automatic read execution (`allowFull === true`: owner's `agent_permissions === 'full'`
+ * True iff a restricted child Claude Code `PermissionRequest` has PROVEN read permission and may be auto-allowed
+ * without prompting the owner (T-349, T-393):
+ * - Real policy must allow automatic execution (`allowFull === true`: owner's `agent_permissions === 'full'`
  *   both at launch and now, and caller did not explicitly request `mode: 'default'`).
- * - Tool must be a verified read-only tool (never AskUserQuestion, writes, MCP, or unknown tools).
- * - File/directory/command scope must stay strictly inside `cwd` with no symlink escapes or sensitive secret files.
- * Passing the shell command allowlist alone NEVER grants consent when `allowFull` is false.
+ * - Tool must pass `isReadOnlyClaudeTool` for the active level (never AskUserQuestion, writes, MCP, or unknown tools).
+ * - In Level 3 (`sandbox`, default): paths and shell commands must stay strictly inside `cwd` with no symlink escapes or sensitive secrets.
+ * - In Level 2 (`read-only`): external read paths and Python/analysis shell commands are allowed while blocking sensitive secret files and symlinks to them.
+ * Passing the shell check alone NEVER grants consent when `allowFull` is false.
  */
 export function canAutoAllowReadOnlyClaudePermission(
   body: unknown,
-  opts: { cwd: string; allowFull: boolean },
+  opts: { cwd: string; allowFull: boolean; accessLevel?: RestrictedSubagentAccess },
 ): boolean {
+  const level: RestrictedSubagentAccess = opts.accessLevel ?? 'sandbox';
   if (!opts.allowFull || !opts.cwd.trim()) return false;
-  if (!isReadOnlyClaudeTool(body).allow) return false;
+  if (!isReadOnlyClaudeTool(body, { accessLevel: level, cwd: opts.cwd }).allow) return false;
   const b = asObj(body);
   const name = typeof b.tool_name === 'string' ? b.tool_name.trim().toLowerCase() : '';
   const input = asObj(b.tool_input);
 
   if (name === 'read') {
     const filePath = typeof input.file_path === 'string' ? input.file_path : '';
-    return !!filePath && isPathWithinScope(filePath, opts.cwd);
+    if (!filePath) return false;
+    return level === 'read-only' ? isSafeExternalReadPath(filePath, opts.cwd) : isPathWithinScope(filePath, opts.cwd);
   }
-  if (name === 'grep' || name === 'glob') {
+  if (name === 'grep' || name === 'glob' || (level === 'read-only' && name === 'ls')) {
     const dir = typeof input.path === 'string' && input.path.trim() ? input.path.trim() : '';
-    if (dir && !isPathWithinScope(dir, opts.cwd)) return false;
     const pat = typeof input.pattern === 'string' ? input.pattern : '';
     const glob = typeof input.glob === 'string' ? input.glob : '';
+    if (level === 'read-only') {
+      if (dir && !isSafeExternalReadPath(dir, opts.cwd, { allowGlob: true })) return false;
+      if (glob && isSensitiveReadPath(glob)) return false;
+      if (name === 'glob' && pat && isSensitiveReadPath(pat)) return false;
+      return true;
+    }
+    if (dir && !isPathWithinScope(dir, opts.cwd)) return false;
     for (const s of [pat, glob]) {
       if (s && (s.includes('..') || s.startsWith('/') || s.startsWith('\\') || s.startsWith('~') || /^[A-Za-z]:/.test(s))) {
         if (name === 'glob' || s === glob) return false;
@@ -1395,9 +1684,11 @@ export function canAutoAllowReadOnlyClaudePermission(
     return true;
   }
   if (name === 'toolsearch') return true;
+  if (level === 'read-only' && (name === 'webfetch' || name === 'websearch')) return true;
   if (CLAUDE_SHELL_TOOL_SET.has(name)) {
     const cmd = typeof input.command === 'string' ? input.command : '';
-    return !!cmd && isReadOnlyShellCommandInScope(cmd, opts.cwd);
+    if (!cmd.trim()) return false;
+    return level === 'read-only' ? !commandTargetsSensitivePath(cmd, opts.cwd) : isReadOnlyShellCommandInScope(cmd, opts.cwd);
   }
   return false;
 }

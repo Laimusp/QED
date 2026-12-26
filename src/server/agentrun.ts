@@ -23,6 +23,7 @@ import { ValidationFailure } from '../cli.js';
 import {
   DEFAULT_PORT,
   ROUTES,
+  SUBAGENT_READONLY_WARNING,
   isEffortLevel,
   isModelValue,
   mcpDenyRules,
@@ -33,6 +34,7 @@ import {
   profileUsesBackgroundPrompt,
   providerModelProfileId,
   providerModelProfiles,
+  subagentAccessFromMode,
   usageMoney,
   type AgentKind,
   type AgyModel,
@@ -65,14 +67,21 @@ import { serviceById } from './providers/services.js';
 import { readProviders } from './providers/store.js';
 import { networkForLaunch, type AgentNetwork } from './providers/agent-network.js';
 import { argsWithKeyHelper, sessionEnv, type ProfileEnv } from './sessionenv.js';
-import { CLAUDE_OFFLINE_READONLY_DENY_TOOLS, CLAUDE_SUBAGENT_DENY_TOOLS } from './readonly-policy.js';
+import { CLAUDE_OFFLINE_READONLY_DENY_TOOLS, CLAUDE_READONLY_DENY_TOOLS, CLAUDE_SUBAGENT_DENY_TOOLS } from './readonly-policy.js';
 import { chatEffortEnv, readSettings } from './settings.js';
 
 /** An agent runs this long at most unless `--timeout` says otherwise. */
 export const AGENT_TIMEOUT_MIN = 60;
 export const AGENT_TIMEOUT_MAX_MIN = 24 * 60;
-/** Permission modes `--mode` passes to Claude Code (`--permission-mode`). */
-export const AGENT_MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk'] as const;
+/**
+ * Permission modes accepted by `qed agent --mode` and MCP `call_agent`/`start_agent` (T-393):
+ * - `'full'` (or omitted): Level 1 — board settings (`agent_permissions`) without extra restriction;
+ * - `'read-only'`: Level 2 — no file-writing/editing/deleting tools, external reads (except secrets) and Python/analysis scripts allowed with warning;
+ * - `'sandbox'`: Level 3 — strict `cwd` isolation + allowlisted simple read-only shell commands without Python;
+ * - `'plan'`: backwards-compatible alias for `'sandbox'`;
+ * - `'default'`, `'acceptEdits'`, `'bypassPermissions'`, `'dontAsk'`: legacy Claude Code `--permission-mode` pass-throughs.
+ */
+export const AGENT_MODES = ['full', 'read-only', 'sandbox', 'plan', 'default', 'acceptEdits', 'bypassPermissions', 'dontAsk'] as const;
 /** A model-provided --mode can restrict permissions but cannot opt the owner into full access. */
 export function childPermissionMode(full: boolean, readOnly: boolean, mode?: string): string {
   if (readOnly || mode === 'default') return 'default';
@@ -81,7 +90,7 @@ export function childPermissionMode(full: boolean, readOnly: boolean, mode?: str
 }
 
 /** The caller's session variables: the agent is not that session (its `qed` commands must not speak for it). */
-const CALLER_SESSION_KEYS = ['QED_SESSION', 'QED_PORT', 'QED_TASK', 'QED_REPO', 'QED_CWD', 'QED_READ_AUTO_EXEC'] as const;
+const CALLER_SESSION_KEYS = ['QED_SESSION', 'QED_PORT', 'QED_TASK', 'QED_REPO', 'QED_CWD', 'QED_READ_AUTO_EXEC', 'QED_SUBAGENT_ACCESS'] as const;
 
 export type ChoiceKind = 'profile' | 'provider' | 'claude';
 
@@ -274,8 +283,17 @@ export function agentLaunch(c: AgentChoice, o: AgentLaunchOptions): AgentLaunch 
   const file = p ? profileFile(profilesDir(o.settingsFile), p.id) : '';
   const instructions = !!p && !o.noPrompt && profileUsesBackgroundPrompt(p) && fs.existsSync(file);
   if (instructions) args.push('--append-system-prompt-file', file);
-  const readOnly = o.mode === 'plan';
-  const deny = [...(readOnly ? CLAUDE_OFFLINE_READONLY_DENY_TOOLS : CLAUDE_SUBAGENT_DENY_TOOLS), ...mcpDenyRules(settings.blocked_mcps)];
+  const access = subagentAccessFromMode(o.mode);
+  const readOnly = access !== 'full';
+  const deny = [
+    ...(access === 'sandbox'
+      ? CLAUDE_OFFLINE_READONLY_DENY_TOOLS
+      : access === 'read-only'
+        ? [...CLAUDE_SUBAGENT_DENY_TOOLS, ...CLAUDE_READONLY_DENY_TOOLS]
+        : CLAUDE_SUBAGENT_DENY_TOOLS),
+    ...mcpDenyRules(settings.blocked_mcps),
+  ];
+  if (access === 'read-only') args.push('--append-system-prompt', SUBAGENT_READONLY_WARNING);
   if (readOnly) args.push('--strict-mcp-config');
   args.push('--permission-mode', childPermissionMode(settings.agent_permissions === 'full', readOnly, o.mode), '--settings', JSON.stringify({ permissions: { deny } }));
   return { args: prof?.keyHelper ? argsWithKeyHelper(args, prof.keyHelper) : args, env, instructions };
@@ -944,7 +962,12 @@ export async function agentCommand(o: AgentCommandOptions): Promise<void> {
   const role = o.role !== undefined ? standaloneRole(o.role, settingsFile) : null;
   const query = role?.query ?? o.model ?? '';
   if (role?.effort && o.effort === undefined) o = { ...o, effort: role.effort };
-  if (role?.plan) o = { ...o, mode: 'plan' };
+  if (role?.plan) {
+    if (o.mode !== undefined && subagentAccessFromMode(o.mode) === 'full') {
+      throw new ValidationFailure([`роль «${role.name}» только советует → без --mode или --mode read-only / sandbox`]);
+    }
+    o = { ...o, mode: subagentAccessFromMode(o.mode) === 'sandbox' ? 'sandbox' : 'read-only' };
+  }
   let choices = agentChoices(settingsFile, null, env);
   let picked = pickChoice(query, choices);
   if (Array.isArray(picked)) {

@@ -287,10 +287,16 @@ describe('the roles through the board’s server (T-293)', () => {
     try {
       const wrong = await api<ErrorResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, role: 'oracle', mode: 'bypassPermissions', prompt: 'x' });
       expect(wrong.status).toBe(400);
-      expect(wrong.body.error).toBe('роль «Оракул» только советует → без --mode или --mode plan');
+      expect(wrong.body.error).toBe('роль «Оракул» только советует → без --mode или --mode read-only / sandbox');
       const started = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, role: 'oracle', prompt: 'Копай: проверены гипотезы A и B' });
       expect(started.status, started.text).toBe(201);
       expect(srv.app.subagents.isReadOnly(started.body.session_id)).toBe(true);
+      expect(srv.app.subagents.accessLevelOf(started.body.session_id)).toBe('read-only');
+
+      // Advice role also allows tightening to sandbox / plan
+      const tightened = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, role: 'oracle', mode: 'sandbox', prompt: 'В песочнице' });
+      expect(tightened.status, tightened.text).toBe(201);
+      expect(srv.app.subagents.accessLevelOf(tightened.body.session_id)).toBe('sandbox');
       const deadline = Date.now() + 5000;
       let raw = '';
       while (Date.now() < deadline && !raw.includes('--permission-mode')) {

@@ -22,6 +22,8 @@ import {
   QED_BOARD_SUBAGENT_RULE,
   QED_SUBAGENT_RULE,
   ROUTES,
+  SUBAGENT_READONLY_WARNING,
+  SUBAGENT_SANDBOX_RULE,
   chatHooks,
   isAgyBuiltinSubagentException,
   isClaudeBuiltinSubagentException,
@@ -197,15 +199,28 @@ describe('T-373: QED board subagent priority across Antigravity, Claude Code and
       AGY_BOARD_SUBAGENT_DENY_REASON,
       CLAUDE_BOARD_SUBAGENT_DENY_REASON,
       BOARD_SUBAGENT_DEPTH_DENY_REASON,
+      SUBAGENT_READONLY_WARNING,
+      SUBAGENT_SANDBOX_RULE,
       qedSubagentRule(true),
       qedSubagentRule(false),
     ]) {
       expect(claimsDone(text), text.slice(0, 60)).toBe(false);
     }
+    // T-393: board hints and qed-agent skill NEVER auto-recommend mode: "plan" for reading and document all 3 levels
+    for (const hint of [QED_BOARD_SUBAGENT_RULE, AGY_BOARD_SUBAGENT_DENY_REASON, CLAUDE_BOARD_SUBAGENT_DENY_REASON]) {
+      expect(hint).not.toContain('для чтения передай `mode: "plan"`');
+      expect(hint).toContain('read-only');
+      expect(hint).toContain('sandbox');
+    }
+    expect(QED_BOARD_SUBAGENT_RULE).toContain('Python');
     const skillText = fs.readFileSync(path.resolve('skills/qed-agent/SKILL.md'), 'utf8');
     expect(skillText).toContain('Субагенты через доску QED');
     expect(skillText).toContain('image-generator');
     expect(skillText).not.toContain('НЕ активируй, если не названа другая среда');
+    expect(skillText).not.toContain('для работы только на чтение передай `mode: "plan"`');
+    expect(skillText).toContain('`read-only`');
+    expect(skillText).toContain('`sandbox`');
+    expect(skillText).toContain('Python');
     expect(claimsDone(skillText)).toBe(false);
 
     expect(isAgyBuiltinSubagentException('image-generator')).toBe(true);
@@ -663,5 +678,29 @@ describe('T-373: QED board subagent priority across Antigravity, Claude Code and
     const offCtx = JSON.parse(offRes.stdout).hookSpecificOutput.additionalContext as string;
     expect(offCtx).toContain(QED_SUBAGENT_RULE);
     expect(offCtx).not.toContain(QED_BOARD_SUBAGENT_RULE);
+
+    // T-393: child SessionStart emits level-specific warning for read-only and sandbox, nothing for full
+    const roChildRes = await runHook('session-start', JSON.stringify({ session_id: 's-child-ro', cwd: repo, source: 'startup' }), {
+      QED_HOME: home,
+      QED_SESSION: 's-child-ro',
+      QED_SUBAGENT: '1',
+      QED_SUBAGENT_ACCESS: 'read-only',
+    });
+    expect(JSON.parse(roChildRes.stdout).hookSpecificOutput.additionalContext).toBe(SUBAGENT_READONLY_WARNING);
+
+    const sbChildRes = await runHook('session-start', JSON.stringify({ session_id: 's-child-sb', cwd: repo, source: 'startup' }), {
+      QED_HOME: home,
+      QED_SESSION: 's-child-sb',
+      QED_SUBAGENT: '1',
+      QED_SUBAGENT_ACCESS: 'sandbox',
+    });
+    expect(JSON.parse(sbChildRes.stdout).hookSpecificOutput.additionalContext).toBe(SUBAGENT_SANDBOX_RULE);
+
+    const fullChildRes = await runHook('session-start', JSON.stringify({ session_id: 's-child-full', cwd: repo, source: 'startup' }), {
+      QED_HOME: home,
+      QED_SESSION: 's-child-full',
+      QED_SUBAGENT: '1',
+    });
+    expect(fullChildRes.stdout).toBe('');
   });
 });

@@ -4,7 +4,7 @@
  * their chat for the hub (`chatFor`: the channel's file is `agy:<session id>`) — read from the session's journal, so a
  * chat opened before its session is registered (T-248) and the chat of an ended session read the same file.
  */
-import type { SessionInfo } from '../../shared/api.js';
+import type { SessionInfo, SubagentAccessLevel } from '../../shared/api.js';
 import { agyMainData, agySubagentData } from '../../shared/agypaths.js';
 import type { JournalChat, JournalChatOptions } from '../chat/types.js';
 import { AgyChat } from './chat.js';
@@ -42,6 +42,7 @@ export class AgySessions {
       token: string;
       bridgeToken?: string;
       readOnly?: boolean;
+      accessLevel?: SubagentAccessLevel;
       agyData?: string | null;
       resolvePort?: () => number | null;
       onPort?: (port: number) => void;
@@ -53,6 +54,7 @@ export class AgySessions {
       token: opts.token,
       ...(opts.bridgeToken ? { bridgeToken: opts.bridgeToken } : {}),
       ...(opts.readOnly ? { readOnly: true } : {}),
+      ...(opts.accessLevel ? { accessLevel: opts.accessLevel } : {}),
       ...(opts.agyData !== undefined ? { agyData: opts.agyData } : {}),
       ...(opts.resolvePort ? { resolvePort: opts.resolvePort } : {}),
       ...(opts.onPort ? { onPort: opts.onPort } : {}),
@@ -84,6 +86,7 @@ export class AgySessions {
       token: string;
       bridgeToken?: string;
       readOnly?: boolean;
+      accessLevel?: SubagentAccessLevel;
       agyData?: string | null;
       resolvePort?: () => number | null;
       onPort?: (port: number) => void;

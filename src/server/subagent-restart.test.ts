@@ -442,11 +442,19 @@ it('recovers lost start replies by parent, keeps identical parallel tasks distin
   expect((await mcp(other, 'list_agents', { children: true })).text).not.toContain(child);
   expect((await mcp(child, 'list_agents', { children: true })).error).toBe(true);
   expect(server.app.subagents.isReadOnly(child)).toBe(true);
+  expect(server.app.subagents.accessLevelOf(child)).toBe('sandbox');
+  // T-393: Level 2 (`read-only`) also survives server restart distinctly from `sandbox`
+  const roStart = await mcp(parent, 'start_agent', { prompt: 'Анализ с Python', mode: 'read-only' }, 'launch-ro');
+  expect(roStart.error).toBe(false);
+  const roChild = server.app.sessions.childrenOf(parent).find((s) => s.session_id !== child && roStart.text.includes(s.session_id))!.session_id;
+  expect(server.app.subagents.accessLevelOf(roChild)).toBe('read-only');
   server.app.subagents.onInterrupted(child);
   await restart();
+  expect(server.app.subagents.accessLevelOf(roChild)).toBe('read-only');
+  expect(server.app.subagents.accessLevelOf(child)).toBe('sandbox');
   expect((await start('launch')).text).toContain(child);
   expect(server.app.subagents.status(child).status).toBe('interrupted');
-  expect(holder.spawned).toHaveLength(4);
+  expect(holder.spawned).toHaveLength(5);
   const secondId = server.app.sessions.childrenOf(parent).find((s) => s.session_id !== child)!.session_id;
   const pending = server.app.subagents.wait(secondId);
   await server.close();

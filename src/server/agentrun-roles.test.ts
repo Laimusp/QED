@@ -59,19 +59,32 @@ describe('qed agent --role (T-293)', () => {
 
     const advice = await run({ role: 'oracle', text: 'Копай: проверены A и B' });
     const adviceArgv = advice.calls.at(-1)!.argv;
-    expect(adviceArgv).toEqual(expect.arrayContaining(['--permission-mode', 'default']));
+    expect(adviceArgv).toEqual(expect.arrayContaining(['--permission-mode', 'default', '--strict-mcp-config']));
     expect(adviceArgv).not.toContain('plan');
     const adviceSettings = JSON.parse(adviceArgv[adviceArgv.indexOf('--settings') + 1]) as { permissions?: { deny?: string[] } };
-    expect(adviceSettings.permissions?.deny).toEqual(expect.arrayContaining(['EnterPlanMode', 'ExitPlanMode', 'Write', 'Edit', 'Bash', 'PowerShell']));
+    expect(adviceSettings.permissions?.deny).toEqual(expect.arrayContaining(['EnterPlanMode', 'ExitPlanMode', 'Write', 'Edit']));
+    expect(adviceSettings.permissions?.deny).not.toContain('Bash');
+    expect(adviceArgv[adviceArgv.indexOf('--append-system-prompt') + 1]).toContain('не создавай, не изменяй и не удаляй никаких файлов');
     expect(advice.calls.at(-1)!.env.CLAUDE_CODE_EFFORT_LEVEL).toBe('max');
+
+    // Advice role refuses writable modes off the board too
+    await expect(run({ role: 'oracle', mode: 'full', text: 'x' })).rejects.toThrow(/только советует/);
+    await expect(run({ role: 'oracle', mode: 'bypassPermissions', text: 'x' })).rejects.toThrow(/только советует/);
+
+    // Explicit tightening to sandbox / plan on an advice role denies shell too
+    const adviceSandbox = await run({ role: 'oracle', mode: 'sandbox', text: 'Только своя папка' });
+    const sbArgv = adviceSandbox.calls.at(-1)!.argv;
+    const sbSettings = JSON.parse(sbArgv[sbArgv.indexOf('--settings') + 1]) as { permissions?: { deny?: string[] } };
+    expect(sbSettings.permissions?.deny).toEqual(expect.arrayContaining(['EnterPlanMode', 'ExitPlanMode', 'Write', 'Edit', 'Bash', 'PowerShell']));
 
     const lines = readRoleCalls(roleLogNextTo(settings));
     expect(lines.map((l) => [l.role, l.mode, l.status])).toEqual([
       ['oracle', 'plan', 'done'],
+      ['oracle', 'plan', 'done'],
       ['designer', 'edit', 'done'],
     ]);
-    expect(lines[1]).toMatchObject({ task: 'T-007', reason: 'Экран', agent: 'claude', result: 'fake claude: done' });
-    expect(lines[0].reason).toBe('Копай: проверены A и B');
+    expect(lines[2]).toMatchObject({ task: 'T-007', reason: 'Экран', agent: 'claude', result: 'fake claude: done' });
+    expect(lines[1].reason).toBe('Копай: проверены A и B');
   });
 
   it('refuses in words: an off role, a role of another agent off the board, one without a model, an unknown one, --role with --model', async () => {

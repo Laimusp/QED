@@ -6,7 +6,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgyEffort, ChatAgent, CodexEffort, SubagentStatus } from '../shared/api.js';
+import type { AgyEffort, ChatAgent, CodexEffort, SubagentAccessLevel, SubagentStatus } from '../shared/api.js';
 import { writeFileAtomic } from '../shared/store.js';
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -35,8 +35,10 @@ export interface PersistedSubagent {
   subagent_depth?: number;
   choice_name?: string;
   instructions?: boolean;
-  /** Whether the child was launched in read-only (`mode: 'plan'`) mode (T-313). */
+  /** Whether the child was launched in a restricted (`read-only` or `sandbox`) mode (T-313, T-393). */
   read_only?: boolean;
+  /** T-393: exact access level (`full`, `read-only`, `sandbox`); legacy `read_only: true` without this field fails closed to `sandbox`. */
+  access_level?: SubagentAccessLevel;
   /** T-349: whether owner policy was `full` at launch (never escalate a `safe`-launched child across restarts). */
   read_full_access?: boolean;
   updated: string;
@@ -177,7 +179,10 @@ export class SubagentStore {
       ...(rec.codex_thread || prev?.codex_thread ? { codex_thread: rec.codex_thread || prev?.codex_thread } : {}),
       ...(rec.agy_session || prev?.agy_session ? { agy_session: rec.agy_session || prev?.agy_session } : {}),
     };
-    if (rec.read_only === false) delete merged.read_only;
+    if (rec.read_only === false) {
+      delete merged.read_only;
+      if (rec.access_level === 'full') delete merged.access_level;
+    }
     map.set(rec.agent.id, merged);
     this.saveParent(rec.parent, map);
     const idx = this.loadIndex();
