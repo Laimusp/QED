@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ChatItem, ChatOp, ChatUserItem, DrivenAgent, SessionInfo } from '../../shared/api.js';
-import { initTestRepo } from '../../shared/git.js';
+import { initCachedTestRepo } from '../../../test/helpers/repo.js';
 import { promptKey } from '../../shared/prompt.js';
 import { formatCodexQuestionReply } from '../../shared/quick-reply.js';
 import type { AgentDriver } from '../agent/driver.js';
@@ -73,7 +73,7 @@ describe('isChatCommand', () => {
 describe('ChatMessageFiles: temporary file inside project service dir (T-328)', () => {
   it('saves UTF-8 message inside <cwd>/.qed/sessions/messages with .gitignore * invisible to git', async () => {
     const repo = tmpDir('qed-git-msg-');
-    initTestRepo(repo);
+    initCachedTestRepo(repo);
     // Notice: root .gitignore does NOT even list .qed/sessions/ — the folder's own .gitignore must still keep git clean
     const files = new ChatMessageFiles();
     const saved = await files.save(repo, 'sess-123', 'ghbdtn, vbh!\n123');
@@ -255,7 +255,7 @@ function pasteOf(writes: Array<{ id: string; data: string }>, id: string): strin
 describe('App.sendChat end-to-end across Claude Code, Codex and Antigravity (T-328)', () => {
   it('Claude Code: applies layout_switch, send_mode=file, both together, preserves commands & plain profiles, restores original on reload', async () => {
     const repo = tmpDir('qed-app-claude-');
-    initTestRepo(repo);
+    initCachedTestRepo(repo);
     const home = tmpDir('qed-home-claude-');
     const settingsFile = path.join(home, 'settings.json');
     const pPlain = createProfile({ name: 'Обычный', model: 'opus', prompt: '' }, settingsFile);
@@ -378,7 +378,7 @@ describe('App.sendChat end-to-end across Claude Code, Codex and Antigravity (T-3
 
   it('Codex & Antigravity: apply layout_switch and send_mode=file, show originals in feed and rewind, rollback on failed delivery', async () => {
     const repo = tmpDir('qed-app-driven-');
-    initTestRepo(repo);
+    initCachedTestRepo(repo);
     const home = tmpDir('qed-home-driven-');
     const settingsFile = path.join(home, 'settings.json');
     const pCodex = createProfile({ name: 'Codex оба', agent: 'codex', model: 'gpt-5.3-codex', prompt: '', layout_switch: true, send_mode: 'file' }, settingsFile);

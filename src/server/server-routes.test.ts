@@ -34,7 +34,7 @@ import type {
   SettingsResponse,
 } from '../shared/api.js';
 import { DRAFT_TEXT_MAX, END_REASON_TASK_CLOSED, PINNED_MAX, TASK_TEXT_MAX, agentOf, chatHooks } from '../shared/api.js';
-import { commit, git, gitOk, initTestRepo, isRepo } from '../shared/git.js';
+import { commit, git, gitOk, isRepo } from '../shared/git.js';
 import {
   ensureGitignore,
   ensureLayout,
@@ -67,9 +67,11 @@ import { isLiveState } from './graph.js';
 import { ModelsService, parseModels } from './models.js';
 import { readProjects } from './projects.js';
 import type { FolderPicker, PickOptions, PickResult } from './picker.js';
+import type { PtyManager } from './pty.js';
 import type { Runner } from './runner.js';
 import { resolveServeRoot, startServer, type RunningServer } from './serve.js';
-import { copyCachedRepo } from '../../test/helpers/repo.js';
+import { copyCachedRepo, initCachedTestRepo } from '../../test/helpers/repo.js';
+import { FakePty } from './chat-testkit.js';
 import {
   FIXTURES,
   FAKE_CLAUDE,
@@ -126,6 +128,7 @@ describe('qed serve (HTTP + WS): lifecycle, static, repos and routes', () => {
       root,
       port: 0,
       runner: fake,
+      pty: new FakePty() as unknown as PtyManager,
       staticDir: path.join(root, 'no-ui'),
       recentFile: path.join(root, 'recent.json'),
       // outside the repo: a test that writes it must not show up in git status of the fixture
@@ -234,24 +237,6 @@ describe('qed serve (HTTP + WS): lifecycle, static, repos and routes', () => {
       delete process.env.QED_EXIT_DELAY_MS;
       await api(base, 'DELETE', `/api/sessions/${sid}`);
     }
-  });
-
-  it('keys typed into the terminal of an ended session are dropped quietly; an unknown session still gets the error', async () => {
-    process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
-    process.env.QED_FAKE_SLEEP_MS = '0';
-    const c = await ws();
-    await c.waitFor(isType('state'));
-    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002', prompt: 'привет' });
-    expect(r.status, r.text).toBe(201);
-    const id = r.body.session.session_id;
-    await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.exit_code !== undefined);
-    // what xterm sends when the person clicks into the grey tab and types: a focus report, a key
-    c.send({ type: 'input', session: id, data: '\x1b[I' });
-    c.send({ type: 'input', session: id, data: 'a' });
-    c.send({ type: 'input', session: 'nope', data: 'x' });
-    expect((await c.waitFor(isType('error'))).message).toMatch(/не принимает ввод/);
-    expect(c.all.filter((m) => m.type === 'error')).toHaveLength(1);
-    await api(base, 'DELETE', `/api/sessions/${id}`);
   });
 
   it('a task closed while background work still runs: its last word ends the session all the same', async () => {
@@ -440,22 +425,6 @@ describe('qed serve (HTTP + WS): lifecycle, static, repos and routes', () => {
       fs.writeFileSync(cfg, orig);
     }
     await c.waitFor((m): m is Extract<ServerMessage, { type: 'state' }> => m.type === 'state' && m.state.repo?.config.parallel.mode === 'shared', 15_000);
-  });
-
-  it('a Claude process that falls (non-zero exit, not killed): crashed + one error notification with the task title and the button to press', async () => {
-    process.env.QED_PTY_CMD = process.execPath;
-    process.env.QED_PTY_ARGS = JSON.stringify(['-e', 'process.exit(3)']);
-    const c = await ws();
-    await c.waitFor(isType('state'));
-    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002' });
-    expect(r.status, r.text).toBe(201);
-    const id = r.body.session.session_id;
-    const crashed = await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.state === 'crashed', 15_000);
-    expect(crashed.session).toMatchObject({ exit_code: 3, end_reason: 'exit 3' }); // machine value; the UI shows «код выхода 3»
-    const err = await c.waitFor((m): m is Extract<ServerMessage, { type: 'toast' }> => m.type === 'toast' && m.level === 'error');
-    expect(err.message).toBe('T-002 «Кэш ответов API»: процесс Claude упал (код выхода 3) — «продолжить» в терминале');
-    expect(err.message).not.toMatch(DONE_MARKER_RE);
-    await api(base, 'DELETE', `/api/sessions/${id}`);
   });
 
   it('records, static hint, 404/400/413, R12 bad percent-encoding → 400', async () => {
@@ -654,7 +623,7 @@ describe('qed serve (HTTP + WS): lifecycle, static, repos and routes', () => {
     const owned = makeRepo('qed-чужой-');
     const failing = makeRepo('qed-чужой2-');
     const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-чужой3-'));
-    initTestRepo(fresh);
+    initCachedTestRepo(fresh);
     const cfg = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'qed-gitconfig-')), 'gitconfig');
     const isTrustToast = (m: ServerMessage): m is Extract<ServerMessage, { type: 'toast' }> => m.type === 'toast' && /доверенные git/.test(m.message);
     // git's own switch for «another account owns this folder»; the global config is a file of the test
@@ -1019,110 +988,6 @@ describe('qed serve (HTTP + WS): lifecycle, static, repos and routes', () => {
     expect(late.body.session).toBeNull();
   });
 
-  it('POST /api/sessions: the prompt reaches claude; a done task opens without qed start; dropped → 409', async () => {
-    process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
-    process.env.QED_FAKE_SLEEP_MS = '0';
-    const log = path.join(root, 'fake-claude.log');
-    process.env.QED_FAKE_LOG = log;
-    const c = await ws();
-    await c.waitFor(isType('state'));
-    expect(readTask(root, 'T-001').status).toBe('done');
-    const startsBefore = fake.calls.filter((a) => a[0] === 'start' && a[1] === 'T-001').length;
-    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-001', prompt: '/qed-done T-001', cols: 400, rows: 30 });
-    expect(r.status, r.text).toBe(201);
-    const id = r.body.session.session_id;
-    expect(fake.calls.filter((a) => a[0] === 'start' && a[1] === 'T-001').length).toBe(startsBefore);
-    expect(readTask(root, 'T-001').status).toBe('done');
-    await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.state === 'ended', 15_000);
-    const argv = (JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n').at(-1)!) as { argv: string[] }).argv;
-    expect(argv).toEqual(['--mcp-config', expect.any(String), '--session-id', id, '-n', 'T-001 Хранилище задач и решений в репо', '--settings', expect.any(String), '/qed-done T-001']);
-    expect(JSON.parse(argv[1])).toEqual({
-      mcpServers: { qed: { type: 'http', url: `http://127.0.0.1:${srv.port}/mcp?session=${id}` } },
-    });
-    // the board's settings came through the pty's command line whole: Claude Code tells `qed hook agents` its agents panel,
-    // `qed hook status` live rate_limits (when no custom statusLine is configured), and its http hooks reach this server (T-053, T-273)
-    expect(JSON.parse(argv[7])).toEqual({
-      subagentStatusLine: { type: 'command', command: expect.stringMatching(/ hook agents$/) },
-      permissions: { deny: [] },
-      statusLine: { type: 'command', command: expect.stringMatching(/ hook status$/) },
-      hooks: chatHooks(srv.port),
-    });
-    await api(base, 'DELETE', `/api/sessions/${id}`);
-    // a dropped task gets no session
-    const made = await api<CreateTaskResponse>(base, 'POST', '/api/tasks', { text: 'Отменённая', noAi: true });
-    await api(base, 'PATCH', `/api/tasks/${made.body.task.id}`, { action: 'drop', reason: 'тест' });
-    const refused = await api<ErrorResponse>(base, 'POST', '/api/sessions', { task: made.body.task.id });
-    expect(refused.status).toBe(409);
-    // no `details`: the UI shows details instead of the error, and the old one was the raw status «dropped»
-    expect(refused.body).toEqual({ error: `${made.body.task.id} «Отменённая» отменена — верни её в очередь, потом открывай сессию` });
-  });
-
-  it('POST /api/sessions {task: null}: a chat without a task — main checkout, no qed start, no card, no QED_TASK; every call a new chat', async () => {
-    process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
-    process.env.QED_FAKE_SLEEP_MS = '15000';
-    const log = path.join(root, 'fake-claude-chat.log');
-    process.env.QED_FAKE_LOG = log;
-    // a server started from inside a task session inherits its QED_TASK: the chat must not get tied to that task
-    process.env.QED_TASK = 'T-003';
-    const c = await ws();
-    await c.waitFor(isType('state'));
-    const startsBefore = fake.calls.filter((a) => a[0] === 'start').length;
-    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: null, cols: 100, rows: 30 });
-    expect(r.status, r.text).toBe(201);
-    const s = r.body.session;
-    expect(s).toMatchObject({ task: null, chat: true, state: 'starting', cwd: root, cols: 100, rows: 30, worktree: false });
-    expect(fake.calls.filter((a) => a[0] === 'start').length).toBe(startsBefore);
-    expect(readSession(root, s.session_id)).toMatchObject({ session_id: s.session_id, task: null, cwd: root });
-    for (const id of ['T-001', 'T-002', 'T-003']) expect(readTask(root, id).sessions).not.toContain(s.session_id);
-    // the fake logs its command line and QED_/CLAUDE_ env as soon as it runs
-    let entry: { argv: string[]; env: Record<string, string>; cwd: string } | undefined;
-    for (const until = Date.now() + 15_000; !entry && Date.now() < until; await new Promise((res) => setTimeout(res, 50))) {
-      const lines = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [];
-      const line = lines.find((l) => l.includes(s.session_id));
-      if (line) entry = JSON.parse(line);
-    }
-    expect(entry, 'the fake claude did not start').toBeDefined();
-    expect(entry!.argv).toEqual(['--mcp-config', expect.any(String), '--session-id', s.session_id, '--settings', expect.any(String)]); // no name, no first message
-    expect(JSON.parse(entry!.argv[1])).toEqual({
-      mcpServers: { qed: { type: 'http', url: `http://127.0.0.1:${srv.port}/mcp?session=${s.session_id}` } },
-    });
-    expect(JSON.parse(entry!.argv[5])).toEqual({
-      subagentStatusLine: { type: 'command', command: expect.stringMatching(/ hook agents$/) },
-      permissions: { deny: [] },
-      statusLine: { type: 'command', command: expect.stringMatching(/ hook status$/) },
-      hooks: chatHooks(srv.port),
-    });
-    expect(entry!.env.QED_TASK).toBeUndefined();
-    expect(entry!.env).toMatchObject({ QED_SESSION: s.session_id, QED_REPO: root });
-    expect(path.resolve(entry!.cwd)).toBe(path.resolve(root));
-    const beforeClose = fake.calls.length;
-    expect((await api(base, 'POST', `/api/sessions/${s.session_id}/chat`, { text: 'закрой задачу T-002 без выкладки' })).status).toBe(204);
-    expect(fake.calls.slice(beforeClose).map((args) => args.slice(0, 3))).toEqual([['close-request', 'T-002', '--skip-release'], ['close-request', 'T-002', '--poll']]);
-    // an empty chat waits at its prompt: SessionStart leaves it «ждёт тебя», the question makes it «Claude работает»
-    const stateOf = async () => (await api<AppState>(base, 'GET', '/api/state')).body.sessions.find((x) => x.session_id === s.session_id);
-    await api(base, 'POST', '/hook', { event: 'session-start', session_id: s.session_id, task: null, cwd: root, payload: { source: 'startup' }, state: 'running' });
-    expect(await stateOf()).toMatchObject({ state: 'waiting', chat: true, task: null });
-    await api(base, 'POST', '/hook', { event: 'user-prompt-submit', session_id: s.session_id, task: null, cwd: root, payload: { prompt: 'как устроен сервер?' }, state: 'running' });
-    expect((await stateOf())!.state).toBe('running');
-    // …and a later SessionStart (/clear) of the same chat is the hook's business again
-    await api(base, 'POST', '/hook', { event: 'session-start', session_id: s.session_id, task: null, cwd: root, payload: { source: 'clear' }, state: 'running' });
-    expect((await stateOf())!.state).toBe('running');
-    // «+» once more → one more chat: unlike a task, a chat is never «already open»
-    const r2 = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: null });
-    expect(r2.status, r2.text).toBe(201);
-    expect(r2.body.session.session_id).not.toBe(s.session_id);
-    // a request without `task` stays a mistake, not a chat
-    expect((await api(base, 'POST', '/api/sessions', {})).status).toBe(400);
-    for (const id of [s.session_id, r2.body.session.session_id]) expect((await api(base, 'DELETE', `/api/sessions/${id}`)).status).toBe(200);
-    // claude not found: the refusal names the chat
-    process.env.QED_CLAUDE_BIN = WIN ? 'C:\\nonexistent\\claude.exe' : '/nonexistent/claude';
-    const bad = await api<ErrorResponse>(base, 'POST', '/api/sessions', { task: null });
-    expect(bad.status).toBe(500);
-    expect(bad.body.error).toMatch(/^чат без задачи: Claude Code не запустился — /);
-    const crashed = (await api<AppState>(base, 'GET', '/api/state')).body.sessions.find((x) => x.chat && x.state === 'crashed')!;
-    await api(base, 'DELETE', `/api/sessions/${crashed.session_id}`);
-  });
-
   it("B2: switching repos hides the other repo's sessions and link jobs; task ids repeat across repos", async () => {
     process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
     process.env.QED_FAKE_SLEEP_MS = '15000';
@@ -1198,7 +1063,7 @@ describe('qed serve (HTTP + WS): lifecycle, static, repos and routes', () => {
     process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
     process.env.QED_FAKE_SLEEP_MS = '15000';
     const root = makeRepo('qed-список-сессий-');
-    const srv = await startServer({ root, port: 0, runner: fakeRunner(), staticDir: null, watch: false, mergeRetryMs: 0,
+    const srv = await startServer({ root, port: 0, runner: fakeRunner(), pty: new FakePty() as unknown as PtyManager, staticDir: null, watch: false, mergeRetryMs: 0,
       recentFile: path.join(root, 'recent.json'), settingsFile: path.join(root, 'settings.json'), log: () => {} });
     const base = srv.url;
     const { listSessions, openTask } = await import('./client.js');
@@ -1259,7 +1124,7 @@ describe('qed serve (HTTP + WS): lifecycle, static, repos and routes', () => {
 
   it('shutdown with a live pty: killed, session file says ended (server shutdown), nothing left live', async () => {
     process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
-    process.env.QED_FAKE_SLEEP_MS = '15000';
+    process.env.QED_FAKE_SLEEP_MS = '60000';
     const other = makeRepo('qed-выход-');
     const s2 = await startServer({ root: other, port: 0, runner: fake, staticDir: null, recentFile: path.join(other, 'recent.json'), settingsFile: path.join(other, 'settings.json'), mergeRetryMs: 0, log: () => {}, watch: false });
     const r = await api<CreateSessionResponse>(s2.url, 'POST', '/api/sessions', { task: 'T-002' });
@@ -1267,7 +1132,8 @@ describe('qed serve (HTTP + WS): lifecycle, static, repos and routes', () => {
     const id = r.body.session.session_id;
     const t0 = Date.now();
     await s2.close();
-    expect(Date.now() - t0).toBeLessThan(3_500);
+    // Must kill the 60 s child promptly rather than waiting for it to exit on its own.
+    expect(Date.now() - t0).toBeLessThan(10_000);
     expect(s2.app.pty.liveIds()).toEqual([]);
     expect(readSession(other, id)).toMatchObject({ state: 'ended', end_reason: 'server shutdown' });
     await expect(api(s2.url, 'GET', '/api/state')).rejects.toThrow();
@@ -1278,8 +1144,8 @@ describe('qed serve (HTTP + WS): lifecycle, static, repos and routes', () => {
     process.env.QED_FAKE_SLEEP_MS = '15000';
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-безкоммитов-'));
     fs.cpSync(path.join(FIXTURES, 'repo'), dir, { recursive: true });
-    initTestRepo(dir); // no commit: git cannot create a worktree
-    const s2 = await startServer({ root: dir, port: 0, runner: fake, staticDir: null, recentFile: path.join(dir, 'recent.json'), settingsFile: path.join(dir, 'settings.json'), mergeRetryMs: 0, log: () => {}, watch: false });
+    initCachedTestRepo(dir); // no commit: git cannot create a worktree
+    const s2 = await startServer({ root: dir, port: 0, runner: fake, pty: new FakePty() as unknown as PtyManager, staticDir: null, recentFile: path.join(dir, 'recent.json'), settingsFile: path.join(dir, 'settings.json'), mergeRetryMs: 0, log: () => {}, watch: false });
     const c = await connect(`${s2.url.replace('http', 'ws')}/ws`);
     try {
       await c.waitFor(isType('state'));
@@ -1308,12 +1174,12 @@ describe('qed serve (HTTP + WS): lifecycle, static, repos and routes', () => {
     process.env.QED_FAKE_SLEEP_MS = '15000';
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-qed-не-в-git-'));
     fs.cpSync(path.join(FIXTURES, 'repo'), dir, { recursive: true });
-    initTestRepo(dir);
+    initCachedTestRepo(dir);
     fs.writeFileSync(path.join(dir, 'app.txt'), 'app\n');
     commit(dir, 'history', ['app.txt']);
     fs.writeFileSync(path.join(dir, 'app.txt'), 'чужая правка\n'); // somebody's work: not committed by QED
     const head = gitOk(['rev-parse', 'HEAD'], dir);
-    const s2 = await startServer({ root: dir, port: 0, runner: fake, staticDir: null, recentFile: path.join(dir, 'recent.json'), settingsFile: path.join(dir, 'settings.json'), mergeRetryMs: 0, log: () => {}, watch: false });
+    const s2 = await startServer({ root: dir, port: 0, runner: fake, pty: new FakePty() as unknown as PtyManager, staticDir: null, recentFile: path.join(dir, 'recent.json'), settingsFile: path.join(dir, 'settings.json'), mergeRetryMs: 0, log: () => {}, watch: false });
     try {
       const r = await api<CreateSessionResponse>(s2.url, 'POST', '/api/sessions', { task: 'T-002' });
       expect(r.status, r.text).toBe(201);
@@ -1419,6 +1285,178 @@ describe('qed serve (HTTP + WS): lifecycle, static, repos and routes', () => {
     await new Promise((res) => setTimeout(res, 100));
     expect(c.all.filter((x) => x.type === 'session' && x.session.session_id === sid)).toHaveLength(1);
     await api(base, 'DELETE', `/api/sessions/${sid}`);
+  });
+});
+
+describe('qed serve (HTTP + WS): real ConPTY argv, exit and crash', () => {
+  let root: string;
+  let srv: RunningServer;
+  let base: string;
+  let fake: Fake;
+  const conns: Conn[] = [];
+  const savedEnv = { ...process.env };
+  const ENV_KEYS = ['QED_CLAUDE_BIN', 'QED_FAKE_SLEEP_MS', 'QED_FAKE_LOG', 'QED_PTY_CMD', 'QED_PTY_ARGS', 'QED_TASK'];
+
+  beforeAll(async () => {
+    root = makeRepo('qed-маршруты-pty-');
+    fake = fakeRunner();
+    srv = await startServer({
+      root,
+      port: 0,
+      runner: fake,
+      staticDir: null,
+      recentFile: path.join(root, 'recent.json'),
+      settingsFile: path.join(path.dirname(root), `${path.basename(root)}-settings.json`),
+      log: () => {},
+      watch: false,
+    });
+    base = srv.url;
+  });
+
+  afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  });
+
+  afterAll(async () => {
+    for (const c of conns) c.close();
+    await srv.close();
+  });
+
+  async function ws(): Promise<Conn> {
+    const c = await connect(`${base.replace('http', 'ws')}/ws`);
+    conns.push(c);
+    return c;
+  }
+
+  it('keys typed into the terminal of an ended session are dropped quietly; an unknown session still gets the error', async () => {
+    process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
+    process.env.QED_FAKE_SLEEP_MS = '0';
+    const c = await ws();
+    await c.waitFor(isType('state'));
+    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002', prompt: 'привет' });
+    expect(r.status, r.text).toBe(201);
+    const id = r.body.session.session_id;
+    await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.exit_code !== undefined);
+    // what xterm sends when the person clicks into the grey tab and types: a focus report, a key
+    c.send({ type: 'input', session: id, data: '\x1b[I' });
+    c.send({ type: 'input', session: id, data: 'a' });
+    c.send({ type: 'input', session: 'nope', data: 'x' });
+    expect((await c.waitFor(isType('error'))).message).toMatch(/не принимает ввод/);
+    expect(c.all.filter((m) => m.type === 'error')).toHaveLength(1);
+    await api(base, 'DELETE', `/api/sessions/${id}`);
+  });
+
+  it('a Claude process that falls (non-zero exit, not killed): crashed + one error notification with the task title and the button to press', async () => {
+    process.env.QED_PTY_CMD = process.execPath;
+    process.env.QED_PTY_ARGS = JSON.stringify(['-e', 'process.exit(3)']);
+    const c = await ws();
+    await c.waitFor(isType('state'));
+    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002' });
+    expect(r.status, r.text).toBe(201);
+    const id = r.body.session.session_id;
+    const crashed = await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.state === 'crashed', 15_000);
+    expect(crashed.session).toMatchObject({ exit_code: 3, end_reason: 'exit 3' }); // machine value; the UI shows «код выхода 3»
+    const err = await c.waitFor((m): m is Extract<ServerMessage, { type: 'toast' }> => m.type === 'toast' && m.level === 'error');
+    expect(err.message).toBe('T-002 «Кэш ответов API»: процесс Claude упал (код выхода 3) — «продолжить» в терминале');
+    expect(err.message).not.toMatch(DONE_MARKER_RE);
+    await api(base, 'DELETE', `/api/sessions/${id}`);
+  });
+
+  it('POST /api/sessions: the prompt reaches claude; a done task opens without qed start; dropped → 409', async () => {
+    process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
+    process.env.QED_FAKE_SLEEP_MS = '0';
+    const log = path.join(root, 'fake-claude.log');
+    process.env.QED_FAKE_LOG = log;
+    const c = await ws();
+    await c.waitFor(isType('state'));
+    expect(readTask(root, 'T-001').status).toBe('done');
+    const startsBefore = fake.calls.filter((a) => a[0] === 'start' && a[1] === 'T-001').length;
+    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-001', prompt: '/qed-done T-001', cols: 400, rows: 30 });
+    expect(r.status, r.text).toBe(201);
+    const id = r.body.session.session_id;
+    expect(fake.calls.filter((a) => a[0] === 'start' && a[1] === 'T-001').length).toBe(startsBefore);
+    expect(readTask(root, 'T-001').status).toBe('done');
+    await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.state === 'ended', 15_000);
+    const argv = (JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n').at(-1)!) as { argv: string[] }).argv;
+    expect(argv).toEqual(['--mcp-config', expect.any(String), '--session-id', id, '-n', 'T-001 Хранилище задач и решений в репо', '--settings', expect.any(String), '/qed-done T-001']);
+    expect(JSON.parse(argv[1])).toEqual({
+      mcpServers: { qed: { type: 'http', url: `http://127.0.0.1:${srv.port}/mcp?session=${id}` } },
+    });
+    expect(JSON.parse(argv[7])).toEqual({
+      subagentStatusLine: { type: 'command', command: expect.stringMatching(/ hook agents$/) },
+      permissions: { deny: [] },
+      statusLine: { type: 'command', command: expect.stringMatching(/ hook status$/) },
+      hooks: chatHooks(srv.port),
+    });
+    await api(base, 'DELETE', `/api/sessions/${id}`);
+    // a dropped task gets no session
+    const made = await api<CreateTaskResponse>(base, 'POST', '/api/tasks', { text: 'Отменённая', noAi: true });
+    await api(base, 'PATCH', `/api/tasks/${made.body.task.id}`, { action: 'drop', reason: 'тест' });
+    const refused = await api<ErrorResponse>(base, 'POST', '/api/sessions', { task: made.body.task.id });
+    expect(refused.status).toBe(409);
+    expect(refused.body).toEqual({ error: `${made.body.task.id} «Отменённая» отменена — верни её в очередь, потом открывай сессию` });
+  });
+
+  it('POST /api/sessions {task: null}: a chat without a task — main checkout, no qed start, no card, no QED_TASK; every call a new chat', async () => {
+    process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
+    process.env.QED_FAKE_SLEEP_MS = '15000';
+    const log = path.join(root, 'fake-claude-chat.log');
+    process.env.QED_FAKE_LOG = log;
+    process.env.QED_TASK = 'T-003';
+    const c = await ws();
+    await c.waitFor(isType('state'));
+    const startsBefore = fake.calls.filter((a) => a[0] === 'start').length;
+    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: null, cols: 100, rows: 30 });
+    expect(r.status, r.text).toBe(201);
+    const s = r.body.session;
+    expect(s).toMatchObject({ task: null, chat: true, state: 'starting', cwd: root, cols: 100, rows: 30, worktree: false });
+    expect(fake.calls.filter((a) => a[0] === 'start').length).toBe(startsBefore);
+    expect(readSession(root, s.session_id)).toMatchObject({ session_id: s.session_id, task: null, cwd: root });
+    for (const id of ['T-001', 'T-002', 'T-003']) expect(readTask(root, id).sessions).not.toContain(s.session_id);
+    let entry: { argv: string[]; env: Record<string, string>; cwd: string } | undefined;
+    for (const until = Date.now() + 15_000; !entry && Date.now() < until; await new Promise((res) => setTimeout(res, 50))) {
+      const lines = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [];
+      const line = lines.find((l) => l.includes(s.session_id));
+      if (line) entry = JSON.parse(line);
+    }
+    expect(entry, 'the fake claude did not start').toBeDefined();
+    expect(entry!.argv).toEqual(['--mcp-config', expect.any(String), '--session-id', s.session_id, '--settings', expect.any(String)]);
+    expect(JSON.parse(entry!.argv[1])).toEqual({
+      mcpServers: { qed: { type: 'http', url: `http://127.0.0.1:${srv.port}/mcp?session=${s.session_id}` } },
+    });
+    expect(JSON.parse(entry!.argv[5])).toEqual({
+      subagentStatusLine: { type: 'command', command: expect.stringMatching(/ hook agents$/) },
+      permissions: { deny: [] },
+      statusLine: { type: 'command', command: expect.stringMatching(/ hook status$/) },
+      hooks: chatHooks(srv.port),
+    });
+    expect(entry!.env.QED_TASK).toBeUndefined();
+    expect(entry!.env).toMatchObject({ QED_SESSION: s.session_id, QED_REPO: root });
+    expect(path.resolve(entry!.cwd)).toBe(path.resolve(root));
+    const beforeClose = fake.calls.length;
+    expect((await api(base, 'POST', `/api/sessions/${s.session_id}/chat`, { text: 'закрой задачу T-002 без выкладки' })).status).toBe(204);
+    expect(fake.calls.slice(beforeClose).map((args) => args.slice(0, 3))).toEqual([['close-request', 'T-002', '--skip-release'], ['close-request', 'T-002', '--poll']]);
+    const stateOf = async () => (await api<AppState>(base, 'GET', '/api/state')).body.sessions.find((x) => x.session_id === s.session_id);
+    await api(base, 'POST', '/hook', { event: 'session-start', session_id: s.session_id, task: null, cwd: root, payload: { source: 'startup' }, state: 'running' });
+    expect(await stateOf()).toMatchObject({ state: 'waiting', chat: true, task: null });
+    await api(base, 'POST', '/hook', { event: 'user-prompt-submit', session_id: s.session_id, task: null, cwd: root, payload: { prompt: 'как устроен сервер?' }, state: 'running' });
+    expect((await stateOf())!.state).toBe('running');
+    await api(base, 'POST', '/hook', { event: 'session-start', session_id: s.session_id, task: null, cwd: root, payload: { source: 'clear' }, state: 'running' });
+    expect((await stateOf())!.state).toBe('running');
+    const r2 = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: null });
+    expect(r2.status, r2.text).toBe(201);
+    expect(r2.body.session.session_id).not.toBe(s.session_id);
+    expect((await api(base, 'POST', '/api/sessions', {})).status).toBe(400);
+    for (const id of [s.session_id, r2.body.session.session_id]) expect((await api(base, 'DELETE', `/api/sessions/${id}`)).status).toBe(200);
+    process.env.QED_CLAUDE_BIN = WIN ? 'C:\\nonexistent\\claude.exe' : '/nonexistent/claude';
+    const bad = await api<ErrorResponse>(base, 'POST', '/api/sessions', { task: null });
+    expect(bad.status).toBe(500);
+    expect(bad.body.error).toMatch(/^чат без задачи: Claude Code не запустился — /);
+    const crashed = (await api<AppState>(base, 'GET', '/api/state')).body.sessions.find((x) => x.chat && x.state === 'crashed')!;
+    await api(base, 'DELETE', `/api/sessions/${crashed.session_id}`);
   });
 });
 

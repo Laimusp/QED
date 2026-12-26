@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
-import { git, initTestRepo } from '../shared/git.js';
+import { git } from '../shared/git.js';
+import { initCachedTestRepo } from '../../test/helpers/repo.js';
 import { chatNotesPath, ensureLayout, sessionPath } from '../shared/store.js';
 import type { ClaudeRunOptions } from './claude.js';
 import {
@@ -25,7 +26,7 @@ import {
   renderChatNotes,
   NOTES_SCHEMA,
 } from './chatnotes.js';
-import { tmpDir } from './_helpers.test.js';
+import { tmpDir } from './helpers-testkit.js';
 
 const ID = '7d1e0c2a-3b4c-4d5e-8f60-718293a4b5c6';
 
@@ -394,7 +395,7 @@ describe('cliWriter — the real qed init and qed log --batch', () => {
   it('a folder without .qed gets one; the lines land in its log, one commit; a repeat is left out', () => {
     const dir = path.join(tmpDir(), 'inventory');
     fs.mkdirSync(dir);
-    initTestRepo(dir);
+    initCachedTestRepo(dir);
     fs.writeFileSync(path.join(dir, 'parser.py'), 'x\n');
     git(['add', '.'], dir);
     git(['commit', '-q', '-m', 'init'], dir);

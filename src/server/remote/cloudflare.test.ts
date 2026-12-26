@@ -17,7 +17,7 @@ import {
   quoteTxt,
 } from './cloudflare.js';
 import { DnsApiError, DnsChallenge } from './dns.js';
-import { Clock, FakeCloudflare, fetchFailed } from './_cert-fakes.test.js';
+import { Clock, FakeCloudflare, fetchFailed } from './cert-testkit.js';
 
 const ZONE = 'example.com';
 const FQDN = '_acme-challenge.qed.example.com';

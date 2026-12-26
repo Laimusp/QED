@@ -9,10 +9,8 @@ import { describe, expect, it } from 'vitest';
 import { LIMITS, START_NOW_NOTE, appendNote } from '../shared/schema.js';
 import { readTask, writeTask } from '../shared/store.js';
 import { ROLES_HEADER, presetRole, roleEntry } from '../shared/roles.js';
-import { SID, fixtureRepo, hookPayload, tmpDir } from './_helpers.test.js';
+import { SID, fixtureRepo, hookPayload, tmpDir } from './helpers-testkit.js';
 import { rolesBlock, runHook, startNowRule } from './hook.js';
-
-for (const k of Object.keys(process.env)) if (k.startsWith('QED_') && k !== 'QED_HOME') delete process.env[k];
 
 function homeWithRoles(): string {
   const home = tmpDir('qed-roles-hook-');

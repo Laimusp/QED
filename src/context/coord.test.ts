@@ -11,9 +11,7 @@ import { commit, git, gitOk } from '../shared/git.js';
 import { newTask, readTask, writeTask } from '../shared/store.js';
 import { CoordRefusal, computeOverlaps, fixTask, pendingAlerts, planTask, renderPlan } from './coord.js';
 import { runHook } from './hook.js';
-import { fixtureRepo, hookPayload, taskWorktree } from './_helpers.test.js';
-
-for (const k of Object.keys(process.env)) if (k.startsWith('QED_')) delete process.env[k];
+import { fixtureRepo, hookPayload, taskWorktree } from './helpers-testkit.js';
 
 const APP = Array.from({ length: 12 }, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n';
 

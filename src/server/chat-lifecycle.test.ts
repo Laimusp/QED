@@ -117,7 +117,7 @@ describe('the chat of a session over HTTP and WebSocket: lifecycle and profiles'
         modelsDev: async () => null,
         keyCommand: (pid) => `qed-test-key ${pid}`,
       }),
-      moveSettleMs: 300,
+      moveSettleMs: 80,
     });
     base = srv.url;
     wsUrl = `${base.replace('http', 'ws')}/ws`;
@@ -450,8 +450,12 @@ describe('the chat of a session over HTTP and WebSocket: lifecycle and profiles'
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
     const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 4, 5]);
     // Claude Code: the prompt carries the marks of the pictures at the end
+    let enterCount = 0;
     pty.onWrite = (sid, data) => {
-      if (sid === id && data === '\r') void api(base, 'POST', '/hook', { event: 'user-prompt-submit', session_id: id, task: null, cwd: root, payload: { prompt: 'что тут?[Image #1] [Image #2]' }, state: 'running' });
+      if (sid !== id || data !== '\r') return;
+      enterCount++;
+      const prompt = enterCount === 1 ? 'что тут?[Image #1] [Image #2]' : '[Image #1]';
+      void api(base, 'POST', '/hook', { event: 'user-prompt-submit', session_id: id, task: null, cwd: root, payload: { prompt }, state: 'running' });
     };
     try {
       const n = writes().length;
@@ -475,7 +479,7 @@ describe('the chat of a session over HTTP and WebSocket: lifecycle and profiles'
     } finally {
       pty.onWrite = null;
     }
-    await sleep(1700);
+    await sleep(100);
     for (const [body, error] of [
       [{ text: 'x', images: 'abc' }, /список строк base64/],
       [{ text: 'x', images: [Buffer.from('BM00').toString('base64')] }, /картинка 1: это не png/],
@@ -530,9 +534,9 @@ describe('the chat of a session over HTTP and WebSocket: lifecycle and profiles'
     await api(base, 'DELETE', `/api/sessions/${id}`);
   });
 
-  it('Node’s own limits do not cut a held question: a server with requestTimeout 1 s and headersTimeout 0.8 s holds it 3 s', async () => {
+  it('Node’s own limits do not cut a held question: a server with requestTimeout 0.3 s and headersTimeout 0.2 s holds it past both', async () => {
     const { id } = await openChat();
-    const strict = http.createServer({ requestTimeout: 1000, headersTimeout: 800, connectionsCheckingInterval: 100, keepAliveTimeout: 500 }, createRequestHandler(srv.app, { staticDir: null, log: () => {} }));
+    const strict = http.createServer({ requestTimeout: 300, headersTimeout: 200, connectionsCheckingInterval: 50, keepAliveTimeout: 200 }, createRequestHandler(srv.app, { staticDir: null, log: () => {} }));
     await new Promise<void>((r) => strict.listen(0, '127.0.0.1', () => r()));
     const strictBase = `http://127.0.0.1:${(strict.address() as { port: number }).port}`;
     try {
@@ -541,7 +545,7 @@ describe('the chat of a session over HTTP and WebSocket: lifecycle and profiles'
       await c.wait(is('chat', id));
       const held = postAsk(strictBase, id, askBody(id, 'AskUserQuestion', 'toolu_t'));
       const ask = (itemIn(await putOf(c, id, 'toolu_t'), 'toolu_t') as { ask: string }).ask;
-      await sleep(3000);
+      await sleep(750);
       expect((await api(base, 'POST', `/api/sessions/${id}/answer`, { ask, answers: { 'Какой цвет?': 'красный' } })).status).toBe(204);
       const r = await held;
       expect(r.status).toBe(200);
@@ -1277,7 +1281,7 @@ describe('the chat of a session over HTTP and WebSocket: lifecycle and profiles'
       expect((await move(other, root)).body.session.move?.to).toBe(root);
       await hook(other, loose, 'stop', { last_assistant_message: 'Раз.' }, 'waiting');
       await hook(other, loose, 'user-prompt-submit', { prompt: 'два' }, 'running');
-      await sleep(600);
+      await sleep(200);
       expect(pty.spawned).toHaveLength(before);
       expect((await state()).find((x) => x.session_id === other)).toMatchObject({ cwd: loose, move: { to: root } });
       await hook(other, loose, 'stop', { last_assistant_message: 'Два.' }, 'waiting');

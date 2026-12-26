@@ -4,7 +4,6 @@
  * sets. Nothing reads Google, nothing spends a quota.
  */
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +11,7 @@ import type { HookEvent, LimitsResponse, LimitWindow, SessionInfo } from '../../
 import { LIMIT_ERROR } from '../../shared/schema.js';
 import type { HookOutput } from '../agent/hooks.js';
 import { LimitSleepGate } from '../sleep.js';
-import { fakeLs } from './_fakels.test.js';
+import { fakeLs } from './fakels-testkit.js';
 import { AgyChat } from './chat.js';
 import { AgyHost, type AgyHostSpec } from './host.js';
 import { AGY_QUOTA_LEFT_REFUSAL } from './limits.js';
@@ -26,16 +25,6 @@ const TEST_TOKEN = 'c'.repeat(64);
 const RESET = new Date(Date.now() + 3600_000).toISOString();
 /** another window: «Разбудить сейчас» keeps the woken one from putting them to sleep again before its reset */
 const RESET_2 = new Date(Date.now() + 7200_000).toISOString();
-
-async function freePort(): Promise<number> {
-  return new Promise((resolve) => {
-    const s = net.createServer();
-    s.listen(0, '127.0.0.1', () => {
-      const a = s.address();
-      s.close(() => resolve(typeof a === 'object' && a ? a.port : 0));
-    });
-  });
-}
 
 const until = async (ok: () => boolean, ms = 10_000) => {
   const end = Date.now() + ms;
@@ -64,7 +53,7 @@ describe('a session on Antigravity at the sleep at its limit (T-252)', () => {
     process.env.FAKE_AGY_STATE = path.join(dir, 'state');
     process.env.FAKE_AGY_LOG = path.join(dir, 'fake.log');
     const spec: AgyHostSpec = {
-      port: await freePort(),
+      port: 0,
       token: TEST_TOKEN,
       journal: path.join(dir, 'j.jsonl'),
       log: path.join(dir, 'agy.log'),
@@ -75,6 +64,8 @@ describe('a session on Antigravity at the sleep at its limit (T-252)', () => {
     const host = new AgyHost(spec);
     hosts.push(host);
     void host.run();
+    await until(() => host.port > 0);
+    spec.port = host.port;
     const info: SessionInfo = { session_id: 's1', cwd: dir, task: 'T-1', state: 'starting' } as unknown as SessionInfo;
     const hooks: Array<{ event: HookEvent; payload: Record<string, unknown> }> = [];
     // the gate of Antigravity's limit on numbers the test sets: 40 % — awake, 100 % — asleep

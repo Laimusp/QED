@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { gitOk, initTestRepo } from '../shared/git.js';
+import { gitOk } from '../shared/git.js';
+import { initCachedTestRepo } from '../../test/helpers/repo.js';
 import { nowIso, type ReleaseStatus } from '../shared/schema.js';
 import { ensureLayout, newTask, setTaskStatus, writeRelease, writeReleaseConfig, writeTask } from '../shared/store.js';
 import { PtyManager } from './pty.js';
@@ -99,7 +100,7 @@ describe('chat requests for a restart', () => {
   it('waits through the queue, a new server and the release, then consumes the order once', () => {
     const f = orderFixture();
     const { task, release } = taskIn(f.root);
-    initTestRepo(f.root);
+    initCachedTestRepo(f.root);
     gitOk(['add', '.qed'], f.root);
     gitOk(['commit', '-qm', 'open task'], f.root);
     const first = f.service();
@@ -165,7 +166,7 @@ describe('chat requests for a restart', () => {
   it('rejects a main card left changed on disk after a failed commit', () => {
     const f = orderFixture();
     const { task } = taskIn(f.root, false);
-    initTestRepo(f.root);
+    initCachedTestRepo(f.root);
     gitOk(['add', '.qed'], f.root);
     gitOk(['commit', '-qm', 'open task'], f.root);
     const r = f.service();

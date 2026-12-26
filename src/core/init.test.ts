@@ -6,7 +6,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
-import { commit, git, gitOk, initTestRepo } from '../shared/git.js';
+import { commit, git, gitOk } from '../shared/git.js';
+import { initCachedTestRepo } from '../../test/helpers/repo.js';
 import { GITIGNORE_COMMIT_MESSAGE, init } from './init.js';
 import { isolateHome, read, tmpDir, writeFile } from './testkit.js';
 
@@ -20,7 +21,7 @@ const status = (root: string, rel: string) => git(['status', '--porcelain', '--u
 
 function repo(gitignore: string | null): string {
   const root = tmpDir('qed-init-');
-  initTestRepo(root);
+  initCachedTestRepo(root);
   writeFile(root, 'README.md', 'проект\n');
   if (gitignore !== null) writeFile(root, '.gitignore', gitignore);
   commit(root, 'base');

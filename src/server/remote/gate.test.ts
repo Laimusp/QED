@@ -37,7 +37,7 @@ import { HttpError } from '../app.js';
 import { createRequestHandler, DEVICE_HEADERS, IMMUTABLE_CACHE, type DeviceHttp } from '../http.js';
 import type { Runner } from '../runner.js';
 import { startServer, type RunningServer } from '../serve.js';
-import { testTlsCert } from './_cert-fakes.test.js';
+import { testTlsCert } from './cert-testkit.js';
 import { GATE_KEEP_ALIVE_MS } from './gate.js';
 import { RemoteService, type CertPart, type NotifierArgs, type PushPart } from './service.js';
 import type { CaaResult } from './status.js';

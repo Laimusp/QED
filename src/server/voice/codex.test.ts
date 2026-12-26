@@ -32,7 +32,7 @@ import {
   type CodexAnswer,
 } from './codex.js';
 import { VoiceRefusal, VoiceService } from './service.js';
-import { fakeProxy, fakeChatgpt, fakeOpenRouter, type FakeChatgpt, type FakeOpenRouter } from './_fakes.test.js';
+import { fakeProxy, fakeChatgpt, fakeOpenRouter, type FakeChatgpt, type FakeOpenRouter } from './fakes-testkit.js';
 
 /** A token as ChatGPT's: `header.<claims>.sig`; `exp` — seconds from now (null — none). */
 function jwt(name: string, expIn: number | null = 3600, claims: Record<string, unknown> = {}): string {

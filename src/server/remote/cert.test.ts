@@ -17,7 +17,7 @@ import { ACME_STEP } from './acme.js';
 import { CertManager, LOCK_RECHECK_MS, RETRY_DELAYS_MS, cloudflareAddedCaa, fmtTime, judgeCaa, renewDue, stepARecord, stepDnsWait, systemPublicDns, type CaaAnswer } from './cert.js';
 import { CLOUDFLARE, CLOUDFLARE_TOKEN_HELP } from './cloudflare.js';
 import { NAMESILO } from './namesilo.js';
-import { CLOUDFLARE_AUTO_CAA, Clock, FakeAcme, FakeCloudflare, FakeNameSilo, FakePublicDns, selfSigned, startDnsServer } from './_cert-fakes.test.js';
+import { CLOUDFLARE_AUTO_CAA, Clock, FakeAcme, FakeCloudflare, FakeNameSilo, FakePublicDns, selfSigned, startDnsServer } from './cert-testkit.js';
 
 const STEP_A_RECORD = stepARecord(NAMESILO);
 const STEP_NAMESILO_WAIT = stepDnsWait(NAMESILO);

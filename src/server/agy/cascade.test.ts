@@ -7,7 +7,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionInfo } from '../../shared/api.js';
 import { AGY_APP_DATA_DIR, agyMainData } from '../../shared/agypaths.js';
 import { awaitedWork, stopAsk, stopState } from '../../shared/schema.js';
-import { freePort } from '../agent/launch.js';
 import { AgyChat, AgyConversation } from './chat.js';
 import { AgyHost, type AgyHostSpec } from './host.js';
 import { readJournal } from './journal.js';
@@ -169,7 +168,7 @@ describe('agy server run', () => {
       journal: path.join(dir, 'journal.jsonl'),
       log: path.join(dir, 'agy.log'),
       token: 'a'.repeat(64),
-      port: await freePort('Antigravity'),
+      port: 0,
       acp: { file: process.execPath, args: ['--invalid'] },
       server: { home: serverHome, args: ['-e', fakeServer], provider: false },
       tui: { file: process.execPath, args: ['-e', ''], env: {} },
@@ -568,7 +567,7 @@ describe('agy server run', () => {
       ',JSON.stringify({pid:process.pid,port:' + port + ',csrfToken:process.env.' + AGY_LS_TOKEN_ENV + '}));' + stay;
     const terminal = "require('node:fs').writeFileSync('tui.json', JSON.stringify(process.argv));" + stay;
     const spec: AgyHostSpec = {
-      cwd: dir, journal: path.join(dir, 'journal'), log: path.join(dir, 'log'), token: 'a'.repeat(64), port: await freePort('Antigravity'),
+      cwd: dir, journal: path.join(dir, 'journal'), log: path.join(dir, 'log'), token: 'a'.repeat(64), port: 0,
       acp: { file: process.execPath, args: ['--invalid'] },
       server: { home: dir, args: ['-e', start], provider: false },
       tui: { file: process.execPath, args: ['-e', terminal, '--'], env: {} },
@@ -611,9 +610,10 @@ describe('agy server run', () => {
     };
     const chat = new AgyChat({ file: 'agy:' + id, cwd: dir, journal: spec.journal, pollMs: 30, onOps: vi.fn(), files: () => [] });
     const connect = () => {
-      const session = new AgySession(app, id, spec.port, {
+      const session = new AgySession(app, id, host.port, {
         token: spec.token,
         bridgeToken: 'bridge',
+        resolvePort: () => host.port || null,
         ...(opts.selfTurnSettleMs !== undefined ? { selfTurnSettleMs: opts.selfTurnSettleMs } : {}),
         ...(opts.selfTurnIdleMs !== undefined ? { selfTurnIdleMs: opts.selfTurnIdleMs } : {}),
       });
@@ -628,7 +628,7 @@ describe('agy server run', () => {
       await stopped;
       stream = undefined;
       running = false;
-      spec.port = await freePort('Antigravity');
+      spec.port = 0;
       spec.conversation = sid;
       host = new AgyHost(spec);
       stopped = host.run();

@@ -9,7 +9,8 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { commit, initTestRepo } from '../shared/git.js';
+import { commit } from '../shared/git.js';
+import { initCachedTestRepo } from '../../test/helpers/repo.js';
 import { CHECK_LOCALE, checkEnv, gitBash, mergeCheckDir, runMergeChecks } from './mergecheck.js';
 import { TEST_LOCALE } from '../../test/setup/locale.js';
 import { findBash, gitForWindows, pathOf, testBash } from '../../test/helpers/programs.js';
@@ -160,7 +161,7 @@ describe('merge check environment (T-238)', () => {
   it.skipIf(BASH.skip)('the board and a session: the checks\' commands get the same LANG/LC_ALL and the same bash', () => {
     const bash = pathOf(BASH);
     const repo = tmp('qed-mergeenv-');
-    initTestRepo(repo);
+    initCachedTestRepo(repo);
     fs.writeFileSync(path.join(repo, 'probe.cjs'), PROBE, 'utf8');
     const head = commit(repo, 'probe');
     made.push(mergeCheckDir(repo));

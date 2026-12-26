@@ -6,7 +6,7 @@ import { ensureLayout, sessionPath } from '../shared/store.js';
 import type { ClaudeRunOptions } from './claude.js';
 import { type NotesWriter, chatText, noteChat, readNotesState } from './chatnotes.js';
 import { codexResult, codexThreadName, condenseCodexRollout, condenseCodexRolloutFile, isCodexRollout, isCodexRolloutFile } from './codexchat.js';
-import { FIXTURES, tmpDir } from './_helpers.test.js';
+import { FIXTURES, tmpDir } from './helpers-testkit.js';
 
 /** The owner's probe chat of T-229 on codex-cli 0.170.0 (18.11.2026), its instructions and context cut down. */
 const RICH = path.join(FIXTURES, 'codex', 'rollout-rich.jsonl');

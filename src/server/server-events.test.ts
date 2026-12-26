@@ -67,7 +67,9 @@ import { isLiveState } from './graph.js';
 import { ModelsService, parseModels } from './models.js';
 import { readProjects } from './projects.js';
 import type { FolderPicker, PickOptions, PickResult } from './picker.js';
+import type { PtyManager } from './pty.js';
 import type { Runner } from './runner.js';
+import { FakePty } from './chat-testkit.js';
 import { resolveServeRoot, startServer, type RunningServer } from './serve.js';
 import { copyCachedRepo } from '../../test/helpers/repo.js';
 import {
@@ -104,7 +106,7 @@ describe('T-257: launch agents on the board', () => {
     vi.stubEnv('QED_PTY_ARGS', JSON.stringify(['-e', 'process.stdin.resume()']));
     vi.stubEnv('QED_CODEX_BIN', path.join(FIXTURES, 'helpers', 'fake-codex.mjs'));
     vi.stubEnv('QED_AGY_ACP_BIN', path.join(root, 'missing-agy'));
-    srv = await startServer({ root, port: 0, runner, recentFile: path.join(root, 'board', 'recent.json'), settingsFile: path.join(root, 'board', 'settings.json'), mergeRetryMs: 0, watch: false, log: () => {} });
+    srv = await startServer({ root, port: 0, runner, pty: new FakePty() as unknown as PtyManager, recentFile: path.join(root, 'board', 'recent.json'), settingsFile: path.join(root, 'board', 'settings.json'), mergeRetryMs: 0, watch: false, log: () => {} });
     // The real open/resume paths choose the driver. Substitute only the external conversation and terminal.
     vi.spyOn(srv.app.agents.get('codex')!, 'spawn').mockImplementation(async (app, project, info, opts) => {
       info.agent = 'codex';
@@ -299,15 +301,20 @@ describe('T-080: the end of `qed done` reaches the boards as one state', () => {
     const c = await connect(`${srv.url.replace('http', 'ws')}/ws`);
     try {
       await c.waitFor(isType('state'));
-      // the watcher has the worktree's folders by now
-      await new Promise((r) => setTimeout(r, 800));
+      // Confirm chokidar is actively watching the worktree before starting the removal burst.
+      const probeFile = path.join(wt, '.qed', 'tasks', 'T-002.md');
+      const probeOrig = fs.readFileSync(probeFile, 'utf8');
+      fs.writeFileSync(probeFile, `${probeOrig}\nprobe\n`);
+      await c.waitFor((m): m is Extract<ServerMessage, { type: 'task' }> => m.type === 'task' && m.task.id === 'T-002', 5_000);
+      fs.writeFileSync(probeFile, probeOrig);
+      await c.waitFor((m): m is Extract<ServerMessage, { type: 'task' }> => m.type === 'task' && m.task.id === 'T-002', 5_000);
       const mark = c.all.length;
       const rm = spawnSync('git', ['worktree', 'remove', '--force', wt], { cwd: root, encoding: 'utf8', windowsHide: true });
       expect(rm.status, rm.stderr).toBe(0);
       const last = await c.waitFor(isType('state'), 5_000);
       expect(last.state.records.length).toBeGreaterThanOrEqual(42);
       // the burst settles: nothing more comes for it
-      await new Promise((r) => setTimeout(r, 1_500));
+      await new Promise((r) => setTimeout(r, STATE_SETTLE_MS + 300));
       const after = c.all.slice(mark).map((m) => m.type);
       expect(after.filter((t) => t === 'state')).toHaveLength(1);
       expect(after.filter((t) => t === 'task')).toEqual([]);
@@ -374,8 +381,13 @@ describe('T-080: the end of `qed done` reaches the boards as one state', () => {
         .join('\n');
     try {
       await c.waitFor(isType('state'));
-      // the watcher has the worktree's folders by now
-      await new Promise((r) => setTimeout(r, 800));
+      // Confirm chokidar is actively watching the worktree before rewriting its files.
+      const probeFile = path.join(wt, '.qed', 'tasks', 'T-002.md');
+      const probeOrig = fs.readFileSync(probeFile, 'utf8');
+      fs.writeFileSync(probeFile, `${probeOrig}\nprobe\n`);
+      await c.waitFor((m): m is Extract<ServerMessage, { type: 'task' }> => m.type === 'task' && m.task.id === 'T-002', 5_000);
+      fs.writeFileSync(probeFile, probeOrig);
+      await c.waitFor((m): m is Extract<ServerMessage, { type: 'task' }> => m.type === 'task' && m.task.id === 'T-002', 5_000);
       const mark = c.all.length;
       stat.mockClear();
       sites.length = 0;
@@ -389,7 +401,7 @@ describe('T-080: the end of `qed done` reaches the boards as one state', () => {
       fs.writeFileSync(path.join(wtRecords, 'D-2026-11-07-T002.md'), src.replaceAll('D-2026-10-15-T001', 'D-2026-11-07-T002').replaceAll('T-001', 'T-002'));
       const news = await c.waitFor((m): m is Extract<ServerMessage, { type: 'record' }> => m.type === 'record' && m.record.id === 'D-2026-11-07-T002', 5_000);
       expect(news.record.task).toBe('T-002');
-      await new Promise((r) => setTimeout(r, 1_500));
+      await new Promise((r) => setTimeout(r, STATE_SETTLE_MS + 300));
       const after = c.all.slice(mark);
       expect(after.filter((m) => m.type === 'record').map((m) => (m as Extract<ServerMessage, { type: 'record' }>).record.id)).toEqual(['D-2026-11-07-T002']);
       expect(after.filter((m) => m.type === 'task')).toEqual([]);
@@ -440,11 +452,17 @@ describe('T-080: the end of `qed done` reaches the boards as one state', () => {
       expect((await api(srv.url, 'GET', `/api/tasks/T-001?repo=${encodeURIComponent(path.join(root, 'другой'))}`)).status).toBe(409);
       expect((await api(srv.url, 'GET', '/api/tasks/T-099')).status).toBe(404);
       expect((await api(srv.url, 'GET', '/api/tasks/abc')).status).toBe(400);
+      // Confirm chokidar is watching `.qed/tasks` before asserting unchanged writes emit nothing.
+      const probePath = path.join(tasks, 'T-002.md');
+      const probeOrig = fs.readFileSync(probePath, 'utf8');
+      fs.writeFileSync(probePath, `${probeOrig}\nprobe\n`);
+      await c.waitFor((m): m is Extract<ServerMessage, { type: 'task' }> => m.type === 'task' && m.task.id === 'T-002', 5_000);
+      fs.writeFileSync(probePath, probeOrig);
+      await c.waitFor((m): m is Extract<ServerMessage, { type: 'task' }> => m.type === 'task' && m.task.id === 'T-002', 5_000);
       // an event of the closed card that changes nothing: no `task` with its body to the boards
-      await new Promise((r) => setTimeout(r, 800));
       const mark = c.all.length;
       fs.writeFileSync(path.join(tasks, 'T-001.md'), t1);
-      await new Promise((r) => setTimeout(r, 1_200));
+      await new Promise((r) => setTimeout(r, STATE_SETTLE_MS + 300));
       expect(c.all.slice(mark).filter((m) => m.type === 'task')).toEqual([]);
       // a change of it does go, whole
       fs.writeFileSync(path.join(tasks, 'T-001.md'), t1.replace('Решить, где', 'Решить заново, где'));

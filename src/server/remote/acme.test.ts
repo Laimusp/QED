@@ -26,7 +26,7 @@ import {
   type DnsChallengeHost,
 } from './acme.js';
 import { buildCsr, derLength, int, oid, parseDer, readInt, readOid, seq, set } from './der.js';
-import { Clock, FakeAcme, checkCsr, thumbOf } from './_cert-fakes.test.js';
+import { Clock, FakeAcme, checkCsr, thumbOf } from './cert-testkit.js';
 import { findOpenssl, pathOf, program } from '../../../test/helpers/programs.js';
 
 const DOMAIN = 'qed.example.com';

@@ -6,7 +6,6 @@
  * - WS detach returns the conversation back to chat automatically.
  */
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -18,16 +17,6 @@ import { startServer, type RunningServer } from '../serve.js';
 
 const FAKE = path.resolve(__dirname, '../../../fixtures/helpers/fake-agy-acp.mjs');
 const TINY_PNG_B64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]).toString('base64');
-
-async function freePort(): Promise<number> {
-  return new Promise((resolve) => {
-    const s = net.createServer();
-    s.listen(0, '127.0.0.1', () => {
-      const a = s.address();
-      s.close(() => resolve(typeof a === 'object' && a ? a.port : 0));
-    });
-  });
-}
 
 const until = async (ok: () => boolean, ms = 10_000) => {
   const end = Date.now() + ms;
@@ -85,9 +74,8 @@ describe('T-259: Antigravity message queue & seamless terminal through the serve
       log: () => undefined,
     });
     servers.push(srv);
-    const agyPort = await freePort();
     const spec: AgyHostSpec = {
-      port: agyPort,
+      port: 0,
       token: 'd'.repeat(64),
       journal: path.join(dir, 'j.jsonl'),
       log: path.join(dir, 'agy.log'),
@@ -98,6 +86,9 @@ describe('T-259: Antigravity message queue & seamless terminal through the serve
     const host = new AgyHost(spec, { isTuiBusy: async () => false, tuiPollMs: 20 });
     hosts.push(host);
     void host.run();
+    await until(() => host.port > 0);
+    const agyPort = host.port;
+    spec.port = agyPort;
     const id = 'agy-t259-1';
     const now = new Date().toISOString();
     const info: SessionInfo = {
@@ -206,7 +197,7 @@ describe('T-259: Antigravity message queue & seamless terminal through the serve
     start.mockImplementationOnce(() => new Promise<void>((_, reject) => { fail = reject; }));
     const launch = () => driver.spawn(app, dir, { ...app.sessions.get(id)! }, { conversation: 'saved' }, 'чат');
     await launch();
-    driver.sessions.create(id, await freePort(), { token: 'e'.repeat(64) });
+    driver.sessions.create(id, 0, { token: 'e'.repeat(64) });
     fail(new Error('old'));
     await Promise.resolve();
     expect(kill).not.toHaveBeenCalled();

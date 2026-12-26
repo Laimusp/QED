@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { CWD, Journal, SESSION, copyFixture, notification, tmpDir } from './_lines.test.js';
+import { CWD, Journal, SESSION, copyFixture, notification, tmpDir } from './lines-testkit.js';
 import { agentsDir, createJournalChat } from './journal.js';
 import { Agents, CUT_NOTE, RESUME_SLACK_MS } from './subagents.js';
 import type { JournalChat } from './types.js';

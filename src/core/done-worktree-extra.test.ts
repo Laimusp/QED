@@ -36,9 +36,20 @@ describe('closing and keeping a task worktree: no-commit and Windows holder', SL
     const { main, wt } = worktreeScenario();
     writeFile(wt, 'src/a.ts', 'a\n');
     putRecord(wt, { id: 'D-2026-10-21-T001', task: 'T-001' });
-    const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { cwd: wt, windowsHide: true, stdio: 'ignore' });
+    const holder = spawn(process.execPath, ['-e', "process.stdout.write('READY\\n'); setTimeout(() => {}, 30000)"], { cwd: wt, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const exited = new Promise<void>((resolve) => holder.once('close', () => resolve()));
     try {
-      await new Promise((res) => setTimeout(res, 300));
+      await new Promise<void>((resolve, reject) => {
+        let out = '';
+        holder.stdout!.on('data', (chunk: Buffer) => {
+          out += chunk.toString('utf8');
+          if (out.includes('READY')) resolve();
+        });
+        holder.once('error', reject);
+        holder.once('exit', (code) => {
+          if (!out.includes('READY')) reject(new Error(`holder exited early (${code})`));
+        });
+      });
       const r = done(wt, 'T-001');
       expect(r.merge).toMatchObject({ mode: 'ff', worktreeRemoved: true, branchDeleted: true });
       expect(r.lines).toContain('слияние: ветка qed/T-001 влита в main, рабочая копия и ветка удалены');
@@ -47,9 +58,9 @@ describe('closing and keeping a task worktree: no-commit and Windows holder', SL
       expect(fs.readdirSync(wt)).toEqual([]); // the holder keeps the empty folder
       expect(readTask(main, 'T-001').status).toBe('done');
     } finally {
-      holder.kill();
+      if (holder.exitCode === null && holder.signalCode === null) holder.kill();
+      await exited;
     }
-    await new Promise((res) => setTimeout(res, 300));
     expect(removeLeftoverWorktreeDirs(main)).toEqual(['T-001']);
     expect(fs.existsSync(wt)).toBe(false);
   });

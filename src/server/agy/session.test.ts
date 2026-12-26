@@ -1,14 +1,13 @@
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { HookEvent, SessionInfo } from '../../shared/api.js';
 import { agyTranscript } from '../../shared/agypaths.js';
 import { awaitedWork, stopAsk, stopState } from '../../shared/schema.js';
 import type { HookOutput } from '../agent/hooks.js';
 import { AgyChat } from './chat.js';
-import { fakeLs } from './_fakels.test.js';
+import { fakeLs } from './fakels-testkit.js';
 import { AgyHost, type AgyHostSpec } from './host.js';
 import { parseEntries } from './journal.js';
 import { AgyLs, type AgyStep } from './ls.js';
@@ -17,16 +16,6 @@ import { AgySession, GO_ON_NOTE, type AgyApp, type AgyTurnOutcome } from './sess
 
 const FAKE = path.resolve(__dirname, '../../../fixtures/helpers/fake-agy-acp.mjs');
 const TEST_TOKEN = 'c'.repeat(64);
-
-async function freePort(): Promise<number> {
-  return new Promise((resolve) => {
-    const s = net.createServer();
-    s.listen(0, '127.0.0.1', () => {
-      const a = s.address();
-      s.close(() => resolve(typeof a === 'object' && a ? a.port : 0));
-    });
-  });
-}
 
 const until = async (ok: () => boolean, ms = 10_000) => {
   const end = Date.now() + ms;
@@ -41,11 +30,11 @@ interface Hooked {
   payload: Record<string, unknown>;
 }
 
-describe('AgySession over the host and a fake agy acp', () => {
+function makeScope() {
   const dirs: string[] = [];
   const hosts: AgyHost[] = [];
   const sessions: AgySession[] = [];
-  afterEach(async () => {
+  const cleanup = async () => {
     for (const s of sessions.splice(0)) s.close();
     const gone = hosts.splice(0).map((h) => {
       h.stop(0);
@@ -54,32 +43,46 @@ describe('AgySession over the host and a fake agy acp', () => {
     // agy must be gone before its folder goes (Windows: a file it holds cannot be removed)
     await Promise.all(gone);
     for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  });
+  };
 
   async function setup(
     answers: Partial<Record<HookEvent, HookOutput[]>> = {},
-    opts: { tuiMs?: string; connect?: boolean; selfTurnSettleMs?: number; selfTurnIdleMs?: number; agyFiles?: boolean; readOnly?: boolean; bridgeToken?: string } = {},
+    opts: { tuiMs?: string; connect?: boolean; selfTurnSettleMs?: number; selfTurnIdleMs?: number; agyFiles?: boolean; readOnly?: boolean; bridgeToken?: string; models?: string } = {},
   ) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-agysession-'));
     // agy's data folder: the fake writes its subagents' files there as agy 1.5.14 does (T-271)
     const gemini = path.join(dir, 'gemini');
     const data = path.join(gemini, 'antigravity-cli');
     dirs.push(dir);
-    process.env.FAKE_AGY_STATE = path.join(dir, 'state');
-    process.env.FAKE_AGY_LOG = path.join(dir, 'fake.log');
+    const stateDir = path.join(dir, 'state');
+    const logFile = path.join(dir, 'fake.log');
     const spec: AgyHostSpec = {
-      port: await freePort(),
+      port: 0,
       token: TEST_TOKEN,
       journal: path.join(dir, 'j.jsonl'),
       log: path.join(dir, 'agy.log'),
       cwd: dir,
-      acp: { file: process.execPath, args: [FAKE, 'acp', ...(opts.agyFiles ? ['--gemini-dir', gemini, '--app-data-dir', 'antigravity-cli'] : [])] },
-      tui: { file: process.execPath, args: [FAKE], env: { FAKE_AGY_TUI_MS: opts.tuiMs ?? '50' } },
+      acp: {
+        file: process.execPath,
+        args: [
+          FAKE,
+          'acp',
+          '--state',
+          stateDir,
+          '--log',
+          logFile,
+          ...(opts.models ? ['--models', opts.models] : []),
+          ...(opts.agyFiles ? ['--gemini-dir', gemini, '--app-data-dir', 'antigravity-cli'] : []),
+        ],
+      },
+      tui: { file: process.execPath, args: [FAKE], env: { FAKE_AGY_TUI_MS: opts.tuiMs ?? '50', FAKE_AGY_STATE: stateDir, FAKE_AGY_LOG: logFile } },
       ...(opts.readOnly ? { readOnly: true } : {}),
     };
     const host = new AgyHost(spec, { isTuiBusy: async () => false, tuiPollMs: 20 });
     hosts.push(host);
     void host.run();
+    await until(() => host.port > 0);
+    spec.port = host.port;
     const info: SessionInfo = { session_id: 's1', cwd: dir, task: 'T-1', state: 'starting' } as unknown as SessionInfo;
     const hooks: Hooked[] = [];
     const changed: SessionInfo[] = [];
@@ -120,12 +123,27 @@ describe('AgySession over the host and a fake agy acp', () => {
       expect(await s.waitReady(10_000)).toBe(true);
       await s.connect();
     }
-    const received = () => (fs.existsSync(process.env.FAKE_AGY_LOG!) ? fs.readFileSync(process.env.FAKE_AGY_LOG!, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>) : []);
+    const received = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>) : []);
     const prompts = () => received().filter((m) => m.method === 'session/prompt').map((m) => (m.params as { prompt: Array<{ type: string; text?: string }> }).prompt);
-    return { s, host, spec, info, app, hooks, changed, chat, prompts, received, dir };
+    return { s, host, spec, info, app, hooks, changed, chat, prompts, received, dir, stateDir, logFile };
   }
+  return { dirs, hosts, sessions, setup, cleanup };
+}
 
-  it('starts a conversation with QED’s system prompt; SessionStart’s context goes with the first message; Stop gets the answer', async () => {
+const agyIt = it.extend<{ agy: ReturnType<typeof makeScope> }>({
+  agy: async ({}, use) => {
+    const scope = makeScope();
+    try {
+      await use(scope);
+    } finally {
+      await scope.cleanup();
+    }
+  },
+});
+
+describe.concurrent('AgySession over the host and a fake agy acp', () => {
+  agyIt('starts a conversation with QED’s system prompt; SessionStart’s context goes with the first message; Stop gets the answer', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({ 'session-start': [{ context: 'карточка T-1', block: null }] });
     await t.s.begin({ cwd: t.dir, systemPrompt: 'QED rules' }, { prompt: 'hello there' });
     await until(() => t.hooks.some((h) => h.event === 'stop'));
@@ -145,7 +163,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.chat.items().filter((i) => i.kind === 'user').map((i) => (i.kind === 'user' ? i.text : ''))).toEqual(['hello there']);
   });
 
-  it('T-279 H1: a readOnly main session still switches ACP mode to plan on begin', async () => {
+  agyIt('T-279 H1: a readOnly main session still switches ACP mode to plan on begin', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { readOnly: true });
     await t.s.begin({ cwd: t.dir, systemPrompt: 'RO rules', readOnly: true }, {});
     const setMode = t.received().filter((m) => m.method === 'session/set_config_option' && (m.params as { configId?: string }).configId === 'mode');
@@ -153,7 +172,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(setMode[0].params).toMatchObject({ sessionId: t.s.sessionId, configId: 'mode', value: 'plan' });
   });
 
-  it('T-336: a read-only child skips /plan on start, fresh and reload, and only fails an unanswered batch', async () => {
+  agyIt('T-336: a read-only child skips /plan on start, fresh and reload, and only fails an unanswered batch', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { readOnly: true });
     t.info.parent_session = 'parent';
     const outcomes: AgyTurnOutcome[] = [];
@@ -174,7 +194,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(outcomes[2]).toEqual({ status: 'completed', answer: 'Файл прочитан.' });
   });
 
-  it('a Stop’s block: a turn of QED’s words alone; its own Stop does not block again', async () => {
+  agyIt('a Stop’s block: a turn of QED’s words alone; its own Stop does not block again', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({ stop: [{ context: '', block: 'закрой задачу правильно' }, { context: '', block: 'ещё раз' }] });
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('hello', []);
@@ -190,7 +211,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.chat.items().filter((i) => i.kind === 'user')).toHaveLength(1);
   });
 
-  it('a message while a turn runs goes into it; Esc stops the turn — Stop with stop_hook_active', async () => {
+  agyIt('a message while a turn runs goes into it; Esc stops the turn — Stop with stop_hook_active', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('slow: wait', []);
@@ -206,7 +228,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.s.isWorking()).toBe(false);
   });
 
-  it('a failed turn: StopFailure with the quota’s kind', async () => {
+  agyIt('a failed turn: StopFailure with the quota’s kind', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('fail: now', []);
@@ -215,7 +238,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.hooks.some((h) => h.event === 'stop')).toBe(false);
   });
 
-  it('a question: the session waits with it; the board’s answer is the next prompt', async () => {
+  agyIt('a question: the session waits with it; the board’s answer is the next prompt', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('ask: color', []);
@@ -235,7 +259,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.chat.items().filter((i) => i.kind === 'user')).toHaveLength(1);
   });
 
-  it.each(['running', 'needs_input'] as const)('recovers the child answer from the journal after disconnect in %s', async (state) => {
+  agyIt.for(['running', 'needs_input'] as const)('recovers the child answer from the journal after disconnect in %s', async (state, { agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     t.info.parent_session = 'parent';
     await t.s.begin({ cwd: t.dir }, {});
@@ -256,7 +281,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.prompts()).toHaveLength(1);
   });
 
-  it('a new server takes the session up from the journal: no hook for the past, a turn ended unheard gets its Stop once', async () => {
+  agyIt('a new server takes the session up from the journal: no hook for the past, a turn ended unheard gets its Stop once', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('hello', []);
@@ -297,7 +323,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(journal.filter((e) => e.m.method === 'initialize')).toHaveLength(1);
   });
 
-  it('starts fresh ACP after a torn journal line, then rejoins the same live process without another initialize', async () => {
+  agyIt('starts fresh ACP after a torn journal line, then rejoins the same live process without another initialize', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { bridgeToken: 'bridge' });
     t.info.agy_provider = 'local';
     await t.s.begin({ cwd: t.dir }, { prompt: 'slow: previous' });
@@ -307,10 +334,12 @@ describe('AgySession over the host and a fake agy acp', () => {
     t.host.stop(0);
     await t.host.exited();
     fs.appendFileSync(t.spec.journal, '{"s":');
-    const spec = { ...t.spec, port: await freePort(), conversation };
+    const spec = { ...t.spec, port: 0, conversation };
     const host = new AgyHost(spec);
     hosts.push(host);
     void host.run();
+    await until(() => host.port > 0);
+    spec.port = host.port;
     const connect = () => {
       const session = new AgySession(t.app, 's1', spec.port, { token: spec.token, bridgeToken: 'bridge' });
       sessions.push(session);
@@ -337,7 +366,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     t.chat.stop();
   });
 
-  it('a conversation gone on with: session/load, SessionStart «resume»; a lost one — a new conversation and the task again', async () => {
+  agyIt('a conversation gone on with: session/load, SessionStart «resume»; a lost one — a new conversation and the task again', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('hello', []);
@@ -355,20 +385,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t2.hooks[0].payload.source).toBe('startup');
   });
 
-  it('a turn agy begins itself (a subagent reports back): its text is whole in the chat, a Stop once it pauses', async () => {
-    const t = await setup();
-    await t.s.begin({ cwd: t.dir }, {});
-    await t.s.send('bg: go', []);
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2, 15_000);
-    const stops = t.hooks.filter((h) => h.event === 'stop');
-    expect(stops[1].payload).toMatchObject({ last_assistant_message: 'субагент ответил', stop_hook_active: true });
-    await t.chat.readNow();
-    const texts = t.chat.items().filter((i) => i.kind === 'text');
-    expect(texts.at(-1)).toMatchObject({ text: 'субагент ответил' });
-    expect(texts.every((i) => i.kind === 'text' && !i.live)).toBe(true);
-  });
-
-  it('goOn: a prompt of QED’s note alone', async () => {
+  agyIt('goOn: a prompt of QED’s note alone', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.goOn(null);
@@ -376,7 +394,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.prompts()[0]).toEqual([{ type: 'text', text: `<qed-context>\n${GO_ON_NOTE}\n</qed-context>` }]);
   });
 
-  it('the model of the session goes to agy before the next prompt', async () => {
+  agyIt('the model of the session goes to agy before the next prompt', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     t.s.setModel('gemini-3.8-flash', 'low');
@@ -388,7 +407,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     await until(() => t.chat.model() === 'gemini-3.8-flash-low');
   });
 
-  it('T-259: messages, images, and slash commands queued during startup deliver in exact order after begin()', async () => {
+  agyIt('T-259: messages, images, and slash commands queued during startup deliver in exact order after begin()', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({ 'session-start': [{ context: 'контекст старта', block: null }] }, { connect: false });
     const img = path.join(t.dir, 'pic.png');
     fs.writeFileSync(img, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
@@ -413,7 +433,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(ps[2]).toEqual([{ type: 'text', text: 'второе' }]);
   });
 
-  it('T-259: startup failure or session close rejects queued messages with 409 for retry', async () => {
+  agyIt('T-259: startup failure or session close rejects queued messages with 409 for retry', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { connect: false });
     const p1 = t.s.send('первое', []);
     const p2 = t.s.send('второе', []);
@@ -423,7 +444,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.s.hasPendingInput()).toBe(false);
   });
 
-  it('T-259: Esc (interrupt) cancels queued startup messages without sending them to agy', async () => {
+  agyIt('T-259: Esc (interrupt) cancels queued startup messages without sending them to agy', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { connect: false });
     const p1 = t.s.send('отмени меня', []);
     const p2 = t.s.send('и меня', []);
@@ -437,7 +459,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.prompts()).toEqual([]);
   });
 
-  it('T-259: terminalAttached opens TUI automatically without Enter; chat send returns conversation seamlessly; terminalDetached closes TUI', async () => {
+  agyIt('T-259: terminalAttached opens TUI automatically without Enter; chat send returns conversation seamlessly; terminalDetached closes TUI', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { tuiMs: '60000' });
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('до терминала', []);
@@ -457,52 +480,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     await until(() => !t.host.tuiOpen && !t.s.terminalOpen());
   });
 
-  it('the open terminal shares its messages with the chat; the ACP replay keeps both rows and starts no new turn', async () => {
-    const t = await setup({}, { tuiMs: '60000', selfTurnSettleMs: 30 });
-    vi.stubEnv('QED_HOME', t.dir);
-    try {
-      await t.s.begin({ cwd: t.dir }, { prompt: 'первый вопрос' });
-      await until(() => t.hooks.some((h) => h.event === 'stop'));
-      const sid = t.s.sessionId!;
-      const transcript = agyTranscript(sid)!;
-      const state = path.join(t.dir, 'state', sid + '.json');
-      const hooks = t.hooks.length;
-      const changed = t.changed.length;
-      t.s.terminalAttached();
-      await until(() => t.s.terminalOpen());
-      // The TUI writes both its human-readable transcript and the conversation the fresh ACP will load.
-      fs.mkdirSync(path.dirname(transcript), { recursive: true });
-      const native = [
-        { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>из терминала</USER_REQUEST>' },
-        { source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'ответ из терминала' },
-      ];
-      fs.writeFileSync(transcript, native.map((n) => JSON.stringify(n) + '\n').join(''));
-      const saved = JSON.parse(fs.readFileSync(state, 'utf8'));
-      saved.history.push(
-        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'из терминала' } },
-        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ответ из терминала' } },
-      );
-      fs.writeFileSync(state, JSON.stringify(saved));
-      await until(() => t.chat.items().some((i) => i.kind === 'text' && i.text === native[1].content));
-      const visible = t.chat.items();
-      expect(t.s.terminalOpen()).toBe(true);
-      expect(visible.slice(-2)).toMatchObject([{ kind: 'user', text: 'из терминала' }, { kind: 'text', text: 'ответ из терминала' }]);
-      t.s.terminalDetached();
-      await until(() => parseEntries(fs.readFileSync(t.spec.journal, 'utf8')).entries.some((e) => e.m.ev === 'tui-ready'));
-      await t.chat.readNow();
-      expect(t.chat.items()).toEqual(visible);
-      expect(t.changed.slice(changed).some((i) => i.state === 'running')).toBe(false);
-      expect(t.hooks).toHaveLength(hooks);
-      await t.s.send('продолжим', []);
-      await until(() => t.hooks.length === hooks + 2);
-      expect(t.hooks.at(-1)?.payload.last_assistant_message).toBe('ok: продолжим');
-    } finally {
-      t.chat.stop();
-      vi.unstubAllEnvs();
-    }
-  });
-
-  it('chat sends report a failed handoff until the same conversation can be recovered', async () => {
+  agyIt('chat sends report a failed handoff until the same conversation can be recovered', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { tuiMs: '60000' });
     await t.s.begin({ cwd: t.dir }, { prompt: 'до перехода' });
     await until(() => t.hooks.some((h) => h.event === 'stop'));
@@ -521,7 +500,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.prompts().map((p) => p.at(-1)?.text)).toEqual(['до перехода', 'повтори']);
   });
 
-  it('T-259: terminalAttached during a running turn waits for turn end and then opens TUI automatically', async () => {
+  agyIt('T-259: terminalAttached during a running turn waits for turn end and then opens TUI automatically', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { tuiMs: '60000' });
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('slow: wait', []);
@@ -535,7 +515,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     await until(() => !t.host.tuiOpen);
   });
 
-  it('a message sent while the session is starting waits for begin and delivers after SessionStart (T-258)', async () => {
+  agyIt('a message sent while the session is starting waits for begin and delivers after SessionStart (T-258)', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({ 'session-start': [{ context: 'карточка T-258', block: null }] });
     const starting = t.s.begin({ cwd: t.dir }, {});
     expect(t.s.acceptsInput()).toBe(true);
@@ -549,9 +530,10 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.hooks[2].payload).toMatchObject({ last_assistant_message: 'ok: early hello' });
   });
 
-  it('sending from the chat while the terminal is open closes it automatically and delivers the message (T-258)', async () => {
+  agyIt('sending from the chat while the terminal is open closes it automatically and delivers the message (T-258)', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
-    t.spec.tui = { file: process.execPath, args: [FAKE], env: { FAKE_AGY_TUI_MS: '60000' } };
+    t.spec.tui = { file: process.execPath, args: [FAKE], env: { FAKE_AGY_TUI_MS: '60000', FAKE_AGY_STATE: t.stateDir, FAKE_AGY_LOG: t.logFile } };
     await t.s.begin({ cwd: t.dir }, {});
     const opened = t.host.openTui();
     await until(() => t.s.terminalOpen());
@@ -562,18 +544,19 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.hooks.find((h) => h.event === 'stop')?.payload).toMatchObject({ last_assistant_message: 'ok: from chat' });
   });
 
-  it('a message sent before connect (during launch) queues behind waitReady/connect/begin (T-258)', async () => {
+  agyIt('a message sent before connect (during launch) queues behind waitReady/connect/begin (T-258)', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-agylaunch-'));
     dirs.push(dir);
-    process.env.FAKE_AGY_STATE = path.join(dir, 'state');
-    process.env.FAKE_AGY_LOG = path.join(dir, 'fake.log');
+    const stateDir = path.join(dir, 'state');
+    const logFile = path.join(dir, 'fake.log');
     const spec: AgyHostSpec = {
-      port: await freePort(),
+      port: 0,
       token: TEST_TOKEN,
       journal: path.join(dir, 'j.jsonl'),
       log: path.join(dir, 'agy.log'),
       cwd: dir,
-      acp: { file: process.execPath, args: [FAKE, 'acp'] },
+      acp: { file: process.execPath, args: [FAKE, 'acp', '--state', stateDir, '--log', logFile] },
       tui: null,
     };
     const host = new AgyHost(spec);
@@ -597,7 +580,7 @@ describe('AgySession over the host and a fake agy acp', () => {
       hookEnv: () => ({}),
       sessionParams: (i) => ({ cwd: i.cwd }),
     };
-    const s = new AgySession(app, 's-launch', spec.port, { token: spec.token });
+    const s = new AgySession(app, 's-launch', 0, { token: spec.token, resolvePort: () => host.port || null });
     sessions.push(s);
     // start launch before host is even listening, then immediately send from chat
     const launching = s.launch({ cwd: dir }, {});
@@ -610,161 +593,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(hooks[2].payload).toMatchObject({ last_assistant_message: 'ok: hello before host' });
   });
 
-  it('T-262: a background run_command leaves the session in background until it completes, wakes into running, then waits with the answer', async () => {
-    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000 });
-    await t.s.begin({ cwd: t.dir }, {});
-    await t.s.send('bgcmd: python transcribe.py', []);
-    await until(() => t.hooks.some((h) => h.event === 'stop'));
-    const first = t.hooks.find((h) => h.event === 'stop')!;
-    expect(first.payload.background_tasks).toMatchObject([{ type: 'shell', status: 'running', command: 'python transcribe.py' }]);
-    expect(t.info.state).toBe('background');
-    expect(t.info.background_kinds).toEqual(['shell']);
-    // the background task finishes → self-turn switches to running (without premature stop during thinking), then waits
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
-    expect(t.changed.some((c) => c.state === 'running')).toBe(true);
-    const second = t.hooks.filter((h) => h.event === 'stop')[1];
-    expect(second.payload.background_tasks).toEqual([]);
-    expect(second.payload.last_assistant_message).toContain('Таймкод: 02:14:30');
-    expect(t.info.state).toBe('waiting');
-    expect(t.info.background_kinds).toBeUndefined();
-    expect(t.info.last_ask).toBe('Тебе: посмотреть этот отрывок?');
-  });
-
-  it('T-262: a daemon command (IsDaemon=true) is not awaited, while subagents and timers put the session in background', async () => {
-    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000 });
-    await t.s.begin({ cwd: t.dir }, {});
-    await t.s.send('bgdaemon: node server.js', []);
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
-    expect(t.info.state).toBe('waiting');
-    expect(t.info.last_ask).toBe('Тебе: проверь в браузере.');
-
-    await t.s.send('bgsub: find tests', []);
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
-    expect(t.info.state).toBe('background');
-    expect(t.info.background_kinds).toEqual(['subagent']);
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 3);
-    expect(t.info.state).toBe('waiting');
-
-    await t.s.send('bgtimer: check build', []);
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 4);
-    expect(t.info.state).toBe('background');
-    expect(t.info.background_kinds).toEqual(['wakeup']);
-  });
-
-  it('T-271: a subagent as agy 1.5.14 runs it — its spawn ends at once, the session waits for it, the chat shows it working, then its answer', async () => {
-    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000, agyFiles: true });
-    await t.s.begin({ cwd: t.dir }, {});
-    await t.s.send('livesub: 600', []);
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
-    // the spawn's call ended within milliseconds with nothing in it: the subagent still works
-    const first = t.hooks.find((h) => h.event === 'stop')!;
-    expect(first.payload.background_tasks).toMatchObject([{ type: 'subagent', status: 'running', description: 'Найди все тесты' }]);
-    expect(t.info.state).toBe('background');
-    expect(t.info.background_kinds).toEqual(['subagent']);
-    await t.chat.readNow();
-    await until(() => t.chat.agents()[0]?.steps === 1);
-    const [agent] = t.chat.agents();
-    expect(agent).toMatchObject({ description: 'Найди все тесты', type: 'Test Finder', state: 'running', background: true, steps: 1 });
-    expect(t.chat.items().find((i) => i.kind === 'agent')).toMatchObject({ status: 'running', background: true });
-    expect((await t.chat.agentItems(agent.id))?.map((i) => i.kind)).toEqual(['user', 'tool']);
-    // its report: done with its answer, the row too; agy goes on with a turn of its own — then the session waits for the person
-    await until(() => t.chat.agents()[0]?.state === 'done');
-    expect(t.chat.agents()[0]).toMatchObject({ result: 'нашёл 12 тестов', steps: 2 });
-    expect(t.chat.items().find((i) => i.kind === 'agent')).toMatchObject({ status: 'ok' });
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
-    const second = t.hooks.filter((h) => h.event === 'stop')[1];
-    expect(second.payload.background_tasks).toEqual([]);
-    expect(second.payload.last_assistant_message).toContain('Субагент нашёл 12 тестов');
-    expect(t.changed.some((c) => c.state === 'running')).toBe(true);
-    expect(t.info.state).toBe('waiting');
-  });
-
-  it('an old subagent report during terminal history replay does not wake a session awaiting later work', async () => {
-    const t = await setup({}, { selfTurnSettleMs: 60, agyFiles: true });
-    await t.s.begin({ cwd: t.dir }, { prompt: 'livesub: 300' });
-    const stops = () => t.hooks.filter((h) => h.event === 'stop').length;
-    await until(() => stops() === 2);
-    const later = 'bgstay: продолжительная команда';
-    await t.s.send(later, []);
-    await until(() => stops() === 3);
-    expect(t.info.state).toBe('background');
-    const changed = t.changed.length;
-    const sessionId = t.s.sessionId!;
-    const file = path.join(t.dir, 'state', sessionId + '.json');
-    const history = JSON.parse(fs.readFileSync(file, 'utf8')).history as Array<{ sessionUpdate: string; content?: { text?: string } }>;
-    const split = history.findIndex((u) => u.sessionUpdate === 'user_message_chunk' && u.content?.text === later);
-    expect(split).toBeGreaterThan(0);
-    const replay = (updates: typeof history) => {
-      for (const update of updates) t.host.write('a', { method: 'session/update', params: { sessionId, update } });
-    };
-    // ACP streams the old agent before the more recent command. Its report is already on disk during this gap.
-    t.host.write('h', { id: 'slow-load', method: 'session/load', params: { sessionId } });
-    replay(history.slice(0, split));
-    await new Promise((r) => setTimeout(r, 250));
-    replay(history.slice(split));
-    t.host.write('a', { id: 'slow-load', result: { sessionId } });
-    await new Promise((r) => setTimeout(r, 150));
-    expect(t.changed.slice(changed).some((i) => i.state === 'running')).toBe(false);
-    expect(stops()).toBe(3);
-    expect(t.info.background_kinds).toEqual(['shell']);
-  });
-
-  it('T-271: a subagent that has not reported keeps the session waiting for it; Esc stops it — the chat shows it stopped', async () => {
-    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000, agyFiles: true });
-    await t.s.begin({ cwd: t.dir }, {});
-    await t.s.send('livesub: hang', []);
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
-    await new Promise((r) => setTimeout(r, 900));
-    expect(t.info.state).toBe('background');
-    await t.chat.readNow();
-    await until(() => t.chat.agents()[0]?.steps === 1 && t.chat.agents()[0]?.last === 'Команда · npx vitest list');
-    expect(t.chat.agents()[0].state).toBe('running');
-    // a new message and Esc: agy stops the subagents with the turn
-    await t.s.send('slow: wait', []);
-    await until(() => t.s.isWorking());
-    await t.s.interrupt();
-    await until(() => t.chat.agents()[0]?.state === 'stopped');
-    expect(t.chat.items().find((i) => i.kind === 'agent')).toMatchObject({ status: 'error' });
-  });
-
-  it('T-308: a new subagent is not prematurely settled by an older finished child on disk with a different call id', async () => {
-    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000, agyFiles: true });
-    await t.s.begin({ cwd: t.dir }, {});
-    // First subagent finishes and leaves its files (with call_1) on disk.
-    await t.s.send('livesub: 150', []);
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
-    expect(t.info.state).toBe('waiting');
-    // Second subagent's spawn returns at once before its own files appear; old child's call id must NOT settle it.
-    const sid = t.s.sessionId!;
-    const call2 = 'call_second_unlinked';
-    t.host.write('c', { jsonrpc: '2.0', id: 'manual:1', method: 'session/prompt', params: { sessionId: sid, prompt: [{ type: 'text', text: 'spawn 2' }] } });
-    t.host.write('a', { jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call', toolCallId: call2, name: 'invoke_subagent', args: { Prompt: 'Второй' }, status: 'in_progress', kind: 'other' } } });
-    t.host.write('a', { jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call_update', toolCallId: call2, name: 'invoke_subagent', status: 'completed', kind: 'other' } } });
-    t.host.write('a', { jsonrpc: '2.0', id: 'manual:1', result: { stopReason: 'end_turn' } });
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 3);
-    expect(t.info.state).toBe('background');
-    expect(t.info.background_kinds).toEqual(['subagent']);
-    // Wait past several agentPollMs ticks: still waiting for the second subagent, not settled by the first!
-    await new Promise((r) => setTimeout(r, 250));
-    expect(t.info.state).toBe('background');
-  });
-
-  it('T-262: a self-turn that starts another background command stays in background until the second command finishes', async () => {
-    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000 });
-    await t.s.begin({ cwd: t.dir }, {});
-    await t.s.send('bgchain: go', []);
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 3);
-    const stops = t.hooks.filter((h) => h.event === 'stop');
-    expect(stopState(stops[0].payload)).toBe('background');
-    expect(stopState(stops[1].payload)).toBe('background');
-    expect(stops[1].payload.background_tasks).toMatchObject([{ type: 'shell', command: 'qed done T-1' }]);
-    expect(stopState(stops[2].payload)).toBe('waiting');
-    expect(stops[2].payload.background_tasks).toEqual([]);
-    expect(t.info.state).toBe('waiting');
-    expect(t.info.last_ask).toBe('Тебе: проверь прод.');
-  });
-
-  it('T-262: rejoin after server restart preserves background while task runs and transitions to waiting once it ended unheard', async () => {
+  agyIt('T-262: rejoin after server restart preserves background while task runs and transitions to waiting once it ended unheard', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000 });
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('bgstay: python long.py', []);
@@ -839,7 +669,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(hooks4[0].payload).toMatchObject({ last_assistant_message: 'Всё нашёл.\nТебе: проверь итог.', background_tasks: [] });
   });
 
-  it('T-262: opening and closing the terminal (session/load) and cancelling a turn clear background tasks', async () => {
+  agyIt('T-262: opening and closing the terminal (session/load) and cancelling a turn clear background tasks', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000 });
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('bgstay: python long.py', []);
@@ -863,56 +694,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.info.state).toBe('waiting');
   });
 
-  it('T-275: child subagent skips task hooks, updates state directly, handles 503/quota/Esc without hanging, and waits for background self-turn', async () => {
-    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000 });
-    t.info.task = null;
-    t.info.parent_session = 'parent-1';
-    t.info.subagent_depth = 1;
-    const outcomes: AgyTurnOutcome[] = [];
-    // attach onTurnEnded to the mock app backing t.s
-    (t.s as unknown as { app: AgyApp }).app.onTurnEnded = (_id, outcome) => outcomes.push(outcome);
-
-    await t.s.begin({ cwd: t.dir }, { prompt: 'проверь модули' });
-    await until(() => outcomes.length === 1);
-    expect(t.hooks).toEqual([]); // zero qed hook subprocess calls for child subagent
-    expect(outcomes[0]).toEqual({ status: 'completed', answer: 'ok: проверь модули' });
-    expect(t.info.state).toBe('waiting');
-
-    // 503 capacity error resolves onTurnEnded with status: 'failed' and Russian 503 message immediately
-    await t.s.send('fail503: now', []);
-    await until(() => outcomes.length === 2);
-    expect(t.hooks).toEqual([]);
-    expect(outcomes[1]).toMatchObject({ status: 'failed', answer: '' });
-    expect(outcomes[1].error).toContain('503');
-    expect(t.info.state).toBe('waiting');
-
-    // Quota error resolves onTurnEnded with status: 'failed' and sets state: 'limit' without hanging on limitHit
-    await t.s.send('fail: quota', []);
-    await until(() => outcomes.length === 3);
-    expect(outcomes[2]).toMatchObject({ status: 'failed', answer: '' });
-    expect(outcomes[2].error).toContain('квота');
-    expect(t.info.state).toBe('limit');
-
-    // Esc interruption resolves onTurnEnded with status: 'interrupted'
-    await t.s.send('slow: wait', []);
-    await until(() => t.s.isWorking());
-    await t.s.interrupt();
-    await until(() => outcomes.length === 4);
-    expect(outcomes[3]).toEqual({ status: 'interrupted', answer: '' });
-    expect(t.info.state).toBe('waiting');
-
-    // Child running a background command does NOT resolve onTurnEnded until the reactive self-turn settles
-    await t.s.send('bgcmd: python analyze.py', []);
-    await until(() => t.info.state === 'background');
-    expect(outcomes).toHaveLength(4);
-    await until(() => outcomes.length === 5, 10_000);
-    expect(outcomes[4].status).toBe('completed');
-    expect(outcomes[4].answer).toContain('Таймкод: 02:14:30');
-    expect(t.info.state).toBe('waiting');
-    expect(t.hooks).toEqual([]);
-  });
-
-  it('T-290: rewind reclaims open or closing terminal seamlessly instead of failing with «Antigravity работает», updates chat and clears stale last_ask', async () => {
+  agyIt('T-290: rewind reclaims open or closing terminal seamlessly instead of failing with «Antigravity работает», updates chat and clears stale last_ask', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { tuiMs: '60000' });
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('первый ход', []);
@@ -980,7 +763,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     }
   });
 
-  it('T-290: concurrent rewind is refused cleanly, while a send arriving during rewind queues after it instead of aborting it', async () => {
+  agyIt('T-290: concurrent rewind is refused cleanly, while a send arriving during rewind queues after it instead of aborting it', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('первый ход', []);
@@ -1025,7 +809,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     }
   });
 
-  it('T-303: switches ACP auth in-band between QED provider (gemini-api-key) and Google (oauth-personal) without leaking bridge token to journal', async () => {
+  agyIt('T-303: switches ACP auth in-band between QED provider (gemini-api-key) and Google (oauth-personal) without leaking bridge token to journal', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const bridgeToken = 'bridge-secret-token-t303';
     const t = await setup({}, { bridgeToken });
     t.info.agy_provider = 'fbafe487';
@@ -1061,7 +846,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(fs.readFileSync(t.spec.journal, 'utf8')).not.toContain(bridgeToken);
   });
 
-  it('T-326: rewinding to an assistant text item over TUI handoff keeps that answer, drops later turns, and resets background/limit state without a bogus stop hook', async () => {
+  agyIt('T-326: rewinding to an assistant text item over TUI handoff keeps that answer, drops later turns, and resets background/limit state without a bogus stop hook', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { tuiMs: '60000' });
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('первый ход', []);
@@ -1113,7 +899,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     }
   });
 
-  it('T-326 (В2/В4): steer keeps separate user rows after session/load and answered pending ask_question stays closed without duplicate user row', async () => {
+  agyIt('T-326 (В2/В4): steer keeps separate user rows after session/load and answered pending ask_question stays closed without duplicate user row', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     // В2: steer (`slow: first` + `second`) then reload -> still two distinct user rows
@@ -1140,7 +927,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.chat.items().filter((i) => i.kind === 'user').map((u) => (u.kind === 'user' ? u.text : ''))).toEqual(['slow: first', 'second', 'ask: color']);
   });
 
-  it('T-326 (В5): refuses rewind while question is open and blocks answer() during an active rewind', async () => {
+  agyIt('T-326 (В5): refuses rewind while question is open and blocks answer() during an active rewind', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('ask: color', []);
@@ -1188,7 +976,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     }
   });
 
-  it('T-326 (В6): real quota failure with auto-sleep off does not block immediate or later rewinds', async () => {
+  agyIt('T-326 (В6): real quota failure with auto-sleep off does not block immediate or later rewinds', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('первый', []);
@@ -1226,7 +1015,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     }
   });
 
-  it('T-326 (В8 + К4): keptNote is visible immediately after rewindAgy, survives session/load, drops on new turn; failed reload drops stale rows and blocks send until recovered', async () => {
+  agyIt('T-326 (В8 + К4): keptNote is visible immediately after rewindAgy, survives session/load, drops on new turn; failed reload drops stale rows and blocks send until recovered', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('первый', []);
@@ -1317,7 +1107,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     }
   });
 
-  it('T-326 Round 2 (К1): full session TUI handoff refuses stale repeat itemId when terminal replaced conversation prefix and leaves new file intact', async () => {
+  agyIt('T-326 Round 2 (К1): full session TUI handoff refuses stale repeat itemId when terminal replaced conversation prefix and leaves new file intact', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup({}, { tuiMs: '60000' });
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('first', []);
@@ -1374,7 +1165,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     }
   });
 
-  it('T-326 Round 2 (К4): reloadAround syncs chat and session summary even when fn() throws after session/load succeeds, and keeps limit state when not rewound', async () => {
+  agyIt('T-326 Round 2 (К4): reloadAround syncs chat and session summary even when fn() throws after session/load succeeds, and keeps limit state when not rewound', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('первый', []);
@@ -1404,7 +1196,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(t.info.state).toBe('limit');
   });
 
-  it('T-326 Round 2 (В4): rewinding directly to an answered ask_question reopens it with a fresh ask token, no answers, and allows answering again', async () => {
+  agyIt('T-326 Round 2 (В4): rewinding directly to an answered ask_question reopens it with a fresh ask token, no answers, and allows answering again', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('ask: color', []);
@@ -1469,7 +1262,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     }
   });
 
-  it('T-326 Round 2 (В10): tool_call_update with terminal status and omitted name clears heldQuestion and unblocks rewind', async () => {
+  agyIt('T-326 Round 2 (В10): tool_call_update with terminal status and omitted name clears heldQuestion and unblocks rewind', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('ask: color', []);
@@ -1504,7 +1298,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     }
   });
 
-  it('T-326 Round 2 (В11): /clear closes open question card, rejects old ask token, prevents mutation on new prompt, and unblocks rewind in new conversation', async () => {
+  agyIt('T-326 Round 2 (В11): /clear closes open question card, rejects old ask token, prevents mutation on new prompt, and unblocks rewind in new conversation', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('ask: color', []);
@@ -1548,7 +1343,525 @@ describe('AgySession over the host and a fake agy acp', () => {
     }
   });
 
-  it('T-326 Round 2 (В8): ENOSPC during journal note writes falls back to in-memory chat note and stale-history invalidation', async () => {
+  agyIt('T-326 Round 3 (К1): full session TUI handoff refuses repeat itemId when terminal kept both user texts but changed first reply, leaving x.txt untouched', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { tuiMs: '60000' });
+    await t.s.begin({ cwd: t.dir }, {});
+    await t.s.send('first', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
+    await t.s.send('repeat', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
+    await t.chat.readNow();
+
+    const sid = t.s.sessionId!;
+    const oldRepeat = t.chat.items().filter((i) => i.kind === 'user')[1]!;
+    expect(oldRepeat.text).toBe('repeat');
+
+    const fileX = path.join(t.dir, 'x.txt');
+    fs.writeFileSync(fileX, 'terminal x\n');
+    const { pathToFileURL } = await import('node:url');
+    const uriX = pathToFileURL(fileX).href;
+    const I = 'UNIFIED_DIFF_LINE_TYPE_INSERT';
+    const userStep = (text: string): AgyStep => ({ type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE', userInput: { items: [{ text }], userResponse: text } });
+    const ansStep = (response: string): AgyStep => ({ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE', plannerResponse: { response } });
+    const createX: AgyStep = {
+      type: 'CORTEX_STEP_TYPE_CODE_ACTION',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'w_term2', name: 'write_file' } },
+      codeAction: {
+        actionSpec: { createFile: { path: { absoluteUri: uriX } } },
+        actionResult: { edit: { createFile: true, absoluteUri: uriX, diff: { unifiedDiff: { lines: [{ text: 'terminal x', type: I }, { type: I }] } } } },
+      },
+    };
+
+    const ls = await fakeLs('tok');
+    try {
+      t.s.terminalAttached();
+      await until(() => t.host.tuiOpen && t.s.terminalOpen());
+      const stateFile = path.join(t.dir, 'state', `${sid}.json`);
+      const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { history: unknown[] };
+      saved.history = [
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'first' } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'different first reply' } },
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'repeat' } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'different' } },
+        { sessionUpdate: 'tool_call', toolCallId: 'w_term2', name: 'write_file', status: 'completed', kind: 'edit', locations: [{ path: fileX }] },
+      ];
+      fs.writeFileSync(stateFile, JSON.stringify(saved));
+      ls.steps.set(sid, [userStep('first'), ansStep('different first reply'), userStep('repeat'), ansStep('different'), createX]);
+
+      await expect(rewindAgy(t.s, oldRepeat.id, true, async () => new AgyLs(ls.port, 'tok'))).rejects.toThrow(/это сообщение не нашлось в разговоре Antigravity/);
+      expect(ls.calls.filter((c) => c.method === 'RevertToCascadeStep')).toHaveLength(0);
+      expect(fs.existsSync(fileX)).toBe(true);
+      expect(fs.readFileSync(fileX, 'utf8')).toBe('terminal x\n');
+      const users = t.chat.items().filter((i) => i.kind === 'user');
+      expect(users.map((u) => u.text)).toEqual(['first', 'repeat']);
+      expect(users[1].id).not.toBe(oldRepeat.id);
+    } finally {
+      await ls.close();
+    }
+  });
+
+  agyIt('T-344: new tool_call or thought arriving while self-turn Stop is queued or in-flight never sticks status in waiting', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { selfTurnSettleMs: 60, selfTurnIdleMs: 5_000 });
+    await t.s.begin({ cwd: t.dir }, {});
+    await t.s.send('bgstay: python build.py', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
+    expect(t.info.state).toBe('background');
+
+    const sid = t.s.sessionId!;
+    const journal = parseEntries(fs.readFileSync(t.spec.journal, 'utf8')).entries;
+    const bgCallId = journal
+      .map((e) => (e.m.params as { update?: { toolCallId?: string; name?: string } } | undefined)?.update)
+      .find((u) => u?.name === 'run_command')?.toolCallId!;
+    expect(bgCallId).toBeTruthy();
+
+    // Gate the first self-turn Stop hook so it simulates a slow `qed hook stop` subprocess (1-3 s on Windows)
+    const origRunHook = t.app.runHook;
+    let gateStop = true;
+    let enteredStop!: () => void;
+    const stopInFlight = new Promise<void>((r) => { enteredStop = r; });
+    let releaseStop!: () => void;
+    const allowStop = new Promise<void>((r) => { releaseStop = r; });
+    t.app.runHook = async (event, payload, env, cwd) => {
+      if (event === 'stop' && gateStop) {
+        gateStop = false;
+        enteredStop();
+        await allowStop;
+      }
+      return origRunHook(event, payload, env, cwd);
+    };
+
+    const emit = (update: Record<string, unknown>) =>
+      t.host.write('a', { jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update } });
+
+    // Background command completes → self-turn emits intermediate text → selfTimer fires and enters runHook('stop')
+    emit({ sessionUpdate: 'tool_call_update', toolCallId: bgCallId, name: 'run_command', status: 'completed' });
+    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Проверяю результат сборки...' } });
+    await stopInFlight;
+    expect(t.info.state).toBe('running');
+
+    // 1) While Stop #2 is in-flight, another text fires selfTimer AGAIN → queues a second finishSelfTurn in lifecycle queue!
+    //    Then BEFORE Stop #2 finishes, a new tool_call + thought arrive, invalidating the queued Stop and keeping self-turn active.
+    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Ещё промежуточный текст.' } });
+    // Wait until selfTurnSettleMs (60 ms) fires and queues the second finishSelfTurn behind the in-flight Stop
+    await until(() => !t.s.isWorking());
+    expect(t.s.isWorking()).toBe(false);
+
+    // New tool_call + thought arrive while Stop #2 is STILL in-flight AND Stop #3 is queued behind it
+    emit({ sessionUpdate: 'tool_call', toolCallId: 'call_active_1', name: 'read_file', kind: 'read', status: 'in_progress' });
+    emit({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Анализирую файл...' } });
+    await until(() => t.s.isWorking());
+
+    // Now release the in-flight Stop #2 (origRunHook will temporarily set info.state = 'waiting')
+    releaseStop();
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
+
+    // Give lifecycle queue time to drain the queued (now stale) Stop #3
+    await new Promise((r) => setTimeout(r, 120));
+    // Stale queued Stop #3 MUST have been skipped, and status MUST be restored to `running` (NOT stuck in `waiting`)!
+    expect(t.hooks.filter((h) => h.event === 'stop')).toHaveLength(2);
+    expect(t.s.isWorking()).toBe(true);
+    expect(t.info.state).toBe('running');
+
+    // Subsequent tool updates keep status in `running`
+    emit({ sessionUpdate: 'tool_call_update', toolCallId: 'call_active_1', name: 'read_file', kind: 'read', status: 'completed' });
+    emit({ sessionUpdate: 'tool_call', toolCallId: 'call_active_2', name: 'edit_file', kind: 'edit', status: 'in_progress' });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(t.info.state).toBe('running');
+    expect(t.hooks.filter((h) => h.event === 'stop')).toHaveLength(2);
+
+    // Real final answer settles cleanly into `waiting`
+    emit({ sessionUpdate: 'tool_call_update', toolCallId: 'call_active_2', name: 'edit_file', kind: 'edit', status: 'completed' });
+    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Сборка и правки завершены.' } });
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 3);
+    expect(t.hooks.filter((h) => h.event === 'stop')[2].payload).toMatchObject({
+      last_assistant_message: 'Сборка и правки завершены.',
+      stop_hook_active: true,
+      background_tasks: [],
+    });
+    expect(t.info.state).toBe('waiting');
+    expect(t.s.isWorking()).toBe(false);
+  });
+
+  agyIt('T-344: child subagent does not resolve onTurnEnded prematurely when self-turn activity resumes mid-Stop', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { selfTurnSettleMs: 60, selfTurnIdleMs: 5_000 });
+    t.info.task = null;
+    t.info.parent_session = 'parent-1';
+    t.info.subagent_depth = 1;
+    const outcomes: AgyTurnOutcome[] = [];
+    t.app.onTurnEnded = (_id, outcome) => outcomes.push(outcome);
+
+    await t.s.begin({ cwd: t.dir }, { prompt: 'bgstay: python analyze.py' });
+    await until(() => t.info.state === 'background');
+    expect(outcomes).toHaveLength(0);
+
+    const sid = t.s.sessionId!;
+    const journal = parseEntries(fs.readFileSync(t.spec.journal, 'utf8')).entries;
+    const bgCallId = journal
+      .map((e) => (e.m.params as { update?: { toolCallId?: string; name?: string } } | undefined)?.update)
+      .find((u) => u?.name === 'run_command')?.toolCallId!;
+    const emit = (update: Record<string, unknown>) =>
+      t.host.write('a', { jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update } });
+
+    // Hold the child's first self-turn hook call
+    const origHook = t.s.hook.bind(t.s);
+    let gate = true;
+    let entered!: () => void;
+    const inHook = new Promise<void>((r) => { entered = r; });
+    let release!: () => void;
+    const allow = new Promise<void>((r) => { release = r; });
+    t.s.hook = async (event, extra) => {
+      if (event === 'stop' && gate) {
+        gate = false;
+        entered();
+        await allow;
+      }
+      return origHook(event, extra);
+    };
+
+    emit({ sessionUpdate: 'tool_call_update', toolCallId: bgCallId, name: 'run_command', status: 'completed' });
+    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Промежуточная реплика.' } });
+    await inHook;
+
+    // Activity resumes while hook('stop') is in-flight
+    emit({ sessionUpdate: 'tool_call', toolCallId: 'child_read', name: 'read_file', kind: 'read', status: 'in_progress' });
+    await until(() => t.s.isWorking());
+    release();
+    await new Promise((r) => setTimeout(r, 100));
+
+    // Must NOT resolve onTurnEnded prematurely and must stay `running`
+    expect(outcomes).toHaveLength(0);
+    expect(t.info.state).toBe('running');
+
+    // Final answer resolves onTurnEnded once with the real answer
+    emit({ sessionUpdate: 'tool_call_update', toolCallId: 'child_read', name: 'read_file', kind: 'read', status: 'completed' });
+    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Финальный вывод субагента.' } });
+    await until(() => outcomes.length === 1);
+    expect(outcomes[0]).toEqual({ status: 'completed', answer: 'Финальный вывод субагента.' });
+    expect(t.info.state).toBe('waiting');
+  });
+
+  agyIt('T-363: legacy ACP refuses send without silent substitution when agy rejects chosen model, preserving choice and SessionStart context', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    try {
+      const t = await setup({ 'session-start': [{ context: 'важный контекст старта', block: null }] }, { models: 'gemini-4-helium-high,gemini-4-helium-low' });
+      t.info.agy_model = 'gemini-4-neon';
+      t.info.agy_effort = 'high';
+      await t.s.begin({ cwd: t.dir }, {});
+
+      await expect(t.s.send('не подменяй модель', [])).rejects.toMatchObject({
+        status: 409,
+        code: 'agy-model-unavailable',
+      });
+      expect(t.prompts()).toHaveLength(0);
+      expect(t.hooks.filter((h) => h.event === 'user-prompt-submit')).toHaveLength(0);
+      expect(t.info.agy_model).toBe('gemini-4-neon');
+      expect(t.info.agy_effort).toBe('high');
+
+      // Explicit choice of an available model succeeds and still delivers preserved SessionStart context
+      t.s.setModel('gemini-4-helium', 'low');
+      await t.s.send('отправь на гелии', []);
+      await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
+      expect(t.prompts()).toHaveLength(1);
+      expect(t.prompts()[0][0].text).toContain('важный контекст старта');
+      expect(t.prompts()[0][1]).toEqual({ type: 'text', text: 'отправь на гелии' });
+    } finally {
+    }
+  });
+
+  agyIt('T-390: legacy ACP confirms acceptance once host writes session/prompt (without waiting for turn end)', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup();
+    await t.s.begin({ cwd: t.dir }, {});
+    let accepted = 0;
+    await t.s.send('медленный: первый', [], { onAccepted: () => accepted++, strictDelivery: true });
+    expect(accepted).toBe(1);
+    await until(() => t.prompts().length === 1);
+    // Mid-turn steer also confirms acceptance via host write
+    await t.s.send('уточнение', [], { onAccepted: () => accepted++, strictDelivery: true });
+    expect(accepted).toBe(2);
+    await until(() => t.prompts().length === 2);
+  });
+});
+
+describe('AgySession over the host and a fake agy acp (timing & global spies)', () => {
+  agyIt('a turn agy begins itself (a subagent reports back): its text is whole in the chat, a Stop once it pauses', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { selfTurnSettleMs: 120 });
+    await t.s.begin({ cwd: t.dir }, {});
+    await t.s.send('bg: go', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2, 15_000);
+    const stops = t.hooks.filter((h) => h.event === 'stop');
+    expect(stops[1].payload).toMatchObject({ last_assistant_message: 'субагент ответил', stop_hook_active: true });
+    await t.chat.readNow();
+    const texts = t.chat.items().filter((i) => i.kind === 'text');
+    expect(texts.at(-1)).toMatchObject({ text: 'субагент ответил' });
+    expect(texts.every((i) => i.kind === 'text' && !i.live)).toBe(true);
+  });
+
+  agyIt('T-262: a background run_command leaves the session in background until it completes, wakes into running, then waits with the answer', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000 });
+    await t.s.begin({ cwd: t.dir }, {});
+    await t.s.send('bgcmd: python transcribe.py', []);
+    await until(() => t.hooks.some((h) => h.event === 'stop'));
+    const first = t.hooks.find((h) => h.event === 'stop')!;
+    expect(first.payload.background_tasks).toMatchObject([{ type: 'shell', status: 'running', command: 'python transcribe.py' }]);
+    expect(t.info.state).toBe('background');
+    expect(t.info.background_kinds).toEqual(['shell']);
+    // the background task finishes → self-turn switches to running (without premature stop during thinking), then waits
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
+    expect(t.changed.some((c) => c.state === 'running')).toBe(true);
+    const second = t.hooks.filter((h) => h.event === 'stop')[1];
+    expect(second.payload.background_tasks).toEqual([]);
+    expect(second.payload.last_assistant_message).toContain('Таймкод: 02:14:30');
+    expect(t.info.state).toBe('waiting');
+    expect(t.info.background_kinds).toBeUndefined();
+    expect(t.info.last_ask).toBe('Тебе: посмотреть этот отрывок?');
+  });
+
+  agyIt('T-262: a daemon command (IsDaemon=true) is not awaited, while subagents and timers put the session in background', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000 });
+    await t.s.begin({ cwd: t.dir }, {});
+    await t.s.send('bgdaemon: node server.js', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
+    expect(t.info.state).toBe('waiting');
+    expect(t.info.last_ask).toBe('Тебе: проверь в браузере.');
+
+    await t.s.send('bgsub: find tests', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
+    expect(t.info.state).toBe('background');
+    expect(t.info.background_kinds).toEqual(['subagent']);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 3);
+    expect(t.info.state).toBe('waiting');
+
+    await t.s.send('bgtimer: check build', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 4);
+    expect(t.info.state).toBe('background');
+    expect(t.info.background_kinds).toEqual(['wakeup']);
+  });
+
+  agyIt('T-271: a subagent as agy 1.5.14 runs it — its spawn ends at once, the session waits for it, the chat shows it working, then its answer', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000, agyFiles: true });
+    await t.s.begin({ cwd: t.dir }, {});
+    await t.s.send('livesub: 600', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
+    // the spawn's call ended within milliseconds with nothing in it: the subagent still works
+    const first = t.hooks.find((h) => h.event === 'stop')!;
+    expect(first.payload.background_tasks).toMatchObject([{ type: 'subagent', status: 'running', description: 'Найди все тесты' }]);
+    expect(t.info.state).toBe('background');
+    expect(t.info.background_kinds).toEqual(['subagent']);
+    await t.chat.readNow();
+    await until(() => t.chat.agents()[0]?.steps === 1);
+    const [agent] = t.chat.agents();
+    expect(agent).toMatchObject({ description: 'Найди все тесты', type: 'Test Finder', state: 'running', background: true, steps: 1 });
+    expect(t.chat.items().find((i) => i.kind === 'agent')).toMatchObject({ status: 'running', background: true });
+    expect((await t.chat.agentItems(agent.id))?.map((i) => i.kind)).toEqual(['user', 'tool']);
+    // its report: done with its answer, the row too; agy goes on with a turn of its own — then the session waits for the person
+    await until(() => t.chat.agents()[0]?.state === 'done');
+    expect(t.chat.agents()[0]).toMatchObject({ result: 'нашёл 12 тестов', steps: 2 });
+    expect(t.chat.items().find((i) => i.kind === 'agent')).toMatchObject({ status: 'ok' });
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
+    const second = t.hooks.filter((h) => h.event === 'stop')[1];
+    expect(second.payload.background_tasks).toEqual([]);
+    expect(second.payload.last_assistant_message).toContain('Субагент нашёл 12 тестов');
+    expect(t.changed.some((c) => c.state === 'running')).toBe(true);
+    expect(t.info.state).toBe('waiting');
+  });
+
+  agyIt('an old subagent report during terminal history replay does not wake a session awaiting later work', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { selfTurnSettleMs: 60, agyFiles: true });
+    await t.s.begin({ cwd: t.dir }, { prompt: 'livesub: 300' });
+    const stops = () => t.hooks.filter((h) => h.event === 'stop').length;
+    await until(() => stops() === 2);
+    const later = 'bgstay: продолжительная команда';
+    await t.s.send(later, []);
+    await until(() => stops() === 3);
+    expect(t.info.state).toBe('background');
+    const changed = t.changed.length;
+    const sessionId = t.s.sessionId!;
+    const file = path.join(t.dir, 'state', sessionId + '.json');
+    const history = JSON.parse(fs.readFileSync(file, 'utf8')).history as Array<{ sessionUpdate: string; content?: { text?: string } }>;
+    const split = history.findIndex((u) => u.sessionUpdate === 'user_message_chunk' && u.content?.text === later);
+    expect(split).toBeGreaterThan(0);
+    const replay = (updates: typeof history) => {
+      for (const update of updates) t.host.write('a', { method: 'session/update', params: { sessionId, update } });
+    };
+    // ACP streams the old agent before the more recent command. Its report is already on disk during this gap.
+    t.host.write('h', { id: 'slow-load', method: 'session/load', params: { sessionId } });
+    replay(history.slice(0, split));
+    await new Promise((r) => setTimeout(r, 250));
+    replay(history.slice(split));
+    t.host.write('a', { id: 'slow-load', result: { sessionId } });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(t.changed.slice(changed).some((i) => i.state === 'running')).toBe(false);
+    expect(stops()).toBe(3);
+    expect(t.info.background_kinds).toEqual(['shell']);
+  });
+
+  agyIt('T-271: a subagent that has not reported keeps the session waiting for it; Esc stops it — the chat shows it stopped', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000, agyFiles: true });
+    await t.s.begin({ cwd: t.dir }, {});
+    await t.s.send('livesub: hang', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
+    await new Promise((r) => setTimeout(r, 250));
+    expect(t.info.state).toBe('background');
+    await t.chat.readNow();
+    await until(() => t.chat.agents()[0]?.steps === 1 && t.chat.agents()[0]?.last === 'Команда · npx vitest list');
+    expect(t.chat.agents()[0].state).toBe('running');
+    // a new message and Esc: agy stops the subagents with the turn
+    await t.s.send('slow: wait', []);
+    await until(() => t.s.isWorking());
+    await t.s.interrupt();
+    await until(() => t.chat.agents()[0]?.state === 'stopped');
+    expect(t.chat.items().find((i) => i.kind === 'agent')).toMatchObject({ status: 'error' });
+  });
+
+  agyIt('T-308: a new subagent is not prematurely settled by an older finished child on disk with a different call id', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000, agyFiles: true });
+    await t.s.begin({ cwd: t.dir }, {});
+    // First subagent finishes and leaves its files (with call_1) on disk.
+    await t.s.send('livesub: 150', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
+    expect(t.info.state).toBe('waiting');
+    // Second subagent's spawn returns at once before its own files appear; old child's call id must NOT settle it.
+    const sid = t.s.sessionId!;
+    const call2 = 'call_second_unlinked';
+    t.host.write('c', { jsonrpc: '2.0', id: 'manual:1', method: 'session/prompt', params: { sessionId: sid, prompt: [{ type: 'text', text: 'spawn 2' }] } });
+    t.host.write('a', { jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call', toolCallId: call2, name: 'invoke_subagent', args: { Prompt: 'Второй' }, status: 'in_progress', kind: 'other' } } });
+    t.host.write('a', { jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call_update', toolCallId: call2, name: 'invoke_subagent', status: 'completed', kind: 'other' } } });
+    t.host.write('a', { jsonrpc: '2.0', id: 'manual:1', result: { stopReason: 'end_turn' } });
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 3);
+    expect(t.info.state).toBe('background');
+    expect(t.info.background_kinds).toEqual(['subagent']);
+    // Wait past several agentPollMs ticks: still waiting for the second subagent, not settled by the first!
+    await new Promise((r) => setTimeout(r, 250));
+    expect(t.info.state).toBe('background');
+  });
+
+  agyIt('T-262: a self-turn that starts another background command stays in background until the second command finishes', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000 });
+    await t.s.begin({ cwd: t.dir }, {});
+    await t.s.send('bgchain: go', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 3);
+    const stops = t.hooks.filter((h) => h.event === 'stop');
+    expect(stopState(stops[0].payload)).toBe('background');
+    expect(stopState(stops[1].payload)).toBe('background');
+    expect(stops[1].payload.background_tasks).toMatchObject([{ type: 'shell', command: 'qed done T-1' }]);
+    expect(stopState(stops[2].payload)).toBe('waiting');
+    expect(stops[2].payload.background_tasks).toEqual([]);
+    expect(t.info.state).toBe('waiting');
+    expect(t.info.last_ask).toBe('Тебе: проверь прод.');
+  });
+
+  agyIt('T-275: child subagent skips task hooks, updates state directly, handles 503/quota/Esc without hanging, and waits for background self-turn', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { selfTurnSettleMs: 120, selfTurnIdleMs: 5_000 });
+    t.info.task = null;
+    t.info.parent_session = 'parent-1';
+    t.info.subagent_depth = 1;
+    const outcomes: AgyTurnOutcome[] = [];
+    // attach onTurnEnded to the mock app backing t.s
+    (t.s as unknown as { app: AgyApp }).app.onTurnEnded = (_id, outcome) => outcomes.push(outcome);
+
+    await t.s.begin({ cwd: t.dir }, { prompt: 'проверь модули' });
+    await until(() => outcomes.length === 1);
+    expect(t.hooks).toEqual([]); // zero qed hook subprocess calls for child subagent
+    expect(outcomes[0]).toEqual({ status: 'completed', answer: 'ok: проверь модули' });
+    expect(t.info.state).toBe('waiting');
+
+    // 503 capacity error resolves onTurnEnded with status: 'failed' and Russian 503 message immediately
+    await t.s.send('fail503: now', []);
+    await until(() => outcomes.length === 2);
+    expect(t.hooks).toEqual([]);
+    expect(outcomes[1]).toMatchObject({ status: 'failed', answer: '' });
+    expect(outcomes[1].error).toContain('503');
+    expect(t.info.state).toBe('waiting');
+
+    // Quota error resolves onTurnEnded with status: 'failed' and sets state: 'limit' without hanging on limitHit
+    await t.s.send('fail: quota', []);
+    await until(() => outcomes.length === 3);
+    expect(outcomes[2]).toMatchObject({ status: 'failed', answer: '' });
+    expect(outcomes[2].error).toContain('квота');
+    expect(t.info.state).toBe('limit');
+
+    // Esc interruption resolves onTurnEnded with status: 'interrupted'
+    await t.s.send('slow: wait', []);
+    await until(() => t.s.isWorking());
+    await t.s.interrupt();
+    await until(() => outcomes.length === 4);
+    expect(outcomes[3]).toEqual({ status: 'interrupted', answer: '' });
+    expect(t.info.state).toBe('waiting');
+
+    // Child running a background command does NOT resolve onTurnEnded until the reactive self-turn settles
+    await t.s.send('bgcmd: python analyze.py', []);
+    await until(() => t.info.state === 'background');
+    expect(outcomes).toHaveLength(4);
+    await until(() => outcomes.length === 5, 10_000);
+    expect(outcomes[4].status).toBe('completed');
+    expect(outcomes[4].answer).toContain('Таймкод: 02:14:30');
+    expect(t.info.state).toBe('waiting');
+    expect(t.hooks).toEqual([]);
+  });
+
+
+  agyIt('the open terminal shares its messages with the chat; the ACP replay keeps both rows and starts no new turn', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
+    const t = await setup({}, { tuiMs: '60000', selfTurnSettleMs: 30 });
+    vi.stubEnv('QED_HOME', t.dir);
+    try {
+      await t.s.begin({ cwd: t.dir }, { prompt: 'первый вопрос' });
+      await until(() => t.hooks.some((h) => h.event === 'stop'));
+      const sid = t.s.sessionId!;
+      const transcript = agyTranscript(sid)!;
+      const state = path.join(t.dir, 'state', sid + '.json');
+      const hooks = t.hooks.length;
+      const changed = t.changed.length;
+      t.s.terminalAttached();
+      await until(() => t.s.terminalOpen());
+      // The TUI writes both its human-readable transcript and the conversation the fresh ACP will load.
+      fs.mkdirSync(path.dirname(transcript), { recursive: true });
+      const native = [
+        { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>из терминала</USER_REQUEST>' },
+        { source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'ответ из терминала' },
+      ];
+      fs.writeFileSync(transcript, native.map((n) => JSON.stringify(n) + '\n').join(''));
+      const saved = JSON.parse(fs.readFileSync(state, 'utf8'));
+      saved.history.push(
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'из терминала' } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ответ из терминала' } },
+      );
+      fs.writeFileSync(state, JSON.stringify(saved));
+      await until(() => t.chat.items().some((i) => i.kind === 'text' && i.text === native[1].content));
+      const visible = t.chat.items();
+      expect(t.s.terminalOpen()).toBe(true);
+      expect(visible.slice(-2)).toMatchObject([{ kind: 'user', text: 'из терминала' }, { kind: 'text', text: 'ответ из терминала' }]);
+      t.s.terminalDetached();
+      await until(() => parseEntries(fs.readFileSync(t.spec.journal, 'utf8')).entries.some((e) => e.m.ev === 'tui-ready'));
+      await t.chat.readNow();
+      expect(t.chat.items()).toEqual(visible);
+      expect(t.changed.slice(changed).some((i) => i.state === 'running')).toBe(false);
+      expect(t.hooks).toHaveLength(hooks);
+      await t.s.send('продолжим', []);
+      await until(() => t.hooks.length === hooks + 2);
+      expect(t.hooks.at(-1)?.payload.last_assistant_message).toBe('ok: продолжим');
+    } finally {
+      t.chat.stop();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  agyIt('T-326 Round 2 (В8): ENOSPC during journal note writes falls back to in-memory chat note and stale-history invalidation', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('первый', []);
@@ -1632,65 +1945,8 @@ describe('AgySession over the host and a fake agy acp', () => {
     }
   });
 
-  it('T-326 Round 3 (К1): full session TUI handoff refuses repeat itemId when terminal kept both user texts but changed first reply, leaving x.txt untouched', async () => {
-    const t = await setup({}, { tuiMs: '60000' });
-    await t.s.begin({ cwd: t.dir }, {});
-    await t.s.send('first', []);
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
-    await t.s.send('repeat', []);
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
-    await t.chat.readNow();
-
-    const sid = t.s.sessionId!;
-    const oldRepeat = t.chat.items().filter((i) => i.kind === 'user')[1]!;
-    expect(oldRepeat.text).toBe('repeat');
-
-    const fileX = path.join(t.dir, 'x.txt');
-    fs.writeFileSync(fileX, 'terminal x\n');
-    const { pathToFileURL } = await import('node:url');
-    const uriX = pathToFileURL(fileX).href;
-    const I = 'UNIFIED_DIFF_LINE_TYPE_INSERT';
-    const userStep = (text: string): AgyStep => ({ type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE', userInput: { items: [{ text }], userResponse: text } });
-    const ansStep = (response: string): AgyStep => ({ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE', plannerResponse: { response } });
-    const createX: AgyStep = {
-      type: 'CORTEX_STEP_TYPE_CODE_ACTION',
-      status: 'CORTEX_STEP_STATUS_DONE',
-      metadata: { toolCall: { id: 'w_term2', name: 'write_file' } },
-      codeAction: {
-        actionSpec: { createFile: { path: { absoluteUri: uriX } } },
-        actionResult: { edit: { createFile: true, absoluteUri: uriX, diff: { unifiedDiff: { lines: [{ text: 'terminal x', type: I }, { type: I }] } } } },
-      },
-    };
-
-    const ls = await fakeLs('tok');
-    try {
-      t.s.terminalAttached();
-      await until(() => t.host.tuiOpen && t.s.terminalOpen());
-      const stateFile = path.join(t.dir, 'state', `${sid}.json`);
-      const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { history: unknown[] };
-      saved.history = [
-        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'first' } },
-        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'different first reply' } },
-        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'repeat' } },
-        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'different' } },
-        { sessionUpdate: 'tool_call', toolCallId: 'w_term2', name: 'write_file', status: 'completed', kind: 'edit', locations: [{ path: fileX }] },
-      ];
-      fs.writeFileSync(stateFile, JSON.stringify(saved));
-      ls.steps.set(sid, [userStep('first'), ansStep('different first reply'), userStep('repeat'), ansStep('different'), createX]);
-
-      await expect(rewindAgy(t.s, oldRepeat.id, true, async () => new AgyLs(ls.port, 'tok'))).rejects.toThrow(/это сообщение не нашлось в разговоре Antigravity/);
-      expect(ls.calls.filter((c) => c.method === 'RevertToCascadeStep')).toHaveLength(0);
-      expect(fs.existsSync(fileX)).toBe(true);
-      expect(fs.readFileSync(fileX, 'utf8')).toBe('terminal x\n');
-      const users = t.chat.items().filter((i) => i.kind === 'user');
-      expect(users.map((u) => u.text)).toEqual(['first', 'repeat']);
-      expect(users[1].id).not.toBe(oldRepeat.id);
-    } finally {
-      await ls.close();
-    }
-  });
-
-  it('T-326 Round 3 (В16): ENOSPC during session/load after confirmed cut never leaves stale pre-rewind rows visible in chat', async () => {
+  agyIt('T-326 Round 3 (В16): ENOSPC during session/load after confirmed cut never leaves stale pre-rewind rows visible in chat', async ({ agy }) => {
+    const { setup, dirs, hosts, sessions } = agy;
     const t = await setup();
     await t.s.begin({ cwd: t.dir }, {});
     await t.s.send('первый', []);
@@ -1751,195 +2007,13 @@ describe('AgySession over the host and a fake agy acp', () => {
     }
   });
 
-  it('T-344: new tool_call or thought arriving while self-turn Stop is queued or in-flight never sticks status in waiting', async () => {
-    const t = await setup({}, { selfTurnSettleMs: 60, selfTurnIdleMs: 5_000 });
-    await t.s.begin({ cwd: t.dir }, {});
-    await t.s.send('bgstay: python build.py', []);
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
-    expect(t.info.state).toBe('background');
-
-    const sid = t.s.sessionId!;
-    const journal = parseEntries(fs.readFileSync(t.spec.journal, 'utf8')).entries;
-    const bgCallId = journal
-      .map((e) => (e.m.params as { update?: { toolCallId?: string; name?: string } } | undefined)?.update)
-      .find((u) => u?.name === 'run_command')?.toolCallId!;
-    expect(bgCallId).toBeTruthy();
-
-    // Gate the first self-turn Stop hook so it simulates a slow `qed hook stop` subprocess (1-3 s on Windows)
-    const origRunHook = t.app.runHook;
-    let gateStop = true;
-    let enteredStop!: () => void;
-    const stopInFlight = new Promise<void>((r) => { enteredStop = r; });
-    let releaseStop!: () => void;
-    const allowStop = new Promise<void>((r) => { releaseStop = r; });
-    t.app.runHook = async (event, payload, env, cwd) => {
-      if (event === 'stop' && gateStop) {
-        gateStop = false;
-        enteredStop();
-        await allowStop;
-      }
-      return origRunHook(event, payload, env, cwd);
-    };
-
-    const emit = (update: Record<string, unknown>) =>
-      t.host.write('a', { jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update } });
-
-    // Background command completes → self-turn emits intermediate text → selfTimer fires and enters runHook('stop')
-    emit({ sessionUpdate: 'tool_call_update', toolCallId: bgCallId, name: 'run_command', status: 'completed' });
-    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Проверяю результат сборки...' } });
-    await stopInFlight;
-    expect(t.info.state).toBe('running');
-
-    // 1) While Stop #2 is in-flight, another text fires selfTimer AGAIN → queues a second finishSelfTurn in lifecycle queue!
-    //    Then BEFORE Stop #2 finishes, a new tool_call + thought arrive, invalidating the queued Stop and keeping self-turn active.
-    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Ещё промежуточный текст.' } });
-    // Wait past selfTurnSettleMs (60 ms) so the second finishSelfTurn is queued behind the in-flight Stop
-    await new Promise((r) => setTimeout(r, 110));
-    expect(t.s.isWorking()).toBe(false);
-
-    // New tool_call + thought arrive while Stop #2 is STILL in-flight AND Stop #3 is queued behind it
-    emit({ sessionUpdate: 'tool_call', toolCallId: 'call_active_1', name: 'read_file', kind: 'read', status: 'in_progress' });
-    emit({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Анализирую файл...' } });
-    await until(() => t.s.isWorking());
-
-    // Now release the in-flight Stop #2 (origRunHook will temporarily set info.state = 'waiting')
-    releaseStop();
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
-
-    // Give lifecycle queue time to drain the queued (now stale) Stop #3
-    await new Promise((r) => setTimeout(r, 120));
-    // Stale queued Stop #3 MUST have been skipped, and status MUST be restored to `running` (NOT stuck in `waiting`)!
-    expect(t.hooks.filter((h) => h.event === 'stop')).toHaveLength(2);
-    expect(t.s.isWorking()).toBe(true);
-    expect(t.info.state).toBe('running');
-
-    // Subsequent tool updates keep status in `running`
-    emit({ sessionUpdate: 'tool_call_update', toolCallId: 'call_active_1', name: 'read_file', kind: 'read', status: 'completed' });
-    emit({ sessionUpdate: 'tool_call', toolCallId: 'call_active_2', name: 'edit_file', kind: 'edit', status: 'in_progress' });
-    await new Promise((r) => setTimeout(r, 80));
-    expect(t.info.state).toBe('running');
-    expect(t.hooks.filter((h) => h.event === 'stop')).toHaveLength(2);
-
-    // Real final answer settles cleanly into `waiting`
-    emit({ sessionUpdate: 'tool_call_update', toolCallId: 'call_active_2', name: 'edit_file', kind: 'edit', status: 'completed' });
-    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Сборка и правки завершены.' } });
-    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 3);
-    expect(t.hooks.filter((h) => h.event === 'stop')[2].payload).toMatchObject({
-      last_assistant_message: 'Сборка и правки завершены.',
-      stop_hook_active: true,
-      background_tasks: [],
-    });
-    expect(t.info.state).toBe('waiting');
-    expect(t.s.isWorking()).toBe(false);
-  });
-
-  it('T-344: child subagent does not resolve onTurnEnded prematurely when self-turn activity resumes mid-Stop', async () => {
-    const t = await setup({}, { selfTurnSettleMs: 60, selfTurnIdleMs: 5_000 });
-    t.info.task = null;
-    t.info.parent_session = 'parent-1';
-    t.info.subagent_depth = 1;
-    const outcomes: AgyTurnOutcome[] = [];
-    t.app.onTurnEnded = (_id, outcome) => outcomes.push(outcome);
-
-    await t.s.begin({ cwd: t.dir }, { prompt: 'bgstay: python analyze.py' });
-    await until(() => t.info.state === 'background');
-    expect(outcomes).toHaveLength(0);
-
-    const sid = t.s.sessionId!;
-    const journal = parseEntries(fs.readFileSync(t.spec.journal, 'utf8')).entries;
-    const bgCallId = journal
-      .map((e) => (e.m.params as { update?: { toolCallId?: string; name?: string } } | undefined)?.update)
-      .find((u) => u?.name === 'run_command')?.toolCallId!;
-    const emit = (update: Record<string, unknown>) =>
-      t.host.write('a', { jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update } });
-
-    // Hold the child's first self-turn hook call
-    const origHook = t.s.hook.bind(t.s);
-    let gate = true;
-    let entered!: () => void;
-    const inHook = new Promise<void>((r) => { entered = r; });
-    let release!: () => void;
-    const allow = new Promise<void>((r) => { release = r; });
-    t.s.hook = async (event, extra) => {
-      if (event === 'stop' && gate) {
-        gate = false;
-        entered();
-        await allow;
-      }
-      return origHook(event, extra);
-    };
-
-    emit({ sessionUpdate: 'tool_call_update', toolCallId: bgCallId, name: 'run_command', status: 'completed' });
-    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Промежуточная реплика.' } });
-    await inHook;
-
-    // Activity resumes while hook('stop') is in-flight
-    emit({ sessionUpdate: 'tool_call', toolCallId: 'child_read', name: 'read_file', kind: 'read', status: 'in_progress' });
-    await until(() => t.s.isWorking());
-    release();
-    await new Promise((r) => setTimeout(r, 100));
-
-    // Must NOT resolve onTurnEnded prematurely and must stay `running`
-    expect(outcomes).toHaveLength(0);
-    expect(t.info.state).toBe('running');
-
-    // Final answer resolves onTurnEnded once with the real answer
-    emit({ sessionUpdate: 'tool_call_update', toolCallId: 'child_read', name: 'read_file', kind: 'read', status: 'completed' });
-    emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Финальный вывод субагента.' } });
-    await until(() => outcomes.length === 1);
-    expect(outcomes[0]).toEqual({ status: 'completed', answer: 'Финальный вывод субагента.' });
-    expect(t.info.state).toBe('waiting');
-  });
-
-  it('T-363: legacy ACP refuses send without silent substitution when agy rejects chosen model, preserving choice and SessionStart context', async () => {
-    vi.stubEnv('FAKE_AGY_MODELS', 'gemini-4-helium-high,gemini-4-helium-low');
-    try {
-      const t = await setup({ 'session-start': [{ context: 'важный контекст старта', block: null }] });
-      t.info.agy_model = 'gemini-4-neon';
-      t.info.agy_effort = 'high';
-      await t.s.begin({ cwd: t.dir }, {});
-
-      await expect(t.s.send('не подменяй модель', [])).rejects.toMatchObject({
-        status: 409,
-        code: 'agy-model-unavailable',
-      });
-      expect(t.prompts()).toHaveLength(0);
-      expect(t.hooks.filter((h) => h.event === 'user-prompt-submit')).toHaveLength(0);
-      expect(t.info.agy_model).toBe('gemini-4-neon');
-      expect(t.info.agy_effort).toBe('high');
-
-      // Explicit choice of an available model succeeds and still delivers preserved SessionStart context
-      t.s.setModel('gemini-4-helium', 'low');
-      await t.s.send('отправь на гелии', []);
-      await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
-      expect(t.prompts()).toHaveLength(1);
-      expect(t.prompts()[0][0].text).toContain('важный контекст старта');
-      expect(t.prompts()[0][1]).toEqual({ type: 'text', text: 'отправь на гелии' });
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
-
-  it('T-390: legacy ACP confirms acceptance once host writes session/prompt (without waiting for turn end)', async () => {
-    const t = await setup();
-    await t.s.begin({ cwd: t.dir }, {});
-    let accepted = 0;
-    await t.s.send('медленный: первый', [], { onAccepted: () => accepted++, strictDelivery: true });
-    expect(accepted).toBe(1);
-    await until(() => t.prompts().length === 1);
-    // Mid-turn steer also confirms acceptance via host write
-    await t.s.send('уточнение', [], { onAccepted: () => accepted++, strictDelivery: true });
-    expect(accepted).toBe(2);
-    await until(() => t.prompts().length === 2);
-  });
-
-  it('T-391: deliverSystemWake sends hidden <qed-context> without goOn/user row, honors ask/TUI/busy/limit guards, and piggybacks cleanly onto idle human send', async () => {
+  agyIt('T-391: deliverSystemWake sends hidden <qed-context> without goOn/user row, honors ask/TUI/busy/limit guards, and piggybacks cleanly onto idle human send', async ({ agy }) => {
     let asleep = false;
     let wakeGateFn: (() => void) | null = null;
     let idleCount = 0;
     let wakeStartedCount = 0;
 
-    const t = await setup({}, { tuiMs: '60000' });
+    const t = await agy.setup({}, { tuiMs: '60000' });
     const appObj = (t.s as unknown as { app: { sleepHold: (id: string, cb: () => void) => { drop(): void } | null; onParentIdleForWake?: (id: string) => void; onSystemWakeStarted?: (id: string) => void } }).app;
     appObj.sleepHold = (_id, cb) => {
       if (!asleep) return null;

@@ -6,7 +6,7 @@ import { Command } from 'commander';
 import { describe, expect, it } from 'vitest';
 import type { ClaudeRunOptions } from './claude.js';
 import { ROLE_RULES_SCHEMA, ROLE_RULES_SYSTEM, parseRoleRules, roleRulesCommand, roleRulesPrompt } from './rolerules.js';
-import { tmpDir } from './_helpers.test.js';
+import { tmpDir } from './helpers-testkit.js';
 
 describe('qed role-rules (T-293)', () => {
   it('reads the three fields, cuts them to the limit, refuses an answer without «Когда звать»', () => {

@@ -13,8 +13,8 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocket } from 'ws';
 import type { AppState, CreateSessionResponse, ServerMessage, ShutdownResponse } from '../shared/api.js';
-import { commit, initTestRepo } from '../shared/git.js';
-import { copyCachedRepo } from '../../test/helpers/repo.js';
+import { commit } from '../shared/git.js';
+import { copyCachedRepo, initCachedTestRepo } from '../../test/helpers/repo.js';
 import { PACKAGE_ROOT } from '../shared/self.js';
 import { killChild, killProcess } from './proc.js';
 import { PtyManager } from './pty.js';
@@ -353,7 +353,7 @@ function makeRepo(prefix: string): string {
       fs.cpSync(path.join(FIXTURES, 'repo'), dir, { recursive: true });
       const cfg = path.join(dir, '.qed', 'config.yaml');
       fs.writeFileSync(cfg, fs.readFileSync(cfg, 'utf8').replace('mode: worktree', 'mode: shared'));
-      initTestRepo(dir);
+      initCachedTestRepo(dir);
       fs.writeFileSync(path.join(dir, '.gitignore'), '.qed/sessions/\n.qed/wt/\n');
       commit(dir, 'init');
     },

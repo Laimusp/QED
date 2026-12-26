@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { githubSlug, main, readMarkers, scanText } from '../scripts/publish.mjs';
 import { publicType } from '../scripts/public-files.mjs';
-import { initCachedTestRepo } from './helpers/repo.js';
+import { copyCachedRepo, initCachedTestRepo } from './helpers/repo.js';
 
 const made: string[] = [];
 afterEach(() => {
@@ -99,18 +99,26 @@ describe('checking text without disclosing matches', () => {
 });
 
 function setup() {
-  const work = tmp(), target = tmp(), home = tmp();
-  for (const dir of [work, target]) initCachedTestRepo(dir);
-  write(work, 'package.json', '{"name":"qed","version":"0.3.0"}\n');
-  write(work, 'src/a.ts', 'export const a = 1;\n');
-  write(work, 'fixtures/repo/.qed/tasks/T-001.md', 'test\n');
-  for (const name of ['.qed/INDEX.md', '.claude/notes.md', 'private/release-worker.mjs', 'ui/screenshots/board.png', 'docs/telegram/x.webm']) write(work, name, marker);
-  write(work, 'scripts/public.gitignore', fs.readFileSync(new URL('../scripts/public.gitignore', import.meta.url)));
+  const work = copyCachedRepo(
+    'publish-setup-work-v1',
+    (d) => {
+      initCachedTestRepo(d);
+      write(d, 'package.json', '{"name":"qed","version":"0.3.0"}\n');
+      write(d, 'src/a.ts', 'export const a = 1;\n');
+      write(d, 'fixtures/repo/.qed/tasks/T-001.md', 'test\n');
+      for (const name of ['.qed/INDEX.md', '.claude/notes.md', 'private/release-worker.mjs', 'ui/screenshots/board.png', 'docs/telegram/x.webm']) write(d, name, marker);
+      write(d, 'scripts/public.gitignore', fs.readFileSync(new URL('../scripts/public.gitignore', import.meta.url)));
+      git(d, 'add', '-A');
+      git(d, 'commit', '-qm', marker);
+    },
+    tmp(),
+  );
+  const target = tmp(), home = tmp();
+  initCachedTestRepo(target);
   const commit = (subject = 'update') => {
     git(work, 'add', '-A');
     git(work, 'commit', '-qm', subject);
   };
-  commit(marker);
   const dictionary = (markers: string[]) => write(home, 'publish.json', JSON.stringify({ markers }));
   dictionary([marker]);
   const env = { ...process.env, QED_HOME: home };

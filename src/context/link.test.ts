@@ -21,7 +21,7 @@ import {
   pickTitle,
   renderLink,
 } from './link.js';
-import { FAKE_CLAUDE, FIXTURES, fixtureRepo, makeRecord, taskWorktree, tmpDir } from './_helpers.test.js';
+import { FAKE_CLAUDE, FIXTURES, fixtureRepo, makeRecord, taskWorktree, tmpDir } from './helpers-testkit.js';
 
 const R_T002 = 'сбрасывает тот же кэш ответов → сначала нужен сам кэш';
 const R_T001 = 'ключи кэша лежат в том же хранилище → проверять вместе';

@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { commit, headHash, initTestRepo, worktreeAdd } from '../shared/git.js';
+import { commit, headHash, worktreeAdd } from '../shared/git.js';
+import { initCachedTestRepo } from '../../test/helpers/repo.js';
 import type { MergeState, SessionFile, Task } from '../shared/schema.js';
 import type { RunSelfResult } from '../shared/self.js';
 import { DIRTY_AGAIN_MS, DIRTY_TELL_MS, MergeQueue, RETRY_LOCK_WAIT_MS, STRAY_TELL_MS, TELL_AGAIN_MS, dirtyAgainMs, editedWords, editorAt, waitedWords, type MergeQueueHost } from './mergequeue.js';
@@ -962,7 +963,7 @@ describe('T-292: stray unmerged branches persist across restarts and busy/none r
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-stray-git-'));
     const callsFile = tmpFile();
     try {
-      initTestRepo(repo);
+      initCachedTestRepo(repo);
       fs.writeFileSync(path.join(repo, 'a.txt'), 'init\n');
       commit(repo, 'init');
       const wt = path.join(repo, '.qed', 'wt', 'T-030');

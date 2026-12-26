@@ -28,8 +28,6 @@ const sample = (five: number, week = 41.2, reset5h: number | string | null = RES
     },
   });
 
-for (const k of Object.keys(process.env)) if (k.startsWith('QED_')) delete process.env[k];
-
 async function withServer(fn: (port: number) => Promise<void>): Promise<Array<{ url: string; body: unknown }>> {
   const got: Array<{ url: string; body: unknown }> = [];
   const server = http.createServer((req, res) => {

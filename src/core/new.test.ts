@@ -6,15 +6,13 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { ValidationFailure } from '../cli.js';
 import { LIMITS, type DecisionRecord, type Task } from '../shared/schema.js';
-import { PACKAGE_ROOT } from '../shared/self.js';
+import { PACKAGE_ROOT, selfCommand } from '../shared/self.js';
 import { readTask, taskExists } from '../shared/store.js';
 import { sectionContent } from './describe.js';
 import { boardPort, describeLinks, newOutput, titleFromText } from './new.js';
 import { addTask, isolateHome, makeRepo, putRecord, runCli } from './testkit.js';
 
 const FAKE_CLAUDE = path.join(PACKAGE_ROOT, 'fixtures', 'fake-claude.mjs');
-const TSX = path.join(PACKAGE_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
-const CLI = path.join(PACKAGE_ROOT, 'src', 'cli.ts');
 
 const first = (text: string) => text.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? '';
 
@@ -366,8 +364,9 @@ describe('qed new for Claude: text from stdin, criteria, records it builds on, t
 
   it('--stdin through a real process: cyrillic, quotes, CRLF; empty stdin is refused', () => {
     const root = makeRepo({ git: false });
+    const [cmd, ...pre] = selfCommand();
     const run = (args: string[], input: string) =>
-      spawnSync(process.execPath, [TSX, CLI, ...args, '--repo', root], { input, encoding: 'utf8', windowsHide: true, timeout: 60_000, env: { ...process.env, QED_PORT: '' } });
+      spawnSync(cmd, [...pre, ...args, '--repo', root], { input, encoding: 'utf8', windowsHide: true, timeout: 60_000, env: { ...process.env, QED_PORT: '' } });
     let p = run(['new', '--stdin', '--no-ai', '--criteria', 'кириллица; ещё один'], 'Задача с «ёлочками» и "кавычками"\r\nвторая строка — $HOME и `код`\r\n');
     expect(p.stderr).toBe('');
     expect(p.status).toBe(0);
@@ -386,7 +385,8 @@ describe('qed new for Claude: text from stdin, criteria, records it builds on, t
     const runs = names.map(
       (name) =>
         new Promise<number>((ok) => {
-          const p = spawn(process.execPath, [TSX, CLI, 'new', name, '--no-ai', '--repo', root], { windowsHide: true, env: { ...process.env, QED_PORT: '' } });
+          const [cmd, ...pre] = selfCommand();
+          const p = spawn(cmd, [...pre, 'new', name, '--no-ai', '--repo', root], { windowsHide: true, env: { ...process.env, QED_PORT: '' } });
           p.on('exit', (code) => ok(code ?? -1));
         }),
     );

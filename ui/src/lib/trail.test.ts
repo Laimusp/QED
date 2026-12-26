@@ -2,9 +2,13 @@
  * What a stall's line says (T-208): the board's last heavy steps (lib/trail.ts) and the frame's split into scripts and
  * drawing (lib/diag.ts `describeStall`, `frameOf`).
  */
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WHAT_MAX, describeStall, frameOf, type FrameTiming } from './diag';
 import { STEP_MIN_CHARS, STEP_MIN_MS, TRAIL_MAX, clearTrail, kChars, note, noteMessage, stepsBetween } from './trail';
+
+beforeEach(() => {
+  clearTrail();
+});
 
 afterEach(() => {
   clearTrail();

@@ -11,7 +11,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { HealthResponse, ShutdownResponse } from '../shared/api.js';
-import { commit, initTestRepo } from '../shared/git.js';
+import { commit } from '../shared/git.js';
+import { initCachedTestRepo } from '../../test/helpers/repo.js';
 import { DONE_MARKER_RE } from '../shared/schema.js';
 import { packageVersion } from './app.js';
 import { probeServer, stopServer } from './client.js';
@@ -27,7 +28,7 @@ const ENV_KEYS = ['QED_HOME', 'QED_OPEN_DRY', 'APPDATA', 'QED_PORT'];
 function makeRepo(): string {
   const root = fs.mkdtempSync(path.join(tmp, 'repo-'));
   fs.cpSync(path.join(FIXTURES, 'repo'), root, { recursive: true });
-  initTestRepo(root);
+  initCachedTestRepo(root);
   fs.writeFileSync(path.join(root, '.gitignore'), '.qed/sessions/\n.qed/wt/\n');
   commit(root, 'init');
   return root;

@@ -94,18 +94,49 @@ interface TunnelState {
   pid: number;
 }
 
-/** the build: QED.exe, ssh-fake.exe, fake-server.mjs — a space and Cyrillic in the path */
+/** the build: QED.exe, ssh-fake.exe, timer-probe.exe, fake-server.mjs — a space and Cyrillic in the path */
 let dir = '';
 let exe = '';
 let fakeSsh = '';
+let timerProbe = '';
 const homes: string[] = [];
 /** the servers the trays started, with the moment each answered (T-198: a kill checks the process under the pid by it) */
-const servers: ProcessMark[] = [];
+const servers: Array<ProcessMark & { port?: number }> = [];
 /** stand-ins for the icon next to the clock: node processes that only wait */
 const standIns: ChildProcess[] = [];
 /** spawned QED.exe processes (--tunnel / --autostart) for fast cleanup before PowerShell sweep */
 const spawned: ChildProcess[] = [];
 let spawnedAny = false;
+
+/** Tiny harness loading QED.exe via reflection to assert TunnelTimers.Parse & static ctor directly without flaky wall-clock checks. */
+const TIMER_PROBE = String.raw`using System;
+using System.IO;
+using System.Reflection;
+
+static class TimerProbe
+{
+    static int Main(string[] args)
+    {
+        Assembly asm = Assembly.LoadFrom(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "QED.exe"));
+        Type t = asm.GetType("QedLauncher.TunnelTimers", true);
+        if (args.Length > 0 && args[0] == "--ctor")
+        {
+            Console.WriteLine(string.Join(",", new int[] {
+                (int)t.GetField("UpAfterAuthMs", BindingFlags.Public | BindingFlags.Static).GetValue(null),
+                (int)t.GetField("ConfigCheckMs", BindingFlags.Public | BindingFlags.Static).GetValue(null),
+                (int)t.GetField("ParentCheckMs", BindingFlags.Public | BindingFlags.Static).GetValue(null),
+                (int)t.GetField("TrayCheckMs", BindingFlags.Public | BindingFlags.Static).GetValue(null)
+            }));
+            return 0;
+        }
+        string input = args.Length > 0 ? args[0] : null;
+        if (input == "__NULL__") input = null;
+        int[] parsed = (int[])t.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static).Invoke(null, new object[] { input });
+        Console.WriteLine(string.Join(",", parsed));
+        return 0;
+    }
+}
+`;
 
 function newHome(plan: string[]): { home: string; remote: string; config: string } {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qed дом канала '));
@@ -246,20 +277,48 @@ function dirProcs(): { exes: ProcessMark[]; srvs: ProcessMark[] } {
   return { exes, srvs };
 }
 
-async function killEverything(): Promise<void> {
+/**
+ * Fast per-test cleanup without invoking PowerShell WMI after every single test:
+ * - direct Node children (`standIns`, `spawned`) are killed while Node still holds their handle (D-2026-11-06-T198);
+ *   killing a `--tunnel` process closes its Job Object and kills its `ssh-fake.exe`; killing a tray causes its
+ *   `--tunnel --parent` child to exit within `ParentCheckMs` (200 ms).
+ * - tracked `fake-server.mjs` instances are asked to shut down via HTTP first, falling back to timestamp-checked
+ *   `killProcesses` (`ProcessMark`, D-2026-11-06-T198) if any stays alive.
+ * `killEverything()` still runs in `afterAll` as a full PowerShell WMI sweep before removing `dir`.
+ */
+async function killTracked(): Promise<void> {
   for (const child of standIns.splice(0)) if (child.exitCode === null && child.signalCode === null) child.kill();
   for (const child of spawned.splice(0)) killAlone(child);
   const pendingServers = servers.splice(0);
-  if (!dir || (!spawnedAny && !pendingServers.length)) return;
+  if (!pendingServers.length) return;
+  await Promise.all(
+    pendingServers.map(async (srv) => {
+      if (!srv.port || !alive(srv.pid)) return;
+      try {
+        await fetch(`http://127.0.0.1:${srv.port}/api/shutdown`, { method: 'POST', signal: AbortSignal.timeout(1_000) });
+      } catch {
+        /* already down or unreachable */
+      }
+    }),
+  );
+  const waitUntil = Date.now() + 1_000;
+  while (Date.now() < waitUntil && pendingServers.some((m) => alive(m.pid))) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  const stubborn = pendingServers.filter((m) => alive(m.pid));
+  if (stubborn.length) await killProcesses(stubborn, { tree: false });
+}
+
+async function killEverything(): Promise<void> {
+  await killTracked();
+  if (!dir || !spawnedAny) return;
   const deadline = Date.now() + 15_000;
-  for (let first = true; ; first = false) {
+  for (;;) {
     const { exes, srvs } = dirProcs();
     // Kill QED.exe / ssh-fake.exe before fake-server.mjs so a dying tray cannot restart the server.
     if (exes.length) await killProcesses(exes, { tree: false });
     const seen = new Set(exes.map((m) => m.pid));
-    // Recorded server marks are attempted once: a recycled PID must not keep looping (D-2026-11-06-T198).
-    const extra = first ? pendingServers.filter((m) => alive(m.pid)) : [];
-    const rest = [...srvs, ...extra].filter((m) => {
+    const rest = srvs.filter((m) => {
       if (seen.has(m.pid)) return false;
       seen.add(m.pid);
       return true;
@@ -341,13 +400,18 @@ describe.skipIf(!canRun)('QED.exe --tunnel: the channel to the VPS (real csc.exe
       fakeSsh = path.join(dir, 'ssh-fake.exe');
       const c = runCompile(csc, ['/nologo', '/utf8output', '/codepage:65001', '/target:exe', `/out:${fakeSsh}`, 'FakeSsh.cs'], work);
       expect(c.status, `${c.stdout}\n${c.stderr}`).toBe(0);
+
+      fs.writeFileSync(path.join(work, 'TimerProbe.cs'), TIMER_PROBE);
+      timerProbe = path.join(dir, 'timer-probe.exe');
+      const p = runCompile(csc, ['/nologo', '/utf8output', '/codepage:65001', '/target:exe', `/out:${timerProbe}`, 'TimerProbe.cs'], work);
+      expect(p.status, `${p.stdout}\n${p.stderr}`).toBe(0);
     } finally {
       removeTempPathSync(work);
     }
   }, 120_000);
 
   afterEach(async () => {
-    await killEverything();
+    await killTracked();
   });
 
   afterAll(async () => {
@@ -355,6 +419,28 @@ describe.skipIf(!canRun)('QED.exe --tunnel: the channel to the VPS (real csc.exe
     for (const home of homes.splice(0)) removeTempPathSync(home, { retries: 10, retryDelayMs: 50 });
     if (dir) removeTempPathSync(dir, { retries: 10, retryDelayMs: 50 });
   });
+
+  it('TunnelTimers parses 4-part QED_TUNNEL_TIMERS and falls back to documented defaults (5000,5000,2000,5000) on empty/bad/legacy input', () => {
+    const probe = (args: string[], over: NodeJS.ProcessEnv = {}) => {
+      const r = spawnSync(timerProbe, args, { env: { ...process.env, ...over }, windowsHide: true, encoding: 'utf8', timeout: 15_000 });
+      expect(r.status, r.stderr).toBe(0);
+      return r.stdout.trim();
+    };
+    const defaults = '5000,5000,2000,5000';
+    expect(probe(['500,200,200,250'])).toBe('500,200,200,250');
+    expect(probe([' 50 , 60000 , 100 , 250 '])).toBe('50,60000,100,250');
+    expect(probe(['__NULL__'])).toBe(defaults);
+    expect(probe([''])).toBe(defaults);
+    expect(probe(['49,200,200,250'])).toBe(defaults);
+    expect(probe(['500,60001,200,250'])).toBe(defaults);
+    expect(probe(['abc,200,200,250'])).toBe(defaults);
+    expect(probe(['500,200,200'])).toBe(defaults);
+    // Legacy 5-number string is rejected in favor of defaults
+    expect(probe(['500,200,200,250,5000'])).toBe(defaults);
+    // Verify static initializer reads QED_TUNNEL_TIMERS from the environment
+    expect(probe(['--ctor'], { QED_TUNNEL_TIMERS: '500,200,200,250' })).toBe('500,200,200,250');
+    expect(probe(['--ctor'], { QED_TUNNEL_TIMERS: '' })).toBe(defaults);
+  }, 30_000);
 
   it('comes up: ssh -F <ssh_config> -N -n -o LogLevel=VERBOSE qed-tunnel, connecting → up, «поднят»; a second one steps aside', async () => {
     const { home, config } = newHome(['auth-stay']);
@@ -489,7 +575,7 @@ describe.skipIf(!canRun)('QED.exe --tunnel: the channel to the VPS (real csc.exe
     await until('up', home, () => readState(home)?.state === 'up', 15_000);
     startTray(home, port);
     const h = await until('the server answers', home, () => health(port), 20_000);
-    servers.push({ pid: h.pid, at: Date.now() });
+    servers.push({ pid: h.pid, at: Date.now(), port });
 
     // the channel dies → the tray QED.exe starts another one within 5 s, tied to itself: --parent <its pid>
     const trays = buildProcs('--autostart');
@@ -531,7 +617,7 @@ describe.skipIf(!canRun)('QED.exe --tunnel: the channel to the VPS (real csc.exe
       25_000,
     );
     const h = await until('the server answers', home, () => health(port), 20_000);
-    servers.push({ pid: h.pid, at: Date.now() }); // it answered just now
+    servers.push({ pid: h.pid, at: Date.now(), port }); // it answered just now
     expect(buildPids(`--tunnel --parent ${a.pid}`)).toEqual([first.pid]);
     const firstSsh = sshPids(home).at(-1)!;
 

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { DocsRunOptions, DocsRunning, DocsResult } from './docs.js';
-import { fakeService, type FakeService } from './_fakes.test.js';
+import { fakeService, type FakeService } from './fakes-testkit.js';
 import { fileKeyStore } from './keys.js';
 import { missingOf, normalizeUrl, ProviderRefusal, ProvidersService } from './service.js';
 import { readProviders } from './store.js';

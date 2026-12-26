@@ -71,27 +71,55 @@ export function makeOrigin(shape: ReleaseShape = {}): string {
   );
 }
 
+const ORIGIN_PLACEHOLDER = '__QED_TEST_ORIGIN_URL__';
+
+function readLooseTag(repo: string, tag: string): string {
+  try {
+    return fs.readFileSync(path.join(repo, '.git', 'refs', 'tags', tag), 'utf8').trim();
+  } catch {
+    return tagAt(repo, tag);
+  }
+}
+
 /**
  * The QED folder: a clone of `origin` at v0.1.0 without the tag v0.2.0 (it comes with `fetchTag`), node-pty 1.0.0
  * «installed». `github` — its origin is named as GitHub's URL and git goes to the local folder instead.
+ *
+ * Cached by `(v0.1.0, v0.2.0, github)` via `copyCachedRepo` and patched in-process in `.git/config` so each test
+ * avoids ~11 git spawns while staying 100% isolated with real `protocol.allow=never` and `protocol.file.allow=always`.
  */
 export function makeFolder(origin: string, o: { github?: boolean } = {}): string {
   const dir = path.join(tmp('qed-folder-'), 'qed');
-  sh(path.dirname(dir), 'clone', '-q', origin, dir);
-  sh(dir, 'config', 'user.name', 'qed-test');
-  sh(dir, 'config', 'user.email', 'qed@test.local');
-  sh(dir, 'config', 'core.autocrlf', 'false');
-  sh(dir, 'reset', '-q', '--hard', 'v0.1.0');
-  sh(dir, 'tag', '-d', 'v0.2.0');
-  // A missing test URL rewrite must fail locally, even on a developer machine with network access.
-  sh(dir, 'config', 'protocol.allow', 'never');
-  sh(dir, 'config', 'protocol.file.allow', 'always');
-  put(dir, 'node_modules/@lydell/node-pty/package.json', JSON.stringify({ name: '@lydell/node-pty', version: '1.0.0' }));
-  if (o.github) {
-    const url = 'https://github.com/acme/qed.git';
-    sh(dir, 'remote', 'set-url', 'origin', url);
-    sh(dir, 'config', `url.${origin.replace(/\\/g, '/')}.insteadOf`, url);
-  }
+  const v1 = readLooseTag(origin, 'v0.1.0');
+  const v2 = readLooseTag(origin, 'v0.2.0');
+  const gh = o.github ? 'gh' : 'local';
+  const key = `update-folder:${v1}:${v2}:${gh}`;
+  copyCachedRepo(
+    key,
+    (tpl) => {
+      sh(path.dirname(tpl), 'clone', '-q', origin, tpl);
+      sh(tpl, 'config', 'user.name', 'qed-test');
+      sh(tpl, 'config', 'user.email', 'qed@test.local');
+      sh(tpl, 'config', 'core.autocrlf', 'false');
+      sh(tpl, 'reset', '-q', '--hard', 'v0.1.0');
+      sh(tpl, 'tag', '-d', 'v0.2.0');
+      // A missing test URL rewrite must fail locally, even on a developer machine with network access.
+      sh(tpl, 'config', 'protocol.allow', 'never');
+      sh(tpl, 'config', 'protocol.file.allow', 'always');
+      put(tpl, 'node_modules/@lydell/node-pty/package.json', JSON.stringify({ name: '@lydell/node-pty', version: '1.0.0' }));
+      if (o.github) {
+        const url = 'https://github.com/acme/qed.git';
+        sh(tpl, 'remote', 'set-url', 'origin', url);
+        sh(tpl, 'config', `url.${ORIGIN_PLACEHOLDER}.insteadOf`, url);
+      } else {
+        sh(tpl, 'remote', 'set-url', 'origin', ORIGIN_PLACEHOLDER);
+      }
+    },
+    dir,
+  );
+  const cfgPath = path.join(dir, '.git', 'config');
+  const originUrl = origin.replace(/\\/g, '/');
+  fs.writeFileSync(cfgPath, fs.readFileSync(cfgPath, 'utf8').replaceAll(ORIGIN_PLACEHOLDER, originUrl), 'utf8');
   return dir;
 }
 

@@ -14,7 +14,7 @@ import path from 'node:path';
 import { AGENT_INSTALL_TTL_MS, AGENT_VERSION, type AgentSetupResponse, type DeviceInfo, type DeviceJobStatus, type ErrorResponse, type RemoteStatus, type SessionOriginResponse } from '../../shared/api.js';
 import { DONE_MARKER_RE } from '../../shared/schema.js';
 import { startServer, type RunningServer } from '../serve.js';
-import { testTlsCert } from './_cert-fakes.test.js';
+import { testTlsCert } from './cert-testkit.js';
 import {
   AgentHub,
   dangerReason,

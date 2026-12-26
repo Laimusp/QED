@@ -4,7 +4,8 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { commit, initTestRepo } from './git.js';
+import { commit } from './git.js';
+import { initCachedTestRepo } from '../../test/helpers/repo.js';
 import { inspectTreeAge, isOrphanQedTempName, removeTempPath, removeTempPathSync, RUNTIME_TEMP_NAMES } from './temp.js';
 
 const created: string[] = [];
@@ -110,7 +111,7 @@ describe('removeTempPathSync / removeTempPath / inspectTreeAge', () => {
   it('removes a git repository containing read-only .git/objects and read-only files/dirs (sync and async)', async () => {
     for (const mode of ['sync', 'async'] as const) {
       const repo = makeTmp('qed-temp-git-');
-      initTestRepo(repo);
+      initCachedTestRepo(repo);
       fs.writeFileSync(path.join(repo, 'a.txt'), 'hello\n', 'utf8');
       commit(repo, 'init');
       const roDir = path.join(repo, 'ro-sub');

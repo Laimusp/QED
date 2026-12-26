@@ -66,20 +66,21 @@ export class GitError extends Error {
 }
 
 /** git of PATH, never a `git.exe` of the folder it runs in (`exe.ts`, T-185). */
-export function git(args: string[], cwd: string, opts: { timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}): GitResult {
+export function git(args: string[], cwd: string, opts: { timeoutMs?: number; env?: NodeJS.ProcessEnv; input?: string } = {}): GitResult {
   const r = spawnSync(programPath('git'), args, {
     cwd,
     encoding: 'utf8',
     windowsHide: true,
     timeout: opts.timeoutMs ?? 60_000,
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C.UTF-8', ...opts.env },
+    ...(opts.input !== undefined ? { input: opts.input } : {}),
     maxBuffer: 64 * 1024 * 1024,
   });
   return { code: r.status ?? -1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 }
 
 /** Runs git; throws GitError on non-zero exit; returns trimmed stdout. */
-export function gitOk(args: string[], cwd: string, opts?: { timeoutMs?: number }): string {
+export function gitOk(args: string[], cwd: string, opts?: { timeoutMs?: number; input?: string }): string {
   const r = git(args, cwd, opts);
   if (r.code !== 0) throw new GitError(args, r);
   return r.stdout.trim();
@@ -160,11 +161,9 @@ export function isDirty(cwd: string): boolean {
 /** Changed files vs HEAD (worktree + index) plus untracked, repo-relative with `/`. */
 export function diffNames(cwd: string, base = 'HEAD'): string[] {
   const set = new Set<string>();
-  if (hasCommits(cwd)) {
-    for (const l of git(['diff', '--name-only', base], cwd).stdout.split(/\r?\n/)) if (l.trim()) set.add(l.trim());
-  } else {
-    for (const l of git(['diff', '--name-only', '--cached'], cwd).stdout.split(/\r?\n/)) if (l.trim()) set.add(l.trim());
-  }
+  const diff = git(['diff', '--name-only', base], cwd);
+  const out = diff.code === 0 ? diff.stdout : !hasCommits(cwd) ? git(['diff', '--name-only', '--cached'], cwd).stdout : diff.stdout;
+  for (const l of out.split(/\r?\n/)) if (l.trim()) set.add(l.trim());
   for (const l of git(['ls-files', '--others', '--exclude-standard'], cwd).stdout.split(/\r?\n/)) if (l.trim()) set.add(l.trim());
   return [...set].map((f) => f.replace(/\\/g, '/')).sort();
 }
@@ -178,16 +177,7 @@ export function commit(cwd: string, message: string, paths?: string[], opts: { e
   if (paths && paths.length) gitOk(['add', '--', ...paths], cwd);
   else if (opts.exclude?.length) gitOk(['add', '-A', '--', ':/', ...opts.exclude.map((p) => `:(exclude)${p}`)], cwd);
   else gitOk(['add', '-A'], cwd);
-  const msgFile = path.join(cwd, '.git', `QED_COMMIT_MSG_${process.pid}`);
-  const gitDir = gitOk(['rev-parse', '--git-dir'], cwd);
-  const file = path.isAbsolute(gitDir) ? path.join(gitDir, `QED_COMMIT_MSG_${process.pid}`) : path.join(cwd, gitDir, `QED_COMMIT_MSG_${process.pid}`);
-  fs.writeFileSync(file, message, 'utf8');
-  try {
-    gitOk(['commit', '--quiet', ...gitCommitOptions(), '-F', file], cwd);
-  } finally {
-    fs.rmSync(file, { force: true });
-    fs.rmSync(msgFile, { force: true });
-  }
+  gitOk(['commit', '--quiet', ...gitCommitOptions(), '-F', '-'], cwd, { input: message });
   return gitOk(['rev-parse', 'HEAD'], cwd);
 }
 

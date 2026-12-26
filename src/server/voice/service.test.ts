@@ -9,7 +9,7 @@ import { DEFAULT_VOICE_CHUNKING, DEFAULT_VOICE_HOTKEY, ROUTES, VOICE_KEEP_MS } f
 import { App } from '../app.js';
 import { createRequestHandler } from '../http.js';
 import { audioFormat, maskKey, refusalWords, VOICE_KEEP_MAX, VoiceService } from './service.js';
-import { fakeOpenRouter, fakeProxy, type FakeOpenRouter, type FakeProxy } from './_fakes.test.js';
+import { fakeOpenRouter, fakeProxy, type FakeOpenRouter, type FakeProxy } from './fakes-testkit.js';
 
 describe('the voice input service', () => {
   let dir: string;

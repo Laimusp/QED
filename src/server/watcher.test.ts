@@ -23,21 +23,27 @@ async function until(check: () => boolean, ms: number): Promise<boolean> {
 }
 
 describe('watcher: worktrees of .qed/wt', () => {
+  async function startReady(root: string, onEvent: (e: WatchEvent) => void): Promise<Watcher> {
+    const ready = Promise.withResolvers<void>();
+    const w = startWatcher(root, onEvent, () => {}, () => ready.resolve());
+    watchers.push(w);
+    await ready.promise;
+    return w;
+  }
+
   it('T-150: a worktree let go of (its start refused) gets no late registration — nothing recreates its .qed folders; addCheckout follows it again', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-watch-'));
     made.push(root);
     fs.mkdirSync(path.join(root, '.qed', 'tasks'), { recursive: true });
-    const w = startWatcher(root, () => {});
-    watchers.push(w);
-    await sleep(300); // chokidar is up
+    const w = await startReady(root, () => {});
     const wt = (id: string) => path.join(root, '.qed', 'wt', id);
     // a fresh worktree as `git worktree add` leaves it: `.qed/` without the folders of sessions and records
     for (const id of ['T-003', 'T-004']) fs.mkdirSync(path.join(wt(id), '.qed'), { recursive: true });
     w.dropCheckout(wt('T-003'));
     // the other one is registered from its addDir: the watcher makes and follows its folders
     expect(await until(() => fs.existsSync(path.join(wt('T-004'), '.qed', 'sessions')), 3000)).toBe(true);
-    // the addDir retries run for 2 s: the one let go of stays as it was
-    await sleep(2300);
+    // several 100 ms poll ticks pass: the one let go of stays untouched
+    await sleep(400);
     expect(fs.readdirSync(path.join(wt('T-003'), '.qed'))).toEqual([]);
     // the same task started again: followed as usual
     w.addCheckout(wt('T-003'));
@@ -51,9 +57,7 @@ describe('watcher: worktrees of .qed/wt', () => {
     made.push(root);
     fs.mkdirSync(path.join(root, '.qed', 'tasks'), { recursive: true });
     const events: WatchEvent[] = [];
-    const w = startWatcher(root, (e) => void events.push(e));
-    watchers.push(w);
-    await sleep(300); // chokidar is up
+    await startReady(root, (e) => void events.push(e));
     // what `git worktree add` leaves while it checks out: `.git` pointing to its folder, `locked` there, `.qed/` early
     const wt = path.join(root, '.qed', 'wt', 'T-007');
     const gitdir = path.join(root, 'git-wt', 'T-007');
@@ -62,9 +66,9 @@ describe('watcher: worktrees of .qed/wt', () => {
     fs.mkdirSync(path.join(wt, '.qed', 'tasks'), { recursive: true });
     fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${gitdir}\n`);
     expect(worktreeFilling(wt)).toBe(true);
-    await sleep(500);
+    await sleep(250);
     for (let i = 1; i <= 5; i++) fs.writeFileSync(path.join(wt, '.qed', 'tasks', `T-00${i}.md`), `карточка ${i}\n`);
-    await sleep(800);
+    await sleep(350);
     expect(events.filter((e) => e.kind === 'task')).toEqual([]);
     expect(events.filter((e) => e.kind === 'worktree')).toEqual([]);
     // git is over: followed, one event for the full state
@@ -73,7 +77,7 @@ describe('watcher: worktrees of .qed/wt', () => {
     expect(await until(() => events.some((e) => e.kind === 'worktree'), 3000)).toBe(true);
     expect(events.filter((e) => e.kind === 'worktree')).toEqual([{ kind: 'worktree', event: 'addDir', path: wt, checkout: root }]);
     // from now its cards are followed
-    await sleep(300);
+    await sleep(200);
     fs.writeFileSync(path.join(wt, '.qed', 'tasks', 'T-001.md'), 'карточка 1 — правка\n');
     expect(await until(() => events.some((e) => e.kind === 'task' && e.checkout === wt), 3000)).toBe(true);
     expect(events.filter((e) => e.kind === 'task').every((e) => e.event === 'change')).toBe(true);

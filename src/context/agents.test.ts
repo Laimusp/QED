@@ -17,9 +17,6 @@ const SAMPLE = fs.readFileSync(path.resolve(here, '../../fixtures/hooks/subagent
 const SAMPLE_SID = 'dddddddd-0000-4000-8000-000000500072';
 const PTY = '9e9e9e9e-0000-4000-8000-000000000046';
 
-// The tests may run inside a QED task session: its QED_ variables must not leak into the commands spawned here.
-for (const k of Object.keys(process.env)) if (k.startsWith('QED_')) delete process.env[k];
-
 /** The sample with `n` rows (copies of its one agent). */
 function withRows(n: number): string {
   const j = JSON.parse(SAMPLE) as { tasks: Array<Record<string, unknown>> };

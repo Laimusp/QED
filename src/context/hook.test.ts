@@ -46,13 +46,9 @@ import {
   stopFailureMessage,
   stopReason,
 } from './hook.js';
-import { SID, SID2, commitAt, fixtureRepo, hookPayload, makeRecord, taskWorktree, tmpDir } from './_helpers.test.js';
+import { SID, SID2, commitAt, fixtureRepo, hookPayload, makeRecord, taskWorktree, tmpDir } from './helpers-testkit.js';
 
 const ASK = 'Посмотрел кэш: TTL сейчас 30 с. Какой срок жизни ставим — 60 с, как в задаче?';
-
-// The tests often run inside a QED task session: its QED_SESSION, inherited by the hooks spawned here, would make each
-// of them a nested run (`isNestedRun`), and a nested run stays silent.
-for (const k of Object.keys(process.env)) if (k.startsWith('QED_')) delete process.env[k];
 
 /** Collects POST /hook bodies on a free port while `fn` runs. */
 async function withHookServer(fn: (port: number) => Promise<void>): Promise<Array<Record<string, unknown>>> {

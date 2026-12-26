@@ -75,9 +75,11 @@ export interface RecordTextOptions {
 }
 
 export const EVIDENCE_TEST_OK = 'test: node -e "process.exit(0)" → exit 0 · ok';
+/** Fast in-process verified evidence (checked by `validate --run` without spawning `cmd.exe + node.exe`). */
+export const EVIDENCE_DOC_OK = 'doc: .qed/INDEX.md — QED';
 
 export function bodyFor(cls: 0 | 1 | 2, evidence?: string[]): string {
-  const ev = (evidence ?? (cls === 0 ? [EVIDENCE_TEST_OK] : [EVIDENCE_TEST_OK, 'code: src/a.ts:1@HEAD'])).join('\n');
+  const ev = (evidence ?? (cls === 0 ? [EVIDENCE_DOC_OK] : [EVIDENCE_DOC_OK, 'code: src/a.ts:1@HEAD'])).join('\n');
   if (cls === 0) return `## Решение\nMap с TTL 60 с внутри процесса.\n\n## На чём стоит\n- факт: один процесс приложения (код)\n\n## Доказательства\n${ev}\n\n## Опирался на\nнет\n`;
   const spike = cls === 2 ? '## Эксперимент\nПрогнали 1000 запросов, бюджет 30 минут: очередь не растёт.\n\n' : '';
   return [

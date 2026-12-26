@@ -10,9 +10,7 @@ import type { LinkWaitResponse } from '../shared/api.js';
 import { START_NOW_NOTE, START_TIMER_NOTE, appendNote, type Task } from '../shared/schema.js';
 import { readSession, readTask, writeSession, writeTask } from '../shared/store.js';
 import { LINK_WAIT_SEC, holdsForLinks, linksFailedNotice, linksPendingNote, linksSlowNotice, openDependencyRefs, runHook } from './hook.js';
-import { SID, fixtureRepo, hookPayload, makeRecord } from './_helpers.test.js';
-
-for (const k of Object.keys(process.env)) if (k.startsWith('QED_')) delete process.env[k];
+import { SID, fixtureRepo, hookPayload, makeRecord } from './helpers-testkit.js';
 
 interface Board {
   port: number;

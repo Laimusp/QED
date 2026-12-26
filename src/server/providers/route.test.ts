@@ -9,7 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { PROFILE_ID_RE, providerModelProfileId, providerModelProfiles } from '../../shared/api.js';
-import { fakeService, type FakeService } from './_fakes.test.js';
+import { fakeService, type FakeService } from './fakes-testkit.js';
 import { readEndpoints } from './catalog.js';
 import { freshNotes, RETIRED_NOTES, SERVICES } from './known.js';
 import { fileKeyStore } from './keys.js';
@@ -197,38 +197,74 @@ describe('a known service: the key by one request, the suppliers, the route (T-1
 describe('models.dev never holds a request long (T-141)', () => {
   let server: http.Server;
   let url: string;
-  let delay = 0;
   let served = 0;
+  let nextResponse: { payload: unknown; gate: Promise<void>; requested: () => void } | null = null;
 
   beforeAll(async () => {
     server = http.createServer((_req, res) => {
       served++;
-      setTimeout(() => {
+      const current = nextResponse;
+      current?.requested();
+      void (current?.gate ?? Promise.resolve()).then(() => {
+        if (res.writableEnded) return;
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ openrouter: { models: {} } }));
-      }, delay);
+        res.end(JSON.stringify(current?.payload ?? { openrouter: { models: {} } }));
+      });
     });
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
     url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api.json`;
   });
 
   afterAll(async () => {
+    server.closeAllConnections();
     await new Promise<void>((r) => server.close(() => r()));
+  });
+
+  function holdResponse(payload: unknown) {
+    const requested = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    let released = false;
+    nextResponse = { payload, gate: gate.promise, requested: () => requested.resolve() };
+    return {
+      requested: requested.promise,
+      get released() {
+        return released;
+      },
+      release() {
+        released = true;
+        gate.resolve();
+      },
+    };
+  }
+
+  const devPayload = (output: number) => ({
+    openrouter: {
+      models: {
+        'deepseek-v4-flash': { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', limit: { context: 1048576, output } },
+      },
+    },
   });
 
   it('no copy yet: the first list waits a moment, goes on without it; the copy comes later and is kept', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-dev-'));
     const fake = await fakeService('anthropic');
+    const held = holdResponse(devPayload(65536));
     try {
       const svc = new ProvidersService({ settingsFile: path.join(home, 'settings.json'), log: () => undefined, keys: fileKeyStore(path.join(home, 'k.json')), env: { QED_HOME: home }, modelsDevUrl: url, modelsDevWaitMs: 50, cacheWaitMs: 1 });
-      delay = 400;
-      const t = Date.now();
       const r = await svc.connect({ base_url: fake.base, key: fake.key });
-      expect(Date.now() - t).toBeLessThan(350);
+      // connect() returned while models.dev HTTP response is still held — no wall-clock assumption needed
+      expect(held.released).toBe(false);
+      await held.requested;
       expect(r.lines.some((l) => l.startsWith('моделей в списке: 2'))).toBe(true);
-      await new Promise((res) => setTimeout(res, 500));
-      expect(fs.existsSync(path.join(home, 'models-dev.json'))).toBe(true);
+      const beforeModel = (await svc.catalog(r.provider.id)).models.find((m) => m.id === 'deepseek-v4-flash');
+      expect(beforeModel?.output).toBeNull();
+
+      held.release();
+      const copy = path.join(home, 'models-dev.json');
+      await expect.poll(() => fs.existsSync(copy), { timeout: 5_000 }).toBe(true);
+      await expect.poll(async () => (await svc.catalog(r.provider.id, true)).models.find((m) => m.id === 'deepseek-v4-flash')?.output, { timeout: 5_000 }).toBe(65536);
     } finally {
+      held.release();
       await fake.close();
     }
   });
@@ -236,21 +272,27 @@ describe('models.dev never holds a request long (T-141)', () => {
   it('an old copy answers at once; a new one comes in the background', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-dev-'));
     const fake = await fakeService('anthropic');
+    const held = holdResponse(devPayload(65536));
     try {
       const copy = path.join(home, 'models-dev.json');
-      fs.writeFileSync(copy, JSON.stringify({ old: { models: {} } }));
+      fs.writeFileSync(copy, JSON.stringify(devPayload(16384)));
       const old = (Date.now() - 3 * 24 * 3600_000) / 1000;
       fs.utimesSync(copy, old, old);
-      const svc = new ProvidersService({ settingsFile: path.join(home, 'settings.json'), log: () => undefined, keys: fileKeyStore(path.join(home, 'k.json')), env: { QED_HOME: home }, modelsDevUrl: url, modelsDevWaitMs: 5_000, cacheWaitMs: 1 });
+      const svc = new ProvidersService({ settingsFile: path.join(home, 'settings.json'), log: () => undefined, keys: fileKeyStore(path.join(home, 'k.json')), env: { QED_HOME: home }, modelsDevUrl: url, modelsDevWaitMs: 30_000, cacheWaitMs: 1 });
       const before = served;
-      delay = 600;
-      const t = Date.now();
-      await svc.connect({ base_url: fake.base, key: fake.key });
-      expect(Date.now() - t).toBeLessThan(400);
-      await new Promise((res) => setTimeout(res, 800));
+      const r = await svc.connect({ base_url: fake.base, key: fake.key });
+      // Even with a 30 s wait budget, connect() returns immediately from the stale file while HTTP is still held
+      expect(held.released).toBe(false);
+      await held.requested;
       expect(served).toBe(before + 1);
-      expect(fs.statSync(copy).mtimeMs).toBeGreaterThan(old * 1000 + 1000);
+      const fromStale = await svc.addModel(r.provider.id, { model: 'deepseek-v4-flash' });
+      expect(fromStale.models.find((m) => m.id === 'deepseek-v4-flash')?.output).toBe(16384);
+
+      held.release();
+      await expect.poll(() => fs.statSync(copy).mtimeMs, { timeout: 5_000 }).toBeGreaterThan(old * 1000 + 1000);
+      await expect.poll(async () => (await svc.catalog(r.provider.id, true)).models.find((m) => m.id === 'deepseek-v4-flash')?.output, { timeout: 5_000 }).toBe(65536);
     } finally {
+      held.release();
       await fake.close();
     }
   });

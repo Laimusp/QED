@@ -9,9 +9,10 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  static:
+    name: Статика, UI и сборка
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,6 +26,26 @@ jobs:
       - run: npm ci --include=dev --no-audit --no-fund
       - run: npm run typecheck
       - run: npm exec -- tsc -p ui/tsconfig.json --noEmit
-      - run: npm test -- --maxWorkers=2
-      - run: npm exec -- vitest run --config ui/vitest.config.ts --maxWorkers=2
+      - run: npm exec -- vitest run --config ui/vitest.config.ts --maxWorkers=4
       - run: npm run build
+
+  backend:
+    name: Тесты (${{ matrix.shard }}/4)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --include=dev --no-audit --no-fund
+      - name: Сборка CLI для тестов
+        run: npm exec -- tsc -p tsconfig.json
+      - run: npm test -- --shard=${{ matrix.shard }}/4 --maxWorkers=3

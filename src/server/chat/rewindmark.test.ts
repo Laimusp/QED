@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { Journal, SESSION, tmpDir } from './_lines.test.js';
+import { Journal, SESSION, tmpDir } from './lines-testkit.js';
 import { MARK_TAIL_BYTES, keepRewindMark, rewindMark, writeRewindMark } from './rewindmark.js';
 
 const lastPrompt = (leafUuid: string | null, extra: Record<string, unknown> = {}) => JSON.stringify({ type: 'last-prompt', lastPrompt: 'два', leafUuid, sessionId: SESSION, ...extra });

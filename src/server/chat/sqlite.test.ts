@@ -47,11 +47,31 @@ describe('readDb (T-309): a SQLite base of the chat read in a process of its own
 
   it('two reads run at once, the next ones wait their turn', async () => {
     const forever = 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c';
-    const t0 = Date.now();
-    const all = await Promise.all([1, 2, 3, 4].map(() => readDb({ mode: 'query', file, sql: forever }, 600)));
-    expect(all.every((r) => !r.ok && r.error.startsWith('чтение базы шло дольше'))).toBe(true);
-    // four reads of 0.6 s by two at a time: two rounds at least
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(1150);
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const order: string[] = [];
+    const p1 = readDb({ mode: 'query', file, sql: forever }, 30_000, c1.signal).then((r) => (order.push('slow1'), r));
+    const p2 = readDb({ mode: 'query', file, sql: forever }, 30_000, c2.signal).then((r) => (order.push('slow2'), r));
+    // Both concurrency slots are synchronously occupied: fast queries 3 and 4 must wait in the queue.
+    const p3 = readDb({ mode: 'query', file, sql: 'SELECT s FROM t' }, 30_000).then((r) => (order.push('fast3'), r));
+    const p4 = readDb({ mode: 'query', file, sql: 'SELECT s FROM t' }, 30_000).then((r) => (order.push('fast4'), r));
+    try {
+      await new Promise((r) => setTimeout(r, 150));
+      expect(order).toEqual([]);
+      // Releasing slot 1 lets queued fast queries 3 and 4 run in order while slow2 still occupies slot 2.
+      c1.abort();
+      const [r1, r3, r4] = await Promise.all([p1, p3, p4]);
+      expect(r1).toEqual({ ok: false, error: 'чтение базы отменено' });
+      expect(r3.ok).toBe(true);
+      expect(r4.ok).toBe(true);
+      expect(order).toEqual(['slow1', 'fast3', 'fast4']);
+    } finally {
+      c1.abort();
+      c2.abort();
+    }
+    const r2 = await p2;
+    expect(r2).toEqual({ ok: false, error: 'чтение базы отменено' });
+    expect(order).toEqual(['slow1', 'fast3', 'fast4', 'slow2']);
   });
 
   it('a file that is gone or no base — why, for a person', async () => {

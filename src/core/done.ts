@@ -1074,7 +1074,6 @@ function doneBody(root: string, taskId: string, opts: DoneOptions, release: () =
     }),
   );
   if (violations.length) refuse(json, violations);
-  warnings.push(...flattenWarnings(records.map((r) => ({ id: r.id, warnings: recordWarnings(r, { root }) }))));
   const active = records.filter((r) => ACTIVE.has(r.status));
   if (active.length === 0) {
     const have = records.map((r) => `${r.id} ${RECORD_STATUS_LABEL[r.status]}`).join(', ');
@@ -1084,6 +1083,23 @@ function doneBody(root: string, taskId: string, opts: DoneOptions, release: () =
   // 3. class: max(records) ≥ detected; in the main checkout without a branch — by what the task changed (T-116)
   const scope = info.isGit && !info.inWorktree && opts.commit !== false && !work ? mainScope(root, taskId) : null;
   const det = work ? classifyFiles(work.files, loadConfig(root)) : scope ? classifyFiles(scope.code, loadConfig(root)) : classify(root, { info });
+  const warnChanged =
+    !work && !scope
+      ? !info.isGit || (info.inWorktree && info.branch !== `qed/${taskId}`)
+        ? null
+        : info.inWorktree || det.files.length
+          ? det.files
+          : null
+      : undefined;
+  const warnMain = info.mainRoot ?? root;
+  warnings.push(
+    ...flattenWarnings(
+      records.map((r) => ({
+        id: r.id,
+        warnings: recordWarnings(r, { root, mainRoot: warnMain, getTask: (id) => (id === taskId ? task0 : readTask(root, id)), ...(warnChanged !== undefined ? { changed: warnChanged } : {}) }),
+      })),
+    ),
+  );
   const recClass = Math.max(...active.map((r) => r.class));
   if (recClass < det.class) {
     refuse(json, [
@@ -1128,7 +1144,7 @@ function doneBody(root: string, taskId: string, opts: DoneOptions, release: () =
   const oldEntry = direct ? git(['ls-files', '--stage', '--', cardPath], root) : null;
   if (oldEntry && oldEntry.code !== 0) throw new GitError(['ls-files'], oldEntry);
   let task = opts.requestGeneration ? prepareClose(root, closed, opts.requestGeneration) : writeTask(root, closed);
-  const coordMain = mainCheckoutOf(root);
+  const coordMain = info.mainRoot ?? root;
   const clearPlan = () => {
     removePlan(coordMain, taskId);
     removeTold(coordMain, taskId);

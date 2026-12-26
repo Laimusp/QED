@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { commit, initTestRepo } from '../../src/shared/git.js';
+import { commit } from '../../src/shared/git.js';
+import { initCachedTestRepo } from './repo.js';
 import { isAllowedTeardownTempPath, makeTempDir } from './temp.js';
 
 let suiteDir = '';
@@ -30,12 +31,12 @@ describe('test/helpers/temp + test/setup/temp lifecycle (T-392)', () => {
   });
 
   it('cleans git repos with read-only objects created via makeTempDir and direct fs.mkdtempSync after the test', () => {
-    initTestRepo(lastTestDir);
+    initCachedTestRepo(lastTestDir);
     fs.writeFileSync(path.join(lastTestDir, 'a.txt'), '1\n', 'utf8');
     commit(lastTestDir, 'init');
 
     directDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-helper-direct-'));
-    initTestRepo(directDir);
+    initCachedTestRepo(directDir);
     fs.writeFileSync(path.join(directDir, 'b.txt'), '2\n', 'utf8');
     commit(directDir, 'init');
 

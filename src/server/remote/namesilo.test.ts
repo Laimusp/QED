@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DnsApiError, DnsChallenge, systemNsLookup, unquote } from './dns.js';
 import { DNS_MAX_WAIT_MS, DNS_POLL_MS, DNS_SETTLE_MS, NAMESILO, NAMESILO_TTL, NameSiloApi, NameSiloError, isNameSiloKey, nameSiloText } from './namesilo.js';
-import { Clock, FakeNameSilo, fetchFailed, startDnsServer, type DnsServer } from './_cert-fakes.test.js';
+import { Clock, FakeNameSilo, fetchFailed, startDnsServer, type DnsServer } from './cert-testkit.js';
 
 const ZONE = 'example.com';
 const FQDN = '_acme-challenge.qed.example.com';

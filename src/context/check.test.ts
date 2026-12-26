@@ -4,7 +4,7 @@ import path from 'node:path';
 import { ValidationFailure, buildProgram } from '../cli.js';
 import { readTask, writeTask } from '../shared/store.js';
 import { type CheckItem, checkRepo, renderCheck } from './check.js';
-import { commitAt, fixtureRepo, makeRecord, taskWorktree } from './_helpers.test.js';
+import { commitAt, fixtureRepo, makeRecord, taskWorktree } from './helpers-testkit.js';
 
 const NOW = new Date('2026-10-21T12:00:00+03:00');
 const kind = (items: CheckItem[], k: CheckItem['kind']) => items.filter((x) => x.kind === k);

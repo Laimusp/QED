@@ -68,9 +68,11 @@ import { isLiveState } from './graph.js';
 import { ModelsService, parseModels } from './models.js';
 import { readProjects } from './projects.js';
 import type { FolderPicker, PickOptions, PickResult } from './picker.js';
+import type { PtyManager } from './pty.js';
 import type { Runner } from './runner.js';
 import { resolveServeRoot, startServer, type RunningServer } from './serve.js';
 import { copyCachedRepo } from '../../test/helpers/repo.js';
+import { FakePty } from './chat-testkit.js';
 import {
   FIXTURES,
   FAKE_CLAUDE,
@@ -96,6 +98,7 @@ describe('qed serve (HTTP + WS)', () => {
   let base: string;
   let fake: Fake;
   let picker: FakePicker;
+  let pty: FakePty;
   const logs: string[] = [];
   const conns: Conn[] = [];
   const savedEnv = { ...process.env };
@@ -124,10 +127,12 @@ describe('qed serve (HTTP + WS)', () => {
     root = makeRepo('qed-сервер-');
     fake = fakeRunner();
     picker = fakePicker();
+    pty = new FakePty();
     srv = await startServer({
       root,
       port: 0,
       runner: fake,
+      pty: pty as unknown as PtyManager,
       staticDir: path.join(root, 'no-ui'),
       recentFile: path.join(root, 'recent.json'),
       // outside the repo: a test that writes it must not show up in git status of the fixture
@@ -511,103 +516,6 @@ human_reviewed: false
     await c.waitFor((m): m is Extract<ServerMessage, { type: 'session-removed' }> => m.type === 'session-removed' && m.id === sid);
   });
 
-  it('POST /api/sessions: spawns claude (fake) in a pty, one live pty per task, attach/resize/kill', async () => {
-    process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
-    process.env.QED_FAKE_SLEEP_MS = '15000';
-    const c = await ws();
-    await c.waitFor(isType('state'));
-    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002', cols: 100, rows: 30 });
-    expect(r.status).toBe(201);
-    const s = r.body.session;
-    expect(s).toMatchObject({ task: 'T-002', state: 'starting', cwd: root, cols: 100, rows: 30, worktree: false });
-    expect(fake.calls.at(-1)).toEqual(['start', 'T-002', '--session', s.session_id, '--json', '--repo', root]);
-    expect(readTask(root, 'T-002').sessions).toContain(s.session_id);
-    expect(readSession(root, s.session_id)).toMatchObject({ session_id: s.session_id, task: 'T-002', state: 'starting', cwd: root });
-    // pid arrives asynchronously on Windows (ConPTY connect) → a second `session` message carries it
-    const withPid = await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === s.session_id && (m.session.pid ?? 0) > 0);
-    expect(withPid.session.pid).toBeGreaterThan(0);
-    expect(readSession(root, s.session_id)!.pid).toBe(withPid.session.pid);
-    // one live pty per task
-    const again = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002' });
-    expect(again.status).toBe(200);
-    expect(again.body.session.session_id).toBe(s.session_id);
-    // B8: /clear inside the pty session ends nothing — the hook says ended/clear, the server keeps the tab alive
-    await api(base, 'POST', '/hook', { event: 'session-end', session_id: s.session_id, task: 'T-002', cwd: root, payload: { reason: 'clear' }, state: 'ended' });
-    const stClear = await api<AppState>(base, 'GET', '/api/state');
-    const afterClear = stClear.body.sessions.find((x) => x.session_id === s.session_id)!;
-    expect(afterClear.state).toBe('waiting');
-    expect(afterClear.end_reason).toBeUndefined();
-    expect(afterClear.ended).toBeUndefined();
-    expect(srv.app.pty.isLive(s.session_id)).toBe(true);
-    // attach → scrollback, then live frames (ConPTY init sequences arrive at once)
-    c.send({ type: 'attach', session: s.session_id });
-    const sb = await c.waitFor(isType('term-scrollback'));
-    expect(sb.session).toBe(s.session_id);
-    // a second client sees the same stream
-    const c2 = await ws();
-    await c2.waitFor(isType('state'));
-    c2.send({ type: 'attach', session: s.session_id });
-    await c2.waitFor(isType('term-scrollback'));
-    c2.send({ type: 'input', session: s.session_id, data: '' });
-    // resize via REST and via WS
-    const rs = await api<CreateSessionResponse>(base, 'POST', `/api/sessions/${s.session_id}/resize`, { cols: 132, rows: 40 });
-    expect(rs.body.session).toMatchObject({ cols: 132, rows: 40 });
-    c.send({ type: 'resize', session: s.session_id, cols: 90, rows: 20 });
-    await new Promise((res) => setTimeout(res, 100));
-    expect(srv.app.sessions.get(s.session_id)).toMatchObject({ cols: 90, rows: 20 });
-    // the same size again (every attach sends it) does not touch the pty: the in-box ConPTY would repaint the screen
-    const resizeSpy = vi.spyOn(srv.app.pty, 'resize');
-    c.send({ type: 'resize', session: s.session_id, cols: 90, rows: 20 });
-    await api(base, 'POST', `/api/sessions/${s.session_id}/resize`, { cols: 90, rows: 20 });
-    await new Promise((res) => setTimeout(res, 100));
-    expect(resizeSpy).not.toHaveBeenCalled();
-    c.send({ type: 'resize', session: s.session_id, cols: 91, rows: 20 });
-    await new Promise((res) => setTimeout(res, 100));
-    expect(resizeSpy).toHaveBeenCalledTimes(1);
-    resizeSpy.mockRestore();
-    expect((await api(base, 'POST', `/api/sessions/${s.session_id}/resize`, { cols: 0, rows: 5 })).status).toBe(400);
-    // a client that drops mid-stream does not hurt the others
-    c2.ws.terminate();
-    // kill
-    const del = await api<CreateSessionResponse>(base, 'DELETE', `/api/sessions/${s.session_id}`);
-    expect(del.status).toBe(200);
-    expect(del.body.session.state).toBe('ended');
-    await c.waitFor((m): m is Extract<ServerMessage, { type: 'session-removed' }> => m.type === 'session-removed' && m.id === s.session_id);
-    expect(readSession(root, s.session_id)).toMatchObject({ state: 'ended', end_reason: 'killed' });
-    const st = await api<AppState>(base, 'GET', '/api/state');
-    expect(st.body.sessions.some((x) => x.session_id === s.session_id)).toBe(false);
-    expect((await api(base, 'DELETE', `/api/sessions/${s.session_id}`)).status).toBe(404);
-  });
-
-  it('natural exit: term frames carry the output, session ends with exit_code 0 and the file follows', async () => {
-    process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
-    process.env.QED_FAKE_SLEEP_MS = '0';
-    const c = await ws();
-    await c.waitFor(isType('state'));
-    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002', cols: 400, rows: 30, prompt: 'привет' });
-    expect(r.status, r.text).toBe(201);
-    const id = r.body.session.session_id;
-    c.send({ type: 'attach', session: id });
-    const sb = await c.waitFor(isType('term-scrollback'));
-    const ended = await c.waitFor(
-      (m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && (m.session.state === 'ended' || m.session.state === 'crashed'),
-    );
-    expect(ended.session, JSON.stringify(ended.session)).toMatchObject({ state: 'ended', exit_code: 0, end_reason: 'exit' });
-    const frames = c.all.filter((m): m is Extract<ServerMessage, { type: 'term' }> => m.type === 'term' && m.session === id);
-    const text = strip(Buffer.from(sb.data, 'base64').toString('utf8') + frames.map((f) => Buffer.from(f.data, 'base64').toString('utf8')).join(''));
-    expect(text).toContain('fake claude: done');
-    const file = readSession(root, id)!;
-    expect(file).toMatchObject({ state: 'ended', end_reason: 'exit' });
-    expect('exit_code' in file).toBe(false); // SessionFile carries no exit_code (schema.ts)
-    expect((await api<AppState>(base, 'GET', '/api/state')).body.sessions.find((s) => s.session_id === id)!.state).toBe('ended');
-    // scrollback of an ended session is still readable after attach
-    const c2 = await ws();
-    await c2.waitFor(isType('state'));
-    c2.send({ type: 'attach', session: id });
-    expect(strip(Buffer.from((await c2.waitFor(isType('term-scrollback'))).data, 'base64').toString('utf8'))).toContain('fake claude: done');
-    await api(base, 'DELETE', `/api/sessions/${id}`);
-  });
-
   it('POST /api/diag writes the board’s stall events to ~/.qed/diag.jsonl (QED_HOME), the rest is dropped', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-home-'));
     process.env.QED_HOME = home;
@@ -655,76 +563,17 @@ human_reviewed: false
     expect(lines[4]).toEqual({ kind: 'wake', at: '2026-11-17T05:00:00.000Z', ms: 640, what: 'hidden 312s socket open spare', from: 'board' });
   });
 
-  it('claude not found → 500, session crashed, toast; DELETE keeps it crashed in the file (R11)', async () => {
-    process.env.QED_CLAUDE_BIN = WIN ? 'C:\\nonexistent\\claude.exe' : '/nonexistent/claude';
-    const c = await ws();
-    await c.waitFor(isType('state'));
-    const r = await api<ErrorResponse>(base, 'POST', '/api/sessions', { task: 'T-002' });
-    expect(r.status).toBe(500);
-    expect(r.body.error).toMatch(/^T-002 «Кэш ответов API»: Claude Code не запустился — /);
-    if (WIN) expect(r.body.error).toBe('T-002 «Кэш ответов API»: Claude Code не запустился — файл не найден: C:\\nonexistent\\claude.exe');
-    const toast = await c.waitFor((m): m is Extract<ServerMessage, { type: 'toast' }> => m.type === 'toast' && m.level === 'error');
-    expect(toast.message).toBe(r.body.error);
-    const st = await api<AppState>(base, 'GET', '/api/state');
-    const crashed = st.body.sessions.find((s) => s.task === 'T-002' && s.state === 'crashed')!;
-    expect(crashed.end_reason).toMatch(/^Claude Code не запустился: /);
-    expect(readSession(root, crashed.session_id)!.state).toBe('crashed');
-    const del = await api<CreateSessionResponse>(base, 'DELETE', `/api/sessions/${crashed.session_id}`);
-    expect(del.body.session.state).toBe('crashed');
-    expect(readSession(root, crashed.session_id)).toMatchObject({ state: 'crashed', end_reason: crashed.end_reason });
-  });
-
-  it.skipIf(!WIN)('QED_PTY_CMD replaces the claude command line (cmd.exe echo)', async () => {
-    process.env.QED_PTY_CMD = 'cmd.exe';
-    process.env.QED_PTY_ARGS = JSON.stringify(['/c', 'echo PTYCMD_OK']);
-    const c = await ws();
-    await c.waitFor(isType('state'));
-    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002' });
-    expect(r.status).toBe(201);
-    const id = r.body.session.session_id;
-    await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.state === 'ended');
-    expect(strip(srv.app.pty.scrollback(id).toString('utf8'))).toContain('PTYCMD_OK');
-    await api(base, 'DELETE', `/api/sessions/${id}`);
-  });
-
-  it('R6: the pty does not inherit Claude Code nesting markers (CLAUDECODE, CLAUDE_CODE_SESSION_ID, QED_HOOK_SKIP) nor Windows Terminal ones; user config stays', async () => {
-    process.env.CLAUDECODE = '1';
-    process.env.CLAUDE_CODE_SESSION_ID = 'parent-session';
-    process.env.QED_HOOK_SKIP = '1';
-    process.env.CLAUDE_CODE_EFFORT_LEVEL = 'high';
-    // a server started from a Windows Terminal tab: Claude in its sessions must not think it runs there
-    process.env.WT_SESSION = '0c1d2e3f-wt';
-    process.env.WT_PROFILE_ID = '{61c54bbd-c2c6-5271-96e7-009a87ff44bf}';
-    process.env.QED_PTY_CMD = process.execPath;
-    process.env.QED_PTY_ARGS = JSON.stringify([
-      '-e',
-      "const e=process.env;process.stdout.write('ENV CC='+(e.CLAUDECODE??'none')+' SID='+(e.CLAUDE_CODE_SESSION_ID??'none')+' SKIP='+(e.QED_HOOK_SKIP??'none')+' EFFORT='+(e.CLAUDE_CODE_EFFORT_LEVEL??'none')+' WT='+(e.WT_SESSION??'none')+'/'+(e.WT_PROFILE_ID??'none')+' TASK='+e.QED_TASK+' END')",
-    ]);
-    const c = await ws();
-    await c.waitFor(isType('state'));
-    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002', cols: 400, rows: 30 });
-    expect(r.status, r.text).toBe(201);
-    const id = r.body.session.session_id;
-    await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.state === 'ended');
-    expect(strip(srv.app.pty.scrollback(id).toString('utf8'))).toContain('ENV CC=none SID=none SKIP=none EFFORT=high WT=none/none TASK=T-002 END');
-    await api(base, 'DELETE', `/api/sessions/${id}`);
-  });
-
   it('settings: GET shows the inherited effort, PATCH saves the choice, the next session runs with it in CLAUDE_CODE_EFFORT_LEVEL', async () => {
     const file = srv.app.settingsFile;
+    process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
     process.env.CLAUDE_CODE_EFFORT_LEVEL = 'max'; // what the owner's Windows environment pins
-    process.env.QED_PTY_CMD = process.execPath;
-    process.env.QED_PTY_ARGS = JSON.stringify(['-e', "process.stdout.write('EFFORT='+(process.env.CLAUDE_CODE_EFFORT_LEVEL??'none')+' END')"]);
-    const c = await ws();
-    await c.waitFor(isType('state'));
     const effortOfNewSession = async (): Promise<string> => {
       const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002', cols: 200, rows: 30 });
       expect(r.status, r.text).toBe(201);
       const id = r.body.session.session_id;
-      await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.state === 'ended');
-      const out = strip(srv.app.pty.scrollback(id).toString('utf8'));
+      const env = pty.spawned.at(-1)!.env;
       await api(base, 'DELETE', `/api/sessions/${id}`);
-      return /EFFORT=(\S+) END/.exec(out)?.[1] ?? `нет строки в выводе: ${out}`;
+      return env.CLAUDE_CODE_EFFORT_LEVEL ?? 'none';
     };
     // the fixture's config.yaml has no link_* keys: linking takes the defaults (opus, medium) while nothing is chosen
     const LINK = { model: 'opus', effort: 'medium' };
@@ -1347,4 +1196,200 @@ human_reviewed: false
     await api(base, 'DELETE', `/api/sessions/${opened.body.session.session_id}`);
   }
 
+});
+
+describe('qed serve (HTTP + WS): real ConPTY lifecycle and env', () => {
+  let root: string;
+  let srv: RunningServer;
+  let base: string;
+  let fake: Fake;
+  const conns: Conn[] = [];
+  const savedEnv = { ...process.env };
+  const ENV_KEYS = ['QED_CLAUDE_BIN', 'QED_FAKE_SLEEP_MS', 'QED_PTY_CMD', 'QED_PTY_ARGS', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'QED_HOOK_SKIP', 'CLAUDE_CODE_EFFORT_LEVEL', 'WT_SESSION', 'WT_PROFILE_ID'];
+
+  beforeAll(async () => {
+    root = makeRepo('qed-pty-сервер-');
+    fake = fakeRunner();
+    srv = await startServer({
+      root,
+      port: 0,
+      runner: fake,
+      staticDir: null,
+      recentFile: path.join(root, 'recent.json'),
+      settingsFile: path.join(path.dirname(root), `${path.basename(root)}-settings.json`),
+      log: () => {},
+      watch: false,
+    });
+    base = srv.url;
+  });
+
+  afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  });
+
+  afterAll(async () => {
+    for (const c of conns) c.close();
+    await srv.close();
+  });
+
+  async function ws(): Promise<Conn> {
+    const c = await connect(`${base.replace('http', 'ws')}/ws`);
+    conns.push(c);
+    return c;
+  }
+
+  it('POST /api/sessions: spawns claude (fake) in a pty, one live pty per task, attach/resize/kill', async () => {
+    process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
+    process.env.QED_FAKE_SLEEP_MS = '15000';
+    const c = await ws();
+    await c.waitFor(isType('state'));
+    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002', cols: 100, rows: 30 });
+    expect(r.status).toBe(201);
+    const s = r.body.session;
+    expect(s).toMatchObject({ task: 'T-002', state: 'starting', cwd: root, cols: 100, rows: 30, worktree: false });
+    expect(fake.calls.at(-1)).toEqual(['start', 'T-002', '--session', s.session_id, '--json', '--repo', root]);
+    expect(readTask(root, 'T-002').sessions).toContain(s.session_id);
+    expect(readSession(root, s.session_id)).toMatchObject({ session_id: s.session_id, task: 'T-002', state: 'starting', cwd: root });
+    // pid arrives asynchronously on Windows (ConPTY connect) → a second `session` message carries it
+    const withPid = await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === s.session_id && (m.session.pid ?? 0) > 0);
+    expect(withPid.session.pid).toBeGreaterThan(0);
+    expect(readSession(root, s.session_id)!.pid).toBe(withPid.session.pid);
+    // one live pty per task
+    const again = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002' });
+    expect(again.status).toBe(200);
+    expect(again.body.session.session_id).toBe(s.session_id);
+    // B8: /clear inside the pty session ends nothing — the hook says ended/clear, the server keeps the tab alive
+    await api(base, 'POST', '/hook', { event: 'session-end', session_id: s.session_id, task: 'T-002', cwd: root, payload: { reason: 'clear' }, state: 'ended' });
+    const stClear = await api<AppState>(base, 'GET', '/api/state');
+    const afterClear = stClear.body.sessions.find((x) => x.session_id === s.session_id)!;
+    expect(afterClear.state).toBe('waiting');
+    expect(afterClear.end_reason).toBeUndefined();
+    expect(afterClear.ended).toBeUndefined();
+    expect(srv.app.pty.isLive(s.session_id)).toBe(true);
+    // attach → scrollback, then live frames (ConPTY init sequences arrive at once)
+    c.send({ type: 'attach', session: s.session_id });
+    const sb = await c.waitFor(isType('term-scrollback'));
+    expect(sb.session).toBe(s.session_id);
+    // a second client sees the same stream
+    const c2 = await ws();
+    await c2.waitFor(isType('state'));
+    c2.send({ type: 'attach', session: s.session_id });
+    await c2.waitFor(isType('term-scrollback'));
+    c2.send({ type: 'input', session: s.session_id, data: '' });
+    // resize via REST and via WS
+    const rs = await api<CreateSessionResponse>(base, 'POST', `/api/sessions/${s.session_id}/resize`, { cols: 132, rows: 40 });
+    expect(rs.body.session).toMatchObject({ cols: 132, rows: 40 });
+    c.send({ type: 'resize', session: s.session_id, cols: 90, rows: 20 });
+    await new Promise((res) => setTimeout(res, 100));
+    expect(srv.app.sessions.get(s.session_id)).toMatchObject({ cols: 90, rows: 20 });
+    // the same size again (every attach sends it) does not touch the pty: the in-box ConPTY would repaint the screen
+    const resizeSpy = vi.spyOn(srv.app.pty, 'resize');
+    c.send({ type: 'resize', session: s.session_id, cols: 90, rows: 20 });
+    await api(base, 'POST', `/api/sessions/${s.session_id}/resize`, { cols: 90, rows: 20 });
+    await new Promise((res) => setTimeout(res, 100));
+    expect(resizeSpy).not.toHaveBeenCalled();
+    c.send({ type: 'resize', session: s.session_id, cols: 91, rows: 20 });
+    await new Promise((res) => setTimeout(res, 100));
+    expect(resizeSpy).toHaveBeenCalledTimes(1);
+    resizeSpy.mockRestore();
+    expect((await api(base, 'POST', `/api/sessions/${s.session_id}/resize`, { cols: 0, rows: 5 })).status).toBe(400);
+    // a client that drops mid-stream does not hurt the others
+    c2.ws.terminate();
+    // kill
+    const del = await api<CreateSessionResponse>(base, 'DELETE', `/api/sessions/${s.session_id}`);
+    expect(del.status).toBe(200);
+    expect(del.body.session.state).toBe('ended');
+    await c.waitFor((m): m is Extract<ServerMessage, { type: 'session-removed' }> => m.type === 'session-removed' && m.id === s.session_id);
+    expect(readSession(root, s.session_id)).toMatchObject({ state: 'ended', end_reason: 'killed' });
+    const st = await api<AppState>(base, 'GET', '/api/state');
+    expect(st.body.sessions.some((x) => x.session_id === s.session_id)).toBe(false);
+    expect((await api(base, 'DELETE', `/api/sessions/${s.session_id}`)).status).toBe(404);
+  });
+
+  it('natural exit: term frames carry the output, session ends with exit_code 0 and the file follows', async () => {
+    process.env.QED_CLAUDE_BIN = FAKE_CLAUDE;
+    process.env.QED_FAKE_SLEEP_MS = '0';
+    const c = await ws();
+    await c.waitFor(isType('state'));
+    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002', cols: 400, rows: 30, prompt: 'привет' });
+    expect(r.status, r.text).toBe(201);
+    const id = r.body.session.session_id;
+    c.send({ type: 'attach', session: id });
+    const sb = await c.waitFor(isType('term-scrollback'));
+    const ended = await c.waitFor(
+      (m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && (m.session.state === 'ended' || m.session.state === 'crashed'),
+    );
+    expect(ended.session, JSON.stringify(ended.session)).toMatchObject({ state: 'ended', exit_code: 0, end_reason: 'exit' });
+    const frames = c.all.filter((m): m is Extract<ServerMessage, { type: 'term' }> => m.type === 'term' && m.session === id);
+    const text = strip(Buffer.from(sb.data, 'base64').toString('utf8') + frames.map((f) => Buffer.from(f.data, 'base64').toString('utf8')).join(''));
+    expect(text).toContain('fake claude: done');
+    const file = readSession(root, id)!;
+    expect(file).toMatchObject({ state: 'ended', end_reason: 'exit' });
+    expect('exit_code' in file).toBe(false); // SessionFile carries no exit_code (schema.ts)
+    expect((await api<AppState>(base, 'GET', '/api/state')).body.sessions.find((s) => s.session_id === id)!.state).toBe('ended');
+    // scrollback of an ended session is still readable after attach
+    const c2 = await ws();
+    await c2.waitFor(isType('state'));
+    c2.send({ type: 'attach', session: id });
+    expect(strip(Buffer.from((await c2.waitFor(isType('term-scrollback'))).data, 'base64').toString('utf8'))).toContain('fake claude: done');
+    await api(base, 'DELETE', `/api/sessions/${id}`);
+  });
+
+  it('claude not found → 500, session crashed, toast; DELETE keeps it crashed in the file (R11)', async () => {
+    process.env.QED_CLAUDE_BIN = WIN ? 'C:\\nonexistent\\claude.exe' : '/nonexistent/claude';
+    const c = await ws();
+    await c.waitFor(isType('state'));
+    const r = await api<ErrorResponse>(base, 'POST', '/api/sessions', { task: 'T-002' });
+    expect(r.status).toBe(500);
+    expect(r.body.error).toMatch(/^T-002 «Кэш ответов API»: Claude Code не запустился — /);
+    if (WIN) expect(r.body.error).toBe('T-002 «Кэш ответов API»: Claude Code не запустился — файл не найден: C:\\nonexistent\\claude.exe');
+    const toast = await c.waitFor((m): m is Extract<ServerMessage, { type: 'toast' }> => m.type === 'toast' && m.level === 'error');
+    expect(toast.message).toBe(r.body.error);
+    const st = await api<AppState>(base, 'GET', '/api/state');
+    const crashed = st.body.sessions.find((s) => s.task === 'T-002' && s.state === 'crashed')!;
+    expect(crashed.end_reason).toMatch(/^Claude Code не запустился: /);
+    expect(readSession(root, crashed.session_id)!.state).toBe('crashed');
+    const del = await api<CreateSessionResponse>(base, 'DELETE', `/api/sessions/${crashed.session_id}`);
+    expect(del.body.session.state).toBe('crashed');
+    expect(readSession(root, crashed.session_id)).toMatchObject({ state: 'crashed', end_reason: crashed.end_reason });
+  });
+
+  it.skipIf(!WIN)('QED_PTY_CMD replaces the claude command line (cmd.exe echo)', async () => {
+    process.env.QED_PTY_CMD = 'cmd.exe';
+    process.env.QED_PTY_ARGS = JSON.stringify(['/c', 'echo PTYCMD_OK']);
+    const c = await ws();
+    await c.waitFor(isType('state'));
+    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002' });
+    expect(r.status).toBe(201);
+    const id = r.body.session.session_id;
+    await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.state === 'ended');
+    expect(strip(srv.app.pty.scrollback(id).toString('utf8'))).toContain('PTYCMD_OK');
+    await api(base, 'DELETE', `/api/sessions/${id}`);
+  });
+
+  it('R6: the pty does not inherit Claude Code nesting markers (CLAUDECODE, CLAUDE_CODE_SESSION_ID, QED_HOOK_SKIP) nor Windows Terminal ones; user config stays', async () => {
+    process.env.CLAUDECODE = '1';
+    process.env.CLAUDE_CODE_SESSION_ID = 'parent-session';
+    process.env.QED_HOOK_SKIP = '1';
+    process.env.CLAUDE_CODE_EFFORT_LEVEL = 'high';
+    // a server started from a Windows Terminal tab: Claude in its sessions must not think it runs there
+    process.env.WT_SESSION = '0c1d2e3f-wt';
+    process.env.WT_PROFILE_ID = '{61c54bbd-c2c6-5271-96e7-009a87ff44bf}';
+    process.env.QED_PTY_CMD = process.execPath;
+    process.env.QED_PTY_ARGS = JSON.stringify([
+      '-e',
+      "const e=process.env;process.stdout.write('ENV CC='+(e.CLAUDECODE??'none')+' SID='+(e.CLAUDE_CODE_SESSION_ID??'none')+' SKIP='+(e.QED_HOOK_SKIP??'none')+' EFFORT='+(e.CLAUDE_CODE_EFFORT_LEVEL??'none')+' WT='+(e.WT_SESSION??'none')+'/'+(e.WT_PROFILE_ID??'none')+' TASK='+e.QED_TASK+' END')",
+    ]);
+    const c = await ws();
+    await c.waitFor(isType('state'));
+    const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002', cols: 400, rows: 30 });
+    expect(r.status, r.text).toBe(201);
+    const id = r.body.session.session_id;
+    await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.state === 'ended');
+    expect(strip(srv.app.pty.scrollback(id).toString('utf8'))).toContain('ENV CC=none SID=none SKIP=none EFFORT=high WT=none/none TASK=T-002 END');
+    await api(base, 'DELETE', `/api/sessions/${id}`);
+  });
 });

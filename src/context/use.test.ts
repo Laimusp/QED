@@ -4,7 +4,7 @@ import path from 'node:path';
 import { ValidationFailure, buildProgram } from '../cli.js';
 import { LIMITS, claimsDone } from '../shared/schema.js';
 import { newTask, readRecord, readTask, writeRecord, writeTask } from '../shared/store.js';
-import { commitAt, fixtureRepo, makeRecord, taskWorktree } from './_helpers.test.js';
+import { commitAt, fixtureRepo, makeRecord, taskWorktree } from './helpers-testkit.js';
 
 /** Runs `qed …` in-process: stdout, stderr and the refusal lines (exit 1). */
 async function cli(args: string[]): Promise<{ code: number; out: string; err: string; lines: string[] }> {

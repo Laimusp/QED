@@ -387,19 +387,43 @@ describe('T-116: leftovers of removed worktrees', SLOW, () => {
     expect(read(path.join(main, '.qed', 'wt', '.git'))).toBe('gitdir: removed-task-worktree\n');
   });
 
+  async function spawnHolder(script: string, cwd: string): Promise<{ kill(): Promise<void> }> {
+    const holder = spawn(process.execPath, ['-e', `${script}; process.stdout.write('READY\\n'); setTimeout(() => {}, 30000)`], {
+      cwd,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const exited = new Promise<void>((resolve) => holder.once('close', () => resolve()));
+    await new Promise<void>((resolve, reject) => {
+      let out = '';
+      holder.stdout!.on('data', (chunk: Buffer) => {
+        out += chunk.toString('utf8');
+        if (out.includes('READY')) resolve();
+      });
+      holder.once('error', reject);
+      holder.once('exit', (code) => {
+        if (!out.includes('READY')) reject(new Error(`holder exited early (${code})`));
+      });
+    });
+    return {
+      kill: async () => {
+        if (holder.exitCode === null && holder.signalCode === null) holder.kill();
+        await exited;
+      },
+    };
+  }
+
   it.runIf(process.platform === 'win32')('Windows: a leftover held by a program stays, the sweep after it lets go deletes it', async () => {
     const { main, wt } = leftoverScenario();
     const held = path.join(wt, 'node_modules', 'vite', 'held.js');
-    const holder = spawn(process.execPath, ['-e', `require('fs').openSync(${JSON.stringify(held)}, 'r'); setTimeout(() => {}, 30000)`], { cwd: path.join(wt, 'src'), windowsHide: true, stdio: 'ignore' });
+    const holder = await spawnHolder(`require('fs').openSync(${JSON.stringify(held)}, 'r')`, path.join(wt, 'src'));
     try {
-      await new Promise((res) => setTimeout(res, 500));
       expect(removeLeftoverWorktreeDirs(main)).toEqual([]);
       expect(fs.existsSync(wt)).toBe(true);
       expect(findRepoRoot(path.join(wt, 'src'))).toBeNull();
     } finally {
-      holder.kill();
+      await holder.kill();
     }
-    await new Promise((res) => setTimeout(res, 300));
     expect(removeLeftoverWorktreeDirs(main)).toEqual(['T-001']);
     expect(fs.existsSync(wt)).toBe(false);
   });
@@ -415,21 +439,15 @@ describe('T-116: leftovers of removed worktrees', SLOW, () => {
     writeFile(wt, 'src/a.ts', 'a\n');
     putRecord(wt, { id: 'D-2026-10-21-T001', task: 'T-001' });
     // a dev server keeps a file open, not just its cwd: git deletes the rest and keeps the file
-    const holder = spawn(process.execPath, ['-e', `require('fs').openSync(${JSON.stringify(path.join(wt, 'src', 'a.ts'))}, 'r'); setTimeout(() => {}, 30000)`], {
-      cwd: path.join(wt, 'src'),
-      windowsHide: true,
-      stdio: 'ignore',
-    });
+    const holder = await spawnHolder(`require('fs').openSync(${JSON.stringify(path.join(wt, 'src', 'a.ts'))}, 'r')`, path.join(wt, 'src'));
     try {
-      await new Promise((res) => setTimeout(res, 500));
       const r = done(wt, 'T-001');
       expect(r.merge).toMatchObject({ mode: 'ff', worktreeRemoved: true });
       expect(r.warnings).toContain(`папка ${wt} осталась: её файлы держит другая программа — QED удалит её при следующем закрытии задачи, git и qed в ней не работают`);
       expect(findRepoRoot(path.join(wt, 'src'))).toBeNull();
     } finally {
-      holder.kill();
+      await holder.kill();
     }
-    await new Promise((res) => setTimeout(res, 300));
     sweepMergedWorktrees(main);
     expect(fs.existsSync(wt)).toBe(false);
   });

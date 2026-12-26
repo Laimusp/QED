@@ -11,7 +11,7 @@ import type { AgyEntry } from '../agy/journal.js';
 import { CodexChat, type CodexHistory } from '../codex/chat.js';
 import { startServer, type RunningServer } from '../serve.js';
 import { FakePty, makeRepo, noRunner } from '../chat-testkit.js';
-import { CWD, Journal, SESSION, tmpDir } from './_lines.test.js';
+import { CWD, Journal, SESSION, tmpDir } from './lines-testkit.js';
 import { ChatHub } from './hub.js';
 import { createJournalChat } from './journal.js';
 import { extractUserImage } from './parse.js';

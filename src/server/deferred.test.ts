@@ -1,10 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { readSettings } from '../shared/settings.js';
 import type { Task } from '../shared/schema.js';
 import { DEFERRED_RETRY_MS, DeferredStarts, waitsFor, type DeferredHost } from './deferred.js';
 import type { PushNotice } from './review/service.js';
 
 import { setStartAtTimeZoneReader } from '../shared/startat.js';
-setStartAtTimeZoneReader(() => 'UTC');
+beforeAll(() => {
+  setStartAtTimeZoneReader(() => 'UTC');
+});
+afterAll(() => {
+  setStartAtTimeZoneReader(() => readSettings().time_zone);
+});
 
 const AT = '2026-11-10T10:00:00+03:00';
 const DUE = Date.parse(AT);

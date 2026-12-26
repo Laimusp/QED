@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -12,16 +11,6 @@ import { CONVERSATION_BUSY, parseEntries, type AgyEntry } from './journal.js';
 
 const FAKE = path.resolve(__dirname, '../../../fixtures/helpers/fake-agy-acp.mjs');
 const TEST_TOKEN = 'a'.repeat(64);
-
-async function port(): Promise<number> {
-  return new Promise((resolve) => {
-    const s = net.createServer();
-    s.listen(0, '127.0.0.1', () => {
-      const a = s.address();
-      s.close(() => resolve(typeof a === 'object' && a ? a.port : 0));
-    });
-  });
-}
 
 const until = async (ok: () => boolean, ms = 10_000) => {
   const end = Date.now() + ms;
@@ -51,7 +40,7 @@ describe('qed agy-host', () => {
     dirs.push(dir);
     process.env.FAKE_AGY_STATE = path.join(dir, 'state');
     const spec: AgyHostSpec = {
-      port: await port(),
+      port: 0,
       token: TEST_TOKEN,
       journal: path.join(dir, 'j.jsonl'),
       log: path.join(dir, 'agy.log'),
@@ -65,6 +54,8 @@ describe('qed agy-host', () => {
     const host = new AgyHost(spec, { isTuiBusy: async () => false, tuiPollMs: 20, ...opts.hostOpts });
     hosts.push(host);
     void host.run();
+    await until(() => host.port > 0);
+    spec.port = host.port;
     return { host, spec, dir };
   }
 
@@ -433,34 +424,35 @@ describe('qed agy-host', () => {
     const { c, seen } = await connect(spec);
     await c.request('initialize', { protocolVersion: 1 });
     await c.request<{ sessionId: string }>('session/new', { cwd: '.', mcpServers: [] });
-    const beforeSeen = seen.length;
-    const beforeJournal = fs.readFileSync(spec.journal, 'utf8');
+    const failingNote = 'важная заметка о файле';
+    const recoveredNote = 'заметка после восстановления';
 
     const origAppend = fs.appendFileSync.bind(fs);
     const spy = vi.spyOn(fs, 'appendFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, data: string | Uint8Array, options?: fs.WriteFileOptions) => {
-      if (typeof file === 'string' && path.resolve(file) === path.resolve(spec.journal)) {
+      const payload = typeof data === 'string' ? data : Buffer.from(data).toString('utf8');
+      if (typeof file === 'string' && path.resolve(file) === path.resolve(spec.journal) && payload.includes(failingNote)) {
         const err = Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
         throw err;
       }
       return origAppend(file, data, options);
     }) as typeof fs.appendFileSync);
     try {
-      const ack = await c.writeNote('важная заметка о файле', { keep: true });
+      const ack = await c.writeNote(failingNote, { keep: true });
       expect(ack.ok).toBe(false);
       expect(ack.error).toContain('ENOSPC');
     } finally {
       spy.mockRestore();
     }
 
-    // Wait a tick and verify unpersisted note was NOT broadcast over WS and NOT written to disk
-    await new Promise((r) => setTimeout(r, 80));
-    expect(seen.slice(beforeSeen).some((e) => e.d === 'e' && e.m.ev === 'note')).toBe(false);
-    expect(fs.readFileSync(spec.journal, 'utf8')).toBe(beforeJournal);
-
-    // Once disk space recovers, writeNote succeeds with ok: true and persists to disk
-    const okAck = await c.writeNote('заметка после восстановления', { keep: true });
+    // Once disk space recovers, a control note succeeds, persists to disk and is broadcast over WS;
+    // arriving after the failed note on the same ordered WS stream proves the failed one was never sent.
+    const okAck = await c.writeNote(recoveredNote, { keep: true });
     expect(okAck).toEqual({ ok: true });
-    expect(fs.readFileSync(spec.journal, 'utf8')).toContain('заметка после восстановления');
+    await until(() => seen.some((e) => e.d === 'e' && e.m.ev === 'note' && e.m.text === recoveredNote));
+    expect(seen.some((e) => e.d === 'e' && e.m.ev === 'note' && e.m.text === failingNote)).toBe(false);
+    const disk = fs.readFileSync(spec.journal, 'utf8');
+    expect(disk).not.toContain(failingNote);
+    expect(disk).toContain(recoveredNote);
   });
 
   it('T-360: binds port 0 directly on 127.0.0.1 across parallel hosts and publishes token-bound portFile', async () => {

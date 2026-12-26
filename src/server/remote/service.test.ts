@@ -18,7 +18,7 @@ import { WS_CLOSE_UNPAIRED } from '../../shared/api.js';
 import { DONE_MARKER_RE } from '../../shared/schema.js';
 import type { Runner } from '../runner.js';
 import { startServer, type RunningServer } from '../serve.js';
-import { testTlsCert } from './_cert-fakes.test.js';
+import { testTlsCert } from './cert-testkit.js';
 import { RemoteService, hostIs, vpsSshPort, type CertPart, type PushPart, type UdpPart } from './service.js';
 import type { CaaResult, PathResult } from './status.js';
 

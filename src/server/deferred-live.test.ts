@@ -9,7 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { trustDeferred } from '../shared/deferred-trust.js';
-import { commit, initTestRepo } from '../shared/git.js';
+import { commit } from '../shared/git.js';
+import { initCachedTestRepo } from '../../test/helpers/repo.js';
 import { startedByTimer } from '../shared/schema.js';
 import { newTask, readTask, taskPath } from '../shared/store.js';
 import { ModelsService, parseModels } from './models.js';
@@ -43,7 +44,7 @@ describe('a deferred task starts by itself: the server and the real CLI (T-202)'
     delete process.env.QED_PORT;
     // the fixture project: tasks share nothing — each gets its own worktree (`parallel.mode: worktree`)
     fs.cpSync(path.join(FIXTURES, 'repo'), root, { recursive: true });
-    initTestRepo(root);
+    initCachedTestRepo(root);
     fs.writeFileSync(path.join(root, '.gitignore'), '.qed/sessions/\n.qed/wt/\n');
     commit(root, 'init');
     srv = await startServer({

@@ -2548,17 +2548,16 @@ namespace QedLauncher
     /// Channel and tray polling intervals, ms: env QED_TUNNEL_TIMERS «upAfterAuth,config,parent,tray» (tests,
     /// each 50..60000 ms), else production defaults (5000, 5000, 2000, 5000).
     /// </summary>
-    static class TunnelTimers
+    public static class TunnelTimers
     {
         public static readonly int UpAfterAuthMs;
         public static readonly int ConfigCheckMs;
         public static readonly int ParentCheckMs;
         public static readonly int TrayCheckMs;
 
-        static TunnelTimers()
+        public static int[] Parse(string env)
         {
-            int[] values = { 5000, 5000, 2000, 2000, 5000 };
-            string env = Environment.GetEnvironmentVariable("QED_TUNNEL_TIMERS");
+            int[] values = { 5000, 5000, 2000, 5000 };
             if (!string.IsNullOrEmpty(env))
             {
                 string[] parts = env.Split(',');
@@ -2576,9 +2575,15 @@ namespace QedLauncher
                         }
                         parsed[i] = ms;
                     }
-                    if (ok) values = parsed;
+                    if (ok) return parsed;
                 }
             }
+            return values;
+        }
+
+        static TunnelTimers()
+        {
+            int[] values = Parse(Environment.GetEnvironmentVariable("QED_TUNNEL_TIMERS"));
             UpAfterAuthMs = values[0];
             ConfigCheckMs = values[1];
             ParentCheckMs = values[2];

@@ -34,7 +34,7 @@ const STATE_KEY = '__qedTestTempState';
 const g = globalThis as Record<string, unknown>;
 
 interface TempState {
-  inTest: boolean;
+  activeTests: number;
   testTracked: Set<string>;
   fileTracked: Set<string>;
   /** Paths created during the current test file so `afterAll` sweeps anything re-created during server shutdown. */
@@ -48,7 +48,7 @@ function getState(): TempState {
   let state = g[STATE_KEY] as TempState | undefined;
   if (!state) {
     state = {
-      inTest: false,
+      activeTests: 0,
       testTracked: new Set<string>(),
       fileTracked: new Set<string>(),
       fileSeen: new Set<string>(),
@@ -171,7 +171,7 @@ export function trackTemp(target: string): string {
   if (!target) return target;
   const st = getState();
   st.fileSeen.add(target);
-  if (st.inTest) st.testTracked.add(target);
+  if (st.activeTests > 0) st.testTracked.add(target);
   else st.fileTracked.add(target);
   return target;
 }
@@ -201,24 +201,38 @@ export function rmTemp(target: string): boolean {
 
 /** @internal Called by `test/setup/temp.ts` in `beforeEach`. */
 export function _beginTestTempScope(): void {
-  getState().inTest = true;
+  getState().activeTests++;
 }
 
-/** @internal Called by `test/setup/temp.ts` in `afterEach` (async, non-blocking). */
+async function mapConcurrent<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  if (!items.length) return;
+  let i = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) {
+      const item = items[i++];
+      await fn(item);
+    }
+  });
+  await Promise.all(workers);
+}
+
+/** @internal Called by `test/setup/temp.ts` in `afterEach` (async, non-blocking, bounded concurrency). */
 export async function _endTestTempScopeAsync(): Promise<void> {
   const st = getState();
-  st.inTest = false;
+  st.activeTests = Math.max(0, st.activeTests - 1);
+  // Concurrent tests share `testTracked`; wait until no sibling test is still active before sweeping.
+  if (st.activeTests > 0) return;
   const batch = [...st.testTracked];
   st.testTracked.clear();
-  for (const p of batch) {
+  await mapConcurrent(batch, 8, async (p) => {
     if (!(await removeWithSiblingsAsync(p))) st.fileTracked.add(p);
-  }
+  });
 }
 
-/** @internal Called by `test/setup/temp.ts` in `afterAll` (async, non-blocking). */
+/** @internal Called by `test/setup/temp.ts` in `afterAll` (async, non-blocking, bounded concurrency). */
 export async function _endFileTempScopeAsync(): Promise<void> {
   const st = getState();
-  st.inTest = false;
+  st.activeTests = 0;
   const batch = new Set<string>([...st.testTracked, ...st.fileTracked]);
   // Re-check any previously deleted path from this file only if it reappeared during afterAll shutdown (e.g. persistSession).
   for (const p of st.fileSeen) {
@@ -227,12 +241,12 @@ export async function _endFileTempScopeAsync(): Promise<void> {
   st.testTracked.clear();
   st.fileTracked.clear();
   st.fileSeen.clear();
-  for (const p of batch) {
+  await mapConcurrent([...batch], 8, async (p) => {
     if (!(await removeWithSiblingsAsync(p))) {
       st.exitTracked.add(p);
       recordLeftoverForTeardown(p);
     }
-  }
+  });
 }
 
 /** @internal Original unwrapped `fs.mkdtempSync` saved before `test/setup/temp.ts` installs tracking. */

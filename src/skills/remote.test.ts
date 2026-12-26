@@ -327,60 +327,114 @@ describe.skipIf(BASH.skip)('vps.sh: the route of nginx and the sshd config, run 
       });
       return { status: r.status, out: parseVpsOutput(r.stdout), stdout: r.stdout, stderr: r.stderr };
     };
+    const envFor = (over: NodeJS.ProcessEnv = {}): Record<string, string> => ({
+      QED_VPS_LIB: '1',
+      QED_NGINX: fwd(path.join(dir, 'nginx')),
+      QED_SS: fwd(path.join(dir, 'ss')),
+      QED_NGINX_CONF: fwd(nginxConf),
+      QED_SNI_FILE: fwd(sni),
+      FAKE_NGINX_DIR: fwd(dir),
+      ...Object.fromEntries(Object.entries(over).filter((kv): kv is [string, string] => kv[1] !== undefined)),
+    });
     const etc = () => fs.readdirSync(path.join(dir, 'etc')).sort();
     /** someone listens on 443 (a line of `ss -ltnp`) */
     const busy443 = (who: string) => fs.writeFileSync(path.join(dir, 'ss.state'), `LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("${who}",pid=7,fd=6))\n`);
     const text = () => fs.readFileSync(nginxConf, 'utf8');
     const flag = (name: string) => fs.writeFileSync(path.join(dir, name), '');
     const log = () => (fs.existsSync(path.join(dir, 'log')) ? fs.readFileSync(path.join(dir, 'log'), 'utf8').split('\n').filter(Boolean) : []);
-    return { dir, nginxConf, sni, run, etc, text, flag, log, busy443 };
+    return { dir, nginxConf, sni, run, envFor, etc, text, flag, log, busy443 };
+  }
+
+  /**
+   * Runs multiple independent `vps.sh` calls inside one `bash.exe` process (each in its own isolated subshell with its
+   * own env vars and captured stdout/stderr/exit status), saving ~500 ms per avoided Windows MSYS2 bash startup.
+   */
+  function runBashBatch(
+    steps: Array<{ fn: string[]; env?: Record<string, string>; cwd?: string }>,
+    outerEnv: NodeJS.ProcessEnv = {},
+  ): Array<{ status: number; out: ReturnType<typeof parseVpsOutput>; stdout: string; stderr: string }> {
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-vps-batch-'));
+    made.push(work);
+    const shQ = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+    const lines = ['set +e'];
+    steps.forEach((step, i) => {
+      const outF = fwd(path.join(work, `${i}.out`));
+      const errF = fwd(path.join(work, `${i}.err`));
+      const codeF = fwd(path.join(work, `${i}.code`));
+      const assigns = Object.entries(step.env ?? {})
+        .map(([k, v]) => `export ${k}=${shQ(v)}`)
+        .join('; ');
+      const cd = step.cwd ? `cd ${shQ(fwd(step.cwd))}; ` : '';
+      const call = step.fn.map(shQ).join(' ');
+      lines.push(`(${assigns ? `${assigns}; ` : ''}${cd}. ${shQ(fwd(VPS_SCRIPT))}; ${call}) >${shQ(outF)} 2>${shQ(errF)}; printf '%d' "$?" >${shQ(codeF)}`);
+    });
+    const script = path.join(work, 'batch.sh');
+    fs.writeFileSync(script, `${lines.join('\n')}\n`, 'utf8');
+    const r = spawnSync(pathOf(BASH), [fwd(script)], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, QED_VPS_LIB: '1', ...outerEnv },
+    });
+    if (r.status !== 0 && !fs.existsSync(path.join(work, '0.code'))) {
+      throw new Error(`bash batch failed (${r.status}): ${r.stderr || r.stdout}`);
+    }
+    return steps.map((_, i) => {
+      const stdout = fs.readFileSync(path.join(work, `${i}.out`), 'utf8');
+      const stderr = fs.readFileSync(path.join(work, `${i}.err`), 'utf8');
+      const status = Number(fs.readFileSync(path.join(work, `${i}.code`), 'utf8').trim());
+      return { status, out: parseVpsOutput(stdout), stdout, stderr };
+    });
   }
 
   it('the route goes in: the include right inside the map block, qed-sni.conf, a copy of nginx.conf, nginx -t before the reload; again — nothing doubled; another port — only qed-sni.conf', () => {
     const b = box();
-    const r = b.run(['nginx_route', 'qed.example.com', '42443']);
+    const [r, again, port] = runBashBatch([
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: b.envFor(), cwd: b.dir },
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: b.envFor(), cwd: b.dir },
+      { fn: ['nginx_route', 'qed.example.com', '42444'], env: b.envFor(), cwd: b.dir },
+    ]);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.out.fields.route).toEqual(['added']);
+    expect(again.out.fields.route).toEqual(['unchanged']);
+    expect(port.out.fields.route).toEqual(['updated']);
+    expect(port.out.fields['nginx-backup']).toBeUndefined();
     const lines = b.text().split('\n');
     const map = lines.indexOf('    map $ssl_preread_server_name $sni_upstream {');
     expect(lines[map + 1]).toBe(`        include ${fwd(b.sni)}; # QED: the board by its domain (qed remote vps)`);
     // nothing else of the owner's file moved
     expect(lines.filter((_, i) => i !== map + 1).join('\n')).toBe(NGINX_SAMPLE);
-    expect(fs.readFileSync(b.sni, 'utf8')).toMatch(/\nqed\.example\.com 127\.0\.0\.1:42443;\n$/);
     const backup = r.out.fields['nginx-backup']![0]!;
     expect(fs.readFileSync(backup, 'utf8')).toBe(NGINX_SAMPLE);
-    expect(b.log()).toEqual(['-t', '-t', 'reload']);
-    expect(b.etc()).toEqual(['nginx.conf', path.basename(backup), 'qed-sni.conf'].sort());
-
-    const after = b.text();
-    const again = b.run(['nginx_route', 'qed.example.com', '42443']);
-    expect(again.out.fields.route).toEqual(['unchanged']);
-    expect(b.text()).toBe(after);
-    expect(b.log()).toEqual(['-t', '-t', 'reload', '-t']); // only the check before any change: no reload
-
-    const port = b.run(['nginx_route', 'qed.example.com', '42444']);
-    expect(port.out.fields.route).toEqual(['updated']);
-    expect(port.out.fields['nginx-backup']).toBeUndefined();
-    expect(b.text()).toBe(after);
+    // first call: -t -t reload; unchanged: -t only; port update: -t -t reload
+    expect(b.log()).toEqual(['-t', '-t', 'reload', '-t', '-t', '-t', 'reload']);
     expect(fs.readFileSync(b.sni, 'utf8')).toMatch(/\nqed\.example\.com 127\.0\.0\.1:42444;\n$/);
     expect(b.etc()).toEqual(['nginx.conf', path.basename(backup), 'qed-sni.conf'].sort());
   });
 
   it('nginx -t refuses the change, or the reload fails → both files back as they were, the copy gone; an old qed-sni.conf comes back too', () => {
-    for (const f of ['fail-test-new', 'fail-reload']) {
-      const b = box();
-      b.flag(f);
-      const r = b.run(['nginx_route', 'qed.example.com', '42443']);
+    const bFailTest = box();
+    bFailTest.flag('fail-test-new');
+    const bFailReload = box();
+    bFailReload.flag('fail-reload');
+    const old = box();
+    fs.writeFileSync(old.sni, '# old\nqed.example.com 127.0.0.1:40000;\n');
+    old.flag('fail-test-new');
+    const [rTest, rReload, rOld] = runBashBatch([
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: bFailTest.envFor(), cwd: bFailTest.dir },
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: bFailReload.envFor(), cwd: bFailReload.dir },
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: old.envFor(), cwd: old.dir },
+    ]);
+    for (const [f, b, r] of [
+      ['fail-test-new', bFailTest, rTest],
+      ['fail-reload', bFailReload, rReload],
+    ] as const) {
       expect(r.status, f).toBe(3);
       expect(r.out.error?.code, f).toBe(f === 'fail-reload' ? 'nginx-reload' : 'nginx-test');
       expect(r.out.fields.nginx, f).toEqual(['restored']);
       expect(b.text(), f).toBe(NGINX_SAMPLE);
       expect(b.etc(), f).toEqual(['nginx.conf']);
     }
-    const old = box();
-    fs.writeFileSync(old.sni, '# old\nqed.example.com 127.0.0.1:40000;\n');
-    old.flag('fail-test-new');
-    expect(old.run(['nginx_route', 'qed.example.com', '42443']).out.error?.code).toBe('nginx-test');
+    expect(rOld.out.error?.code).toBe('nginx-test');
     expect(fs.readFileSync(old.sni, 'utf8')).toBe('# old\nqed.example.com 127.0.0.1:40000;\n');
     expect(old.text()).toBe(NGINX_SAMPLE);
     expect(old.etc()).toEqual(['nginx.conf', 'qed-sni.conf']);
@@ -398,23 +452,42 @@ describe.skipIf(BASH.skip)('vps.sh: the route of nginx and the sshd config, run 
       ['no-nginx', NGINX_SAMPLE, '', { QED_NGINX: '' }],
       ['no-nginx-conf', null, ''],
     ];
-    for (const [code, conf, flag, env] of cases) {
+    const prepared = cases.map(([code, conf, flag, env]) => {
       const b = box(conf);
       if (flag) b.flag(flag);
       const before = conf === null ? null : b.text();
-      const r = b.run(['nginx_route', 'qed.example.com', '42443'], env);
+      return { code, conf, b, before, env };
+    });
+    const results = runBashBatch(prepared.map((p) => ({ fn: ['nginx_route', 'qed.example.com', '42443'], env: p.b.envFor(p.env), cwd: p.b.dir })));
+    prepared.forEach(({ code, conf, b, before }, i) => {
+      const r = results[i];
       expect(r.status, code).toBe(3);
       expect(r.out.error?.code, `${code}: ${r.stdout}${r.stderr}`).toBe(code);
       if (before !== null) expect(b.text(), code).toBe(before);
       expect(b.etc(), code).toEqual(conf === null ? [] : ['nginx.conf']);
       expect(b.log().filter((l) => l === 'reload'), code).toEqual([]);
-    }
+    });
   });
 
-  // Eight Bash calls and their child processes can take more than 30 s on Windows during parallel test runs.
-  it('a VPS without an SNI router: our own stream block at the end of nginx.conf, nginx holds 443; again — only qed-sni.conf; refusals: 443 busy, a stream block of someone else, 443 not taken after the reload', { timeout: 120_000 }, () => {
+  // All clean-VPS scenarios batched in a single Bash process (each subshell keeps its own isolated box & env).
+  it('a VPS without an SNI router: our own stream block at the end of nginx.conf, nginx holds 443; again — only qed-sni.conf; refusals: 443 busy, a stream block of someone else, 443 not taken after the reload', { timeout: 60_000 }, () => {
     const b = box(NGINX_CLEAN);
-    const r = b.run(['nginx_route', 'qed.example.com', '42443']);
+    const cleanFactsBox = box(NGINX_CLEAN);
+    const busy = box(NGINX_CLEAN);
+    busy.busy443('nginx');
+    const other = box(NGINX_CLEAN.replace('http {', 'stream {\n    server {\n        listen 8443;\n        proxy_pass 127.0.0.1:9000;\n    }\n}\n\nhttp {'));
+    const unbound = box(NGINX_CLEAN);
+    unbound.flag('fail-bind');
+    const [r, factsAfterAdd, port, factsClean, busyFacts, busyRun, otherRun, ub] = runBashBatch([
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: b.envFor(), cwd: b.dir },
+      { fn: ['nginx_facts', 'qed.example.com'], env: b.envFor(), cwd: b.dir },
+      { fn: ['nginx_route', 'qed.example.com', '42444'], env: b.envFor(), cwd: b.dir },
+      { fn: ['nginx_facts', 'qed.example.com'], env: cleanFactsBox.envFor(), cwd: cleanFactsBox.dir },
+      { fn: ['nginx_facts', 'qed.example.com'], env: busy.envFor(), cwd: busy.dir },
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: busy.envFor(), cwd: busy.dir },
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: other.envFor(), cwd: other.dir },
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: unbound.envFor(), cwd: unbound.dir },
+    ]);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.out.fields).toMatchObject({ route: ['added'], 'nginx-stream': ['added'] });
     const text = b.text();
@@ -423,34 +496,24 @@ describe.skipIf(BASH.skip)('vps.sh: the route of nginx and the sshd config, run 
     const ours = text.slice(NGINX_CLEAN.length);
     expect(ours).toContain(`stream {\n    map $ssl_preread_server_name $sni_upstream {\n        include ${fwd(b.sni)}; # QED: the board by its domain (qed remote vps)\n        default 127.0.0.1:9;\n    }\n`);
     expect(ours).toContain('    server {\n        listen 443;\n        ssl_preread on;\n        proxy_pass $sni_upstream;\n    }\n}\n');
-    expect(fs.readFileSync(b.sni, 'utf8')).toMatch(/\nqed\.example\.com 127\.0\.0\.1:42443;\n$/);
     expect(fs.readFileSync(r.out.fields['nginx-backup']![0]!, 'utf8')).toBe(NGINX_CLEAN);
-    expect(b.log()).toEqual(['-t', '-t', 'reload']);
     // what check reads afterwards: the map is there, with our include — the usual path from now on
-    expect(b.run(['nginx_facts', 'qed.example.com']).out.fields).toMatchObject({ map: ['1'], stream: ['1'], 'route-include': ['yes'] });
-    const port = b.run(['nginx_route', 'qed.example.com', '42444']);
+    expect(factsAfterAdd.out.fields).toMatchObject({ map: ['1'], stream: ['1'], 'route-include': ['yes'] });
     expect(port.out.fields).toMatchObject({ route: ['updated'] });
     expect(port.out.fields['nginx-stream']).toBeUndefined();
-    expect(b.text()).toBe(text);
+    expect(fs.readFileSync(b.sni, 'utf8')).toMatch(/\nqed\.example\.com 127\.0\.0\.1:42444;\n$/);
+    expect(b.log()).toEqual(['-t', '-t', 'reload', '-t', '-t', '-t', 'reload']);
 
-    const facts = box(NGINX_CLEAN).run(['nginx_facts', 'qed.example.com']).out.fields;
-    expect(facts).toMatchObject({ map: ['0'], stream: ['0'], 'https-holder': [''] });
+    expect(factsClean.out.fields).toMatchObject({ map: ['0'], stream: ['0'], 'https-holder': [''] });
 
-    const busy = box(NGINX_CLEAN);
-    busy.busy443('nginx');
-    expect(busy.run(['nginx_facts', 'qed.example.com']).out.fields['https-holder']).toEqual(['nginx']);
-    const busyRun = busy.run(['nginx_route', 'qed.example.com', '42443']);
+    expect(busyFacts.out.fields['https-holder']).toEqual(['nginx']);
     expect(busyRun.out.error).toEqual({ code: 'port-443-busy', detail: 'nginx' });
     expect(busy.text()).toBe(NGINX_CLEAN);
     expect(busy.etc()).toEqual(['nginx.conf']);
 
-    const other = box(NGINX_CLEAN.replace('http {', 'stream {\n    server {\n        listen 8443;\n        proxy_pass 127.0.0.1:9000;\n    }\n}\n\nhttp {'));
-    expect(other.run(['nginx_route', 'qed.example.com', '42443']).out.error?.code).toBe('no-map');
+    expect(otherRun.out.error?.code).toBe('no-map');
     expect(other.etc()).toEqual(['nginx.conf']);
 
-    const unbound = box(NGINX_CLEAN);
-    unbound.flag('fail-bind');
-    const ub = unbound.run(['nginx_route', 'qed.example.com', '42443']);
     expect(ub.out.error?.code, ub.stdout + ub.stderr).toBe('stream-bind');
     expect(ub.out.fields.nginx).toEqual(['restored']);
     expect(unbound.text()).toBe(NGINX_CLEAN);
@@ -463,16 +526,17 @@ describe.skipIf(BASH.skip)('vps.sh: the route of nginx and the sshd config, run 
     // what bash said goes with a failure: once in a full run (T-149, T-088) the route was missing, the cause unseen
     const said = (r: { status: number | null; stdout: string; stderr: string }) => `код ${r.status}; stdout: ${r.stdout}; stderr: ${r.stderr}`;
     const next = box('stream {\n\tmap $ssl_preread_server_name $sni_upstream   # by the name\n\t{   default $sni_auto;   # the rest\n\t\t"" 127.0.0.1:8081;\n\t}\n}\n');
-    const nextRun = next.run(['nginx_route', 'qed.example.com', '42443']);
+    const quoted = box(NGINX_SAMPLE.replace('        wakatime.com wakatime.com:443;\n', '        wakatime.com wakatime.com:443;\n        "odd#name;x" 127.0.0.1:7777;\n'));
+    const healed = box();
+    const [nextRun, quotedRun] = runBashBatch([
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: next.envFor(), cwd: next.dir },
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: quoted.envFor(), cwd: quoted.dir },
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: healed.envFor(), cwd: healed.dir },
+    ]);
     expect(nextRun.out.fields.route, said(nextRun)).toEqual(['added']);
     expect(next.text().split('\n')[3]).toBe(`\t    include ${fwd(next.sni)}; # QED: the board by its domain (qed remote vps)`);
-
-    const quoted = box(NGINX_SAMPLE.replace('        wakatime.com wakatime.com:443;\n', '        wakatime.com wakatime.com:443;\n        "odd#name;x" 127.0.0.1:7777;\n'));
-    const quotedRun = quoted.run(['nginx_route', 'qed.example.com', '42443']);
     expect(quotedRun.out.fields.route, said(quotedRun)).toEqual(['added']);
 
-    const healed = box();
-    healed.run(['nginx_route', 'qed.example.com', '42443']);
     fs.rmSync(healed.sni);
     const withInclude = healed.text();
     const r = healed.run(['nginx_route', 'qed.example.com', '42443']);
@@ -484,37 +548,56 @@ describe.skipIf(BASH.skip)('vps.sh: the route of nginx and the sshd config, run 
 
   it('facts for check and status: nginx, the module, the map, the route; proxy_protocol at the 443 server is told', () => {
     const b = box();
-    const before = b.run(['nginx_facts', 'qed.example.com']).out.fields;
+    const pp = box(NGINX_SAMPLE.replace('        ssl_preread on;\n', '        ssl_preread on;\n        proxy_protocol on;\n'));
+    const [beforeRes, , afterRes, ppRes] = runBashBatch([
+      { fn: ['nginx_facts', 'qed.example.com'], env: b.envFor(), cwd: b.dir },
+      { fn: ['nginx_route', 'qed.example.com', '42443'], env: b.envFor(), cwd: b.dir },
+      { fn: ['nginx_facts', 'qed.example.com'], env: b.envFor(), cwd: b.dir },
+      { fn: ['nginx_facts', 'qed.example.com'], env: pp.envFor(), cwd: pp.dir },
+    ]);
+    const before = beforeRes.out.fields;
     expect(before).toMatchObject({ nginx: ['nginx/1.24.0 (Ubuntu)'], preread: ['yes'], 'nginx-active': ['yes'], map: ['1'], 'map-closed': ['yes'], 'map-inline': ['no'], 'route-include': ['no'], 'nginx-test': ['ok'] });
     expect(before.route).toBeUndefined();
     expect(before['proxy-protocol']).toBeUndefined();
-    b.run(['nginx_route', 'qed.example.com', '42443']);
-    expect(b.run(['nginx_facts', 'qed.example.com']).out.fields).toMatchObject({ 'route-include': ['yes'], route: ['qed.example.com 127.0.0.1:42443;'] });
-    const pp = box(NGINX_SAMPLE.replace('        ssl_preread on;\n', '        ssl_preread on;\n        proxy_protocol on;\n'));
-    expect(pp.run(['nginx_facts', 'qed.example.com']).out.fields['proxy-protocol']).toEqual(['on']);
+    expect(afterRes.out.fields).toMatchObject({ 'route-include': ['yes'], route: ['qed.example.com 127.0.0.1:42443;'] });
+    expect(ppRes.out.fields['proxy-protocol']).toEqual(['on']);
   });
 
   it('qed.conf grants only the device listener to the channel key', () => {
     const b = box();
-    const conf = b.run(['conf_text', '42443']).stdout;
-    expect(conf).toContain('    PermitListen 127.0.0.1:42443\n');
-    expect(conf).toContain('    PermitOpen none\n');
-    expect(conf).toContain('    AllowTcpForwarding remote\n');
-    const key = (ports: string) => b.run(['pc_key_line', 'ssh-ed25519', 'AAAAC3NzaC1lZDI1NTE5AAAAIB', ports]).stdout.trim();
-    expect(key('42443')).toBe('restrict,port-forwarding,permitlisten="127.0.0.1:42443" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB qed-pc');
-    expect(key('-')).toBe('restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB qed-pc');
-    const ok = (fn: string, v: string) => b.run([fn, v]).status === 0;
-    expect([ok('valid_ports', '42022,42443'), ok('valid_ports', '-'), ok('valid_ports', '80'), ok('valid_ports', '42022,'), ok('valid_domain', 'qed.example.com'), ok('valid_domain', 'QED.example.com')]).toEqual([true, true, false, false, true, false]);
+    const baseSteps = [
+      { fn: ['conf_text', '42443'], env: b.envFor(), cwd: b.dir },
+      { fn: ['pc_key_line', 'ssh-ed25519', 'AAAAC3NzaC1lZDI1NTE5AAAAIB', '42443'], env: b.envFor(), cwd: b.dir },
+      { fn: ['pc_key_line', 'ssh-ed25519', 'AAAAC3NzaC1lZDI1NTE5AAAAIB', '-'], env: b.envFor(), cwd: b.dir },
+      { fn: ['valid_ports', '42022,42443'], env: b.envFor(), cwd: b.dir },
+      { fn: ['valid_ports', '-'], env: b.envFor(), cwd: b.dir },
+      { fn: ['valid_ports', '80'], env: b.envFor(), cwd: b.dir },
+      { fn: ['valid_ports', '42022,'], env: b.envFor(), cwd: b.dir },
+      { fn: ['valid_domain', 'qed.example.com'], env: b.envFor(), cwd: b.dir },
+      { fn: ['valid_domain', 'QED.example.com'], env: b.envFor(), cwd: b.dir },
+    ];
+    const [confRes, key1, key2, ...checks] = runBashBatch(baseSteps);
+    expect(confRes.stdout).toContain('    PermitListen 127.0.0.1:42443\n');
+    expect(confRes.stdout).toContain('    PermitOpen none\n');
+    expect(confRes.stdout).toContain('    AllowTcpForwarding remote\n');
+    expect(key1.stdout.trim()).toBe('restrict,port-forwarding,permitlisten="127.0.0.1:42443" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB qed-pc');
+    expect(key2.stdout.trim()).toBe('restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB qed-pc');
+    expect(checks.map((r) => r.status === 0)).toEqual([true, true, false, false, true, false]);
     // the same under any locale of the VPS (and of the shell running the tests): under en_US.UTF-8 or ru_RU.UTF-8 a
     // range such as [a-z] follows the collation order and takes capitals and «é»; a locale not installed falls back to C.
     // LANG goes the same way as LC_ALL: a locale whose [a-z] takes capitals and «é» (en_US.UTF-8, ru_RU.UTF-8 — the
     // owner's PC) in both, and the checks hold all the same
     for (const LC_ALL of ['C.UTF-8', 'en_US.UTF-8', 'ru_RU.UTF-8']) {
-      const okIn = (fn: string, v: string) => b.run([fn, v], { LC_ALL, LANG: LC_ALL }).status === 0;
-      expect(
-        [okIn('valid_domain', 'qed.example.com'), okIn('valid_domain', 'QED.example.com'), okIn('valid_domain', 'qéd.example.com'), okIn('valid_ports', '42022,42443')],
-        LC_ALL,
-      ).toEqual([true, false, false, true]);
+      const res = runBashBatch(
+        [
+          { fn: ['valid_domain', 'qed.example.com'], env: b.envFor(), cwd: b.dir },
+          { fn: ['valid_domain', 'QED.example.com'], env: b.envFor(), cwd: b.dir },
+          { fn: ['valid_domain', 'qéd.example.com'], env: b.envFor(), cwd: b.dir },
+          { fn: ['valid_ports', '42022,42443'], env: b.envFor(), cwd: b.dir },
+        ],
+        { LC_ALL, LANG: LC_ALL },
+      );
+      expect(res.map((r) => r.status === 0), LC_ALL).toEqual([true, false, false, true]);
     }
   });
 });

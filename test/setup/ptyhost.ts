@@ -3,4 +3,10 @@
  * start a terminal holder (a process of its own that outlives the test) on its port. The holder's own tests set up their
  * holder by hand (src/server/ptyhost.test.ts).
  */
-process.env.QED_PTY_HOST ??= 'off';
+import { beforeAll } from 'vitest';
+
+process.env.QED_PTY_HOST = 'off';
+
+beforeAll(() => {
+  process.env.QED_PTY_HOST = 'off';
+});

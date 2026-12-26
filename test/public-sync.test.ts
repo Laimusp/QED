@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { git, main as exportRoot, publicIdentity } from '../scripts/publish.mjs';
 import { candidate, sync } from '../scripts/public-sync.mjs';
-import { initCachedTestRepo } from './helpers/repo.js';
+import { copyCachedRepo, initCachedTestRepo } from './helpers/repo.js';
 
 const made: string[] = [];
 const slug = 'sample-owner/qed';
@@ -13,6 +13,8 @@ afterEach(() => {
   vi.unstubAllEnvs();
   for (const dir of made.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 });
+
+const POLICY_PLACEHOLDER = '__QED_SYNC_POLICY_DIR__';
 
 function setup(withTarget = false) {
   vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
@@ -23,29 +25,40 @@ function setup(withTarget = false) {
   const home = path.join(base, 'home');
   const target = path.join(base, 'target');
   const env = { QED_HOME: home };
-  initCachedTestRepo(work);
+  copyCachedRepo(
+    'public-sync-work-v1',
+    (d) => {
+      initCachedTestRepo(d);
+      git(d, ['config', '--local', 'qed.public.slug', slug]);
+      git(d, ['config', '--local', 'qed.public.policy', POLICY_PLACEHOLDER]);
+      git(d, ['config', '--local', 'qed.public.id', '123']);
+      fs.mkdirSync(path.join(d, '.qed'));
+      fs.writeFileSync(path.join(d, '.qed', 'INDEX.md'), 'hidden-word');
+      const url = 'https://github.com/' + 'OWNER/qed';
+      fs.writeFileSync(path.join(d, 'package.json'), JSON.stringify({
+        version: '0.1.0', homepage: url + '#readme', repository: { url: 'git+' + url + '.git' }, bugs: { url: url + '/issues' },
+      }));
+      fs.writeFileSync(path.join(d, 'README.md'), 'QED');
+      git(d, ['add', '--', 'package.json', 'README.md', '.qed/INDEX.md']);
+      git(d, ['commit', '-qm', 'hidden-word']);
+    },
+    work,
+  );
+  const cfgPath = path.join(work, '.git', 'config');
+  fs.writeFileSync(cfgPath, fs.readFileSync(cfgPath, 'utf8').replaceAll(POLICY_PLACEHOLDER, policy.replace(/\\/g, '/')), 'utf8');
   if (withTarget) initCachedTestRepo(target);
   const config = (key: string, value: string) => git(work, ['config', '--local', 'qed.public.' + key, value]);
-  config('slug', slug);
-  config('policy', policy);
-  config('id', '123');
   for (const [dir, marker] of [[home, 'hidden-word'], [policy, 'hidden-project']]) {
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(dir, 'publish.json'), JSON.stringify({ markers: [marker] }));
   }
-  fs.mkdirSync(path.join(work, '.qed'));
-  fs.writeFileSync(path.join(work, '.qed', 'INDEX.md'), 'hidden-word');
-  const url = 'https://github.com/' + 'OWNER/qed';
-  fs.writeFileSync(path.join(work, 'package.json'), JSON.stringify({
-    version: '0.1.0', homepage: url + '#readme', repository: { url: 'git+' + url + '.git' }, bugs: { url: url + '/issues' },
-  }));
   function commit(text: string) {
     fs.writeFileSync(path.join(work, 'README.md'), text);
     git(work, ['add', '--', 'package.json', 'README.md', '.qed/INDEX.md']);
     git(work, ['commit', '-qm', 'hidden-word']);
     return git(work, ['rev-parse', 'HEAD']).trim();
   }
-  const head = commit('QED');
+  const head = fs.readFileSync(path.join(work, '.git', 'refs', 'heads', 'main'), 'utf8').trim();
   const check = (rev: string) => sync(work, env, { check: true, head: rev }, quiet);
   return { work, home, policy, env, target, head, config, check, commit };
 }

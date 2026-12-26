@@ -9,7 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { CommanderError } from 'commander';
 import { buildProgram, ValidationFailure } from '../../src/cli.js';
-import { commit, findCommitByMessage, initTestRepo } from '../../src/shared/git.js';
+import { commit, findCommitByMessage } from '../../src/shared/git.js';
+import { initCachedTestRepo } from '../helpers/repo.js';
 import { parseFrontmatter, serializeFrontmatter } from '../../src/shared/schema.js';
 import { GITIGNORE_LINES, configPath, indexPath, listRecordsForTask, listTasks, readRecord, readTask } from '../../src/shared/store.js';
 
@@ -126,7 +127,7 @@ describe.skipIf(!E2E)('e2e: task cycle init → new → start → draft → vali
     }
     process.env.QED_HOME = home;
     process.env.QED_CLAUDE_HOME = claudeHome;
-    initTestRepo(root);
+    initCachedTestRepo(root);
     fs.mkdirSync(path.join(root, 'src'), { recursive: true });
     fs.writeFileSync(path.join(root, 'package.json'), '{\n  "name": "e2e-app",\n  "version": "1.0.0",\n  "private": true\n}\n');
     fs.writeFileSync(path.join(root, 'src', 'index.ts'), 'export const app = true;\n');

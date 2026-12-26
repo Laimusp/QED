@@ -850,12 +850,13 @@ describe('records', () => {
     const steps: Array<{ incremental: number; fresh: number }> = [];
     const check = async () => {
       const h = gitOk(['rev-parse', 'main'], dir);
-      const want = Object.fromEntries(records.map((r) => [r.id, staleAt(dir, r, h)]));
+      const want = staleAllAt(dir, records, h);
       const before = s.gitCalls;
-      expect(await settled(s, records, h), `main ${h.slice(0, 7)}`).toEqual(want);
       const fresh = new StaleService(dir);
       try {
-        expect(await settled(fresh, records, h)).toEqual(want);
+        const [incRes, freshRes] = await Promise.all([settled(s, records, h), settled(fresh, records, h)]);
+        expect(incRes, `main ${h.slice(0, 7)}`).toEqual(want);
+        expect(freshRes).toEqual(want);
         steps.push({ incremental: s.gitCalls - before, fresh: fresh.gitCalls });
       } finally {
         fresh.dispose();
@@ -925,18 +926,63 @@ describe('records', () => {
 
 /**
  * The synchronous definition the background pass keeps (the server's `computeStale` before T-054), at `head`: the
- * newest commit naming the record, the newest commit per file at `head`, ancestry.
+ * newest commit naming each record, the newest commit per file at `head`, ancestry. Uses one `git log --all` to read
+ * commit subjects and the parent DAG so all records at `head` share the walk instead of spawning ~20 git processes per step.
  */
-function staleAt(dir: string, r: { id: string; files: readonly string[] }, head: string): boolean {
-  if (r.files.length === 0) return false;
-  const rc = git(['log', '--all', '-n', '1', '--format=%H', '--fixed-strings', `--grep=[${r.id}]`], dir).stdout.trim();
-  if (!rc) return false;
-  for (const f of r.files) {
-    const lc = git(['log', '-n', '1', '--format=%H', head, '--', f], dir).stdout.trim();
-    if (!lc || lc === rc) continue;
-    if (git(['merge-base', '--is-ancestor', rc, lc], dir).code === 0) return true;
+function staleAllAt(dir: string, records: readonly { id: string; files: readonly string[] }[], head: string): Record<string, boolean> {
+  const parents = new Map<string, string[]>();
+  const rcById = new Map<string, string>();
+  const raw = git(['log', '--all', '--format=%H%x1f%P%x1f%B%x1e'], dir).stdout;
+  for (const chunk of raw.split('\x1e')) {
+    const parts = chunk.split('\x1f');
+    if (parts.length < 3) continue;
+    const hash = parts[0].trim();
+    if (!hash) continue;
+    parents.set(hash, parts[1].trim() ? parts[1].trim().split(' ') : []);
+    const msg = parts[2];
+    for (const r of records) {
+      if (!rcById.has(r.id) && msg.includes(`[${r.id}]`)) rcById.set(r.id, hash);
+    }
   }
-  return false;
+  const isAncestor = (anc: string, desc: string): boolean => {
+    const seen = new Set<string>([desc]);
+    const queue = [desc];
+    while (queue.length) {
+      const cur = queue.pop()!;
+      if (cur === anc) return true;
+      for (const p of parents.get(cur) ?? []) {
+        if (!seen.has(p)) {
+          seen.add(p);
+          queue.push(p);
+        }
+      }
+    }
+    return false;
+  };
+  const lastTouch = new Map<string, string>();
+  const out: Record<string, boolean> = {};
+  for (const r of records) {
+    const rc = rcById.get(r.id);
+    if (!rc || r.files.length === 0) {
+      out[r.id] = false;
+      continue;
+    }
+    let stale = false;
+    for (const f of r.files) {
+      let lc = lastTouch.get(f);
+      if (lc === undefined) {
+        lc = git(['log', '-n', '1', '--format=%H', head, '--', f], dir).stdout.trim();
+        lastTouch.set(f, lc);
+      }
+      if (!lc || lc === rc) continue;
+      if (isAncestor(rc, lc)) {
+        stale = true;
+        break;
+      }
+    }
+    out[r.id] = stale;
+  }
+  return out;
 }
 
 function rec(id: string, files: string[]): DecisionRecord {

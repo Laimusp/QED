@@ -4,10 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ValidationFailure, buildProgram } from '../cli.js';
 import { claimsDone, type Task } from '../shared/schema.js';
+import { selfCommand } from '../shared/self.js';
 import { readTask, textSha, writeTask } from '../shared/store.js';
 import { sectionText } from './common.js';
 import { editTask, editedCard, taskTextOf, withTaskText } from './edit.js';
-import { FAKE_CLAUDE, HERE, fixtureRepo, makeRecord, taskWorktree, tmpDir } from './_helpers.test.js';
+import { FAKE_CLAUDE, HERE, fixtureRepo, makeRecord, taskWorktree, tmpDir } from './helpers-testkit.js';
 
 const SAVED: Record<string, string | undefined> = {};
 const KEYS = ['QED_CLAUDE_BIN', 'QED_FAKE_OUTPUT', 'QED_FAKE_FAIL', 'QED_FAKE_LOG', 'QED_HOME'];
@@ -326,10 +327,9 @@ describe('qed edit', () => {
 
   it('--stdin through a real process: cyrillic, quotes, CRLF; empty stdin is refused', () => {
     const root = linkedRepo();
-    const pkg = path.resolve(HERE, '../..');
-    const tsx = path.join(pkg, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+    const [cmd, ...pre] = selfCommand();
     const run = (args: string[], input: string) =>
-      spawnSync(process.execPath, [tsx, path.join(pkg, 'src', 'cli.ts'), ...args, '--repo', root], { input, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+      spawnSync(cmd, [...pre, ...args, '--repo', root], { input, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
     let p = run(['edit', 'T-003', '--stdin', '--no-ai'], 'Очередь «событий» и "кавычки"\r\n\r\nвторой абзац — $HOME и `код`\r\n');
     expect(p.stderr).toBe('');
     expect(p.status).toBe(0);

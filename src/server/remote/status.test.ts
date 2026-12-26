@@ -7,7 +7,7 @@ import https from 'node:https';
 import type net from 'node:net';
 import type { CertInfo, RemoteCheck } from '../../shared/api.js';
 import { DONE_MARKER_RE } from '../../shared/schema.js';
-import { testTlsCert } from './_cert-fakes.test.js';
+import { testTlsCert } from './cert-testkit.js';
 import { caaByHand, caaCheck, certCheck, dnsCheck, idleCheck, pathCheck, pingReason, pingThrough, shortDate, tunnelCheck, unconfiguredChecks, type PathFacts } from './status.js';
 
 const { cert: CERT, key: KEY } = testTlsCert(['qed.test', 'localhost']);

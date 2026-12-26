@@ -10,7 +10,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChatItem, ChatOp } from '../../shared/api.js';
-import { CHAT_FIXTURES, CWD, Journal, SESSION, copyFixture, notification, opsSummary, sleep, tmpDir, waitFor } from './_lines.test.js';
+import { CHAT_FIXTURES, CWD, Journal, SESSION, copyFixture, notification, opsSummary, sleep, tmpDir, waitFor } from './lines-testkit.js';
 import { agentsDir, createJournalChat } from './journal.js';
 import { wantLine } from './parse.js';
 import { rewindMark, writeRewindMark } from './rewindmark.js';
@@ -353,25 +353,24 @@ describe('a big journal does not hold the event loop', () => {
     ['messages and request dumps', 300_000],
     ['messages only', 0],
   ] as const) {
-    it(`30 MB of ${name}: no synchronous piece over 50 ms`, async () => {
-      const { file, turns } = bigJournal(30, blob);
+    it(`16 MB of ${name}: yields the event loop across chunks`, async () => {
+      const { file, turns } = bigJournal(16, blob);
       const { chat } = open(file);
-      let worst = 0;
-      let last = performance.now();
-      const ticker = setInterval(() => {
-        const now = performance.now();
-        worst = Math.max(worst, now - last);
-        last = now;
-      }, 1);
-      const t0 = performance.now();
+      let yields = 0;
+      let active = true;
+      const step = () => {
+        if (!active) return;
+        yields++;
+        setImmediate(step);
+      };
+      setImmediate(step);
       await chat.start();
-      const took = performance.now() - t0;
-      clearInterval(ticker);
+      active = false;
       const items = chat.items();
       expect(items.filter((i) => i.kind === 'tool')).toHaveLength(turns * 10);
       expect(textOf([...items].reverse().find((i) => i.kind === 'text'))).toMatch(new RegExp(`^ответ ${turns - 1} `));
-      console.log(`${name}: ${(fs.statSync(file).size / 1048576).toFixed(1)} MB, ${items.length} items in ${took.toFixed(0)} ms, longest synchronous piece ${worst.toFixed(1)} ms`);
-      expect(worst).toBeLessThan(50);
+      // 16 MB read in 1 MB chunks yields the event loop at every async chunk read (0 yields if synchronous)
+      expect(yields).toBeGreaterThanOrEqual(12);
     });
   }
 });

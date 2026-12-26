@@ -1,8 +1,9 @@
 /**
  * core: where are we — main checkout or a linked worktree (SPEC §«Параллельная работа»).
  */
+import fs from 'node:fs';
 import path from 'node:path';
-import { currentBranch, git, gitOk, hasCommits, isRepo, topLevel } from '../shared/git.js';
+import { currentBranch, git, gitOk, isRepo, topLevel } from '../shared/git.js';
 
 export interface RepoInfo {
   /** `root` is inside a git work tree */
@@ -68,10 +69,20 @@ export function repoInfo(root: string): RepoInfo {
  * the merge-base with the main checkout's branch, so files already committed on the
  * task branch still count as the task's changes. Falls back to HEAD on any failure.
  */
-export function diffBase(root: string, info: RepoInfo = repoInfo(root)): string {
-  if (!info.isGit || !info.inWorktree || !info.mainRoot || !hasCommits(root)) return 'HEAD';
+function readHeadBranchFast(mainRoot: string): string | null {
   try {
-    const mainBranch = currentBranch(info.mainRoot);
+    const raw = fs.readFileSync(path.join(mainRoot, '.git', 'HEAD'), 'utf8').trim();
+    if (raw.startsWith('ref: refs/heads/')) return raw.slice('ref: refs/heads/'.length) || null;
+  } catch {
+    /* non-standard git dir or packed/reftable — fall back to git */
+  }
+  return null;
+}
+
+export function diffBase(root: string, info: RepoInfo = repoInfo(root)): string {
+  if (!info.isGit || !info.inWorktree || !info.mainRoot) return 'HEAD';
+  try {
+    const mainBranch = readHeadBranchFast(info.mainRoot) ?? currentBranch(info.mainRoot);
     if (!mainBranch || mainBranch === 'HEAD') return 'HEAD';
     const r = git(['merge-base', mainBranch, 'HEAD'], root);
     const base = r.stdout.trim();

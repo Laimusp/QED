@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ChatAgentItem, ChatItem, ChatOp, ChatPlanItem, ChatQuestionItem, ChatToolItem, ChatUserItem } from '../../shared/api.js';
-import { CHAT_FIXTURES, Journal, notification, opsSummary } from './_lines.test.js';
+import { CHAT_FIXTURES, Journal, notification, opsSummary } from './lines-testkit.js';
 import { Conversation, type AgentLink } from './conversation.js';
 import { parseLine } from './parse.js';
 

@@ -1,8 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { readSettings } from './settings.js';
 import { setStartAtTimeZoneReader, startAtTimeZone, START_AT_FORMS, mskIso, mskMoment, mskParts, parseStartAt, spanText, startAtFull, startAtMs, startAtShort } from './startat.js';
 
-const system = startAtTimeZone();
-setStartAtTimeZoneReader(() => 'Asia/Riyadh');
+const system = Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
+beforeAll(() => {
+  setStartAtTimeZoneReader(() => 'Asia/Riyadh');
+});
+afterAll(() => {
+  setStartAtTimeZoneReader(() => readSettings().time_zone);
+});
 it('keeps the calendar usable when this runtime cannot recognize a saved zone', () => {
   setStartAtTimeZoneReader(() => 'Unknown/Zone');
   try {

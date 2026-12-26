@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { commit, gitOk, initTestRepo } from '../shared/git.js';
+import { commit, gitOk } from '../shared/git.js';
+import { initCachedTestRepo } from '../../test/helpers/repo.js';
 import type { Task } from '../shared/schema.js';
 import { activeMergePath, clearActiveMerge, ensureLayout, newTask, readActiveMerge, readTask, worktreePath, writeActiveMerge, writeTask } from '../shared/store.js';
 import { closingRunsIn } from './app.js';
@@ -86,7 +87,7 @@ describe('T-378: active merge marker, copyLanded stability, and MergeQueue relea
   it('settleTaskLanded settles copyLanded and keeps merge=none when main advances further', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-landed-'));
     tmpDirs.push(dir);
-    initTestRepo(dir);
+    initCachedTestRepo(dir);
     ensureLayout(dir);
     const t = newTask(dir, { title: 'Ветка задачи' });
     commit(dir, 'init');

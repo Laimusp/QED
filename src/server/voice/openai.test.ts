@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { VoiceService } from './service.js';
-import { fakeProxy } from './_fakes.test.js';
+import { fakeProxy } from './fakes-testkit.js';
 
 describe('OpenAI-compatible speech input', () => {
   let home: string;

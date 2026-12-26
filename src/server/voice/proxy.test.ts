@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import net from 'node:net';
 import { orRequest } from './openrouter.js';
 import { parseProxy, proxyLine, proxyView, withKind, type Proxy } from './proxy.js';
-import { fakeOpenRouter, fakeProxy, type FakeOpenRouter, type FakeProxy } from './_fakes.test.js';
+import { fakeOpenRouter, fakeProxy, type FakeOpenRouter, type FakeProxy } from './fakes-testkit.js';
 
 const ok = (text: string): Proxy => {
   const r = parseProxy(text);

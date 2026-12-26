@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatItem } from '../../shared/api.js';
 import { ChatRefusal } from '../chat/asks.js';
-import { fakeLs, type FakeLs } from './_fakels.test.js';
+import { fakeLs, type FakeLs } from './fakels-testkit.js';
 import { AgyLs, type AgyStep } from './ls.js';
 import { agyTurnOf, cutStep, cutTarget, rewindAgy, stepText, type AgyRewindSession } from './rewind.js';
 

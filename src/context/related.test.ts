@@ -6,7 +6,7 @@ import { LIMITS, type Task } from '../shared/schema.js';
 import { newTask, readRecord, readTask, writeRecord, writeTask } from '../shared/store.js';
 import { listRecordsWithMain } from './common.js';
 import { footings, keywordsOf, recordFileRef, rejectedVariants, relatedRecords, renderCandidate, renderConflict, renderFooting, renderItem, renderRelated, searchWords, standingOn, startCandidates, textWords } from './related.js';
-import { commitAt, fixtureRepo, makeRecord, taskWorktree } from './_helpers.test.js';
+import { commitAt, fixtureRepo, makeRecord, taskWorktree } from './helpers-testkit.js';
 
 async function cli(args: string[]): Promise<{ code: number; out: string; lines: string[] }> {
   const chunks: string[] = [];

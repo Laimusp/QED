@@ -5,7 +5,7 @@ import { codexMcpNames, codexProgram, nativeCodex } from '../shared/codexbin.js'
 import { CODEX_MODEL_REFUSED_RE, codexAnswerArgs, codexError, codexResumeArgs, fromStrict, parseCodexAnswer, runCodexAnswer, spawnCodex, strictSchema } from './codex.js';
 import { LINK_SCHEMA } from './link.js';
 import { NOTES_SCHEMA } from './chatnotes.js';
-import { FIXTURES, tmpDir } from './_helpers.test.js';
+import { FIXTURES, tmpDir } from './helpers-testkit.js';
 
 const FAKE = path.join(FIXTURES, 'fake-codex-answer.mjs');
 const KEYS = ['QED_CODEX_BIN', 'CODEX_HOME', 'FAKE_CODEX_DUMP', 'FAKE_CODEX_MODE', 'FAKE_CODEX_ANSWER', 'FAKE_CODEX_ERROR', 'QED_PORT', 'QED_TASK', 'CODEX_THREAD_ID'];

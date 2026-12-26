@@ -43,18 +43,41 @@ function gitPath(cwd: string, name: string): string {
 /** «в основной папке …» / «основная папка не на ветке»; a task's worktree has its own words. */
 export const MAIN_PLACE = { in: 'в основной папке', is: 'основная папка' };
 
+const BUSY_PATHS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'BISECT_LOG', 'HEAD'] as const;
+
 /**
  * Why the main checkout must not be touched now, in words; null when it is on a branch and idle. Somebody's merge in
  * progress would otherwise be taken for ours: aborted, or committed under the task's name.
  */
 export function mainBusyReason(mainRoot: string, where: { in: string; is: string } = MAIN_PLACE): string | null {
+  const batch = git(['rev-parse', ...BUSY_PATHS.flatMap((p) => ['--git-path', p])], mainRoot);
+  const resolved = batch.code === 0 ? batch.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
+  if (resolved.length === BUSY_PATHS.length) {
+    const [mergeHead, cherryHead, revertHead, rebaseMerge, rebaseApply, bisectLog, headFile] = resolved.map((p) => path.resolve(mainRoot, p));
+    if (fs.existsSync(mergeHead) && hasRef(mainRoot, 'MERGE_HEAD')) return `${where.in} не закончено другое слияние`;
+    if (fs.existsSync(cherryHead) && hasRef(mainRoot, 'CHERRY_PICK_HEAD')) return `${where.in} не закончен перенос коммита (cherry-pick)`;
+    if (fs.existsSync(revertHead) && hasRef(mainRoot, 'REVERT_HEAD')) return `${where.in} не закончена отмена коммита (revert)`;
+    if (fs.existsSync(rebaseMerge) || fs.existsSync(rebaseApply)) return `${where.in} не закончено перебазирование (rebase)`;
+    if (fs.existsSync(bisectLog)) return `${where.in} идёт поиск коммита (bisect)`;
+    if (git(['ls-files', '-u', '--', ':/'], mainRoot).stdout.trim()) return `${where.in} есть неразрешённый конфликт`;
+    // last: rebase and bisect detach HEAD too, their own words say more
+    let onBranch = false;
+    try {
+      const headText = fs.readFileSync(headFile, 'utf8').trim();
+      onBranch = headText.startsWith('ref: ') && !headText.includes('.invalid');
+    } catch {
+      onBranch = false;
+    }
+    if (!onBranch && git(['symbolic-ref', '-q', 'HEAD'], mainRoot).code !== 0) return `${where.is} не на ветке (отсоединённый HEAD)`;
+    return null;
+  }
+  // Fallback when git rev-parse output was unexpected (e.g. non-standard paths with newlines)
   if (hasRef(mainRoot, 'MERGE_HEAD')) return `${where.in} не закончено другое слияние`;
   if (hasRef(mainRoot, 'CHERRY_PICK_HEAD')) return `${where.in} не закончен перенос коммита (cherry-pick)`;
   if (hasRef(mainRoot, 'REVERT_HEAD')) return `${where.in} не закончена отмена коммита (revert)`;
   if (fs.existsSync(gitPath(mainRoot, 'rebase-merge')) || fs.existsSync(gitPath(mainRoot, 'rebase-apply'))) return `${where.in} не закончено перебазирование (rebase)`;
   if (fs.existsSync(gitPath(mainRoot, 'BISECT_LOG'))) return `${where.in} идёт поиск коммита (bisect)`;
   if (git(['ls-files', '-u', '--', ':/'], mainRoot).stdout.trim()) return `${where.in} есть неразрешённый конфликт`;
-  // last: rebase and bisect detach HEAD too, their own words say more
   if (git(['symbolic-ref', '-q', 'HEAD'], mainRoot).code !== 0) return `${where.is} не на ветке (отсоединённый HEAD)`;
   return null;
 }

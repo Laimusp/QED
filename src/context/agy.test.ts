@@ -20,7 +20,7 @@ import {
 import { boardHeadless, runBoard } from './boardmodel.js';
 import { NOTES_SCHEMA } from './chatnotes.js';
 import { LINK_SCHEMA } from './link.js';
-import { FIXTURES, tmpDir } from './_helpers.test.js';
+import { FIXTURES, tmpDir } from './helpers-testkit.js';
 
 const FAKE = path.join(FIXTURES, 'fake-agy-answer.mjs');
 const KEYS = ['QED_AGY_BIN', 'QED_HOME', 'FAKE_AGY_DUMP', 'FAKE_AGY_MODE', 'FAKE_AGY_ANSWER', 'FAKE_AGY_ERROR', 'FAKE_AGY_WRITE', 'QED_PORT', 'QED_TASK', 'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN', 'LOCALAPPDATA'];

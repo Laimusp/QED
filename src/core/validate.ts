@@ -212,9 +212,12 @@ const MIN_KEYWORDS = 3;
  * what it revises, what the session relied on. A line «what is wrong — what to do» each; they never refuse a closing.
  * `recordExists` — a record in this folder or, in a task worktree, in the main checkout (one closed after the copy).
  */
-export function recordWarnings(rec: DecisionRecord, ctx: Pick<ValidateContext, 'root' | 'recordExists' | 'records' | 'getTask' | 'changed'>): string[] {
+export function recordWarnings(
+  rec: DecisionRecord,
+  ctx: Pick<ValidateContext, 'root' | 'recordExists' | 'records' | 'getTask' | 'changed'> & { mainRoot?: string },
+): string[] {
   const w: string[] = [];
-  const main = mainCheckoutOf(ctx.root);
+  const main = ctx.mainRoot ?? mainCheckoutOf(ctx.root);
   const exists = ctx.recordExists ?? ((id: string) => recordExists(ctx.root, id) || (main !== ctx.root && recordExists(main, id)));
   const sections = parseSections(rec.body);
   const decision = findSection(sections, SECTION.decision);
@@ -237,7 +240,7 @@ export function recordWarnings(rec: DecisionRecord, ctx: Pick<ValidateContext, '
   const builtOn = findSection(sections, SECTION.builtOn);
   if (!builtOn) w.push('нет раздела «## Опирался на» — перечисли записи, на которые опирался, или напиши «нет»');
   else if (!nonEmptyLines(builtOn.content).length) w.push('раздел «Опирался на» пуст — перечисли записи, на которые правда опирался, или напиши «нет»');
-  const pool = ctx.records ?? recordsAround(ctx.root);
+  const pool = ctx.records ?? recordsAround(ctx.root, main);
   const task = safeTask(ctx.getTask ?? defaultGetTask(ctx.root), rec.task);
   const changed = ctx.changed !== undefined ? ctx.changed : taskChanges(ctx.root, rec, task);
   w.push(...unrevisedAnalyses(rec, task, pool).map((r) => `задача опирается на анализ ${taskRef(r.id, r.title)}: его вывод стал неверен → строка в «Пересматривает»; верен — ничего не делай`));
@@ -265,7 +268,7 @@ export function taskChanges(root: string, rec: DecisionRecord, task: Task | null
     const info = repoInfo(root);
     if (!info.isGit) return null;
     if (info.inWorktree && info.branch !== `qed/${rec.task}`) return null;
-    const files = classify(root).files;
+    const files = classify(root, { info }).files;
     return info.inWorktree || files.length ? files : null;
   } catch {
     return null;
@@ -352,7 +355,7 @@ function unrevisedWarnings(rec: DecisionRecord, pool: readonly DecisionRecord[],
  * closed there after the copy was made; its status there is the newer one). An unreadable file is skipped: warnings
  * never refuse a closing.
  */
-function recordsAround(root: string): DecisionRecord[] {
+function recordsAround(root: string, mainRoot?: string): DecisionRecord[] {
   const read = (where: string): DecisionRecord[] => {
     const dir = recordsDir(where);
     let names: string[] = [];
@@ -372,7 +375,7 @@ function recordsAround(root: string): DecisionRecord[] {
     return out;
   };
   const byId = new Map(read(root).map((r) => [r.id, r]));
-  const main = mainCheckoutOf(root);
+  const main = mainRoot ?? mainCheckoutOf(root);
   if (main !== root) for (const r of read(main)) byId.set(r.id, r);
   return [...byId.values()];
 }

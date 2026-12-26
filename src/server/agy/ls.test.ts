@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { fakeLs } from './_fakels.test.js';
+import { fakeLs } from './fakels-testkit.js';
 import { AGY_LS_TOKEN_ENV, AgyLs, agyLs, agyLsToken, cascadeBusy, isTrajectoryBusy, parsePorts } from './ls.js';
 
 let home: string;

@@ -23,8 +23,31 @@ interface Edit extends Span { count: number }
 interface Block extends Span { base: string[]; ours: string[]; theirs: string[] }
 
 /** Git's object identity includes type and mode (missing, empty blob and gitlink are distinct). */
-function entry(top: string, rev: string, file: string): string {
-  return gitOk(['ls-tree', '-z', rev, '--', `:(literal)${file}`], top).split('\t', 1)[0];
+function entriesMap(top: string, rev: string, files: readonly string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!files.length) return out;
+  const raw = gitOk(['ls-tree', '-z', rev, '--', ...files.map((f) => `:(literal)${f}`)], top);
+  for (const rec of raw.split('\0')) {
+    if (!rec) continue;
+    const tab = rec.indexOf('\t');
+    if (tab > 0) out.set(rec.slice(tab + 1), rec.slice(0, tab));
+  }
+  return out;
+}
+
+function splitBlobLines(text: string): string[] {
+  // Keep the terminator with the line: equality includes the final newline and indentation.
+  return text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+}
+
+/** Reads blob lines directly by OID parsed from an `ls-tree` entry (`<mode> blob <oid>`), avoiding a second `ls-tree`. */
+function blobLinesByEntry(top: string, entryStr: string, file: string): string[] {
+  if (!entryStr) return [];
+  const oid = entryStr.split(' ')[2];
+  if (!oid) return [];
+  const blob = git(['cat-file', 'blob', oid], top);
+  if (blob.code !== 0) throw new Error(blob.stderr || `не прочитан ${file}`);
+  return splitBlobLines(blob.stdout);
 }
 
 export function blobLines(top: string, rev: string, file: string): string[] {
@@ -33,8 +56,7 @@ export function blobLines(top: string, rev: string, file: string): string[] {
   if (!r.stdout) return [];
   const blob = git(['cat-file', 'blob', `${rev}:${file}`], top);
   if (blob.code !== 0) throw new Error(blob.stderr || `не прочитан ${file}`);
-  // Keep the terminator with the line: equality includes the final newline and indentation.
-  return blob.stdout.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  return splitBlobLines(blob.stdout);
 }
 
 function edits(top: string, a: string, b: string, file: string): Edit[] {
@@ -199,11 +221,14 @@ export function resolutionCases(top: string, from: string, tip: string, final: s
     const auto = git(['-c', 'merge.conflictStyle=diff3', 'merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', p1, p2], top);
     if (auto.code !== 0 && auto.code !== 1) throw new Error(auto.stderr || 'git не смог восстановить слияние');
     const [tree, ...conflicted] = auto.stdout.split('\0');
-    for (const file of new Set(conflicted.filter((p) => p && !skip(p)))) {
-      const entries = [p1, p2, tree, final].map((rev) => entry(top, rev, file));
+    const files = [...new Set(conflicted.filter((p) => p && !skip(p)))];
+    if (!files.length) continue;
+    const revEntries = [p1, p2, tree, final].map((rev) => entriesMap(top, rev, files));
+    for (const file of files) {
+      const entries = revEntries.map((m) => m.get(file) ?? '');
       const regular = entries.every((e) => e.startsWith('100644 blob ') || e.startsWith('100755 blob '));
-      const input = regular ? blobLines(top, tree, file) : [];
-      const fin = regular ? blobLines(top, final, file) : [];
+      const input = regular ? blobLinesByEntry(top, entries[2], file) : [];
+      const fin = regular ? (entries[3] === entries[2] ? input : blobLinesByEntry(top, entries[3], file)) : [];
       const conflicts = regular && ![...input, ...fin].some((l) => /[\u0000\uFFFD]/u.test(l)) ? blocks(input, p1, p2) : [];
       if (!conflicts.length || entries[0].slice(0, 6) !== entries[1].slice(0, 6) || entries[3].slice(0, 6) !== entries[0].slice(0, 6)) {
         if (entries[0] === entries[1] && entries[0] === entries[3]) continue;
@@ -226,7 +251,7 @@ export function resolutionCases(top: string, from: string, tip: string, final: s
         const result = fin.slice(now.start, now.end);
         if (mechanical(file, { base, ours, theirs }, result)) continue;
         if (!conflicts.some((b) => b.start < range.end && b.end > range.start)) {
-          sides ??= parents.map((p) => ({ rows: blobLines(top, p, file), changes: edits(top, tree, p, file) }));
+          sides ??= parents.map((p, idx) => ({ rows: blobLinesByEntry(top, entries[idx], file), changes: edits(top, tree, p, file) }));
           [ours, theirs] = sides.map(({ rows, changes }) => {
             const source = mapped(range, changes);
             return rows.slice(source.start, source.end);

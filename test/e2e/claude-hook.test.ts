@@ -9,7 +9,8 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { initTestRepo, commit } from '../../src/shared/git.js';
+import { commit } from '../../src/shared/git.js';
+import { initCachedTestRepo } from '../helpers/repo.js';
 import { claudeCommand } from '../../src/shared/self.js';
 import { ensureLayout, newTask, setTaskStatus } from '../../src/shared/store.js';
 import { runInstall } from '../../src/skills/install.js';
@@ -37,7 +38,7 @@ describe.skipIf(!WANT || !probe.ok)('e2e: real Claude Code picks up QED context 
   beforeAll(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-e2e-claude-repo-'));
     claudeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-e2e-claude-home-'));
-    initTestRepo(root);
+    initCachedTestRepo(root);
     fs.writeFileSync(path.join(root, 'README.md'), '# e2e claude\n');
     commit(root, 'init');
     ensureLayout(root);

@@ -1,4 +1,4 @@
-import { fakeProxy } from '../voice/_fakes.test.js';
+import { fakeProxy } from '../voice/fakes-testkit.js';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';

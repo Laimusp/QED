@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PROVIDER_SET } from '../shared/callerenv.js';
 import { childEnv, runClaude, spawnErrorText } from './claude.js';
-import { FAKE_CLAUDE, tmpDir } from './_helpers.test.js';
+import { FAKE_CLAUDE, tmpDir } from './helpers-testkit.js';
 
 function withEnv<T>(vars: Record<string, string | undefined>, fn: () => T): T {
   const prev: Record<string, string | undefined> = {};

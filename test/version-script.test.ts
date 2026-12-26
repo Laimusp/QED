@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Refusal, bump, notes, publish } from '../scripts/version.mjs';
 import { git as releaseGit } from '../scripts/publish.mjs';
-import { initCachedTestRepo } from './helpers/repo.js';
+import { copyCachedRepo, initCachedTestRepo } from './helpers/repo.js';
 
 const made: string[] = [];
 function tmp() {
@@ -33,8 +33,7 @@ function commit(dir: string, msg: string) {
 
 const v1 = '0.1.0', v2 = '0.2.0';
 const marker = 'private-phrase';
-function repo() {
-  const dir = tmp();
+function buildBaseRepo(dir: string) {
   initCachedTestRepo(dir);
   // A personal user.email is automatically a marker. Ordinary test commits need a public identity.
   git(dir, 'config', 'user.email', 'test@users.noreply.github.com');
@@ -42,6 +41,9 @@ function repo() {
   put(dir, 'package.json', JSON.stringify(pkg));
   put(dir, 'package-lock.json', JSON.stringify({ ...pkg, lockfileVersion: 3, packages: { '': pkg } }));
   commit(dir, 'Первый выпуск');
+}
+function repo() {
+  const dir = copyCachedRepo('version-script-repo-v1', buildBaseRepo, tmp());
   const home = tmp();
   put(home, 'publish.json', JSON.stringify({ markers: [marker] }));
   vi.stubEnv('QED_HOME', home);
@@ -135,9 +137,20 @@ describe('bump', () => {
 // Replace only the transport. The real git push is restricted to a temporary file:// repository.
 // gh runs a local node script which records stdin without any external access.
 function setup() {
-  const dir = repo(), remote = tmp(), helper = tmp();
-  git(remote, 'init', '-q', '--bare', '-b', 'main');
-  git(dir, 'remote', 'add', 'origin', 'git@github.com:demo/qed.git');
+  const dir = copyCachedRepo(
+    'version-script-setup-dir-v1',
+    (d) => {
+      buildBaseRepo(d);
+      git(d, 'remote', 'add', 'origin', 'git@github.com:demo/qed.git');
+    },
+    tmp(),
+  );
+  const remote = copyCachedRepo('version-script-bare-main', (d) => git(d, 'init', '-q', '--bare', '-b', 'main'), tmp());
+  const home = tmp();
+  put(home, 'publish.json', JSON.stringify({ markers: [marker] }));
+  vi.stubEnv('QED_HOME', home);
+  vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+  const helper = tmp();
   const body = '- Справка\n';
   put(helper, 'notes.md', body);
   const file = path.join(helper, 'notes.md');

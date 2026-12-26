@@ -4,7 +4,7 @@ import path from 'node:path';
 import { worktreeAdd } from '../shared/git.js';
 import { readRecord, writeRecord } from '../shared/store.js';
 import { memoryRepoRoot, promoteTask, renderPromote } from './promote.js';
-import { fixtureRepo, makeRecord, tmpDir } from './_helpers.test.js';
+import { fixtureRepo, makeRecord, tmpDir } from './helpers-testkit.js';
 
 const TITLE = 'Markdown-файл на сущность с YAML frontmatter вместо SQLite';
 const WHY = 'Markdown-файл на сущность с YAML frontmatter: человек читает, git мержит построчно, параллельные worktree пишут разные файлы.';

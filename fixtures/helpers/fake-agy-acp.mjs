@@ -31,14 +31,18 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const argv = process.argv.slice(2);
+const argOf = (flag) => {
+  const i = argv.indexOf(flag);
+  return i >= 0 && argv[i + 1] ? argv[i + 1] : '';
+};
 /** agy's data folder of the conversations (`--gemini-dir` + `--app-data-dir`): where subagents' files go; '' — none given */
 const brainDir = () => {
   const g = argv.indexOf('--gemini-dir');
   const a = argv.indexOf('--app-data-dir');
   return g >= 0 && argv[g + 1] ? path.join(argv[g + 1], a >= 0 && argv[a + 1] ? argv[a + 1] : 'antigravity-cli', 'brain') : '';
 };
-const stateDir = process.env.FAKE_AGY_STATE || '';
-const logFile = process.env.FAKE_AGY_LOG || '';
+const stateDir = argOf('--state') || process.env.FAKE_AGY_STATE || '';
+const logFile = argOf('--log') || process.env.FAKE_AGY_LOG || '';
 
 if (argv[0] !== 'acp') {
   const i = argv.indexOf('--conversation');
@@ -77,7 +81,8 @@ function acp() {
     sessions.set(id, s);
     return s;
   };
-  const allowedIds = process.env.FAKE_AGY_MODELS ? process.env.FAKE_AGY_MODELS.split(',').map((x) => x.trim()).filter(Boolean) : null;
+  const modelsEnv = argOf('--models') || process.env.FAKE_AGY_MODELS || '';
+  const allowedIds = modelsEnv ? modelsEnv.split(',').map((x) => x.trim()).filter(Boolean) : null;
   const splitId = (id) => {
     const m2 = /^(.*)-(low|medium|high|xhigh)$/.exec(id);
     return m2 ? { model: m2[1], level: m2[2] } : { model: id, level: 'high' };

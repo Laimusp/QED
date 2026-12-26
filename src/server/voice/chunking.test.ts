@@ -9,7 +9,7 @@ import { App } from '../app.js';
 import { createRequestHandler } from '../http.js';
 import { codexChunkTarget, codexTranscribe, readCodexAuth, UpstreamLimiter } from './codex.js';
 import { VoiceService } from './service.js';
-import { fakeChatgpt, fakeOpenRouter, type FakeChatgpt, type FakeOpenRouter } from './_fakes.test.js';
+import { fakeChatgpt, fakeOpenRouter, type FakeChatgpt, type FakeOpenRouter } from './fakes-testkit.js';
 
 function jwt(name: string, expIn: number | null = 3600): string {
   const payload: Record<string, unknown> = {

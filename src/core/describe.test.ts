@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ValidationFailure } from '../cli.js';
-import { PACKAGE_ROOT } from '../shared/self.js';
+import { selfCommand } from '../shared/self.js';
 import { readTask, taskPath, writeTask } from '../shared/store.js';
 import { plural, sectionSpan } from './common.js';
 import { countCriteria, describe, note, noteStamp, sectionContent, setSection, splitCriteria, textProblems } from './describe.js';
@@ -188,10 +188,9 @@ suite('CLI', () => {
   it('--stdin through a real process: cyrillic, quotes, CRLF, empty stdin', () => {
     const root = makeRepo({ git: false });
     addTask(root, 'F');
-    const tsx = path.join(PACKAGE_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
-    const cli = path.join(PACKAGE_ROOT, 'src', 'cli.ts');
+    const [cmd, ...pre] = selfCommand();
     const run = (args: string[], input: string) =>
-      spawnSync(process.execPath, [tsx, cli, ...args, '--repo', root], { input, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+      spawnSync(cmd, [...pre, ...args, '--repo', root], { input, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
     const text = 'Описание с «ёлочками» и "двойными" кавычками.\r\nВторая строка — тире, $HOME и `бэктики`.\r\n\r\nТретий абзац: 100 % готовности.\r\n';
     let p = run(['describe', 'T-001', '--stdin', '--criteria', 'кириллица; ещё один'], text);
     expect(p.stderr).toBe('');

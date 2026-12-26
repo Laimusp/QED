@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { CHAT_TEXT_MAX } from '../../shared/api.js';
-import { CHAT_FIXTURES, Journal, notification, signatureOf } from './_lines.test.js';
+import { CHAT_FIXTURES, Journal, notification, signatureOf } from './lines-testkit.js';
 import {
   CHAT_MESSAGE_MAX,
   answersFromText,

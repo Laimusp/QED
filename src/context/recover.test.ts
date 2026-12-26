@@ -9,7 +9,7 @@ import { sectionLines } from './common.js';
 import type { AgyResumeOptions, AgyResumeRunner } from './agy.js';
 import type { CodexResumeOptions, CodexResumeRunner } from './codex.js';
 import { agyResumePrompt, codexResumePrompt, recoverTasks, renderRecover, resumePrompt } from './recover.js';
-import { FAKE_CLAUDE, SID, fixtureRepo, makeRecord, tmpDir } from './_helpers.test.js';
+import { FAKE_CLAUDE, SID, fixtureRepo, makeRecord, tmpDir } from './helpers-testkit.js';
 
 function session(root: string, state: SessionState, task = 'T-002', sid = SID): void {
   const now = nowIso();

@@ -69,7 +69,9 @@ import { isLiveState } from './graph.js';
 import { ModelsService, parseModels } from './models.js';
 import { readProjects } from './projects.js';
 import type { FolderPicker, PickOptions, PickResult } from './picker.js';
+import type { PtyManager } from './pty.js';
 import type { Runner } from './runner.js';
+import { FakePty } from './chat-testkit.js';
 import { resolveServeRoot, startServer, type RunningServer } from './serve.js';
 import { copyCachedRepo } from '../../test/helpers/repo.js';
 import {
@@ -171,19 +173,24 @@ describe('qed serve (HTTP + WS): pty attach in the middle of output', () => {
 
   it('attach in the middle of output: the snapshot and the frames held meanwhile give the client exactly the server screen', async () => {
     process.env.QED_PTY_CMD = process.execPath;
-    process.env.QED_PTY_ARGS = JSON.stringify(['-e', "let i=0;const t=setInterval(()=>{let s='';for(let k=0;k<4&&i<400;k++)s+='line '+(i++)+'\\r\\n';process.stdout.write(s);if(i>=400)clearInterval(t)},10)"]);
+    // Emit lines 0..199 immediately, then pause for a keystroke so `attach` always lands strictly mid-stream before 200..399.
+    const script = [
+      'let s=""; for(let i=0;i<200;i++) s+="line "+i+"\\r\\n"; process.stdout.write(s);',
+      'process.stdin.setRawMode?.(true); process.stdin.resume();',
+      'process.stdin.once("data",()=>{ let i=200; const t=setInterval(()=>{ let out=""; for(let k=0;k<8&&i<400;k++) out+="line "+(i++)+"\\r\\n"; process.stdout.write(out); if(i>=400){ clearInterval(t); process.exit(0); } }, 5); });',
+    ].join(' ');
+    process.env.QED_PTY_ARGS = JSON.stringify(['-e', script]);
     const c = await ws();
     await c.waitFor(isType('state'));
     const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002', cols: 80, rows: 10 });
     expect(r.status, r.text).toBe(201);
     const id = r.body.session.session_id;
-    await new Promise((res) => setTimeout(res, 300)); // part of the output is out before the attach
+    await expect.poll(() => srv.app.pty.scrollback(id).toString('utf8'), { timeout: 10_000 }).toContain('line 199');
     c.send({ type: 'attach', session: id });
+    await c.waitFor((m): m is Extract<ServerMessage, { type: 'term-scrollback' }> => m.type === 'term-scrollback' && m.session === id, 10_000);
+    // Resume the child so lines 200..399 stream live after the snapshot.
+    c.send({ type: 'input', session: id, data: 'g' });
     await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.state === 'ended', 20_000);
-    await new Promise((res) => setTimeout(res, 1500)); // node-pty flushes the last output up to 1 s after the exit
-    const msgs = c.all.filter((m): m is Extract<ServerMessage, { type: 'term' | 'term-scrollback' }> => (m.type === 'term' || m.type === 'term-scrollback') && m.session === id);
-    expect(msgs[0]).toMatchObject({ type: 'term-scrollback', cols: 80, rows: 10 }); // the size the snapshot was taken at
-    expect(msgs.filter((m) => m.type === 'term-scrollback')).toHaveLength(1);
     // the browser: reset + snapshot, then every frame after it
     const lines = async (chunks: Buffer[]): Promise<string[]> => {
       const t: HeadlessTerminal = new headlessPkg.Terminal({ cols: 80, rows: 10, scrollback: 5000, allowProposedApi: true });
@@ -192,6 +199,20 @@ describe('qed serve (HTTP + WS): pty attach in the middle of output', () => {
       for (let y = 0; y < t.buffer.normal.length; y++) out.push(t.buffer.normal.getLine(y)?.translateToString(true) ?? '');
       return out;
     };
+    const termMsgs = () => c.all.filter((m): m is Extract<ServerMessage, { type: 'term' | 'term-scrollback' }> => (m.type === 'term' || m.type === 'term-scrollback') && m.session === id);
+    // node-pty flushes trailing output asynchronously after exit: poll until line 399 arrives instead of sleeping blindly.
+    await expect
+      .poll(
+        async () => {
+          const client = await lines(termMsgs().map((m) => Buffer.from(m.data, 'base64')));
+          return client.includes('line 399');
+        },
+        { timeout: 10_000 },
+      )
+      .toBe(true);
+    const msgs = termMsgs();
+    expect(msgs[0]).toMatchObject({ type: 'term-scrollback', cols: 80, rows: 10 }); // the size the snapshot was taken at
+    expect(msgs.filter((m) => m.type === 'term-scrollback')).toHaveLength(1);
     const client = await lines(msgs.map((m) => Buffer.from(m.data, 'base64')));
     const server = await lines([(await srv.app.pty.snapshot(id))!.data]);
     expect(client).toEqual(server);
@@ -205,6 +226,7 @@ describe('T-030: one server, several projects', () => {
   let srv: RunningServer;
   let base: string;
   let fake: Fake;
+  let pty: FakePty;
   /** the project the server starts with; tests open their own pairs too */
   let home: string;
   const logs: string[] = [];
@@ -215,10 +237,12 @@ describe('T-030: one server, several projects', () => {
   beforeAll(async () => {
     home = makeRepo('qed-дом-');
     fake = fakeRunner();
+    pty = new FakePty();
     srv = await startServer({
       root: home,
       port: 0,
       runner: fake,
+      pty: pty as unknown as PtyManager,
       staticDir: null,
       recentFile: path.join(path.dirname(home), `${path.basename(home)}-recent.json`),
       settingsFile: path.join(path.dirname(home), `${path.basename(home)}-settings.json`),
@@ -583,12 +607,11 @@ describe('T-030: one server, several projects', () => {
     const a = makeRepo('qed-упалА-');
     const b = makeRepo('qed-упалБ-');
     await show(a);
-    process.env.QED_PTY_CMD = process.execPath;
-    process.env.QED_PTY_ARGS = JSON.stringify(['-e', 'setTimeout(() => process.exit(3), 2000)']);
     const r = await api<CreateSessionResponse>(base, 'POST', '/api/sessions', { task: 'T-002' });
     expect(r.status, r.text).toBe(201);
     const c = await ws();
     await show(b);
+    pty.exit(r.body.session.session_id, 3);
     const m = await c.waitFor(
       (x): x is Extract<ServerMessage, { type: 'away' }> => x.type === 'away' && x.session.session_id === r.body.session.session_id && x.session.state === 'crashed',
       10_000,

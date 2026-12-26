@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { commit, initTestRepo } from '../shared/git.js';
+import { commit } from '../shared/git.js';
+import { initCachedTestRepo } from '../../test/helpers/repo.js';
 import { removeTempPathSync } from '../shared/temp.js';
 import { startServer } from './serve.js';
 import { readTempCleanState, TEMP_CLEAN_INTERVAL_MS, TEMP_CLEAN_LOCK_NAME, TEMP_CLEAN_MAX_AGE_MS, TempCleanService } from './tempclean.js';
@@ -38,7 +39,7 @@ describe('TempCleanService (T-392)', () => {
     // Old orphaned git repo with read-only .git/objects, attrib +R file, and internal junction
     const oldGit = path.join(tmp, 'qed-core-Ab12Cd');
     fs.mkdirSync(oldGit);
-    initTestRepo(oldGit);
+    initCachedTestRepo(oldGit);
     fs.writeFileSync(path.join(oldGit, 'x.txt'), 'hi\n', 'utf8');
     commit(oldGit, 'init');
     const roFile = path.join(oldGit, 'locked.txt');
@@ -269,7 +270,7 @@ describe('TempCleanService (T-392)', () => {
       stateFile,
       opsPerSlice: 1,
       sliceMs: 1,
-      pauseMs: 25,
+      pauseMs: 5_000,
       now: () => simNow,
       env: {},
       alive: () => false,
@@ -277,12 +278,27 @@ describe('TempCleanService (T-392)', () => {
     });
     midSvc.start();
     const p = midSvc.sweep();
-    await new Promise((r) => setTimeout(r, 15));
+    // Wait until the sweep recovers the dead-PID lock (now owned by this PID) and enters its abortable 5 s breather.
+    await expect
+      .poll(
+        () => {
+          try {
+            const lk = JSON.parse(fs.readFileSync(lockFile, 'utf8')) as { pid?: number };
+            return lk.pid === process.pid;
+          } catch {
+            return false;
+          }
+        },
+        { timeout: 5_000 },
+      )
+      .toBe(true);
     const tStop = Date.now();
     midSvc.stop();
     const midRes = await p;
-    expect(Date.now() - tStop).toBeLessThan(500);
+    // Must wake immediately rather than waiting out the 5 s slice pause.
+    expect(Date.now() - tStop).toBeLessThan(4_000);
     expect(midRes.interrupted).toBe(true);
+    expect(midRes.removed).toBeLessThan(many.length);
     expect(readTempCleanState(stateFile)?.last_run_ms).toBeNull();
     expect(fs.existsSync(lockFile)).toBe(false);
 

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { aiPrompt, DOCS_SCHEMA, docsPrompt, parseDocs, runDocs, strictDocsSchema, WORD_CHARS, type DocsResult, type DocsRunOptions, type DocsRunning } from './docs.js';
-import { fakeService, type FakeService } from './_fakes.test.js';
+import { fakeService, type FakeService } from './fakes-testkit.js';
 import { fileKeyStore } from './keys.js';
 import { ProviderRefusal, ProvidersService } from './service.js';
 import { providersFromRaw, readProviders } from './store.js';
