@@ -18,7 +18,6 @@ import {
   type BoardSettings,
   type ModelProfile,
   type ModelsResponse,
-  type ReviewRun,
   type SettingsResponse,
   type SettingsUpdate,
   type TaskKind,
@@ -32,7 +31,6 @@ import { HelperLimitsSections, HelperLimitsView } from '../components/HelperLimi
 import { KindChip, kindSwitch } from '../components/Kind';
 import { LimitsCard, LimitsMiniView, LimitsView } from '../components/Limits';
 import { LimitSleepView } from '../components/LimitSleep';
-import { ReviewLine, ReviewMenu } from '../components/Review';
 import { ServerStopped } from '../components/ServerStopped';
 import {
   AgentRow,
@@ -63,7 +61,6 @@ import { ToastView } from '../components/Toasts';
 import * as I from '../icons2';
 import { ICON_NAMES, STATE_NAMES } from '../icons2';
 import { EDIT_LABEL, EDIT_SUB_LINKING, editBlockLine, editSub } from '../lib/edit';
-import { reviewChipText, reviewLine, reviewPhase } from '../lib/helpers';
 import { COLUMN_ORDERS, ORDER_BY, ORDER_DESC, type ColumnOrder } from '../lib/order';
 import { plural } from '../lib/text';
 import { OLD_SERVER_STOP } from '../shutdown';
@@ -113,15 +110,13 @@ function IconsSheet() {
               ? 'st-ok'
               : n === 'StateWaiting' || n === 'StateNeedsInput'
                 ? 'st-warn'
-                : n === 'StateReview'
-                  ? 'st-accent'
-                  : n === 'StateMerge'
-                    ? 'st-merge'
-                    : n === 'StateRelease'
-                      ? 'st-release'
-                      : n === 'StateCrashed'
-                        ? 'st-err'
-                        : 'st-dim';
+                : n === 'StateMerge'
+                  ? 'st-merge'
+                  : n === 'StateRelease'
+                    ? 'st-release'
+                    : n === 'StateCrashed'
+                      ? 'st-err'
+                      : 'st-dim';
           return (
             <span key={n} className="sc-row" style={{ gap: 8 }}>
               <C size={12} className={cls + (n === 'StateNeedsInput' ? ' ic-pulse' : '')} />
@@ -1381,23 +1376,24 @@ const H_PLANS = new Map<HelperId, string>([
   ['antigravity', 'standard-tier'],
 ]);
 
-/** The rows of «Второе мнение» as the app draws them, with fixed data. */
+/** The rows of «Ревью» as the app draws them, with fixed data. */
 function helperSection(id: string, title: string, helpers: HelperInfo[], errors: Partial<Record<HelperId, string | null>> = {}): SettingsSection {
-  return { id, title, Body: () => <HelperRows helpers={helpers} limits={H_LIMITS} now={L_NOW} errors={errors} onAction={() => {}} onModel={() => {}} /> };
+  return { id, title, Body: () => <HelperRows helpers={helpers} limits={H_LIMITS} now={L_NOW} errors={errors} onToggle={() => {}} onAction={() => {}} onModel={() => {}} /> };
 }
 const HELPER_SETTINGS: SettingsSection[] = [
-  helperSection('none', 'Второе мнение · ничего не установлено', [hInfo('codex', 'missing'), hInfo('antigravity', 'missing')]),
-  helperSection('off', 'Второе мнение · установлены, не подключены', [hInfo('codex', 'off'), hInfo('antigravity', 'checking', { enabled: true })]),
-  helperSection('ready', 'Второе мнение · подключены', [
+  helperSection('none', 'Ревью · ничего не установлено', [hInfo('codex', 'missing'), hInfo('antigravity', 'missing'), hInfo('claude', 'missing')]),
+  helperSection('off', 'Ревью · установлены, не включены', [hInfo('codex', 'off'), hInfo('antigravity', 'checking', { enabled: true }), hInfo('claude', 'off')]),
+  helperSection('ready', 'Ревью · включены', [
     hInfo('codex', 'ready', { plan: 'plus', account: 'owner@example.com' }),
     hInfo('antigravity', 'ready', { plan: 'standard-tier', models: AG_MODELS, model: null }),
+    hInfo('claude', 'off', { auth_state: 'ready' }),
   ]),
-  helperSection('nologin', 'Второе мнение · нет входа', [hInfo('codex', 'no-login'), hInfo('antigravity', 'no-login')], { antigravity: 'вход не найден: agy не вошёл в аккаунт Google' }),
-  helperSection('login', 'Второе мнение · вход Codex с другого устройства', [
+  helperSection('nologin', 'Ревью · нет входа', [hInfo('codex', 'no-login'), hInfo('antigravity', 'no-login'), hInfo('claude', 'ready')], { antigravity: 'вход не найден: agy не вошёл в аккаунт Google' }),
+  helperSection('login', 'Ревью · вход Codex с другого устройства', [
     hInfo('codex', 'no-login', { login: { url: 'https://auth.openai.com/codex/device', code: 'K7QF-2M9D', expires_at: new Date(L_NOW + 15 * L_MIN).toISOString() } }),
     hInfo('antigravity', 'blocked'),
   ]),
-  helperSection('apikey', 'Второе мнение · ключ API и сбой проверки', [hInfo('codex', 'api-key'), hInfo('antigravity', 'failed', { problem: 'agy не ответил за 10 с → проверь, что он запускается в терминале' })]),
+  helperSection('apikey', 'Ревью · ключ API и сбой проверки', [hInfo('codex', 'api-key'), hInfo('antigravity', 'failed', { problem: 'agy не ответил за 10 с → проверь, что он запускается в терминале' })]),
 ];
 
 function HelpersSheet() {
@@ -1438,123 +1434,49 @@ function HelpersSheet() {
   );
 }
 
-/* ---------- the second opinion (T-072, ui/design/other-models.md §«Второе мнение») ---------- */
-const rAt = (min: number) => new Date(L_NOW + min * L_MIN).toISOString();
-const R_COUNTS_C = { blocker: 0, major: 1, minor: 3, nit: 1 };
-const R_COUNTS_A = { blocker: 0, major: 1, minor: 2, nit: 0 };
-const rRun = (extra: Partial<ReviewRun>): ReviewRun => ({
-  task: 'T-042',
-  status: 'ok',
-  round: 1,
-  kind: 'code',
-  started: rAt(-14),
-  ended: rAt(-2),
-  snapshot: '',
-  base: '',
-  helpers: [
-    { id: 'codex', status: 'ok', started: rAt(-14), ended: rAt(-6), counts: R_COUNTS_C },
-    { id: 'antigravity', status: 'ok', started: rAt(-14), ended: rAt(-2), counts: R_COUNTS_A },
-  ],
-  ...extra,
-});
-const REVIEW_SAMPLES: Array<[string, ReviewRun, boolean]> = [
-  ['смотрят', rRun({ status: 'running', ended: undefined, helpers: [{ id: 'codex', status: 'running', started: rAt(-3) }, { id: 'antigravity', status: 'running', started: rAt(-2) }] }), true],
-  [
-    'одна модель упала — вторая смотрит',
-    rRun({ status: 'running', ended: undefined, helpers: [{ id: 'codex', status: 'failed', reason: 'не выполнен вход → войди и нажми «Проверить снова» в настройках' }, { id: 'antigravity', status: 'running', started: rAt(-2) }] }),
-    true,
-  ],
-  ['ответили, сессии нет — «Разобрать»', rRun({}), false],
-  ['ответили — разбирает Claude', rRun({ delivered: rAt(-2) }), true],
-  ['модель меняла файлы', rRun({ delivered: rAt(-2), helpers: [{ id: 'codex', status: 'ok', touched: true, counts: { blocker: 0, major: 2, minor: 1, nit: 0 } }, { id: 'antigravity', status: 'ok', counts: R_COUNTS_A }] }), true],
-  ['вердикт Claude', rRun({ delivered: rAt(-2), outcome: { accepted: 3, rejected: 1, at: rAt(0), summary: 'поправил обработку пустого ответа и тест; одно отклонено — код уже это проверяет' } }), true],
-  ['ответа нет', rRun({ status: 'failed', helpers: [{ id: 'codex', status: 'failed', reason: 'не ответил за 20 мин' }, { id: 'antigravity', status: 'failed', reason: 'нет связи с Google' }] }), true],
-  ['остановлено', rRun({ status: 'stopped', reason: 'остановлено с доски', helpers: [{ id: 'codex', status: 'stopped' }, { id: 'antigravity', status: 'stopped' }] }), true],
-  // T-203: pressed while Claude works — it starts when Claude offers to close the task
-  ['после работы Claude', rRun({ status: 'queued', ended: undefined, snapshot: '', base: '', helpers: [{ id: 'codex', status: 'waiting' }, { id: 'antigravity', status: 'waiting' }] }), true],
-];
-
-/** The bottom of the panel of a task in work as the app draws it: the button rows and the line of the review. */
-function ReviewActions({ run, live, label }: { run: ReviewRun | null; live: boolean; label: string }) {
-  const going = run?.status === 'running';
+/* ---------- live review button states (T-395) ---------- */
+function ReviewSheet() {
   return (
-    <div className="sc-col">
-      <span className="sc-label">{label}</span>
-      <div className="sc-actions">
-        <div className="panel-actions with-review">
-          <button className="btn lg primary">
-            <I.IcTerminal /> Показать сессию
-          </button>
-          {going ? (
-            <button className="btn lg review-btn">
+    <div className="sc-floating">
+      <div className="sc-col">
+        <span className="sc-label">сплит-кнопка рядом с «Готово»</span>
+        <div className="sc-actions">
+          <div className="panel-actions with-review">
+            <button className="btn lg primary">
+              <I.IcTerminal /> Показать сессию
+            </button>
+            <div className="rv-launch">
+              <button type="button" className="rv-quick">
+                <I.IcReview size={16} /> {REVIEW_LABEL}
+              </button>
+              <button type="button" className="rv-choose" aria-label="Выбрать модели">
+                <I.IcChevronDown size={16} />
+              </button>
+            </div>
+            <button className="btn lg">
+              <I.IcCheck size={16} /> Готово
+            </button>
+          </div>
+        </div>
+      </div>
+      <div className="sc-col">
+        <span className="sc-label">идёт ревью</span>
+        <div className="sc-actions">
+          <div className="panel-actions with-review">
+            <button className="btn lg primary">
+              <I.IcTerminal /> Показать сессию
+            </button>
+            <button className="btn lg rv-stop">
               <I.IcStop size={16} /> Остановить
             </button>
-          ) : (
-            <button className="btn lg review-btn">
-              <I.IcReview size={16} /> {REVIEW_LABEL}
+            <button className="btn lg">
+              <I.IcCheck size={16} /> Готово
             </button>
-          )}
-          <button className="btn lg">
-            <I.IcCheck size={16} /> Готово
-          </button>
-          {run && <ReviewLine run={run} live={live} now={L_NOW} onAnalyze={() => {}} />}
+            <div className="rv-panel-status">Ревью идёт · Codex и Antigravity</div>
+          </div>
         </div>
       </div>
     </div>
-  );
-}
-
-function ReviewSheet() {
-  const answered = REVIEW_SAMPLES[3][1];
-  return (
-    <>
-      <div className="sc-floating">
-        <ReviewActions run={null} live label="подключена хотя бы одна модель: «Второе мнение» рядом с «Готово»" />
-        {REVIEW_SAMPLES.map(([label, run, live]) => (
-          <ReviewActions key={label} run={run} live={live} label={label} />
-        ))}
-      </div>
-      {/* the card: a mark while the models look, and while their answers wait for «Разобрать» */}
-      <div className="sc-strip">
-        <span className="sc-label">карточка</span>
-        <span className="mono">T-042</span>
-        <span className="chip accent" title={reviewLine(REVIEW_SAMPLES[0][1], 'running', L_NOW)}>
-          второе мнение…
-        </span>
-        <span className="chip warn" title={reviewLine(REVIEW_SAMPLES[2][1], reviewPhase(REVIEW_SAMPLES[2][1], false), L_NOW)}>
-          замечания ждут
-        </span>
-      </div>
-      {/* over the chat's field: the chip as «Агенты», a click lists the models */}
-      <div className="sc-floating">
-        <div className="sc-col">
-          <span className="sc-label">над полем чата</span>
-          <div className="cmp sc-cmp">
-            <div className="sc-cmp-field">Сообщение для Claude</div>
-            <div className="cmp-tools">
-              <span className="cmp-chip">
-                <span className="cmp-model">Opus 5.5</span>
-                <I.IcChevronDown size={16} />
-              </span>
-              <span className="cmp-chip agents review live">
-                <I.IcSpinner size={14} className="spin" />
-                <span className="cmp-long">{reviewChipText(REVIEW_SAMPLES[0][1], L_NOW).long}</span>
-              </span>
-              <span className="cmp-chip agents review">
-                <I.IcReview size={16} />
-                <span className="cmp-long">{reviewChipText(answered, L_NOW).long}</span>
-              </span>
-            </div>
-          </div>
-        </div>
-        <div className="menu-wrap sc-review-menu">
-          <ReviewMenu run={REVIEW_SAMPLES[1][1]} live now={L_NOW} onStop={() => {}} />
-        </div>
-        <div className="menu-wrap sc-review-menu">
-          <ReviewMenu run={REVIEW_SAMPLES[4][1]} live now={L_NOW} />
-        </div>
-      </div>
-    </>
   );
 }
 
@@ -1875,13 +1797,13 @@ const SAMPLE_THEMES: SettingsTheme[] = [
   { id: 'chats', title: 'Чаты и лимиты', icon: I.IcChat, scope: 'app', sections: [{ id: 'link', Body: () => <LinkAiSample /> }] },
   {
     id: 'review',
-    title: 'Второе мнение',
+    title: 'Ревью',
     icon: I.IcReview,
     scope: 'app',
     sections: [
       {
         id: 'helpers',
-        Body: () => <HelperRows helpers={[hInfo('codex', 'ready', { plan: 'plus', account: 'owner@example.com' }), hInfo('antigravity', 'off')]} limits={H_LIMITS} now={L_NOW} onAction={() => {}} onModel={() => {}} />,
+        Body: () => <HelperRows helpers={[hInfo('codex', 'ready', { plan: 'plus', account: 'owner@example.com' }), hInfo('antigravity', 'off'), hInfo('claude', 'off', { auth_state: 'ready' })]} limits={H_LIMITS} now={L_NOW} onToggle={() => {}} onAction={() => {}} onModel={() => {}} />,
       },
     ],
   },
@@ -2143,8 +2065,8 @@ const SECTIONS: Section[] = [
   },
   {
     id: 'review',
-    title: 'Второе мнение',
-    note: 'рядом с «Готово»: основное действие — первой строкой, «Второе мнение» и «Готово» делят вторую · строка хода 13 под кнопками · пометка карточки 24 · кнопка над полем чата как «Агенты»',
+    title: 'Ревью',
+    note: 'рядом с «Готово»: основное действие — первой строкой, сплит-кнопка «Ревью» и «Готово» делят вторую',
     body: <ReviewSheet />,
   },
   { id: 'edit', title: 'Правка задачи в очереди', note: '«Редактировать» в «…» карточки и ⋮ панели · окно 640 как у настроек · поле от 8 строк, растёт с текстом · низ окна 64: подсказка, «Отмена», «Сохранить»', body: <EditSheet /> },

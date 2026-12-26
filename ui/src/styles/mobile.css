@@ -1529,21 +1529,38 @@
   }
 }
 
-/* the second opinion on a phone (T-072, ui/design/other-models.md §«Второе мнение»): the line's button («Остановить», «Разобрать») goes under its
-   words, in line with them — beside them it squeezed the words into a column three words wide on 360 px */
+/* Settings → «Ревью» and split launch button on phones (T-395, matches qed-review-preview.html) */
 @media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
-  .review-line {
-    flex-wrap: wrap;
-    row-gap: 8px;
+  .rv-summary {
+    padding: 10px 8px 10px 12px;
+    gap: 8px;
+    min-height: 64px;
   }
-  .review-line .rv-text {
-    flex-basis: calc(100% - 26px);
+  .rv-values {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 2px;
+    width: 52%;
+    font-size: var(--fs-13);
   }
-  /* a ghost button: its glyph, not its frame, stands under the words */
-  .review-line .rv-act.ghost {
-    margin: 0 0 0 14px;
+  .rv-agent.open .rv-values {
+    display: none;
   }
-  .review-line .rv-act:not(.ghost) {
-    margin: 0 0 0 26px;
+  .rv-sw-wrap {
+    padding: 0 10px 0 2px;
+  }
+  .rv-row {
+    padding: 10px 12px 10px 20px;
+    gap: 8px;
+  }
+  .rv-hint {
+    margin-inline: 12px;
+  }
+  .rv-launch button {
+    min-height: 44px;
+  }
+  .rv-choose {
+    width: 44px;
   }
 }

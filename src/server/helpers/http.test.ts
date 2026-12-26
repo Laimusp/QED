@@ -17,8 +17,8 @@ describe('/api/helpers through the real HTTP and WS layers', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-helpers-http-'));
     process.env.QED_CODEX_BIN = FAKE_CODEX;
     process.env.QED_AGY_BIN = FAKE_AGY;
-    // T-241: Claude is a model of the second opinion too — its fake, never the real `claude`
-    process.env.QED_CLAUDE_BIN = path.resolve('src/server/review/fixtures/fake-review-claude.mjs');
+    // T-241 / T-395: Claude is a review model too — its fake, never the real `claude`
+    process.env.QED_CLAUDE_BIN = path.resolve('fixtures/fake-claude.mjs');
     process.env.FAKE_CODEX_DIR = dir;
     process.env.QED_HOME = path.join(dir, 'home');
     srv = await startServer({ root: null, port: 0, staticDir: null, watch: false, recentFile: path.join(dir, 'recent.json'), settingsFile: path.join(dir, 'settings.json'), log: () => undefined, remote: false });
@@ -50,8 +50,13 @@ describe('/api/helpers through the real HTTP and WS layers', () => {
     expect(rows.body.helpers.map((h) => [h.id, h.state, h.version])).toEqual([
       ['codex', 'off', '9.9.9'],
       ['antigravity', 'off', '1.4.7'],
-      ['claude', 'off', '2.1.316'],
+      ['claude', 'off', '2.1.306'],
     ]);
+
+    // T-395: ?check=1 checks installed logins without flipping `enabled`
+    const checked = await api<HelpersResponse>('GET', '/api/helpers?check=1');
+    expect(checked.status).toBe(200);
+    expect(checked.body.helpers.every((h) => !h.enabled)).toBe(true);
 
     const c = await api<HelperInfo>('POST', '/api/helpers/codex/connect');
     expect(c.body).toMatchObject({ id: 'codex', state: 'ready', enabled: true, plan: 'plus' });

@@ -43,23 +43,20 @@ import { HELPER_INSTALL_HINT, HELPER_LABEL, HELPER_LOGIN_HINT, HELPER_STATE_LABE
 import { readHelperSettings, settingsPath, type HelperSettings } from '../../shared/settings.js';
 import { readClaudeLogin, throttleWaitMs, userAgent, type ClaudeLogin, type LimitsService } from '../limits.js';
 import { writeHelperSettings } from '../settings.js';
-import { agyChoiceProblem, agyModelOf, agyRunModel, parseAgyModelList } from '../agy/models.js';
-import { AGY_MODELS_TIMEOUT_MS, agyEnv, fallbackModel, fetchAgyQuota, modelGroups, modelLine, rankModels, readAgyCredential, type AgyCredential, type AgyQuotaOutcome } from './agy.js';
+import { agyChoiceProblem, agyModelOf, agyRunModel, parseAgyModelList, splitAgyLevel } from '../agy/models.js';
+import { AGY_MODELS_TIMEOUT_MS, agyModelsEnv, fetchAgyQuota, modelGroups, modelLine, rankModels, readAgyCredential, type AgyCredential, type AgyQuotaOutcome } from './agy.js';
 import { CodexRpcError, CodexServer, parseCodexAccount, parseCodexLimits, type CodexAccount } from './codex.js';
 import { firstLine, locateHelper, parseVersion, runHelper, type HelperRun } from './proc.js';
 
-export interface HelperPreflight {
+export interface HelperReviewCheck {
   id: HelperId;
   ok: boolean;
-  /** нет — почему, одной строкой для человека: «Codex: не выполнен вход → codex login в терминале», «Codex: лимит до 14:30» */
+  /** Why this agent cannot run review right now, one Russian line («Codex: не выполнен вход → …», «Codex: лимит до 14:30») */
   reason?: string;
-  /**
-   * Antigravity: модель для --model — целое имя из agy models на выбранном уровне (`gemini-4-neon-xhigh`, T-251), из
-   * настроек или самая сильная
-   */
+  /** Resolved model to pass to the live review subagent (absent — agent's own default) */
   model?: string;
-  /** Antigravity: запасная модель, когда у Google нет мощностей для `model` (503, T-218); нет — некуда переключаться */
-  fallback?: string;
+  /** Resolved reasoning/thinking effort to pass to the live review subagent (absent — model's default) */
+  effort?: string;
   version?: string;
 }
 
@@ -317,13 +314,14 @@ export class HelperRegistry {
     const out: HelperInfo = {
       id,
       state,
+      ...(slot.installed !== false && slot.check ? { auth_state: slot.check.state } : {}),
       enabled,
       version: slot.version,
       plan: slot.check?.plan ?? '',
       account: slot.check?.account ?? '',
       checked_at: slot.check ? new Date(slot.check.at).toISOString() : null,
     };
-    if (state !== 'missing' && state !== 'off' && state !== 'checking' && slot.check?.problem) out.problem = slot.check.problem;
+    if (slot.installed !== false && state !== 'checking' && slot.check?.problem) out.problem = slot.check.problem;
     if (id === 'antigravity') {
       out.model = s.antigravity.model;
       // T-251: its level apart from the model, as Claude's and Codex's
@@ -335,8 +333,6 @@ export class HelperRegistry {
       out.effort = s.claude.effort;
     }
     if (id === 'codex') {
-      out.full_access = s.codex.full_access;
-      // T-243: Codex in the second opinion on a model and a level of its own, as Claude
       out.model = s.codex.model;
       out.effort = s.codex.effort;
     }
@@ -371,14 +367,29 @@ export class HelperRegistry {
   // ---------- programs ---------------------------------------------------------------------------
 
   /**
-   * GET /api/helpers: the first call waits for the programs (≤ PROGRAMS_WAIT_MS), later ones answer at once and look
-   * for them again in the background (a program installed meanwhile shows without a restart).
+   * GET /api/helpers[?check=1]: the first call waits for the programs (≤ PROGRAMS_WAIT_MS), later ones answer at once
+   * and look for them again in the background. With `check = true` (Settings → «Ревью» or the one-off chooser), also
+   * checks login status for installed agents that haven't been checked yet without flipping their `enabled` toggle.
    */
-  async programs(): Promise<HelperInfo[]> {
+  async programs(check = false): Promise<HelperInfo[]> {
     const fresh = HELPER_IDS.some((id) => this.slots[id].installed === null);
-    const p = Promise.all(HELPER_IDS.map((id) => this.detect(id, !fresh && this.now() - this.slots[id].detectedAt >= PROGRAMS_RECHECK_MS)));
-    if (fresh) await Promise.race([p, new Promise((r) => setTimeout(r, PROGRAMS_WAIT_MS).unref?.())]);
-    else void p;
+    const needsCheck = (id: HelperId) =>
+      this.slots[id].installed === true &&
+      !this.slots[id].checking &&
+      (!this.slots[id].check || !HELPER_USABLE.includes(this.slots[id].check.state));
+    const p = Promise.all(
+      HELPER_IDS.map(async (id) => {
+        await this.detect(id, !fresh && this.now() - this.slots[id].detectedAt >= PROGRAMS_RECHECK_MS);
+        if (check && needsCheck(id)) {
+          await this.recheck(id, false).catch(() => undefined);
+        }
+      }),
+    );
+    if (fresh || (check && HELPER_IDS.some(needsCheck))) {
+      await Promise.race([p, new Promise((r) => setTimeout(r, PROGRAMS_WAIT_MS).unref?.())]);
+    } else {
+      void p;
+    }
     return this.list();
   }
 
@@ -435,14 +446,8 @@ export class HelperRegistry {
   async patch(id: HelperId, req: HelperPatchRequest): Promise<HelperInfo> {
     this.alive();
     if (!req || typeof req !== 'object') throw new HelperRefusal(400, 'тело должно быть JSON-объектом');
-    for (const k of Object.keys(req)) if (k !== 'enabled' && k !== 'model' && k !== 'full_access' && k !== 'effort') throw new HelperRefusal(400, `неизвестное поле ${k}`);
+    for (const k of Object.keys(req)) if (k !== 'enabled' && k !== 'model' && k !== 'effort') throw new HelperRefusal(400, `неизвестное поле ${k}`);
     if ('enabled' in req && typeof req.enabled !== 'boolean') throw new HelperRefusal(400, 'enabled — true или false');
-    if ('full_access' in req) {
-      if (id !== 'codex') throw new HelperRefusal(400, `${HELPER_LABEL[id]}: доступ не настраивается — он смотрит в режиме плана`);
-      if (typeof req.full_access !== 'boolean') throw new HelperRefusal(400, 'full_access — true или false');
-      this.saveSettings(id, { full_access: req.full_access });
-      this.log(`Codex: второе мнение — ${req.full_access ? 'полный доступ к файлам и командам' : 'только чтение'}`);
-    }
     if ('effort' in req) {
       const e = req.effort ?? null;
       if (id === 'antigravity') {
@@ -455,7 +460,7 @@ export class HelperRegistry {
       if (id === 'codex' && e !== null && !isCodexEffort(e)) throw new HelperRefusal(400, `глубина ${JSON.stringify(e)} — нужна одна из: ${CODEX_EFFORTS.join(', ')} (null — как у модели)`);
       if (id === 'claude' && e !== null && !isEffortLevel(e)) throw new HelperRefusal(400, `глубина ${JSON.stringify(e)} — нужна одна из: ${EFFORT_LEVELS.join(', ')} (null — как решит Claude Code)`);
       this.saveSettings(id, { effort: e });
-      this.log(`${HELPER_LABEL[id]}: глубина второго мнения — ${e ?? 'как у модели'}`);
+      this.log(`${HELPER_LABEL[id]}: глубина ревью — ${e ?? 'как у модели'}`);
     }
     if ('model' in req) {
       const m = req.model;
@@ -463,19 +468,19 @@ export class HelperRegistry {
         // Codex's own list (GET /api/codex/models): any model name it takes; null — its config.toml's
         if (m !== null && !isModelValue(m)) throw new HelperRefusal(400, `модель ${JSON.stringify(m)} — нужно имя модели одним словом, как в списке Codex (null — его модель из config.toml)`);
         this.saveSettings(id, { model: m });
-        this.log(`Codex: модель второго мнения — ${m ?? 'как в его config.toml'}`);
+        this.log(`Codex: модель ревью — ${m ?? 'как в его config.toml'}`);
       } else if (id === 'claude') {
         // the list is Claude Code's own (the board's menu of models): any model name it takes; null — its default
         if (m !== null && !isModelValue(m)) throw new HelperRefusal(400, `модель ${JSON.stringify(m)} — нужно имя модели одним словом, как в списке Claude Code (null — его модель по умолчанию)`);
         this.saveSettings(id, { model: m });
-        this.log(`Claude: модель второго мнения — ${m ?? 'как в Claude Code по умолчанию'}`);
+        this.log(`Claude: модель ревью — ${m ?? 'как в Claude Code по умолчанию'}`);
       } else {
         if (m !== null && !isModelValue(m)) throw new HelperRefusal(400, `модель ${JSON.stringify(m)} — нужно имя модели одним словом, как в agy models (null — самая сильная)`);
         // T-251: a family of the list (`gemini-4-neon`) or a whole id of it (`gemini-4-neon-high`)
         const known = this.slots.antigravity.families;
         if (m !== null && known?.length && !agyModelOf(m, known)) throw new HelperRefusal(400, `модели ${m} нет в списке agy models → выбери из списка или нажми «Проверить снова»`);
         this.saveSettings(id, { model: m });
-        this.log(`Antigravity: модель второго мнения — ${m ?? 'самая сильная из списка'}`);
+        this.log(`Antigravity: модель ревью — ${m ?? 'самая сильная из списка'}`);
       }
     }
     if (req.enabled === true) return this.connect(id);
@@ -492,7 +497,7 @@ export class HelperRegistry {
     return this.info(id);
   }
 
-  private saveSettings(id: HelperId, patch: { enabled?: boolean; model?: string | null; full_access?: boolean; effort?: string | null }): void {
+  private saveSettings(id: HelperId, patch: { enabled?: boolean; model?: string | null; effort?: string | null }): void {
     try {
       writeHelperSettings(id, patch, this.settingsFile);
     } catch (e) {
@@ -615,7 +620,7 @@ export class HelperRegistry {
     const gen = this.agyModelsGen;
     this.agyModelsRunGen = gen;
     const p = (async () => {
-      const r = await this.run('antigravity', ['models'], AGY_MODELS_TIMEOUT_MS, agyEnv());
+      const r = await this.run('antigravity', ['models'], AGY_MODELS_TIMEOUT_MS, agyModelsEnv());
       const list = r.code === 0 ? parseAgyModelList(r.stdout) : null;
       const models = list?.ids ?? [];
       if (list && models.length) {
@@ -753,7 +758,6 @@ export class HelperRegistry {
       this.broadcastHelpers();
       throw new HelperRefusal(409, `вход в Codex уже выполнен${acc.kind === 'chatgpt' && acc.email ? ` (${acc.email})` : ''} → другим аккаунтом: codex logout в терминале и снова «Войти»`);
     }
-    if (!this.settings().codex.enabled) this.saveSettings('codex', { enabled: true });
     let r: unknown;
     try {
       r = await this.codex.request('account/login/start', device ? { type: 'chatgptDeviceCode' } : { type: 'chatgpt' });
@@ -1139,75 +1143,75 @@ export class HelperRegistry {
     }
   }
 
-  // ---------- before a second opinion -------------------------------------------------------------
+  // ---------- before a live review (T-395) --------------------------------------------------------
 
-  /**
-   * Which connected models may run now: the program found, a login (Codex `account/read`; Antigravity — a usable check
-   * with a list of models stands, else the record and `agy models`), the quota by the limits kept: a window of the
-   * model's group used up → not ok, «лимит до 14:30». Models not connected are not listed.
-   * The press of «Второе мнение» waits for this (T-114): nothing in it may take seconds while the board knows the answer —
-   * `agy models` (~5 s) is not run for a model with a list (the review's own agy renews a lapsed login when it starts),
-   * the limits are read anew in the background (waited for only when none were read or they are older than two TTLs).
-   */
-  async preflight(): Promise<HelperPreflight[]> {
-    if (this.disposed) return [];
+  /** Default review agents enabled in Settings → «Ревью», in HELPER_IDS order. */
+  defaultReviewAgents(): HelperId[] {
     const s = this.settings();
-    const ids = HELPER_IDS.filter((id) => s[id].enabled);
-    return Promise.all(ids.map((id) => this.preflightOne(id, s)));
+    return HELPER_IDS.filter((id) => s[id].enabled);
   }
 
-  private async preflightOne(id: HelperId, s: HelperSettings): Promise<HelperPreflight> {
+  /**
+   * Checks whether `id` can launch a live review subagent right now (even if `enabled` is false for a one-off pick):
+   * installed, logged in, and quota not exhausted. Returns configured model and effort for live subagent launch.
+   */
+  async reviewCheck(id: HelperId): Promise<HelperReviewCheck> {
+    if (this.disposed) return { id, ok: false, reason: 'сервер останавливается' };
+    const s = this.settings();
     const label = HELPER_LABEL[id];
     const slot = this.slots[id];
     await this.detect(id, slot.installed !== true);
     if (slot.installed === false) return { id, ok: false, reason: `${label}: не установлен → ${HELPER_INSTALL_HINT[id]}` };
     const version = slot.version || undefined;
     if (slot.checking) await slot.checking;
-    // Codex: account/read is ~10 ms — always now; Antigravity: no usable check or no list yet — the full check now
     const stands = id === 'antigravity' && !!slot.check && HELPER_USABLE.includes(slot.check.state) && !!slot.models?.length;
     if (!stands) await this.recheck(id, false).catch(() => undefined);
     const check = slot.check;
     const base = { id, ...(version ? { version } : {}) };
-    if (!check) return { ...base, ok: false, reason: `${label}: вход не проверен → нажми «Проверить снова» в настройках` };
+    if (!check) return { ...base, ok: false, reason: `${label}: вход не проверен → проверь вход в настройках` };
     if (!HELPER_USABLE.includes(check.state)) return { ...base, ok: false, reason: `${label}: ${check.problem ?? HELPER_STATE_LABEL[check.state]}` };
-    // the quota by the limits kept while they are at most two TTLs old (an open board's poll keeps them so; a window
-    // whose reset passed counts as open) — a read when older than the TTL goes on in the background; none, or older —
-    // the read is waited for
     const fetched = slot.limits.fetchedAt;
     if (fetched != null && this.now() - fetched <= 2 * this.ttlMs) void this.readLimits(id, 'ttl');
     else await this.readLimits(id, 'ttl');
     if (id === 'codex' || id === 'claude') {
       const until = this.exhaustedUntil(id);
-      const model = id === 'claude' && s.claude.model ? { model: s.claude.model } : {};
-      return until === undefined ? { ...base, ...model, ok: true } : { ...base, ...model, ok: false, reason: `${label}: ${until ? `лимит до ${clock(until, this.now())}` : 'лимит исчерпан'}` };
+      const model = s[id].model ?? undefined;
+      const effort = s[id].effort ?? undefined;
+      const picked = { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+      return until === undefined ? { ...base, ...picked, ok: true } : { ...base, ...picked, ok: false, reason: `${label}: ${until ? `лимит до ${clock(until, this.now())}` : 'лимит исчерпан'}` };
     }
-    // Antigravity: the chosen model, or the strongest whose quota is not used up — at the chosen level (T-251: the whole
-    // id of the list, `gemini-4-neon-xhigh`; nothing chosen — the family's own level)
     const known = slot.models ?? [];
     const families = slot.families ?? [];
     const chosen = s.antigravity.model;
-    const effort = s.antigravity.effort;
+    const effort = s.antigravity.effort ?? undefined;
     let candidates: string[];
-    if (chosen && (!known.length || agyModelOf(chosen, families))) candidates = [known.length ? agyRunModel(known, families, chosen, effort) : chosen];
-    else {
+    if (chosen && (!known.length || agyModelOf(chosen, families))) {
+      candidates = [known.length ? agyRunModel(known, families, chosen, effort ?? null) : chosen];
+    } else {
       if (chosen) this.log(`Antigravity: модели ${chosen} нет в agy models — беру самую сильную`);
-      // a line per family, the strongest first, each at the level chosen — none chosen: «высокая» (or the deepest below
-      // it), as before T-251 the strongest ran its deepest level, high; xhigh and max only when the person picks them
       const level = effort ?? 'high';
       candidates = [...new Set(rankModels(known).map((m) => agyRunModel(known, families, agyModelOf(modelLine(m), families)?.id ?? m, level)))];
     }
-    if (!candidates.length) return { ...base, ok: true }; // no list: agy takes its own default
+    if (!candidates.length) return { ...base, ...(effort ? { effort } : {}), ok: true };
+    const splitResolved = (m: string): { model: string; effort?: string } => {
+      const fam = agyModelOf(m, families);
+      if (fam) {
+        const parsed = splitAgyLevel(m);
+        const resolvedEffort = (parsed && fam.id === parsed.base ? parsed.level : undefined) ?? effort;
+        return { model: fam.id, ...(resolvedEffort ? { effort: resolvedEffort } : {}) };
+      }
+      return { model: m, ...(effort ? { effort } : {}) };
+    };
     let first: string | null | undefined;
     for (const model of candidates) {
       const until = this.exhaustedUntil(id, model);
       if (until === undefined) {
-        if (model !== candidates[0]) this.log(`Antigravity: у ${candidates[0]} кончился лимит — второе мнение даст ${model}`);
-        const fallback = fallbackModel(model, rankModels(known), (m) => this.exhaustedUntil(id, m) === undefined);
-        return { ...base, model, ...(fallback ? { fallback } : {}), ok: true };
+        if (model !== candidates[0]) this.log(`Antigravity: у ${candidates[0]} кончился лимит — ревью даст ${model}`);
+        return { ...base, ...splitResolved(model), ok: true };
       }
       if (first === undefined) first = until;
     }
-    return { ...base, model: candidates[0], ok: false, reason: `${label}: ${first ? `лимит до ${clock(first, this.now())}` : 'лимит исчерпан'}` };
+    return { ...base, ...splitResolved(candidates[0]), ok: false, reason: `${label}: ${first ? `лимит до ${clock(first, this.now())}` : 'лимит исчерпан'}` };
   }
 
   /**

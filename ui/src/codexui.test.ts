@@ -9,7 +9,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { AGENT_CAPS, type AgentKind, type AgyModelsResponse, type BoardSettings, type ChatItem, type CodexModelsResponse, type HelperInfo, type ModelsResponse, type SessionInfo, type SettingsResponse } from '@shared/api';
 import type { ChatActions, ChatModel } from './chat/types';
 import { AgentRow, CodexRows, LinkAgentRows, SETTINGS_THEMES, agentOrder, agentSummaryOrder } from './components/Settings';
-import { HelperRows, helperOrder } from './components/Helpers';
+import { HelperRows } from './components/Helpers';
 import { CodexMenu, CodexModelPage, codexChipName } from './components/chat/CodexMenu';
 import { codexModelGroups, parseCodexPick } from './lib/codex';
 import { ChatEnvContext, type ChatEnv } from './components/chat/env';
@@ -485,26 +485,23 @@ describe('T-243 / T-385: the settings by the main agent', () => {
     expect(none).not.toContain('Opus 5.5');
   });
 
-  it('«Второе мнение» on a main Codex: three cards in order, each with its own settings', () => {
+  it('«Ревью» (T-395): one list with three expandable rows (Codex, Antigravity, Claude Code), neutral switches and no Codex access toggle', () => {
     const info = (id: HelperInfo['id'], over: Partial<HelperInfo> = {}): HelperInfo => ({ id, state: 'off', enabled: false, version: '1', plan: '', account: '', checked_at: null, ...over });
     const helpers = [
-      info('codex', { model: 'gpt-6-mini', effort: 'medium', full_access: false }),
+      info('codex', { model: 'gpt-6-mini', effort: 'medium' }),
       info('antigravity', { state: 'ready', enabled: true, model: 'gemini-flash', models: ['gemini-flash'] }),
       info('claude', { model: null, effort: null }),
     ];
-    const h = html(createElement(HelperRows, { helpers, limits: null, now: 0, onAction: noop, onModel: noop, onEffort: noop, claudeModels: LINK.models.models, codexModels: CODEX.models, mainAgent: 'codex' }));
-    const cards = h.split(/<div class="set-list hl-card" role="group"[^>]*>/).slice(1);
-    expect(cards.map((card) => words(card)[0])).toEqual(['Claude', 'Gemini', 'GPT']);
-    expect(helperOrder(helpers, 'codex').map((x) => x.id)).toEqual(['claude', 'antigravity', 'codex']);
-    expect(helperOrder(helpers, 'claude').map((x) => x.id)).toEqual(['codex', 'antigravity', 'claude']);
-    expect(cards[0]).toContain('aria-label="Модель Claude для второго мнения"');
-    expect(cards[1]).toContain('aria-label="Модель Antigravity для второго мнения"');
-    expect(cards[1]).toMatch(/<option value="gemini-flash" selected="">gemini-flash<\/option>/);
-    expect(cards[2]).toMatch(/<option value="gpt-6-mini" selected="">GPT-6-Mini<\/option>/);
-    expect(cards[2]).toMatch(/aria-label="Глубина размышлений Codex для второго мнения"/);
-    // an older server says no level: the old rows only (Claude's model while connected)
-    const old = html(createElement(HelperRows, { helpers: [info('claude', { model: null })], limits: null, now: 0, onAction: noop, onModel: noop }));
-    expect(old).not.toContain('aria-label="Модель Claude для второго мнения"');
+    const h = html(createElement(HelperRows, { helpers, limits: null, now: 0, onToggle: noop, onAction: noop, onModel: noop, onEffort: noop, claudeModels: LINK.models.models, codexModels: CODEX.models }));
+    const rows = h.split(/<article class="rv-agent"[^>]*>/).slice(1);
+    expect(rows.map((r) => words(r)[0])).toEqual(['Codex', 'Antigravity', 'Claude Code']);
+    expect(rows[0]).toMatch(/<option value="gpt-6-mini" selected="">GPT-6-Mini<\/option>/);
+    expect(rows[0]).toMatch(/aria-label="Глубина размышлений Codex для ревью"/);
+    expect(rows[0]).not.toContain('Доступ Codex');
+    expect(rows[1]).toContain('aria-label="Модель Antigravity для ревью"');
+    expect(rows[1]).toMatch(/<option value="gemini-flash" selected="">gemini-flash<\/option>/);
+    expect(rows[2]).toContain('aria-label="Модель Claude Code для ревью"');
+    expect(h).toContain('role="switch"');
   });
 
   it('T-283: Codex profiles show in CodexRows, CodexModelPage, codexChipName, and LinkAgentRows (excluding provider profiles)', () => {

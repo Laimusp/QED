@@ -30,8 +30,7 @@ export function WaitingMenu({ className = '' }: { className?: string }) {
   const sessions = useStore((s) => s.sessions);
   const away = useStore((s) => s.away);
   const tasks = useStore((s) => s.tasks);
-  // a session that waits only for review, automatic merge queue or active release is no row here (T-180, T-365)
-  const reviews = useStore((s) => s.reviews);
+  // a session that waits only for automatic merge queue or active release is no row here (T-365)
   const mergeWaits = useStore((s) => s.mergeWaits);
   const releases = useStore((s) => s.releases);
   const merging = useStore((s) => s.merging);
@@ -40,8 +39,8 @@ export function WaitingMenu({ className = '' }: { className?: string }) {
   const wrap = useRef<HTMLDivElement>(null);
   const rows = useMemo(() => {
     const byId = tasksById(tasks);
-    return waitingRows(sessions, (id) => byId.get(id)?.title, undefined, away, reviews, { tasks: byId, mergeWaits, releases, merging, releaseMode });
-  }, [sessions, tasks, away, reviews, mergeWaits, releases, merging, releaseMode]);
+    return waitingRows(sessions, (id) => byId.get(id)?.title, undefined, away, { tasks: byId, mergeWaits, releases, merging, releaseMode });
+  }, [sessions, tasks, away, mergeWaits, releases, merging, releaseMode]);
   const n = rows.length;
   // the list empties while open (the last session got its answer) → it must not pop up again by itself
   useEffect(() => {
@@ -178,7 +177,6 @@ export function Header() {
   const sessions = useStore((s) => s.sessions);
   const away = useStore((s) => s.away);
   const tasks = useStore((s) => s.tasks);
-  const reviews = useStore((s) => s.reviews);
   const mergeWaits = useStore((s) => s.mergeWaits);
   const releases = useStore((s) => s.releases);
   const merging = useStore((s) => s.merging);
@@ -203,11 +201,11 @@ export function Header() {
     [tasks, mergeWaits, releases, merging, repo?.config?.release?.mode],
   );
   /** the sessions that wait for the person, every project's: the number on the phone's «Сессии» */
-  const waiting = waitingCount(sessions, away, reviews, holds);
+  const waiting = waitingCount(sessions, away, holds);
   /** Claude waits for the person in another project: the dot on the project button (no number — «Ждут тебя» has it) */
   const elsewhere = waitsElsewhere(away);
   // «Закреплённые», «Открытые», «Недавние» (T-076): a project in one of them only
-  const parts = useMemo(() => projectMenu(prefs, order, repo, sessions, away, recent, reviews, holds), [prefs, order, repo, sessions, away, recent, reviews, holds]);
+  const parts = useMemo(() => projectMenu(prefs, order, repo, sessions, away, recent, holds), [prefs, order, repo, sessions, away, recent, holds]);
   const name = repo ? projectName(prefs, repo.root) : 'проект';
 
   useEffect(() => {

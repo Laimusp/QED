@@ -124,7 +124,7 @@ describe('board settings file (~/.qed/settings.json)', () => {
     for (const data of [Buffer.from('{не json'), Buffer.from('[]'), Buffer.from(''), Buffer.from([123, 34, 255, 34, 58, 49, 125])]) {
       fs.writeFileSync(file, data);
       expect(() => writeSettings({ chat_effort: 'high' }, file)).toThrow('settings.json');
-      expect(() => writeHelperSettings('codex', { full_access: true }, file)).toThrow('settings.json');
+      expect(() => writeHelperSettings('codex', { enabled: true }, file)).toThrow('settings.json');
       expect(() => networkFile(file)).toThrow('settings.json');
       expect(fs.readFileSync(file)).toEqual(data);
     }

@@ -1,0 +1,476 @@
+/**
+ * Live-subagent «Ревью» orchestrator (T-395).
+ *
+ * Replaces the old batch second-opinion engine (`src/server/review/*`) with real read-only QED subagents
+ * (`SubagentManager`, T-307/T-393). If the task's session is currently busy, the review is queued automatically
+ * and fires as soon as the agent finishes its current turn; if free, it starts immediately.
+ *
+ * Runtime state (`SessionReviewState`) is attached to the task's live `SessionInfo.review` and synced over
+ * existing WS `session`/`away` messages — no `.qed/review/` files and no separate WS event type.
+ */
+import { randomUUID } from 'node:crypto';
+import {
+  HELPER_IDS,
+  isHelperId,
+  isIdleAsleep,
+  type HelperId,
+  type ReviewRequest,
+  type ReviewStartResponse,
+  type SessionInfo,
+  type SessionReviewState,
+  type SubagentStartResponse,
+  type SubagentWaitResponse,
+  type Task,
+} from '../shared/api.js';
+import { asksPerson } from '../shared/asks.js';
+import { HELPER_LABEL, taskRef } from '../shared/labels.js';
+import { TASK_ID_RE } from '../shared/schema.js';
+import { HttpError } from './app.js';
+import type { HelperReviewCheck } from './helpers/registry.js';
+import type { PushNotice } from './remote/notifier.js';
+import { buildReviewBrief, buildReviewDelivery, type ReviewChildResult } from './review-brief.js';
+import { rootKey, sameRoot } from './state.js';
+
+/** Wait slice per poll cycle on each live reviewer subagent (5 min). */
+const WAIT_SLICE_MS = 300_000;
+
+export interface ReviewServiceDeps {
+  log: (line: string) => void;
+  root: () => string | null;
+  effectiveTask: (id: string) => Task | null;
+  taskIn: (root: string, id: string) => Task | null;
+  taskCwd: (root: string, id: string) => string;
+  defaultAgents: () => HelperId[];
+  checkAgent: (id: HelperId) => Promise<HelperReviewCheck>;
+  /** Returns the task's live or idle-asleep session in `root`, if any. */
+  sessionForTask: (root: string, task: string) => SessionInfo | null;
+  /** True when the task's session is currently working or holding input (`starting`/`running`/`background`/`limit`/`needs_input`/driver busy). */
+  isSessionBusy: (info: SessionInfo) => boolean;
+  /** Wakes an idle-asleep session or resumes the task's latest ended session; null if the task has no session to resume. */
+  wakeOrResumeSession: (root: string, task: string) => Promise<SessionInfo | null>;
+  startSubagent: (raw: Record<string, unknown>) => Promise<{ body: SubagentStartResponse }>;
+  waitSubagent: (childId: string, timeoutMs: number, parentId: string) => Promise<SubagentWaitResponse>;
+  cancelSubagent: (childId: string, reason: string) => void;
+  typeInto: (sessionId: string, text: string) => Promise<void>;
+  /** Re-publishes the task's session so `SessionInfo.review` propagates to open boards immediately. */
+  publishTaskSession: (root: string, task: string) => void;
+  toast: (level: 'info' | 'warn' | 'error', message: string) => void;
+  notice: (n: PushNotice) => void;
+}
+
+interface QueuedReview {
+  root: string;
+  task: string;
+  parentId: string;
+  agents: HelperId[];
+}
+
+interface RunningReview {
+  root: string;
+  task: string;
+  parentId: string;
+  agents: HelperId[];
+  children: Map<HelperId, string>;
+  stopped: boolean;
+}
+
+const keyOf = (root: string, task: string) => `${rootKey(root)}|${task}`;
+
+function httpErrText(e: unknown): string {
+  if (e instanceof HttpError) {
+    const b = e.body as { error?: unknown } | null | undefined;
+    if (b && typeof b.error === 'string' && b.error) return b.error;
+  }
+  return e instanceof Error ? e.message : String(e);
+}
+
+function parseRequestedAgents(raw: unknown): HelperId[] | null {
+  if (raw === undefined) return null;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new HttpError(400, { error: 'agents — непустой список моделей (codex, antigravity, claude)' });
+  }
+  const seen = new Set<HelperId>();
+  const out: HelperId[] = [];
+  for (const v of raw) {
+    if (!isHelperId(v)) throw new HttpError(400, { error: `неизвестная модель ${JSON.stringify(v)} — есть ${HELPER_IDS.join(', ')}` });
+    if (!seen.has(v)) {
+      seen.add(v);
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+export class ReviewService {
+  private readonly queued = new Map<string, QueuedReview>();
+  private readonly running = new Map<string, RunningReview>();
+  private readonly launching = new Set<string>();
+  private disposed = false;
+
+  constructor(private readonly deps: ReviewServiceDeps) {}
+
+  /** Runtime review state for `SessionInfo.review`, or undefined when idle. */
+  stateOf(root: string, task: string): SessionReviewState | undefined {
+    const key = keyOf(root, task);
+    const run = this.running.get(key);
+    if (run) return { state: 'running', agents: [...run.agents] };
+    const q = this.queued.get(key);
+    if (q) return { state: 'queued', agents: [...q.agents] };
+    return undefined;
+  }
+
+  /** Protects a task's session from idle sleep while a review is queued or running. */
+  hasActiveOrQueued(root: string, task: string): boolean {
+    const key = keyOf(root, task);
+    return this.running.has(key) || this.queued.has(key) || this.launching.has(key);
+  }
+
+  /**
+   * `POST /api/tasks/:id/review`: launches live read-only review subagents immediately when the task's session
+   * is free, or queues automatically when the task's agent is busy.
+   */
+  async request(taskId: string, rawBody: Record<string, unknown> = {}): Promise<ReviewStartResponse> {
+    if (this.disposed) throw new HttpError(503, { error: 'сервер останавливается' });
+    if (!TASK_ID_RE.test(taskId)) throw new HttpError(400, { error: `неверный номер задачи: ${taskId}` });
+    const openRoot = this.deps.root();
+    if (!openRoot) throw new HttpError(409, { error: 'проект на доске не открыт' });
+
+    const body = rawBody as ReviewRequest;
+    if (body.repo !== undefined && (typeof body.repo !== 'string' || !body.repo.trim())) {
+      throw new HttpError(400, { error: 'repo — непустой путь к проекту' });
+    }
+    if (body.repo && !sameRoot(body.repo, openRoot)) {
+      throw new HttpError(409, { error: 'на доске открыт другой проект' });
+    }
+
+    const task = this.deps.effectiveTask(taskId);
+    if (!task) throw new HttpError(404, { error: `задача ${taskId} не найдена` });
+    if (task.status !== 'doing') {
+      throw new HttpError(409, { error: `ревью запускается только для задачи в работе (${taskId} сейчас не в работе)` });
+    }
+
+    const requested = parseRequestedAgents(body.agents) ?? this.deps.defaultAgents();
+    if (!requested.length) {
+      throw new HttpError(409, { error: 'в настройках «Ревью» не включена ни одна модель → включи модель или выбери её в меню «Ревью»' });
+    }
+
+    const key = keyOf(openRoot, taskId);
+    if (this.running.has(key) || this.launching.has(key)) {
+      throw new HttpError(409, { error: `ревью задачи ${taskId} уже идёт` });
+    }
+
+    const live = this.deps.sessionForTask(openRoot, taskId);
+    const wasLive = !!live && !isIdleAsleep(live);
+    let parent = live;
+    if (!parent || isIdleAsleep(parent)) {
+      parent = await this.deps.wakeOrResumeSession(openRoot, taskId);
+    }
+    if (!parent) {
+      throw new HttpError(409, { error: `у задачи ${taskId} нет открытой сессии → открой чат задачи, ревью запускает живых субагентов внутри него` });
+    }
+
+    const checks = await Promise.all(requested.map((id) => this.deps.checkAgent(id)));
+    const usable = checks.filter((c) => c.ok);
+    const skipped = checks.filter((c) => !c.ok);
+    if (!usable.length) {
+      throw new HttpError(409, { error: skipped.map((c) => c.reason ?? `${HELPER_LABEL[c.id]}: недоступен`).join('; ') });
+    }
+
+    const agents = usable.map((c) => c.id);
+    if (wasLive && this.deps.isSessionBusy(parent)) {
+      this.queued.set(key, { root: openRoot, task: taskId, parentId: parent.session_id, agents });
+      this.deps.publishTaskSession(openRoot, taskId);
+      this.deps.log(`ревью ${taskId}: агент занят — поставлено в очередь (${agents.map((a) => HELPER_LABEL[a]).join(', ')})`);
+      if (skipped.length) {
+        this.deps.toast('warn', `Ревью ${taskId}: пропущены — ${skipped.map((c) => c.reason ?? HELPER_LABEL[c.id]).join('; ')}`);
+      }
+      return { state: 'queued', agents };
+    }
+
+    this.queued.delete(key);
+    return this.launchNow(openRoot, task, parent.session_id, usable, skipped);
+  }
+
+  /** `DELETE /api/tasks/:id/review`: cancels a queued review or stops all active reviewer subagents. */
+  async stop(taskId: string): Promise<{ ok: true }> {
+    const openRoot = this.deps.root();
+    const matchKey = (map: Map<string, { root: string; task: string }>): string | null => {
+      if (openRoot) {
+        const k = keyOf(openRoot, taskId);
+        if (map.has(k)) return k;
+      }
+      for (const [k, v] of map) if (v.task === taskId) return k;
+      return null;
+    };
+
+    const qk = matchKey(this.queued);
+    if (qk) {
+      const q = this.queued.get(qk)!;
+      this.queued.delete(qk);
+      this.deps.publishTaskSession(q.root, q.task);
+      this.deps.log(`ревью ${q.task}: заказ отменён`);
+      return { ok: true };
+    }
+
+    const rk = matchKey(this.running);
+    if (rk) {
+      const run = this.running.get(rk)!;
+      run.stopped = true;
+      this.running.delete(rk);
+      for (const childId of run.children.values()) {
+        try {
+          this.deps.cancelSubagent(childId, 'ревью остановлено пользователем');
+        } catch {
+          /* already settled */
+        }
+      }
+      this.deps.publishTaskSession(run.root, run.task);
+      this.deps.log(`ревью ${run.task}: остановлено`);
+      return { ok: true };
+    }
+
+    return { ok: true };
+  }
+
+  /**
+   * Called when a task's session finishes a turn normally (Claude Stop hook, Codex/Agy `onTurnEnded` completed).
+   * Fires a queued review automatically unless the agent stopped to ask the user a question.
+   */
+  onTurnEnded(root: string, taskId: string, sessionId: string, info: Pick<SessionInfo, 'state' | 'last_ask'>, completed = true): void {
+    if (this.disposed || !completed) return;
+    const key = keyOf(root, taskId);
+    const q = this.queued.get(key);
+    if (!q || this.running.has(key) || this.launching.has(key)) return;
+    if (info.state !== 'waiting') return;
+    if (asksPerson(info.last_ask)) return;
+
+    const current = this.deps.sessionForTask(root, taskId);
+    if (!current || current.session_id !== sessionId || this.deps.isSessionBusy(current)) return;
+
+    const task = this.deps.taskIn(root, taskId);
+    if (!task || task.status !== 'doing') {
+      this.queued.delete(key);
+      this.deps.publishTaskSession(root, taskId);
+      return;
+    }
+
+    this.queued.delete(key);
+    void this.fireQueued(q, task);
+  }
+
+  /** Drops any queued review when a task leaves `doing`. */
+  dropTask(root: string, taskId: string, status: string): void {
+    if (status === 'doing') return;
+    const key = keyOf(root, taskId);
+    if (!this.queued.delete(key)) return;
+    this.deps.publishTaskSession(root, taskId);
+    this.deps.log(`ревью ${taskId}: заказ снят — задача больше не в работе`);
+  }
+
+  /** Drops any queued review whose parent session ended. */
+  onSessionEnded(sessionId: string): void {
+    for (const [key, q] of [...this.queued]) {
+      if (q.parentId !== sessionId) continue;
+      this.queued.delete(key);
+      this.deps.publishTaskSession(q.root, q.task);
+      this.deps.log(`ревью ${q.task}: заказ снят — сессия задачи закрылась`);
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.queued.clear();
+    for (const run of this.running.values()) run.stopped = true;
+    this.running.clear();
+  }
+
+  private async fireQueued(q: QueuedReview, task: Task): Promise<void> {
+    const key = keyOf(q.root, q.task);
+    try {
+      const checks = await Promise.all(q.agents.map((id) => this.deps.checkAgent(id)));
+      const usable = checks.filter((c) => c.ok);
+      const skipped = checks.filter((c) => !c.ok);
+      if (!usable.length) {
+        const msg = skipped.map((c) => c.reason ?? HELPER_LABEL[c.id]).join('; ');
+        this.deps.publishTaskSession(q.root, q.task);
+        this.deps.toast('warn', `Ревью ${q.task} не запустилось: ${msg}`);
+        return;
+      }
+      await this.launchNow(q.root, task, q.parentId, usable, skipped);
+    } catch (e) {
+      this.launching.delete(key);
+      this.deps.publishTaskSession(q.root, q.task);
+      const msg = httpErrText(e);
+      this.deps.log(`ревью ${q.task}: автозапуск после работы не удался: ${msg}`);
+      this.deps.toast('warn', `Ревью ${q.task} не запустилось: ${msg}`);
+    }
+  }
+
+  private async launchNow(
+    root: string,
+    task: Task,
+    parentId: string,
+    usable: readonly HelperReviewCheck[],
+    skipped: readonly HelperReviewCheck[],
+  ): Promise<ReviewStartResponse> {
+    const key = keyOf(root, task.id);
+    this.launching.add(key);
+    try {
+      const brief = buildReviewBrief({ mainRoot: root, task, cwdOverride: this.deps.taskCwd(root, task.id) });
+      if (brief.empty) {
+        throw new HttpError(409, { error: brief.emptyReason ?? `в задаче ${task.id} нечего проверять` });
+      }
+
+      const run: RunningReview = {
+        root,
+        task: task.id,
+        parentId,
+        agents: usable.map((c) => c.id),
+        children: new Map(),
+        stopped: false,
+      };
+      this.running.set(key, run);
+      this.deps.publishTaskSession(root, task.id);
+
+      const spawnResults = await Promise.all(
+        usable.map(async (c) => {
+          const model = c.model ?? (c.id === 'claude' ? 'default' : undefined);
+          try {
+            const started = await this.deps.startSubagent({
+              parent_session: parentId,
+              agent: c.id,
+              ...(model ? { model } : {}),
+              ...(c.effort ? { effort: c.effort } : {}),
+              mode: 'read-only',
+              no_prompt: true,
+              detach: true,
+              cwd: brief.cwd,
+              desc: `Ревью: ${HELPER_LABEL[c.id]}`,
+              tool_use_id: `review:${randomUUID()}`,
+              prompt: brief.prompt,
+            });
+            return { ok: true as const, check: c, body: started.body };
+          } catch (e) {
+            const err = httpErrText(e);
+            this.deps.log(`ревью ${task.id}: не удалось запустить ${HELPER_LABEL[c.id]}: ${err}`);
+            return { ok: false as const, check: c, error: err };
+          }
+        }),
+      );
+
+      const startedChildren: Array<{ agent: HelperId; session_id: string; model?: string }> = [];
+      const preErrors: ReviewChildResult[] = skipped.map((c) => ({
+        agent: c.id,
+        status: 'skipped',
+        error: c.reason,
+      }));
+
+      for (const sr of spawnResults) {
+        if (sr.ok) {
+          run.children.set(sr.check.id, sr.body.session_id);
+          startedChildren.push({ agent: sr.check.id, session_id: sr.body.session_id, model: sr.body.model ?? sr.check.model });
+        } else {
+          preErrors.push({ agent: sr.check.id, model: sr.check.model, status: 'failed', error: sr.error });
+        }
+      }
+
+      if (!startedChildren.length) {
+        this.running.delete(key);
+        this.deps.publishTaskSession(root, task.id);
+        throw new HttpError(502, {
+          error: preErrors.map((e) => `${HELPER_LABEL[e.agent]}: ${e.error ?? 'не запустился'}`).join('; '),
+        });
+      }
+
+      run.agents = startedChildren.map((c) => c.agent);
+      this.deps.publishTaskSession(root, task.id);
+      this.deps.log(`ревью ${task.id}: запущены живые субагенты (${run.agents.map((a) => HELPER_LABEL[a]).join(', ')})`);
+
+      if (skipped.length) {
+        this.deps.toast('warn', `Ревью ${task.id}: пропущены — ${skipped.map((c) => c.reason ?? HELPER_LABEL[c.id]).join('; ')}`);
+      }
+
+      void this.awaitAndDeliver(key, run, task, startedChildren, preErrors);
+      return {
+        state: 'running',
+        agents: [...run.agents],
+        children: startedChildren.map((c) => ({ agent: c.agent, session_id: c.session_id })),
+      };
+    } finally {
+      this.launching.delete(key);
+    }
+  }
+
+  private async awaitAndDeliver(
+    key: string,
+    run: RunningReview,
+    task: Task,
+    children: ReadonlyArray<{ agent: HelperId; session_id: string; model?: string }>,
+    preErrors: readonly ReviewChildResult[],
+  ): Promise<void> {
+    const childResults = await Promise.all(
+      children.map(async (c): Promise<ReviewChildResult> => {
+        try {
+          for (;;) {
+            if (run.stopped || this.disposed) {
+              return { agent: c.agent, sessionId: c.session_id, model: c.model, status: 'stopped' };
+            }
+            const res = await this.deps.waitSubagent(c.session_id, WAIT_SLICE_MS, run.parentId);
+            if (res.status === 'running' || res.status === 'needs_input') continue;
+            return {
+              agent: c.agent,
+              sessionId: c.session_id,
+              model: res.model ?? c.model,
+              status: res.status,
+              result: res.result,
+              error: res.error,
+            };
+          }
+        } catch (e) {
+          if (run.stopped || this.disposed) {
+            return { agent: c.agent, sessionId: c.session_id, model: c.model, status: 'stopped' };
+          }
+          const err = httpErrText(e);
+          return { agent: c.agent, sessionId: c.session_id, model: c.model, status: 'failed', error: err };
+        }
+      }),
+    );
+
+    if (this.running.get(key) === run) {
+      this.running.delete(key);
+      this.deps.publishTaskSession(run.root, run.task);
+    }
+    if (run.stopped || this.disposed) return;
+
+    const allResults: ReviewChildResult[] = [...childResults, ...preErrors];
+    const answered = allResults.filter((r) => r.status === 'done' && !!r.result?.trim());
+    const failed = allResults.filter((r) => r.status === 'failed');
+
+    if (!answered.length) {
+      if (failed.length) {
+        const why = failed.map((r) => `${HELPER_LABEL[r.agent]}: ${r.error ?? 'не ответил'}`).join('; ');
+        this.deps.log(`ревью ${task.id}: ответа нет (${why})`);
+        this.deps.toast('warn', `Ревью ${task.id}: ответа нет — ${why}`);
+      } else {
+        this.deps.log(`ревью ${task.id}: все субагенты остановлены без ответа`);
+      }
+      return;
+    }
+
+    const delivery = buildReviewDelivery(task, allResults);
+    try {
+      await this.deps.typeInto(run.parentId, delivery);
+      this.deps.log(`ревью ${task.id}: ответы (${answered.map((r) => HELPER_LABEL[r.agent]).join(', ')}) переданы в сессию ${run.parentId}`);
+    } catch (e) {
+      const err = httpErrText(e);
+      const ref = taskRef(task.id, task.title, 60);
+      this.deps.log(`ревью ${task.id}: не удалось передать ответы в сессию ${run.parentId}: ${err}`);
+      this.deps.toast('warn', `${ref}: ревью закончено (${answered.map((r) => HELPER_LABEL[r.agent]).join(', ')}), открой чат задачи для разбора`);
+      this.deps.notice({
+        tag: `review:${task.id}`,
+        body: `${ref}: ответы ревью ждут разбора (${answered.map((r) => HELPER_LABEL[r.agent]).join(', ')})`,
+        url: `/?open=${encodeURIComponent(run.parentId)}`,
+      });
+    }
+  }
+}

@@ -148,14 +148,13 @@ function looksLikeIsolatedAgyHome(candidate: string, qedHomeDir: string | undefi
     const lib = pathLib(platform);
     if (
       isSameOrInside(candidate, lib.join(qedHomeDir, 'agy-main'), platform) ||
-      isSameOrInside(candidate, lib.join(qedHomeDir, 'agy-sub'), platform) ||
-      isSameOrInside(candidate, lib.join(qedHomeDir, 'agy-profile'), platform)
+      isSameOrInside(candidate, lib.join(qedHomeDir, 'agy-sub'), platform)
     ) {
       return true;
     }
   }
   const slash = candidate.replace(/\\/g, '/').toLowerCase();
-  return /\/\.qed\/(?:agy-main(?:\/|$)|agy-sub\/|agy-profile(?:\/|$))/.test(slash) || /\/agy-main\/servers\/session-[a-z0-9]+/i.test(slash);
+  return /\/\.qed\/(?:agy-main(?:\/|$)|agy-sub\/)/.test(slash) || /\/agy-main\/servers\/session-[a-z0-9]+/i.test(slash);
 }
 
 /**

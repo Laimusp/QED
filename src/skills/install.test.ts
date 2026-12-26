@@ -1078,19 +1078,19 @@ describe('skill files', () => {
     }
   });
 
-  it('the lines of the second opinion Claude repeats (qed-review, qed-done, qed-task) are not a claim of closing (Stop handler)', () => {
+  it('the lines of the review Claude repeats (qed-review, qed-done, qed-task) are not a claim of closing (Stop handler)', () => {
     const review = fs.readFileSync(path.join(SKILLS_SRC, 'qed-review', 'SKILL.md'), 'utf8');
     const done = fs.readFileSync(path.join(SKILLS_SRC, 'qed-done', 'SKILL.md'), 'utf8');
     const lineOf = (text: string, start: string) => text.split(/\r?\n/).find((l) => l.trim().startsWith(start));
-    const lines = [...['Второе мнение: 1 блокирующее', 'Исправил:', 'Отклонил:', 'Не по задаче:'].map((s) => lineOf(review, s))];
+    const lines = [...['Ревью: 1 блокирующее', 'Исправил:', 'Отклонил:', 'Не по задаче:'].map((s) => lineOf(review, s))];
     for (const line of lines) {
       expect(line).toBeDefined();
       expect(claimsDone(line!), line).toBe(false);
     }
-    for (const q of ['«Второе мнение ещё идёт: смотрят <кто>»', '«Второй круг: смотрят <кто> — ответы придут сюда»', '«Смотрел только Codex: Antigravity — <причина>»']) expect(review).toContain(q);
-    expect(done).toContain('«Тебе: второе мнение ещё идёт — ждать или закрыть без него?»');
-    expect(claimsDone('Тебе: второе мнение ещё идёт — ждать или закрыть без него?')).toBe(false);
-    expect(claimsDone('Второй круг: смотрят Codex, Antigravity — ответы придут сюда')).toBe(false);
+    for (const q of ['«Ревью идёт: смотрят <кто>»', '«Смотрел только Codex: Antigravity — <причина>»']) expect(review).toContain(q);
+    expect(done).toContain('«Тебе: ревью ещё идёт — ждать или закрыть без него?»');
+    expect(claimsDone('Тебе: ревью ещё идёт — ждать или закрыть без него?')).toBe(false);
+    expect(claimsDone('Ревью идёт: смотрят Codex, Antigravity')).toBe(false);
   });
 
   it('the lines about new tasks that Claude repeats from the skills are not a claim of closing (Stop handler)', () => {

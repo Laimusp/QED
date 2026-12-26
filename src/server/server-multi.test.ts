@@ -54,7 +54,6 @@ import {
   writeFileAtomic,
   writeRecord,
   writeRelease,
-  writeReview,
   worktreePath,
   writeSession,
   writeTask,
@@ -391,27 +390,19 @@ describe('T-030: one server, several projects', () => {
     await c.waitFor((x): x is Extract<ServerMessage, { type: 'session-removed' }> => x.type === 'session-removed' && x.id === s.session_id);
   });
 
-  it('T-180: another project’s session carries its task’s kind and the second opinion that holds it; the review over — it goes out again without it', async () => {
+  it('T-180: another project’s session carries its task’s kind and state_since', async () => {
     const a = makeRepo('qed-мнениеА-');
     const b = makeRepo('qed-мнениеБ-');
     const card = path.join(a, '.qed', 'tasks', 'T-002.md');
     fs.writeFileSync(card, fs.readFileSync(card, 'utf8').replace('title: Кэш ответов API\n', 'title: Кэш ответов API\nkind: analysis\n'));
     await show(a);
-    const c = await ws();
     const s = await spawn('T-002');
-    const run = { task: 'T-002', status: 'running' as const, round: 1, kind: 'analysis' as const, started: nowIso(), pid: process.pid, snapshot: 'x', base: 'y', helpers: [{ id: 'codex' as const, status: 'running' as const }] };
-    writeReview(a, run);
     await show(b);
     const st = (await api<AppState>(base, 'GET', '/api/state')).body;
     const mine = st.away.find((x) => x.session_id === s.session_id);
-    expect(mine).toMatchObject({ kind: 'analysis', review: { task: 'T-002', status: 'running' } });
+    expect(mine).toMatchObject({ kind: 'analysis' });
     // how long it is in its state: from the server's first message of that state on
     expect(typeof mine?.state_since).toBe('string');
-    // the models gave no answer: the session waits for the person again — the board and the phone learn it at once
-    writeReview(a, { ...run, status: 'failed', reason: 'нет связи' });
-    srv.app.reviews.onFile(a, 'T-002', false);
-    const m = await c.waitFor((x): x is Extract<ServerMessage, { type: 'away' }> => x.type === 'away' && x.session.session_id === s.session_id && !x.session.review);
-    expect(m.session.kind).toBe('analysis');
   });
 
   it('T-365 / T-378: another project’s session carries effective worktree task_status, merge=waiting, active merging, release (running/ok/failed) and release_mode across switches', async () => {

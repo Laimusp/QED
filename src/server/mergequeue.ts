@@ -51,7 +51,7 @@ import { git, headHash } from '../shared/git.js';
 import { MERGE_LABEL, MERGE_WAIT_LABEL, MERGE_WAIT_OTHER, shorten, taskRef } from '../shared/labels.js';
 import { MERGE_CHECK_TIMEOUT_SEC, nowIso, type MergeState, type SessionFile, type Task } from '../shared/schema.js';
 import { sessionsDir, writeFileAtomic } from '../shared/store.js';
-import type { PushNotice } from './review/service.js';
+import type { PushNotice } from './remote/notifier.js';
 import { KeyedOrder, outputLines, parseJsonOut, type Runner } from './runner.js';
 import { rootKey } from './state.js';
 

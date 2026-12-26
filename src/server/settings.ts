@@ -291,22 +291,20 @@ export function writeSettings(update: SettingsUpdate, file: string = settingsPat
 }
 
 /**
- * `helpers.<id>` of the file (T-072): `enabled`, the model of Antigravity (null removes the choice — the strongest) and its
- * level (T-251), Codex's full access (T-185);
+ * `helpers.<id>` of the file (T-072, T-395): `enabled`, `model`, and `effort`;
  * every other key of the file and of `helpers` is kept, the write is atomic. A malformed `helpers` is replaced.
  */
-export function writeHelperSettings(id: HelperId, patch: { enabled?: boolean; model?: string | null; full_access?: boolean; effort?: string | null }, file: string = settingsPath()): HelperSettings {
+export function writeHelperSettings(id: HelperId, patch: { enabled?: boolean; model?: string | null; effort?: string | null }, file: string = settingsPath()): HelperSettings {
   const raw = readSettingsFile(file);
   const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? { ...(v as Record<string, unknown>) } : {});
   const helpers = obj(raw.helpers);
   const entry = obj(helpers[id]);
   if (patch.enabled !== undefined) entry.enabled = patch.enabled;
-  if (patch.full_access !== undefined) entry.full_access = patch.full_access;
   if ('model' in patch) {
     if (patch.model == null) delete entry.model;
     else entry.model = patch.model;
   }
-  // the level of Claude, Codex (T-243) or Antigravity (T-251) in the second opinion; null — the model's own
+  // the level of Claude, Codex (T-243) or Antigravity (T-251) in review; null — the model's own
   if ('effort' in patch) {
     if (patch.effort == null) delete entry.effort;
     else entry.effort = patch.effort;

@@ -4,11 +4,11 @@
  * projects (each project's name over its rows, always) or in one run; and how wide the list is. Ctrl+1..9 go by the
  * tabs whatever the order (`SessRow.tab`). Pure: the component passes the store's data in.
  */
-import type { AwaySession, MergeWait, ReleaseMode, ReleaseRun, ReviewRun, SessionInfo, SessionOrder, Task } from '@shared/api';
+import type { AwaySession, MergeWait, ReleaseMode, ReleaseRun, SessionInfo, SessionOrder, Task } from '@shared/api';
 import { LOOSE_HEAD, LOOSE_REF, SESSIONS_GROUP_LABEL, SESSIONS_ORDER_LABEL, type SessionsGroup, type SessionsOrder } from '@shared/labels';
 import { awayGroups, homeAt, projectKey } from './projects';
 import { orderListFor, sortByOrder } from './sessionorder';
-import { reviewOf, shownState, taskHoldOf, type ShownState, type TaskHold } from './sessionstate';
+import { shownState, taskHoldOf, type ShownState, type TaskHold } from './sessionstate';
 
 export const SESSIONS_ORDERS = Object.keys(SESSIONS_ORDER_LABEL) as SessionsOrder[];
 /** By projects — the list as it was before the choice came. */
@@ -93,8 +93,6 @@ export interface SessRow {
   title: string;
   /** its task is an analysis: «А» after the number */
   analysis: boolean;
-  /** its task's second opinion (the open project's from `reviews`, another one's with the session) */
-  review: ReviewRun | undefined;
   /** its task's merge/release hold context (T-365) */
   hold?: TaskHold;
   live: boolean;
@@ -133,7 +131,6 @@ export interface SessionListInput {
   tabs: readonly string[];
   sessions: ReadonlyMap<string, SessionInfo>;
   tasks: ReadonlyMap<string, Pick<Task, 'title' | 'kind'> & Partial<Pick<Task, 'status' | 'merge'>>>;
-  reviews: ReadonlyMap<string, ReviewRun>;
   mergeWaits?: ReadonlyMap<string, MergeWait>;
   releases?: ReadonlyMap<string, ReleaseRun>;
   merging?: ReadonlyMap<string, string>;
@@ -161,8 +158,6 @@ export function groupOf(shown: ShownState | null): SessionsGroup {
     case 'waiting':
     case 'needs_input':
       return 'calls';
-    case 'review':
-      return 'review';
     case 'starting':
     case 'running':
     case 'background':
@@ -184,11 +179,10 @@ function tabRow(id: string, tab: number, i: SessionListInput): SessRow {
   const s = i.sessions.get(id);
   const t = s?.task ? i.tasks.get(s.task) : undefined;
   const live = !!s && i.isLive(s);
-  const review = s ? reviewOf(s, i.reviews) : undefined;
   const hold = s
     ? taskHoldOf(s, { tasks: i.tasks, mergeWaits: i.mergeWaits, releases: i.releases, merging: i.merging, releaseMode: i.releaseMode })
     : undefined;
-  const shown = !s ? null : live ? shownState(s, review, hold) : s.state === 'crashed' ? 'crashed' : s.state === 'ended' ? 'ended' : null;
+  const shown = !s ? null : live ? shownState(s, hold) : s.state === 'crashed' ? 'crashed' : s.state === 'ended' ? 'ended' : null;
   const loose = s?.loose === true;
   return {
     id,
@@ -200,7 +194,6 @@ function tabRow(id: string, tab: number, i: SessionListInput): SessRow {
     loose,
     title: t?.title ?? '',
     analysis: t?.kind === 'analysis',
-    review,
     ...(hold ? { hold } : {}),
     live,
     shown,
@@ -220,10 +213,9 @@ function awayRow(a: AwaySession): SessRow {
     loose: false,
     title: a.title,
     analysis: a.kind === 'analysis',
-    review: a.review,
     ...(hold ? { hold } : {}),
     live: true,
-    shown: shownState(a, a.review, hold),
+    shown: shownState(a, hold),
     ...moveOf(a, true),
   };
 }

@@ -1744,7 +1744,7 @@ export const SETTINGS_THEMES: SettingsTheme[] = [
   },
   {
     id: 'review',
-    title: 'Второе мнение',
+    title: 'Ревью',
     scope: 'app',
     icon: IcReview,
     sections: [{ id: 'helpers', Body: OtherModels, bare: true }],

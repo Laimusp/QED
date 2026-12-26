@@ -533,7 +533,7 @@ const current = () => (state.repo ? projects.get(state.repo.root) : null);
  * T-200: the chats without a project — a project of their own (QED's folder `~/.qed/chats`) that every board shows:
  * their rows stand under «Без проекта» whichever project is open, never among the other projects' (`away`).
  */
-const LOOSE = { repo: { root: 'C:\\Users\\dev\\.qed\\chats', name: 'без проекта' }, tasks: new Map(), records: new Map(), reviews: new Map(), loose: true };
+const LOOSE = { repo: { root: 'C:\\Users\\dev\\.qed\\chats', name: 'без проекта' }, tasks: new Map(), records: new Map(), loose: true };
 const shown = (p) => !!p && (p === current() || p === LOOSE);
 
 /** Makes `p` the open project (its data behind `state.*`). */
@@ -549,7 +549,7 @@ function loadRepo(dir, root = dir) {
   const qed = path.join(dir, '.qed');
   const cfg = fs.existsSync(path.join(qed, 'config.yaml')) ? YAML.parse(fs.readFileSync(path.join(qed, 'config.yaml'), 'utf8')) : {};
   const config = OLD_SERVER ? cfg : { ...cfg, release: releaseConfig() };
-  const p = { repo: { root, name: path.basename(root) === 'repo' ? 'qed-fixture' : path.basename(root) || root, branch: 'main', config }, tasks: new Map(), records: new Map(), linking: new Set(), reviews: new Map() };
+  const p = { repo: { root, name: path.basename(root) === 'repo' ? 'qed-fixture' : path.basename(root) || root, branch: 'main', config }, tasks: new Map(), records: new Map(), linking: new Set() };
   projects.set(root, p);
   use(p);
   const tdir = path.join(qed, 'tasks');
@@ -898,15 +898,12 @@ function projectNameOf(root, fallback) {
 function awayOf(sess) {
   const p = sess.project;
   const t = sess.info.task ? p.tasks.get(sess.info.task) : undefined;
-  const r = sess.info.task ? p.reviews?.get(sess.info.task) : undefined;
-  const holds = !!r && (r.status === 'running' || (r.status === 'ok' && !r.delivered && !r.outcome));
   return {
     ...sess.info,
     repo: p.repo.root,
     repo_name: projectNameOf(p.repo.root, p.repo.name),
     title: t?.title || '',
     ...(t?.kind === 'analysis' ? { kind: 'analysis' } : {}),
-    ...(holds ? { review: r } : {}),
   };
 }
 
@@ -929,7 +926,7 @@ function appState(withRecords = false) {
       .map(awayOf),
     ...(OLD_SERVER ? {} : { releases: sampleReleases([...state.tasks.values()]) }),
     // T-072: the server's Codex and Antigravity, the open project's second opinions
-    ...(OLD_SERVER ? {} : { helpers: helpers.map((h) => ({ ...h })), reviews: [...(current()?.reviews.values() ?? [])] }),
+    ...(OLD_SERVER ? {} : { helpers: helpers.map((h) => ({ ...h })) }),
     // T-094: the pictures pasted with new tasks (kept in memory here; the real server — `.qed/images/T-NNN/`)
     ...(OLD_SERVER ? {} : { images: [...(state.images ?? new Map())].map(([task, list]) => ({ task, files: list.map((x) => x.name) })) }),
   };
@@ -1183,9 +1180,7 @@ function spawnSession(task, cols = 120, rows = 30, prompt) {
   const slow = t && /slow|медлен/i.test(t.title) ? 12000 : 120;
   after(sess, slow, () => {
     const done = /^\/(qed-)?done\b\s*(\S+)?/.exec(first);
-    const review = /^\/qed-review\b\s*(\S+)?/.exec(first);
     if (done) doneFlow(sess, done[2] || task);
-    else if (review) reviewTalk(sess, review[1] || task);
     else startFlow(sess, task);
   });
   return sess;
@@ -1324,12 +1319,6 @@ function runCommand(sess, cmd) {
   const done = /^\/(qed-)?done\b\s*(\S+)?/.exec(cmd);
   if (done) {
     doneFlow(sess, done[2] || sess.info.task);
-    return;
-  }
-  // T-072: the second opinion's answers — typed by the server when the models answered, or by «Разобрать»
-  const review = /^\/qed-review\b\s*(\S+)?/.exec(cmd);
-  if (review) {
-    reviewTalk(sess, review[1] || sess.info.task);
     return;
   }
   if (sess.pending === 'describe') {
@@ -3623,37 +3612,14 @@ async function helperRoute(req, res, url) {
   return false;
 }
 
-// ---------- the second opinion (T-072): POST / DELETE /api/tasks/:id/review ------------------------------------------
-const REVIEW_COUNTS = { codex: { blocker: 0, major: 1, minor: 3, nit: 1 }, antigravity: { blocker: 0, major: 1, minor: 2, nit: 0 } };
-const REVIEW_ANSWER_MS = { codex: 7000, antigravity: 11_000 };
-const REVIEW_SUMMARY = 'поправил обработку пустого ответа и тест; два замечания отклонены — код уже это проверяет';
-/** pending timers of a review, by `<project root>|<task>`: stopped or replaced — cancelled */
+// ---------- live-subagent review mock (T-395): POST / DELETE /api/tasks/:id/review ----------
 const reviewTimers = new Map();
-
 const reviewKey = (p, task) => `${p.repo.root}|${task}`;
 function clearReviewTimers(p, task) {
   const set = reviewTimers.get(reviewKey(p, task));
   if (set) for (const t of set) clearTimeout(t);
   reviewTimers.delete(reviewKey(p, task));
 }
-function reviewLater(p, task, ms, fn) {
-  const key = reviewKey(p, task);
-  const set = reviewTimers.get(key) ?? new Set();
-  reviewTimers.set(key, set);
-  const t = setTimeout(() => {
-    set.delete(t);
-    fn();
-  }, ms);
-  set.add(t);
-}
-function sendReview(p, task) {
-  if (OLD_SERVER || !shown(p)) return;
-  const run = p.reviews.get(task) ?? null;
-  broadcast({ type: 'review', task, review: run ? structuredClone(run) : null });
-}
-const answerName = (run, id) => `${run.task}.r${run.round}.${id}.md`;
-
-/** The live session of a task in project `p` (another project's board may be on screen). */
 function liveSessionOf(p, task) {
   let best = null;
   for (const s of state.sessions.values()) {
@@ -3662,185 +3628,34 @@ function liveSessionOf(p, task) {
   }
   return best;
 }
-
-/** «Второе мнение»: the run starts at once; the models answer in REVIEW_ANSWER_MS; then the answers go to the session. */
-function startReview(p, t) {
-  const enabled = HELPER_IDS.map(helperOf).filter((h) => h && h.enabled);
-  if (!enabled.some(usableHelper)) return [409, { error: 'ни одна модель не подключена', details: ['ни одна модель не подключена → подключи Codex или Antigravity в настройках'] }];
-  const prev = p.reviews.get(t.id);
-  if (prev?.status === 'running') return [409, { error: 'второе мнение уже идёт', details: ['второе мнение уже идёт → дождись ответа или нажми «Остановить»'] }];
+function startReview(p, t, agents) {
+  const chosen = Array.isArray(agents) && agents.length ? agents : HELPER_IDS.map(helperOf).filter((h) => h && h.enabled && usableHelper(h)).map((h) => h.id);
+  if (!chosen.length) return [409, { error: 'в настройках «Ревью» не включена ни одна модель' }];
+  const sess = liveSessionOf(p, t.id);
+  if (!sess) return [409, { error: `у задачи ${t.id} нет открытой сессии` }];
+  if (sess.info.review?.state === 'running') return [409, { error: `ревью задачи ${t.id} уже идёт` }];
   clearReviewTimers(p, t.id);
-  const started = nowIso();
-  const round = prev && prev.status === 'ok' && prev.helpers.some((h) => h.counts?.blocker) ? Math.min(2, prev.round + 1) : 1;
-  const run = {
-    task: t.id,
-    status: 'running',
-    round,
-    kind: t.kind === 'analysis' ? 'analysis' : 'code',
-    started,
-    snapshot: 'mock',
-    base: 'mock',
-    helpers: enabled.map((h) =>
-      usableHelper(h) ? { id: h.id, status: 'running', started, version: h.version } : { id: h.id, status: 'skipped', reason: `${HELPER_NAME[h.id]}: не выполнен вход → войди и нажми «Проверить снова»` },
-    ),
-  };
-  p.reviews.set(t.id, run);
-  sendReview(p, t.id);
-  log(`второе мнение ${t.id}: ${run.helpers.map((h) => `${h.id} ${h.status}`).join(', ')}`);
-  for (const h of run.helpers) {
-    if (h.status !== 'running') continue;
-    reviewLater(p, t.id, REVIEW_ANSWER_MS[h.id], () => {
-      if (p.reviews.get(t.id) !== run || run.status !== 'running') return;
-      Object.assign(h, { status: 'ok', ended: nowIso(), counts: { ...REVIEW_COUNTS[h.id] }, answer: answerName(run, h.id) });
-      if (!run.helpers.some((x) => x.status === 'running' || x.status === 'waiting')) {
-        run.status = run.helpers.some((x) => x.status === 'ok') ? 'ok' : 'failed';
-        run.ended = nowIso();
-        log(`второе мнение ${t.id}: ${run.status}`);
-      }
-      sendReview(p, t.id);
-      if (run.status === 'ok') deliverReview(p, t.id);
-    });
+  const busy = ['starting', 'running', 'background', 'limit', 'needs_input'].includes(sess.info.state);
+  const nextState = busy ? 'queued' : 'running';
+  sess.info.review = { state: nextState, agents: chosen };
+  broadcast({ type: 'session', session: sess.info });
+  if (nextState === 'running') {
+    const timer = setTimeout(() => {
+      delete sess.info.review;
+      broadcast({ type: 'session', session: sess.info });
+    }, 8000);
+    reviewTimers.set(reviewKey(p, t.id), new Set([timer]));
   }
-  return [202, run];
+  return [202, { state: nextState, agents: chosen }];
 }
-
-/** The answers are in: a live session of the task gets `/qed-review T-NNN` typed; none — they wait for «Разобрать». */
-function deliverReview(p, task) {
-  const sess = liveSessionOf(p, task);
-  if (!sess) {
-    log(`второе мнение ${task}: сессии нет — замечания ждут разбора`);
-    return;
-  }
-  ptyInput(sess, `/${'qed-review'} ${task}\r`);
-}
-
-/** Claude at the answers (`/qed-review T-NNN` in the session): delivered now, its verdict 5 s later. */
-function reviewTalk(sess, task) {
-  const p = sess.project;
-  const run = p.reviews.get(task);
-  if (!run || run.status !== 'ok') {
-    think(sess, [`\x1b[36m●\x1b[0m qed review ${task} --answers \x1b[2m→ ответов нет\x1b[0m`], `Второе мнение ${task}: разбирать нечего — ответов моделей нет.`);
-    return;
-  }
-  if (!run.delivered) {
-    run.delivered = nowIso();
-    sendReview(p, task);
-  }
-  const sum = { blocker: 0, major: 0, minor: 0, nit: 0 };
-  for (const h of run.helpers) for (const k of Object.keys(sum)) sum[k] += h.counts?.[k] ?? 0;
-  think(
-    sess,
-    run.helpers
-      .filter((h) => h.status === 'ok')
-      .map((h) => `\x1b[36m●\x1b[0m ${HELPER_NAME[h.id]} \x1b[2m→ ${h.answer ?? 'ответ'}\x1b[0m`)
-      .concat([`\x1b[32m✓\x1b[0m npm test \x1b[2m→ exit 0 · 8 passed\x1b[0m`]),
-    `Второе мнение: ${sum.major} серьёзных, ${sum.minor} мелких; принято 3, отклонено 2 — ${REVIEW_SUMMARY}.`,
-  );
-  after(sess, 5000, () => {
-    if (p.reviews.get(task) !== run) return;
-    run.outcome = { accepted: 3, rejected: 2, at: nowIso(), summary: REVIEW_SUMMARY };
-    log(`второе мнение ${task}: разобрано`);
-    sendReview(p, task);
-  });
-}
-
-/** «Остановить»: the models still looking stop, the run is stopped. */
 function stopReview(p, task) {
-  const run = p.reviews.get(task);
-  if (!run) return [404, { error: `второго мнения у задачи ${task} нет` }];
-  if (run.status !== 'running') return [409, { error: 'второе мнение уже не идёт', details: ['второе мнение уже не идёт'] }];
   clearReviewTimers(p, task);
-  const ended = nowIso();
-  run.status = 'stopped';
-  run.ended = ended;
-  run.reason = 'остановлено с доски';
-  for (const h of run.helpers) if (h.status === 'running' || h.status === 'waiting') Object.assign(h, { status: 'stopped', ended, reason: 'остановлено с доски' });
-  sendReview(p, task);
-  return [200, run];
-}
-
-/** A fixed review for screenshots (no timers); null — `none` or an unknown task. */
-function reviewScenario(name, t) {
-  if (!t || name === 'none') return null;
-  const now = Date.now();
-  const ago = (ms) => nowIso(new Date(now - ms));
-  const min = 60_000;
-  const base = { task: t.id, round: 1, kind: t.kind === 'analysis' ? 'analysis' : 'code', snapshot: 'mock', base: 'mock' };
-  const ok = (id, started, ended, extra = {}) => ({ id, status: 'ok', started, ended, version: HELPER_VERSION[id], counts: { ...REVIEW_COUNTS[id] }, answer: `${t.id}.r1.${id}.md`, ...extra });
-  const answered = () => ({ ...base, status: 'ok', started: ago(14 * min), ended: ago(min), helpers: [ok('codex', ago(14 * min), ago(6 * min)), ok('antigravity', ago(14 * min), ago(min))] });
-  switch (name) {
-    case 'running':
-      return { ...base, status: 'running', started: ago(3 * min + 10_000), helpers: [{ id: 'codex', status: 'running', started: ago(3 * min + 10_000) }, { id: 'antigravity', status: 'running', started: ago(2 * min) }] };
-    case 'partial':
-      return {
-        ...base,
-        status: 'running',
-        started: ago(3 * min + 10_000),
-        helpers: [
-          { id: 'codex', status: 'failed', started: ago(3 * min + 10_000), ended: ago(2 * min + 30_000), reason: 'не выполнен вход → войди и нажми «Проверить снова»' },
-          { id: 'antigravity', status: 'running', started: ago(2 * min) },
-        ],
-      };
-    case 'answered':
-      return { ...answered(), delivered: ago(min) };
-    case 'pending':
-      return answered();
-    case 'outcome': {
-      const at = new Date();
-      at.setHours(12, 40, 0, 0);
-      const before = (ms) => nowIso(new Date(at.getTime() - ms));
-      return {
-        ...base,
-        status: 'ok',
-        started: before(16 * min),
-        ended: before(3 * min),
-        delivered: before(3 * min),
-        helpers: [ok('codex', before(16 * min), before(8 * min)), ok('antigravity', before(16 * min), before(3 * min))],
-        outcome: { accepted: 3, rejected: 1, at: nowIso(at), summary: REVIEW_SUMMARY },
-      };
-    }
-    case 'touched': {
-      const run = { ...answered(), delivered: ago(min) };
-      run.helpers[0] = { ...run.helpers[0], touched: true, counts: { blocker: 0, major: 2, minor: 1, nit: 0 } };
-      return run;
-    }
-    case 'failed':
-      return {
-        ...base,
-        status: 'failed',
-        started: ago(21 * min),
-        ended: ago(min),
-        reason: 'ни одна модель не ответила',
-        helpers: [
-          { id: 'codex', status: 'failed', started: ago(21 * min), ended: ago(min), reason: 'не ответил за 20 мин' },
-          { id: 'antigravity', status: 'failed', started: ago(21 * min), ended: ago(20 * min), reason: 'нет связи с Google' },
-        ],
-      };
-    case 'stopped':
-      return {
-        ...base,
-        status: 'stopped',
-        started: ago(5 * min),
-        ended: ago(min),
-        reason: 'остановлено с доски',
-        helpers: [
-          { id: 'codex', status: 'stopped', started: ago(5 * min), ended: ago(min), reason: 'остановлено с доски' },
-          { id: 'antigravity', status: 'stopped', started: ago(5 * min), ended: ago(min), reason: 'остановлено с доски' },
-        ],
-      };
-    default:
-      return null;
+  const sess = liveSessionOf(p, task);
+  if (sess?.info.review) {
+    delete sess.info.review;
+    broadcast({ type: 'session', session: sess.info });
   }
-}
-
-/** Puts a scenario review on task `taskId` of project `p` (replacing the one it had). */
-function setReviewScenario(p, taskId, name) {
-  clearReviewTimers(p, taskId);
-  const run = reviewScenario(name, p.tasks.get(taskId));
-  if (run) p.reviews.set(taskId, run);
-  else p.reviews.delete(taskId);
-  sendReview(p, taskId);
-  return run;
+  return [200, { ok: true }];
 }
 
 /**
@@ -3931,8 +3746,6 @@ else if (!NO_REPO) {
   }
   if (CHAT_MODE === 'demo') addChatDemo();
   if (EXTRA_TASKS > 0) generateTasks(EXTRA_TASKS);
-  // T-072: the second opinion of a task at start (screenshots)
-  if (REVIEW_AT_START !== 'none') setReviewScenario(current(), REVIEW_TASK, REVIEW_AT_START);
   if (AWAY_DEMO) addAwayDemo();
 }
 
@@ -4501,16 +4314,6 @@ const server = http.createServer(async (req, res) => {
       log(`helpers: ${name}`);
       return json(res, 200, { helpers });
     }
-    if (m === 'POST' && p === '/mock/review') {
-      const name = url.searchParams.get('s') || '';
-      const task = url.searchParams.get('task') || REVIEW_TASK;
-      if (!REVIEW_SCENARIOS.includes(name)) return json(res, 400, { error: `сценарий: один из ${REVIEW_SCENARIOS.join(', ')}` });
-      const proj = current();
-      if (!proj || !proj.tasks.has(task)) return json(res, 404, { error: `задача ${task} не найдена` });
-      const review = setReviewScenario(proj, task, name);
-      log(`review ${task}: ${name}`);
-      return json(res, 200, { review });
-    }
     if (await remoteRoute(req, res, url)) return;
     if (await helperRoute(req, res, url)) return;
     if (await voiceRoute(req, res, url)) return;
@@ -4835,7 +4638,7 @@ const server = http.createServer(async (req, res) => {
       startLinking(t);
       return json(res, 202, { task: t });
     }
-    // T-072: «Второе мнение» / «Остановить»
+    // T-395: «Ревью» / «Остановить»
     mm = /^\/api\/tasks\/([^/]+)\/review$/.exec(p);
     if (mm && !OLD_SERVER && (m === 'POST' || m === 'DELETE')) {
       const t = state.tasks.get(decodeURIComponent(mm[1]));
@@ -4844,9 +4647,9 @@ const server = http.createServer(async (req, res) => {
         const [code, out] = stopReview(current(), t.id);
         return json(res, code, out);
       }
-      await readBody(req);
-      if (t.status !== 'doing') return json(res, 409, { error: 'второе мнение — только у задачи в работе', details: ['второе мнение — только у задачи в работе'] });
-      const [code, out] = startReview(current(), t);
+      const body = await readBody(req);
+      if (t.status !== 'doing') return json(res, 409, { error: 'ревью — только у задачи в работе', details: ['ревью — только у задачи в работе'] });
+      const [code, out] = startReview(current(), t, body?.agents);
       return json(res, code, out);
     }
     mm = /^\/api\/tasks\/([^/]+)$/.exec(p);

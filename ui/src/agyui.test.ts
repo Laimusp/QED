@@ -211,28 +211,28 @@ describe('settings: «Сессии» → «Antigravity»', () => {
   });
 });
 
-describe('«Второе мнение»: the Gemini card has its level (T-251)', () => {
+describe('«Ревью»: the Antigravity row has its level (T-251, T-395)', () => {
   const info = (over: Partial<HelperInfo> = {}): HelperInfo => ({ id: 'antigravity', state: 'ready', enabled: true, version: '1.5.14', plan: '', account: '', checked_at: null, models: ['gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-4-neon-low'], model: null, effort: null, ...over });
 
   it('the families by agy’s names, the level of the chosen one; nothing chosen — no hint (T-300)', () => {
-    const h = html(createElement(HelperRows, { helpers: [info()], limits: null, now: 0, onAction: noop, onModel: noop, onEffort: noop, agyModels: MODELS, agyDefault: LIST.default }));
+    const h = html(createElement(HelperRows, { helpers: [info()], limits: null, now: 0, onToggle: noop, onAction: noop, onModel: noop, onEffort: noop, agyModels: MODELS, agyDefault: LIST.default }));
     expect(h).toContain('<option value="" selected="">Самая сильная</option>');
     expect(h).toMatch(/<optgroup label="Gemini"><option value="gemini-4-neon">Gemini 4 Neon<\/option>/);
-    expect(h).toContain('aria-label="Глубина размышлений Antigravity для второго мнения"');
+    expect(h).toContain('aria-label="Глубина размышлений Antigravity для ревью"');
     expect(h).not.toContain('Не выбрана');
   });
 
   it('an older choice — a whole id — shows as its family and level; a level the family lacks — the one it takes', () => {
-    const h = html(createElement(HelperRows, { helpers: [info({ model: 'gemini-4-carbon-low' })], limits: null, now: 0, onAction: noop, onModel: noop, onEffort: noop, agyModels: MODELS }));
+    const h = html(createElement(HelperRows, { helpers: [info({ model: 'gemini-4-carbon-low' })], limits: null, now: 0, onToggle: noop, onAction: noop, onModel: noop, onEffort: noop, agyModels: MODELS }));
     expect(h).toMatch(/<option value="gemini-4-carbon" selected="">Gemini 4 Carbon<\/option>/);
     expect(h).not.toContain('Не выбрана');
-    const lacking = html(createElement(HelperRows, { helpers: [info({ model: 'gemini-3.8-flash', effort: 'xhigh' })], limits: null, now: 0, onAction: noop, onModel: noop, onEffort: noop, agyModels: MODELS }));
+    const lacking = html(createElement(HelperRows, { helpers: [info({ model: 'gemini-3.8-flash', effort: 'xhigh' })], limits: null, now: 0, onToggle: noop, onAction: noop, onModel: noop, onEffort: noop, agyModels: MODELS }));
     expect(lacking).toContain('Нет «очень высокая» — будет «высокая»');
   });
 
   it('only a successful model list can hide the helper slider for a family without levels', () => {
     const model = 'gpt-oss-120b-medium';
-    const props = { helpers: [info({ model, models: [model] })], limits: null, now: 0, onAction: noop, onModel: noop, onEffort: noop };
+    const props = { helpers: [info({ model, models: [model] })], limits: null, now: 0, onToggle: noop, onAction: noop, onModel: noop, onEffort: noop };
     const known = html(createElement(HelperRows, { ...props, agyModels: MODELS }));
     expect(known).toContain('У модели нет глубины');
     expect(known).not.toContain('step-slider');
@@ -244,18 +244,18 @@ describe('«Второе мнение»: the Gemini card has its level (T-251)',
   });
 
   it('before the list is read: the families out of the ids; an older server (no effort) — the model only', () => {
-    const h = html(createElement(HelperRows, { helpers: [info()], limits: null, now: 0, onAction: noop, onModel: noop, onEffort: noop }));
+    const h = html(createElement(HelperRows, { helpers: [info()], limits: null, now: 0, onToggle: noop, onAction: noop, onModel: noop, onEffort: noop }));
     expect(h).toContain('<option value="gemini-4-neon">gemini-4-neon</option>');
     const old = info();
     delete old.effort;
-    expect(html(createElement(HelperRows, { helpers: [old], limits: null, now: 0, onAction: noop, onModel: noop }))).not.toContain('Глубина размышлений Antigravity');
+    expect(html(createElement(HelperRows, { helpers: [old], limits: null, now: 0, onToggle: noop, onAction: noop, onModel: noop }))).not.toContain('Глубина размышлений Antigravity');
   });
 
-  it('T-283: Gemini card shows model and effort before connecting when installed and list is available', () => {
+  it('T-283 / T-395: Antigravity row exposes model and effort even when default toggle is off', () => {
     const off = info({ state: 'off', enabled: false, models: undefined });
-    const h = html(createElement(HelperRows, { helpers: [off], limits: null, now: 0, onAction: noop, onModel: noop, onEffort: noop, agyModels: MODELS, agyDefault: LIST.default }));
-    expect(h).toContain('aria-label="Модель Antigravity для второго мнения"');
-    expect(h).toContain('aria-label="Глубина размышлений Antigravity для второго мнения"');
+    const h = html(createElement(HelperRows, { helpers: [off], limits: null, now: 0, onToggle: noop, onAction: noop, onModel: noop, onEffort: noop, agyModels: MODELS, agyDefault: LIST.default }));
+    expect(h).toContain('aria-label="Модель Antigravity для ревью"');
+    expect(h).toContain('aria-label="Глубина размышлений Antigravity для ревью"');
   });
 });
 
@@ -324,7 +324,7 @@ describe('QED providers in Antigravity UI (T-303)', () => {
     expect(rows).toContain('DeepSeek V4.1 Flash · Ollama');
 
     const helperInfo: HelperInfo = { id: 'antigravity', state: 'ready', enabled: true, version: '1.5.20', plan: '', account: '', checked_at: null, models: ['gemini-4-neon-high'], model: null, effort: null };
-    const helperHtml = html(createElement(HelperRows, { helpers: [helperInfo], limits: null, now: 0, onAction: noop, onModel: noop, onEffort: noop, agyModels: WITH_PROV.models, agyDefault: LIST.default }));
+    const helperHtml = html(createElement(HelperRows, { helpers: [helperInfo], limits: null, now: 0, onToggle: noop, onAction: noop, onModel: noop, onEffort: noop, agyModels: WITH_PROV.models, agyDefault: LIST.default }));
     expect(helperHtml).not.toContain('Ollama');
     expect(helperHtml).not.toContain('DeepSeek V4.1 Flash');
   });

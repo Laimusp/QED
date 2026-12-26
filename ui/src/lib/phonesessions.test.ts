@@ -39,14 +39,14 @@ describe('dotTone / sessionDots: a dot per tab in the colour of its glyph', () =
     expect(dotTone(session('a', 'ended'))).toBe('dim');
     expect(dotTone(undefined)).toBe('dim');
     // T-365 / T-378: merge queue / active merge → lilac ('merge'), active release → turquoise ('release'), pre-close done → ok, obstacle/question → warn
-    expect(dotTone(session('a', 'waiting'), undefined, { task: { status: 'done', merge: 'waiting' } })).toBe('merge');
-    expect(dotTone(session('a', 'background', undefined, { closing: 'bg' }), undefined, { task: { status: 'doing', merge: 'none' }, merging: true })).toBe('merge');
-    expect(dotTone(session('a', 'waiting'), undefined, { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'running', started: '', base: 'a', head: 'b' } })).toBe('release');
-    expect(dotTone(session('a', 'background', undefined, { closing: 'bg' }), undefined, { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'running', started: '', base: 'a', head: 'b' } })).toBe('release');
-    expect(dotTone(session('a', 'waiting', undefined, { closing: 'turn' }), undefined, { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'ok', started: '', base: 'a', head: 'b' } })).toBe('ok');
-    expect(dotTone(session('a', 'waiting', undefined, { closing: 'turn' }), undefined, { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'skipped', started: '', base: 'a', head: 'b' } })).toBe('ok');
+    expect(dotTone(session('a', 'waiting'), { task: { status: 'done', merge: 'waiting' } })).toBe('merge');
+    expect(dotTone(session('a', 'background', undefined, { closing: 'bg' }), { task: { status: 'doing', merge: 'none' }, merging: true })).toBe('merge');
+    expect(dotTone(session('a', 'waiting'), { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'running', started: '', base: 'a', head: 'b' } })).toBe('release');
+    expect(dotTone(session('a', 'background', undefined, { closing: 'bg' }), { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'running', started: '', base: 'a', head: 'b' } })).toBe('release');
+    expect(dotTone(session('a', 'waiting', undefined, { closing: 'turn' }), { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'ok', started: '', base: 'a', head: 'b' } })).toBe('ok');
+    expect(dotTone(session('a', 'waiting', undefined, { closing: 'turn' }), { task: { status: 'done', merge: 'none' }, release: { task: 'T-002', status: 'skipped', started: '', base: 'a', head: 'b' } })).toBe('ok');
     expect(
-      dotTone(session('a', 'waiting'), undefined, {
+      dotTone(session('a', 'waiting'), {
         task: { status: 'done', merge: 'waiting' },
         mergeWait: { task: 'T-002', reason: 'trust', message: 'подтверди' },
       }),
@@ -167,12 +167,12 @@ describe('waitingBesides / nextWaiting: the yellow number and where it leads', (
       away('m1', WB, 'waiting', undefined, { task_status: 'done', merge: 'waiting' }),
       away('r1', SCI, 'waiting', undefined, { task_status: 'done', release: { task: 'T-004', status: 'running', started: '', base: 'a', head: 'b' } }),
     ];
-    expect(waitingBesides(sessions, others, null, undefined, holds)).toBe(0);
-    expect(nextWaiting(sessions, others, null, undefined, holds)).toBeNull();
+    expect(waitingBesides(sessions, others, null, holds)).toBe(0);
+    expect(nextWaiting(sessions, others, null, holds)).toBeNull();
     expect(pickGroups(false, [], others, QED, 'qed')).toEqual([{ kind: 'here', name: null }]);
     // dot strip renders lilac for merge wait and turquoise for active release
     const byId = new Map(sessions.map((x) => [x.session_id, x]));
-    expect(sessionDots(['a', 'b'], byId, 'a', undefined, holds)).toEqual([
+    expect(sessionDots(['a', 'b'], byId, 'a', holds)).toEqual([
       { session: 'a', tone: 'merge', on: true },
       { session: 'b', tone: 'release', on: false },
     ]);
@@ -182,8 +182,8 @@ describe('waitingBesides / nextWaiting: the yellow number and where it leads', (
       merge: 'waiting',
       merge_wait: { task: 'T-004', reason: 'deps', message: 'зависит от T-001' },
     });
-    expect(waitingBesides(sessions, [...others, blocked], null, undefined, holds)).toBe(1);
-    expect(nextWaiting(sessions, [...others, blocked], null, undefined, holds)).toBe('m2');
+    expect(waitingBesides(sessions, [...others, blocked], null, holds)).toBe(1);
+    expect(nextWaiting(sessions, [...others, blocked], null, holds)).toBe('m2');
     expect(pickGroups(false, [], [...others, blocked], QED, 'qed')[1]).toEqual({ kind: 'waiting', sessions: [blocked] });
   });
 });

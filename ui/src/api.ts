@@ -71,7 +71,7 @@ import {
   type RecentReposResponse,
   type ResizeRequest,
   type ReviewRequest,
-  type ReviewRun,
+  type ReviewStartResponse,
   type ServerMessage,
   type SessionInfo,
   type SessionOrder,
@@ -285,25 +285,28 @@ export const rest = {
   shutdown: () => request<ShutdownResponse>('POST', ROUTES.shutdown),
   /** «Обновить до X» (T-184): 202 — the update's process started; 409 — it cannot now (ApiError.lines: what to do) */
   update: (body: UpdateRequest) => request<UpdateState>('POST', ROUTES.update, body),
-  // ---- other models: Codex and Antigravity, the second opinion (T-072) ----
-  /** Codex and Antigravity as the server knows them (no network: the programs found, the last login check). */
-  helpers: () => request<HelpersResponse>('GET', ROUTES.helpers),
-  /** «Отключить» (`enabled: false`), the model of Antigravity (null — the strongest). */
+  // ---- review models: Codex, Antigravity and Claude Code (T-395) ----
+  /** Installed review models and their check status (`check=1` checks installed logins without flipping `enabled`). */
+  helpers: (check = false) => request<HelpersResponse>('GET', check ? `${ROUTES.helpers}?check=1` : ROUTES.helpers),
+  /** Toggle default participation (`enabled`), review model (`model`) or depth (`effort`). */
   patchHelper: (id: HelperId, body: HelperPatchRequest) => request<HelperInfo>('PATCH', `${ROUTES.helpers}/${id}`, body),
   /** «Разрешить» the commands of the open project's config.yaml the board showed (T-185). */
   trust: (body: TrustRequest) => request<TrustResponse>('POST', ROUTES.trust, body),
-  /** «Подключить» / «Проверить снова»: enabled, and the login checked now (the answer says `checking`, WS brings the end). */
+  /** Enable and check login now (or recheck). */
   connectHelper: (id: HelperId) => request<HelperInfo>('POST', `${ROUTES.helpers}/${id}/connect`),
   /** «Войти» of Codex: its own login — a page for the browser, or (`device`) a code to type on any device. */
   codexLogin: (device: boolean) => request<HelperInfo>('POST', `${ROUTES.helpers}/codex/login`, { device } satisfies HelperLoginRequest),
   cancelCodexLogin: () => request<HelperInfo>('DELETE', `${ROUTES.helpers}/codex/login`),
   /** Limits of the connected models; `refresh` asks the providers now instead of the server's copy. */
   helperLimits: (refresh = false) => request<HelperLimitsResponse>('GET', refresh ? `${ROUTES.helperLimits}?refresh=1` : ROUTES.helperLimits),
-  /** «Второе мнение»: 202 — the run as it starts; 409 — why not (lines). `repo` — the project it is about. */
-  review: (task: string, repo?: string, after?: boolean) =>
-    request<ReviewRun>('POST', `${ROUTES.tasks}/${encodeURIComponent(task)}/review`, { ...(repo ? { repo } : {}), ...(after ? { after: true } : {}) } satisfies ReviewRequest),
-  /** «Остановить»: the models' processes are killed; the run as it stopped. */
-  stopReview: (task: string) => request<ReviewRun>('DELETE', `${ROUTES.tasks}/${encodeURIComponent(task)}/review`),
+  /** «Ревью» on live subagents (T-395): 202 — `{ state: 'queued' | 'running', agents, children? }`; 409 — why not. */
+  review: (task: string, repo?: string, agents?: HelperId[]) =>
+    request<ReviewStartResponse>('POST', `${ROUTES.tasks}/${encodeURIComponent(task)}/review`, {
+      ...(repo ? { repo } : {}),
+      ...(agents?.length ? { agents } : {}),
+    } satisfies ReviewRequest),
+  /** «Отменить» / «Остановить»: cancels a queued review or stops running reviewer subagents. */
+  stopReview: (task: string) => request<{ ok: true }>('DELETE', `${ROUTES.tasks}/${encodeURIComponent(task)}/review`),
   // ---- the voice input of the chat through OpenRouter (T-105) ----
   /** The key (masked), the model and the proxy (no password) as the server keeps them. */
   /** `warm` — the microphone is pressed: the server opens the way to the recognition meanwhile (T-195) */
@@ -426,7 +429,6 @@ const STATE_DELTA_TYPES = new Set<ServerMessage['type']>([
   'session-order',
   'link-result',
   'release',
-  'review',
   'task-images',
   'helpers',
   'helper-limits',

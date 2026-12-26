@@ -18,12 +18,6 @@
  * in the full state's `away`) and ring by the same rules, their project's name in front — «shop-api · T-004 «…» ждёт
  * тебя»; the board opens such a session by switching to its project first (ui/src/actions.ts).
  *
- * Nor is the wait for a second opinion (T-180, `waitsForReview`): Claude ended its turn asking the person nothing (the
- * offer to close the task is no question) while the models look at its task or their answers are about to be typed into
- * it — the next move is the server's. The open project's reviews come in the full state and in `review` messages, another
- * project's with its session (`AwaySession.review`); a review that lets the session go (failed, stopped) starts the wait
- * then, and it rings by the rules above. A real question and `needs_input` ring as always.
- *
  * Three waits are not a call. A session just opened that waits for its first message (a chat opened from the board
  * without one: the App turns its SessionStart into waiting) — whoever opened it knows. Claude's last word in the turn
  * that closed its task — «Готово» → `/qed-done` → Stop: QED itself ends that session 3 s later (App.endClosedSession);
@@ -41,11 +35,17 @@
  * state: it goes to every device with a subscription, looking or not, by the same sending part (`pushSender`).
  */
 import { createHash } from 'node:crypto';
-import type { AwaySession, MergeWait, PushPayload, PushSubscriptionJson, ReleaseMode, ReleaseRun, ReviewRun, ServerMessage, SessionClosing, SessionInfo, SessionState } from '../../shared/api.js';
+import type { AwaySession, MergeWait, PushPayload, PushSubscriptionJson, ReleaseMode, ReleaseRun, ServerMessage, SessionClosing, SessionInfo, SessionState } from '../../shared/api.js';
 import { CHAT_REF, plural, shorten, taskRef, toolLabel } from '../../shared/labels.js';
-import { asksPerson, closedSessionOutcome, isMergingSession, waitsForMerge, waitsForRelease, waitsForReview, type MergeHoldTask, type MergeHoldWait, type ReleaseHold } from '../../shared/asks.js';
-import type { PushNotice } from '../review/service.js';
+import { asksPerson, closedSessionOutcome, isMergingSession, waitsForMerge, waitsForRelease, type MergeHoldTask, type MergeHoldWait, type ReleaseHold } from '../../shared/asks.js';
 import type { PushResult, PushSendOptions, PushService } from './push.js';
+
+/** A push notification not tied to a session's waiting state (e.g. review finished after its session closed). */
+export interface PushNotice {
+  tag: string;
+  body: string;
+  url: string;
+}
 
 export interface PushTarget {
   /** the device */
@@ -108,10 +108,6 @@ const NO_TASK_REF = 'сессия без задачи';
 type Calling = 'waiting' | 'needs_input';
 const isCalling = (st: unknown): st is Calling => st === 'waiting' || st === 'needs_input';
 
-/** What of a second opinion tells whether it holds its session (`reviewHolds`), copied out of a message. */
-type ReviewBits = Pick<ReviewRun, 'status' | 'delivered' | 'outcome'>;
-const bitsOf = (r: ReviewRun | null | undefined): ReviewBits | null =>
-  r ? { status: r.status, ...(r.delivered ? { delivered: r.delivered } : {}), ...(r.outcome ? { outcome: r.outcome } : {}) } : null;
 const taskBitsOf = (t: { status: string; merge: string } | null | undefined): MergeHoldTask | null =>
   t ? { status: t.status, merge: t.merge } : null;
 const awayTaskBitsOf = (a: AwaySession): MergeHoldTask | null =>
@@ -139,8 +135,6 @@ interface Track {
   sent: boolean;
   /** the question the last «ждёт тебя» rang with; '' — none since the person last answered */
   rungAsk: string;
-  /** another project's session: its task's second opinion as its message carried it (`AwaySession.review`) */
-  review: ReviewBits | null;
   /** another project's session: its task's status/merge, queue obstacle, active merge, release and mode (T-365, T-378) */
   taskState: MergeHoldTask | null;
   mergeWait: MergeHoldWait | null;
@@ -271,8 +265,6 @@ export async function pushToAll(o: PushDelivery, payload: PushPayload, opts: Pus
 export function startPushNotifier(o: PushNotifierOptions): () => void {
   const waitMs = o.waitMs ?? PUSH_WAIT_MS;
   const tracks = new Map<string, Track>();
-  /** the second opinions of the open project's tasks (`AppState.reviews`, `review` messages), by task */
-  let reviews = new Map<string, ReviewBits>();
   /** the open project's cards, merge queue obstacles, active merges, releases and release mode (T-365, T-378) */
   let tasks = new Map<string, MergeHoldTask>();
   let mergeWaits = new Map<string, MergeHoldWait>();
@@ -423,7 +415,6 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
         opening: false,
         sent: false,
         rungAsk: '',
-        review: null,
         taskState: null,
         mergeWait: null,
         release: null,
@@ -446,14 +437,12 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
     t.asleep = typeof info.asleep === 'string' ? info.asleep : '';
     if (away) {
       const a = info as AwaySession;
-      t.review = bitsOf(a.review);
       t.taskState = awayTaskBitsOf(a);
       t.mergeWait = waitBitsOf(a.merge_wait);
       t.release = releaseBitsOf(a.release);
       t.merging = a.merging === true;
       t.releaseMode = a.release_mode ?? null;
     } else {
-      t.review = null;
       t.taskState = null;
       t.mergeWait = null;
       t.release = null;
@@ -486,11 +475,9 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
     follow(id, t, quiet);
   };
 
-  /** The session waits for the person — not for review (T-180), active merge, merge queue, release or closing finish (T-365, T-378). */
+  /** The session waits for the person — not for active merge, merge queue, release or closing finish (T-365, T-378). */
   const calling = (id: string, t: Track): boolean => {
     if (!isCalling(t.state)) return false;
-    const run = t.away !== null ? t.review : t.task ? reviews.get(t.task) : null;
-    if (waitsForReview({ state: t.state, last_ask: t.ask }, run)) return false;
     const card = cardOf(id, t);
     const rel = releaseOf(id, t);
     const s = { state: t.state, last_ask: t.ask, asleep: t.asleep || undefined, closing: t.closing };
@@ -552,14 +539,6 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
     for (const [id, t] of tracks) if (t.away === null && t.task === task) follow(id, t, false);
   };
 
-  /** A second opinion of the open project changed: the sessions of its task follow it (a stretch begins or ends). */
-  const onReview = (task: string, run: ReviewRun | null): void => {
-    const bits = bitsOf(run);
-    if (bits) reviews.set(task, bits);
-    else reviews.delete(task);
-    followOpenTask(task);
-  };
-
   /** A task card of the open project changed: merge=waiting or conflict/failed/none updates calling right away (T-365). */
   const onTask = (task: { id: string; status: string; merge: string }): void => {
     tasks.set(task.id, { status: task.status, merge: task.merge });
@@ -612,7 +591,6 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
       if (m.type === 'session') onSession(m.session);
       else if (m.type === 'away') onSession(m.session, false, awayRef(m.session));
       else if (m.type === 'session-removed') forget(m.id);
-      else if (m.type === 'review') onReview(m.task, m.review);
       else if (m.type === 'task') onTask(m.task);
       else if (m.type === 'task-removed') {
         tasks.delete(m.id);
@@ -620,9 +598,7 @@ export function startPushNotifier(o: PushNotifierOptions): () => void {
       } else if (m.type === 'release') onRelease(m.task, m.release);
       else if (m.type === 'merging') onMerging(Array.isArray(m.tasks) ? m.tasks : []);
       else if (m.type === 'state') {
-        // reviews, tasks, merge_waits, merging, releaseMode and releases first: the sessions of the state are judged by them
-        const runs = Array.isArray(m.state?.reviews) ? m.state.reviews : [];
-        reviews = new Map(runs.flatMap((r) => (r?.task ? [[r.task, bitsOf(r)!] as const] : [])));
+        // tasks, merge_waits, merging, releaseMode and releases first: the sessions of the state are judged by them
         const taskList = Array.isArray(m.state?.tasks) ? m.state.tasks : [];
         tasks = new Map(taskList.flatMap((t) => (t?.id ? [[t.id, taskBitsOf(t)!] as const] : [])));
         const waitList = Array.isArray(m.state?.merge_waits) ? m.state.merge_waits : [];

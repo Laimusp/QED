@@ -17,7 +17,7 @@
  */
 import { AGY_EFFORTS, MODELS_RETRY_MS, MODELS_TTL_MS, PROFILE_ID_RE, isAgyEffort, isModelValue, type AgyEffort, type AgyModel, type AgyModelsProblem, type AgyModelsResponse, type SessionAgyRequest } from '../../shared/api.js';
 import { AGY_EFFORT_LABEL } from '../../shared/labels.js';
-import { AGY_MODELS_TIMEOUT_MS, CLAUDE_GPT_GROUP, GEMINI_GROUP, agyEnv, rankModels, readAgyCredential } from '../helpers/agy.js';
+import { AGY_MODELS_TIMEOUT_MS, CLAUDE_GPT_GROUP, GEMINI_GROUP, agyModelsEnv, rankModels, readAgyCredential } from '../helpers/agy.js';
 import { firstLine, locateHelper, runHelper, type HelperRun } from '../helpers/proc.js';
 
 // eslint-disable-next-line no-control-regex
@@ -345,7 +345,7 @@ export class AgyModelsService {
       opts.read ??
       (async () => {
         if (!(await locateHelper('antigravity'))) return { problem: 'no-agy' };
-        const r = await runHelper('antigravity', ['models'], { timeoutMs: AGY_MODELS_TIMEOUT_MS, env: agyEnv() });
+        const r = await runHelper('antigravity', ['models'], { timeoutMs: AGY_MODELS_TIMEOUT_MS, env: agyModelsEnv() });
         return agyModelsOutcome(r, async () => process.platform === 'win32' && (await readAgyCredential()) === null);
       });
     this.now = opts.now ?? Date.now;

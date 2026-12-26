@@ -13,7 +13,6 @@ import {
   type QedConfig,
   type ReleaseConfig,
   type ReleaseRun,
-  type ReviewRun,
   type SessionFile,
   type Task,
   type TaskKind,
@@ -22,7 +21,6 @@ import {
   mergeConfig,
   normalizeRecord,
   normalizeReleaseRun,
-  normalizeReviewRun,
   normalizeText,
   normalizeTask,
   nowIso,
@@ -543,27 +541,12 @@ export function clearActiveMerge(root: string, pid: number = process.pid): void 
   }
 }
 
-// ---------- second opinion state (T-072, SPEC §«Раскладка»: `.qed/review/`, not in git) -----------------------
-
-export const REVIEW_DIR = 'review';
-export const reviewDir = (root: string) => path.join(root, QED_DIR, REVIEW_DIR);
-export const reviewPath = (root: string, taskId: string) => path.join(reviewDir(root), `${taskId}.json`);
-/** a file of the review next to its state: `T-072.r1.codex.md` (an answer), `T-072.r1.task.md` (what the models got) */
-export const reviewFilePath = (root: string, name: string) => path.join(reviewDir(root), path.basename(name));
-
-/** `.qed/review/` with its own `.gitignore` «*», as `.qed/release/`: `qed done` (`git add -A`) never commits it. */
-export function ensureReviewDir(root: string): string {
-  const dir = reviewDir(root);
-  fs.mkdirSync(dir, { recursive: true });
-  const ignore = path.join(dir, '.gitignore');
-  if (!fs.existsSync(ignore)) fs.writeFileSync(ignore, '*\n', 'utf8');
-  return dir;
-}
+// ---------- task start snapshot for shared checkouts (T-115, `.qed/sessions/starts/`, not in git) -----------------------
 
 /**
  * Where the main checkout stood when a task working there was started (T-115): the tree of its files then, the
- * uncommitted ones of other work too (`currentTree`). The second opinion diffs from it, so what lay there before the
- * task is not the task's. `.qed/review/T-NNN.start.json`; written by `qed start` from the queue, kept over a pause.
+ * uncommitted ones of other work too (`currentTree`). Review diffs from it, so what lay there before the
+ * task is not the task's. `.qed/sessions/starts/T-NNN.json`; written by `qed start` from the queue, kept over a pause.
  */
 export interface TaskStart {
   tree: string;
@@ -571,10 +554,9 @@ export interface TaskStart {
   at: string;
 }
 
-export const taskStartPath = (root: string, taskId: string) => reviewFilePath(root, `${taskId}.start.json`);
+export const taskStartPath = (root: string, taskId: string) => path.join(sessionsDir(root), 'starts', `${taskId}.json`);
 
 export function writeTaskStart(root: string, taskId: string, start: TaskStart): void {
-  ensureReviewDir(root);
   writeFileAtomic(taskStartPath(root, taskId), JSON.stringify(start, null, 2));
 }
 
@@ -586,45 +568,6 @@ export function readTaskStart(root: string, taskId: string): TaskStart | null {
   } catch {
     return null;
   }
-}
-
-export function writeReview(root: string, run: ReviewRun): ReviewRun {
-  ensureReviewDir(root);
-  writeFileAtomic(reviewPath(root, run.task), JSON.stringify(run, null, 2));
-  return run;
-}
-
-/** A review that says «running» while its `qed review` process is gone was cut off (the server or the PC went down). */
-function settledReview(run: ReviewRun): ReviewRun {
-  if (run.status !== 'running' || (run.pid && pidAlive(run.pid))) return run;
-  const reason = 'проверка прервана: процесс закончился, не записав итог';
-  const helpers = run.helpers.map((h) => (h.status === 'running' || h.status === 'waiting' ? { ...h, status: 'stopped' as const, reason } : h));
-  return { ...run, status: 'stopped', reason, helpers };
-}
-
-export function readReview(root: string, taskId: string): ReviewRun | null {
-  try {
-    const run = normalizeReviewRun(JSON.parse(fs.readFileSync(reviewPath(root, taskId), 'utf8')));
-    return run && run.task === taskId ? settledReview(run) : null;
-  } catch {
-    return null;
-  }
-}
-
-export function listReviews(root: string): ReviewRun[] {
-  let names: string[];
-  try {
-    names = fs.readdirSync(reviewDir(root));
-  } catch {
-    return [];
-  }
-  const out: ReviewRun[] = [];
-  for (const f of names.sort()) {
-    const m = /^(T-\d{3,})\.json$/.exec(f);
-    const run = m ? readReview(root, m[1]) : null;
-    if (run) out.push(run);
-  }
-  return out;
 }
 
 // ---------- pictures of tasks (T-094, SPEC §«Раскладка»: `.qed/images/`, not in git) -----------------------

@@ -15,6 +15,8 @@ export interface HelpersRequest {
   /** the path of the request (`/api/helpers…`) */
   path: string;
   refresh: boolean;
+  /** check login status of installed agents without flipping `enabled` (GET /api/helpers?check=1) */
+  check?: boolean;
   /** the JSON body of PATCH / POST ({} when empty) */
   body?: unknown;
   /** the request came through the device listener */
@@ -42,7 +44,7 @@ async function route(reg: HelperRegistry, r: HelpersRequest): Promise<{ status: 
   const { method, path: p } = r;
   if (p === ROUTES.helpers) {
     if (method !== 'GET') throw new HttpError(405, { error: 'только GET' });
-    return { status: 200, body: { helpers: await reg.programs() } satisfies HelpersResponse };
+    return { status: 200, body: { helpers: await reg.programs(r.check === true) } satisfies HelpersResponse };
   }
   if (p === ROUTES.helperLimits) {
     if (method !== 'GET') throw new HttpError(405, { error: 'только GET' });
@@ -50,7 +52,7 @@ async function route(reg: HelperRegistry, r: HelpersRequest): Promise<{ status: 
   }
   const rest = p.slice(ROUTES.helpers.length + 1).split('/');
   const id = decodeURIComponent(rest[0] ?? '');
-  if (!isHelperId(id)) throw new HttpError(404, { error: `модели ${id || '(пусто)'} нет — есть codex и antigravity` });
+  if (!isHelperId(id)) throw new HttpError(404, { error: `модели ${id || '(пусто)'} нет — есть codex, antigravity и claude` });
   const helper: HelperId = id;
   if (rest.length === 1) {
     if (method !== 'PATCH') throw new HttpError(405, { error: 'только PATCH' });

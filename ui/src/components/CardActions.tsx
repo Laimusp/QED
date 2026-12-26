@@ -47,8 +47,7 @@ function CardActionsMenu({ at }: { at: CardMenuAt }) {
   const linking = useStore((s) => s.linking.has(at.task));
   const busy = useStore((s) => s.busy.has(at.task));
   const helpers = useStore((s) => s.helpers);
-  const reviewState = useStore((s) => s.reviews.get(at.task)?.status);
-  // ordered for after the work (T-203): the same item cancels the order
+  const reviewState = session?.review?.state;
   const reviewQueued = reviewState === 'queued' && task?.status === 'doing';
   const reviewGoing = reviewState === 'running' || reviewQueued;
   const view = useStore((s) => s.view);
@@ -153,8 +152,8 @@ function CardActionsMenu({ at }: { at: CardMenuAt }) {
     start: { label: 'В работу', sub: 'Сессию не открывать', icon: <IcPlay />, run: () => void exclusive(id, () => patchTask(id, 'start')) },
     review: { label: REVIEW_LABEL, sub: reviewAbout(usable.map((h) => h.id), kindOf(task) === 'analysis'), icon: <IcReview />, run: () => void exclusive(id, () => startReview(id)) },
     'stop-review': reviewQueued
-      ? { label: `Отменить ${REVIEW_LABEL.toLowerCase()}`, sub: 'после работы модели не запустятся', icon: <IcClose />, run: () => void exclusive(id, () => stopReview(id)) }
-      : { label: `Остановить ${REVIEW_LABEL.toLowerCase()}`, sub: 'процессы моделей закроются', icon: <IcStop />, run: () => void exclusive(id, () => stopReview(id)) },
+      ? { label: `Отменить ${REVIEW_LABEL.toLowerCase()}`, sub: 'после работы субагенты не запустятся', icon: <IcClose />, run: () => void exclusive(id, () => stopReview(id)) }
+      : { label: `Остановить ${REVIEW_LABEL.toLowerCase()}`, sub: 'субагенты ревью остановятся', icon: <IcStop />, run: () => void exclusive(id, () => stopReview(id)) },
     done: {
       label: 'Готово',
       sub: live ? `${who} закроет задачу записью решения` : `откроется сессия, ${who} закроет задачу записью решения`,

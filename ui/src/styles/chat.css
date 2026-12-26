@@ -3801,34 +3801,6 @@ button.ct-row:hover .ct-title,
   }
 }
 
-/* the second opinion of the task over the field (T-072, ui/design/other-models.md §«Второе мнение»): the models' rows say, nothing to open */
-.menu .item.rv-row {
-  cursor: default;
-  min-height: var(--ctl-xl);
-  align-items: center;
-}
-.menu .item.rv-row:hover {
-  background: none;
-}
-.rv-state {
-  margin-left: 4px;
-  color: var(--fg-1);
-  font-weight: var(--fw-chat);
-}
-.chat-review .rv-note {
-  padding: 4px 10px 8px;
-  color: var(--warn);
-  font-size: var(--fs-13);
-}
-.chat-review .rv-foot {
-  display: flex;
-  justify-content: flex-end;
-  padding: 8px 4px 2px;
-  margin-top: 4px;
-  border-top: 1px solid var(--line);
-  box-shadow: var(--row-hi);
-}
-
 /* T-293 (ui/design/roles.md §«Бейдж роли»): the role a live subagent was called by — a chip in Claude's terracotta before
    its description, on the plaque, in the list of agents and in the head of its live chat */
 .chip.ag-role {

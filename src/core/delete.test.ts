@@ -6,7 +6,7 @@ import { answerPath } from '../shared/answer.js';
 import { addTold, planPath, toldPath, writePlan } from '../shared/coord.js';
 import { commit, git, worktreeAdd, worktreeList } from '../shared/git.js';
 import type { Task } from '../shared/schema.js';
-import { nextTaskId, readTask, releaseDir, reviewDir, sessionPath, setTaskStatus, taskExists, taskImagesDir, taskPath, writeReview, writeSession, writeTask } from '../shared/store.js';
+import { nextTaskId, readTask, releaseDir, sessionPath, setTaskStatus, taskExists, taskImagesDir, taskPath, taskStartPath, writeSession, writeTask } from '../shared/store.js';
 import { bodyWithoutLink, deleteTask, withoutLinksTo } from './delete.js';
 import { addTask, isolateHome, makeRepo, runCli, writeFile } from './testkit.js';
 
@@ -96,9 +96,8 @@ describe('deleteTask', () => {
     commit(main, 'closed card', ['.qed/tasks/T-001.md']);
     linkTo(main, 'T-002', doomed, { depends_on: [doomed] });
     writeFile(main, path.relative(main, path.join(taskImagesDir(main, doomed), '1.png')), 'png');
-    writeFile(main, path.relative(main, path.join(reviewDir(main), `${doomed}.json`)), '{}');
-    writeFile(main, path.relative(main, path.join(reviewDir(main), `${doomed}.r1.codex.md`)), 'ответ');
-    writeFile(main, path.relative(main, path.join(reviewDir(main), 'T-0030.json')), '{}');
+    writeFile(main, path.relative(main, taskStartPath(main, doomed)), '{}');
+    writeFile(main, path.relative(main, taskStartPath(main, 'T-0030')), '{}');
     writeFile(main, path.relative(main, path.join(releaseDir(main), `${doomed}.log`)), 'лог');
     const proof = writeFile(main, `.qed/sessions/resolutions/${doomed}/shown.json`, '{}');
     const otherProof = writeFile(main, '.qed/sessions/resolutions/T-002/shown.json', '{}');
@@ -115,10 +114,10 @@ describe('deleteTask', () => {
     expect(taskExists(main, doomed)).toBe(false);
     expect(fs.existsSync(proof)).toBe(false);
     expect(fs.existsSync(otherProof)).toBe(true);
-    for (const p of [taskImagesDir(main, doomed), path.join(reviewDir(main), `${doomed}.json`), path.join(reviewDir(main), `${doomed}.r1.codex.md`), path.join(releaseDir(main), `${doomed}.log`), path.join(main, '.qed/analysis/T-003.md'), path.join(main, '.qed/decisions/D-2026-10-29-T003.md'), sessionPath(main, SID), answerPath(main, SID)])
+    for (const p of [taskImagesDir(main, doomed), taskStartPath(main, doomed), path.join(releaseDir(main), `${doomed}.log`), path.join(main, '.qed/analysis/T-003.md'), path.join(main, '.qed/decisions/D-2026-10-29-T003.md'), sessionPath(main, SID), answerPath(main, SID)])
       expect(fs.existsSync(p), p).toBe(false);
     // other tasks' files stay: a longer number, another session
-    expect(fs.existsSync(path.join(reviewDir(main), 'T-0030.json'))).toBe(true);
+    expect(fs.existsSync(taskStartPath(main, 'T-0030'))).toBe(true);
     expect(fs.existsSync(sessionPath(main, SID2))).toBe(true);
     expect(readTask(main, 'T-002')).toMatchObject({ depends_on: [], related: [] });
     expect(readTask(main, 'T-002').link_reasons).toBeUndefined();
@@ -218,7 +217,7 @@ describe('deleteTask', () => {
     }
   });
 
-  it('refuses a closed or cancelled task, a working session, a running second opinion — and removes nothing', () => {
+  it('refuses a closed or cancelled task, a working session — and removes nothing', () => {
     const main = makeRepo();
     const done = addTask(main, 'Закрытая').id;
     writeTask(main, { ...readTask(main, done), status: 'done' });
@@ -232,11 +231,6 @@ describe('deleteTask', () => {
     session(main, SID, live, 'running', process.pid);
     expect(refusal(() => deleteTask(main, live))[0]).toMatch(/с ней работает сессия → закрой терминал задачи/);
     expect(taskExists(main, live)).toBe(true);
-
-    const reviewed = addTask(main, 'Со вторым мнением').id;
-    writeReview(main, { task: reviewed, status: 'running', round: 1, kind: 'code', started: new Date().toISOString(), pid: process.pid, snapshot: '', base: '', helpers: [] } as never);
-    expect(refusal(() => deleteTask(main, reviewed))[0]).toMatch(/идёт второе мнение → останови его/);
-    expect(taskExists(main, reviewed)).toBe(true);
   });
 
   it('`qed delete --json` prints only JSON; the human output names the task first', async () => {

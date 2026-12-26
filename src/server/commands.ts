@@ -65,25 +65,16 @@ export function register(program: Command): void {
   program
     .command('review <task>')
     .description(
-      'второе мнение: Codex и Antigravity смотрят правки задачи в работе (у анализа — разбор); из сессии доски — запуск на доске, ответы придут командой /qed-review',
+      'ревью правок задачи в работе (у анализа — разбор) на живых субагентах QED; при занятом агенте ставится в очередь автоматически',
     )
-    .option('--stop', 'остановить идущее второе мнение')
-    .option('--show', 'ход и итог: круг, снимок правок, ответы моделей и их счёт')
-    .addOption(new Option('--take', 'с --show: ответы взяты на разбор — доска больше не зовёт «Разобрать» (навык qed-review)').hideHelp())
-    .option('--outcome', 'записать итог разбора: --accepted N --rejected M [--summary "…"]')
-    .option('--accepted <n>', 'с --outcome: сколько замечаний принято')
-    .option('--rejected <n>', 'с --outcome: сколько отклонено')
-    .option('--summary <text>', 'с --outcome: одной строкой — что исправлено или почему ничего')
-    .option('--round <n>', 'второй круг после исправленного блокирующего замечания (только 2, один раз)')
-    .option('--after', 'после работы: доска запустит, когда агент предложит закрыть задачу; --stop отменяет')
-    .addOption(new Option('--run', 'сама проверка здесь, без доски (так её запускает сервер доски)').hideHelp())
-    .addOption(new Option('--helpers <list>', 'с --run: модели через запятую (codex,antigravity)').hideHelp())
-    .addOption(new Option('--agy-model <model>', 'с --run: модель Antigravity').hideHelp())
-    .addOption(new Option('--agy-fallback <model>', 'с --run: запасная модель Antigravity, когда у Google нет мощностей для основной').hideHelp())
-    .addOption(new Option('--skip <item>', 'с --run: <модель>=<почему> — пропущенная модель и причина (можно повторять)').argParser((v: string, prev: string[] = []) => [...prev, v]).hideHelp())
+    .option('--agents <list>', 'модели на один раз через запятую (codex,antigravity,claude)')
+    .option('--stop', 'отменить заказ или остановить идущее ревью')
+    .option('--brief', 'собрать чистый бриф ревью (карточка, критерии, опоры и diff/разбор) без запуска на доске')
+    .option('--out <file>', 'с --brief: записать бриф в файл')
+    .option('--port <n>', 'порт сервера доски')
     .option('--json', 'итог в JSON')
     .action(async (task: string, opts: Record<string, unknown>) => {
-      const m = await import('./review/impl.js');
+      const m = await import('./review-cli.js');
       await m.reviewCommand(task, { ...(opts as object), repo: program.opts().repo as string | undefined });
     });
 

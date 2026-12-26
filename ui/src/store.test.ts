@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { END_REASON_CHAT_CLOSED, END_REASON_IDLE, END_REASON_TASK_CLOSED } from '@shared/api';
-import type { MergeState, MergeWait, ReleaseRun, RepoInfo, ReviewRun, SessionInfo, SessionState, Task, TaskStatus } from '@shared/api';
+import type { MergeState, MergeWait, ReleaseRun, RepoInfo, SessionInfo, SessionState, Task, TaskStatus } from '@shared/api';
 import {
   ATTENTION_DELAY_MS,
   TOAST_AFTER_HOLD_MS,
@@ -741,72 +741,6 @@ describe('«Смена проекта ведёт на доску» (T-127): a pr
   });
 });
 
-describe('«ждёт второе мнение» calls nobody (T-180)', () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    resetStore();
-  });
-  afterEach(() => {
-    resetStore();
-    vi.useRealTimers();
-  });
-  const run = (status: 'running' | 'ok' | 'failed', extra: Partial<ReviewRun> = {}): ReviewRun => ({
-    task: 'T-012',
-    status,
-    round: 1,
-    kind: 'code',
-    started: '2026-10-22T18:00:00+03:00',
-    snapshot: 'x',
-    base: 'y',
-    helpers: [{ id: 'codex', status: status === 'running' ? 'running' : 'ok' }],
-    ...extra,
-  });
-  const review = (r: ReviewRun | null) => applyServer({ type: 'review', task: 'T-012', review: r });
-
-  it('the models look while Claude waits: no call; the answers typed in and the turn over — it calls again', () => {
-    review(run('running'));
-    push('running');
-    push('waiting');
-    vi.advanceTimersByTime(ATTENTION_DELAY_MS * 3);
-    expect(calls()).toEqual([]);
-    review(run('ok', { delivered: '2026-10-22T18:10:00+03:00' }));
-    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
-    expect(calls()).toEqual(['s1']);
-  });
-
-  it('a session already calling stops when the review starts (the press of «Второе мнение»), the review failed — it calls again', () => {
-    push('waiting');
-    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
-    expect(calls()).toEqual(['s1']);
-    review(run('running'));
-    expect(calls()).toEqual([]);
-    review(run('failed'));
-    expect(calls()).toEqual([]);
-    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
-    expect(calls()).toEqual(['s1']);
-  });
-
-  it('a real question and a permission call while the models look', () => {
-    review(run('running'));
-    applyServer({ type: 'session', session: { ...session('waiting'), last_ask: 'Тебе: брать А или Б?' } });
-    push('needs_input', 's2');
-    expect(calls()).toEqual(['s2']);
-    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
-    expect(calls().sort()).toEqual(['s1', 's2']);
-  });
-
-  it('a full state judges its sessions by its own reviews; another project’s session — by the review it carries', () => {
-    push('waiting');
-    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
-    push('needs_input', 's2');
-    applyServer({ type: 'away', session: { ...session('waiting', 's9'), repo: 'C:\sci', repo_name: 'sci', title: '', review: run('running') } });
-    vi.advanceTimersByTime(ATTENTION_DELAY_MS);
-    expect(calls().sort()).toEqual(['s1', 's2']);
-    applyState({ repo: null, tasks: [], records: [], sessions: [session('waiting'), session('needs_input', 's2')], graph: { nodes: [], edges: [] }, recent: [], linking: [], away: [], reviews: [run('running')] });
-    expect(calls()).toEqual(['s2']);
-  });
-});
-
 describe('«ждёт слияния» и «идёт выкладка» без ложного зова (T-365)', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -1028,7 +962,6 @@ describe('a state that says what the board knows keeps the board’s objects (T-
         linking: ['T-001'],
         away: [],
         releases: [],
-        reviews: [],
         images: [{ task: 'T-001', files: ['1.png'] }],
       }),
     );
@@ -1042,7 +975,7 @@ describe('a state that says what the board knows keeps the board’s objects (T-
     const before = getState();
     applyState(state());
     const after = getState();
-    for (const k of ['repo', 'tasks', 'records', 'sessions', 'graph', 'recent', 'linking', 'images', 'reviews', 'releases', 'dock', 'attention', 'projectOrder', 'projects'] as const)
+    for (const k of ['repo', 'tasks', 'records', 'sessions', 'graph', 'recent', 'linking', 'images', 'releases', 'dock', 'attention', 'projectOrder', 'projects'] as const)
       expect(after[k], k).toBe(before[k]);
   });
 

@@ -2,33 +2,30 @@
  * The phone's choice of sessions (T-135, ui/design/phone-sessions.md): what the strip over a session, the summary under
  * the board and the list of sessions show. Pure: the components pass the store's data in.
  */
-import type { AwaySession, ReviewRun, SessionInfo, SessionOrder } from '@shared/api';
+import type { AwaySession, SessionInfo, SessionOrder } from '@shared/api';
 import { taskRef } from '@shared/labels';
 import { awayGroups, homeAt, type AwayGroup } from './projects';
 import { shownState, taskHoldOf, type BoardHolds, type TaskHold } from './sessionstate';
 import { plural, waitingRows } from './text';
 
 /** A dot of the strip: the colour of the session's state, as its glyph (`IcState`) has it. */
-export type DotTone = 'ok' | 'warn' | 'err' | 'dim' | 'accent' | 'merge' | 'release';
+export type DotTone = 'ok' | 'warn' | 'err' | 'dim' | 'merge' | 'release';
 
 /**
  * The colour of a session's dot: matches its glyph (`IcState`) — running, background and pre-close done green; waiting
- * yellow; limit and crash red; review accent; merge queue / active merge lilac; active release turquoise (T-180, T-365, T-378).
+ * yellow; limit and crash red; merge queue / active merge lilac; active release turquoise (T-365, T-378).
  */
 export function dotTone(
   s: (Pick<SessionInfo, 'state' | 'last_ask'> & Partial<Pick<SessionInfo, 'asleep' | 'closing'>>) | undefined,
-  run?: ReviewRun | null,
   hold?: TaskHold | null,
 ): DotTone {
   if (!s) return 'dim';
-  switch (shownState(s, run, hold)) {
+  switch (shownState(s, hold)) {
     case 'release':
       return 'release';
     case 'merge':
     case 'merging':
       return 'merge';
-    case 'review':
-      return 'accent';
     case 'running':
     case 'background':
     case 'released':
@@ -95,13 +92,12 @@ export function sessionDots(
   tabs: readonly string[],
   byId: ReadonlyMap<string, Pick<SessionInfo, 'state' | 'last_ask' | 'task' | 'loose'>>,
   active: string | null,
-  reviews?: ReadonlyMap<string, ReviewRun>,
   holds?: BoardHolds,
 ): Dot[] {
   return swipeTabs(tabs, byId, active).map((id) => {
     const s = byId.get(id);
     const hold = s ? taskHoldOf(s as SessionInfo, holds) : undefined;
-    return { session: id, tone: dotTone(s, s?.task ? reviews?.get(s.task) : undefined, hold), on: id === active };
+    return { session: id, tone: dotTone(s, hold), on: id === active };
   });
 }
 
@@ -113,10 +109,9 @@ export function waitingBesides(
   sessions: readonly SessionInfo[],
   away: readonly AwaySession[],
   active: string | null,
-  reviews?: ReadonlyMap<string, ReviewRun>,
   holds?: BoardHolds,
 ): number {
-  return waitingRows(sessions, () => undefined, undefined, away, reviews, holds).filter((r) => r.session !== active).length;
+  return waitingRows(sessions, () => undefined, undefined, away, holds).filter((r) => r.session !== active).length;
 }
 
 /**
@@ -127,10 +122,9 @@ export function nextWaiting(
   sessions: readonly SessionInfo[],
   away: readonly AwaySession[],
   active: string | null,
-  reviews?: ReadonlyMap<string, ReviewRun>,
   holds?: BoardHolds,
 ): string | null {
-  const rows = waitingRows(sessions, () => undefined, undefined, away, reviews, holds).filter((r) => r.session !== active);
+  const rows = waitingRows(sessions, () => undefined, undefined, away, holds).filter((r) => r.session !== active);
   if (!rows.length) return null;
   // `waitingRows` already puts the questions first and the longest waiting first within each; stable sort keeps that
   const ask = rows[0].state;

@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import type { AwaySession, MergeState, MergeWait, PushPayload, PushSubscriptionJson, ReleaseRun, ReviewRun, ServerMessage, SessionInfo, SessionState, Task, TaskStatus } from '../../shared/api.js';
+import type { AwaySession, MergeState, MergeWait, PushPayload, PushSubscriptionJson, ReleaseRun, ServerMessage, SessionInfo, SessionState, Task, TaskStatus } from '../../shared/api.js';
 import { PUSH_BODY_MAX, PUSH_TTL_S, PUSH_WAIT_MS, pushText, pushToAll, pushTopic, startPushNotifier, type PushTarget } from './notifier.js';
 import type { PushResult, PushSendOptions } from './push.js';
 
@@ -726,83 +726,6 @@ describe('другие проекты (T-030)', () => {
     h.app.say({ type: 'away', session: away('s-9', 'waiting') });
     await vi.advanceTimersByTimeAsync(10_000);
     expect(h.sent).toHaveLength(0);
-  });
-});
-
-describe('второе мнение (T-180)', () => {
-  const run = (status: ReviewRun['status'], extra: Partial<ReviewRun> = {}): ReviewRun => ({
-    task: 'T-034',
-    status,
-    round: 1,
-    kind: 'code',
-    started: '2026-11-03T20:00:00.000Z',
-    snapshot: 'abc',
-    base: 'def',
-    helpers: [{ id: 'codex', status: status === 'running' ? 'running' : 'ok' }],
-    ...extra,
-  });
-  const review = (h: ReturnType<typeof harness>, r: ReviewRun | null) => h.app.say({ type: 'review', task: 'T-034', review: r });
-  const state = (h: ReturnType<typeof harness>, sessions: SessionInfo[], reviews: ReviewRun[], awayList: AwaySession[] = []) =>
-    h.app.say({ type: 'state', state: { repo: null, tasks: [], records: [], sessions, graph: { nodes: [], edges: [] }, recent: [], linking: [], away: awayList, reviews } });
-  const CLOSE = 'Тебе: закрыть задачу — кнопка «Готово» на карточке или фраза «закрой задачу».';
-
-  it('ждёт только второе мнение — тишина; строка закрытия задачи вопросом не считается', async () => {
-    const h = harness();
-    review(h, run('running'));
-    h.to('s-1', 'waiting', { last_ask: CLOSE });
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(h.sent).toHaveLength(0);
-  });
-
-  it('второе мнение началось, пока ожидание ещё не позвонило — звонка нет', async () => {
-    const h = harness();
-    h.to('s-1', 'waiting');
-    await vi.advanceTimersByTimeAsync(1000);
-    review(h, run('running'));
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(h.sent).toHaveLength(0);
-  });
-
-  it('ответы пришли и ушли в сессию — тишина; второе мнение не прошло — сессия снова ждёт тебя и звонит', async () => {
-    const h = harness({ devices: [{ id: 'phone', sub: subOf('phone') }] });
-    review(h, run('running'));
-    h.to('s-1', 'waiting');
-    review(h, run('ok'));
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(h.sent).toHaveLength(0);
-    review(h, run('failed', { reason: 'нет связи' }));
-    await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
-    expect(h.sent.map((s) => s.payload.body)).toEqual(['T-034 «Доступ к доске с телефона» ждёт тебя']);
-  });
-
-  it('настоящий вопрос и запрос разрешения звонят и при втором мнении', async () => {
-    const h = harness({ devices: [{ id: 'phone', sub: subOf('phone') }] });
-    review(h, run('running'));
-    h.to('s-1', 'waiting', { last_ask: 'Тебе: брать вариант А или Б?' });
-    h.to('s-2', 'needs_input');
-    await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
-    expect(h.sent.map((s) => s.payload.body).sort()).toEqual(['T-034 «Доступ к доске с телефона» ждёт тебя: Тебе: брать вариант А или Б?', 'T-034 «Доступ к доске с телефона» просит разрешения']);
-  });
-
-  it('полное состояние несёт вторые мнения открытого проекта; сессия другого проекта — своё (AwaySession.review)', async () => {
-    const h = harness({ devices: [{ id: 'phone', sub: subOf('phone') }] });
-    state(h, [session('s-1', 'running')], [run('running')], [{ ...session('s-9', 'running'), repo: 'C:/sci', repo_name: 'shop-api', title: 'Импорт' }]);
-    h.to('s-1', 'waiting');
-    h.app.say({ type: 'away', session: { ...session('s-9', 'waiting'), repo: 'C:/sci', repo_name: 'shop-api', title: 'Импорт', review: run('running') } });
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(h.sent).toHaveLength(0);
-    // the other project's review ended: its session goes out again without it — and rings
-    h.app.say({ type: 'away', session: { ...session('s-9', 'waiting'), repo: 'C:/sci', repo_name: 'shop-api', title: 'Импорт' } });
-    await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
-    expect(h.sent.map((s) => s.payload.body)).toEqual(['shop-api · T-034 «Импорт» ждёт тебя']);
-  });
-
-  it('второе мнение другой задачи сессию не держит', async () => {
-    const h = harness({ devices: [{ id: 'phone', sub: subOf('phone') }] });
-    h.app.say({ type: 'review', task: 'T-099', review: { ...run('running'), task: 'T-099' } });
-    h.to('s-1', 'waiting');
-    await vi.advanceTimersByTimeAsync(PUSH_WAIT_MS);
-    expect(h.sent).toHaveLength(1);
   });
 });
 

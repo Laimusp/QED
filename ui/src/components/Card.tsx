@@ -1,15 +1,14 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { MergeWait, ReleaseMode, ReleaseRun, ReviewRun, SessionInfo, Task } from '@shared/api';
-import { taskAgent, taskLaunchAgent, agentWho, linkAgentOf, sessionCaps, type HasAgent } from '../lib/agent';
+import type { MergeWait, ReleaseMode, ReleaseRun, SessionInfo, Task } from '@shared/api';
+import { agentWho, linkAgentOf, sessionCaps, type HasAgent } from '../lib/agent';
 import { agentOf } from '@shared/api';
 import { basisRank } from '@shared/basis';
-import { CONFLICT_BASIS_LABEL, MERGE_LABEL, RELATION_LABEL, REVIEW_WAIT_LABEL, SESSION_STATE_LABEL, sessionStateLabel } from '@shared/labels';
+import { CONFLICT_BASIS_LABEL, MERGE_LABEL, RELATION_LABEL, SESSION_STATE_LABEL, sessionStateLabel } from '@shared/labels';
 import { closeWithoutSession, exclusive, openSession, retryLink, setKind, showSession, undefer } from '../actions';
 import { IcCheck, IcClock, IcEdit, IcImage, IcKebab, IcMergePending, IcState, IcSwap, IcTerminal } from '../icons2';
 import { EDIT_LABEL, EDIT_SUB_LINKING, editSub } from '../lib/edit';
-import { reviewLine, reviewMark, reviewPhase } from '../lib/helpers';
 import { taskDescription } from '../lib/markdown';
-import { reviewWaitTitle, shownLabel, shownState } from '../lib/sessionstate';
+import { shownLabel, shownState } from '../lib/sessionstate';
 import { menuPlace, menuWidth } from '../lib/menu';
 import { RELEASE_CHIP, mergeChip, mergeTitle, mergeWaitLine, releaseFailedLine, releaseLabel, releaseShown, releaseTitle } from '../lib/release';
 import { PHONE_QUERY, TOUCH_QUERY, matches } from '../lib/mobile';
@@ -41,8 +40,6 @@ export interface CardProps {
   crossingTitle?: string;
   /** «Чинит для всех: файл теста» — its «чиню» mark (T-239) */
   fixingLine?: string;
-  /** the task's last second opinion (T-072): a chip while the models look, or while their answers wait for «Разобрать» */
-  review?: ReviewRun | null;
   /** how many pictures the task has (T-094): «▣ 2» in the meta line; the panel shows them */
   images?: number;
   linkError: string | null;
@@ -353,16 +350,8 @@ function CardMenu({ task, busy, linking }: { task: Task; busy: boolean; linking:
   );
 }
 
-/** The card's mark of the second opinion (T-072): accent while the models look, amber while the answers wait for you. */
-const REVIEW_CHIP = {
-  // ordered for after the work (T-203): quiet, the session itself still works
-  queued: { cls: 'chip', text: 'второе мнение в конце' },
-  running: { cls: 'chip accent', text: 'второе мнение…' },
-  pending: { cls: 'chip warn', text: 'замечания ждут' },
-} as const;
-
-export const Card = memo(function Card({ task, session, decisions, linking, release, mergeWait, mergeStarted, releaseMode, plan, planTitle, crossing, crossingTitle, fixingLine, review, images: pictures = 0, linkError, attention, selected, termHidden, now, drag, landed, busy, deps, depsTitle, conflictsTitle, settled, menuOpen }: CardProps) {
-  // asleep at the limit (T-101) — the limit's mark and gauge; waiting only for review/merge/release/done — its own (T-180, T-365, T-378)
+export const Card = memo(function Card({ task, session, decisions, linking, release, mergeWait, mergeStarted, releaseMode, plan, planTitle, crossing, crossingTitle, fixingLine, images: pictures = 0, linkError, attention, selected, termHidden, now, drag, landed, busy, deps, depsTitle, conflictsTitle, settled, menuOpen }: CardProps) {
+  // asleep at the limit (T-101) — the limit's mark and gauge; waiting only for merge/release/done — its own (T-365, T-378)
   const hold = {
     task,
     mergeWait,
@@ -370,9 +359,8 @@ export const Card = memo(function Card({ task, session, decisions, linking, rele
     ...(mergeStarted ? { merging: true, mergeStarted } : {}),
     ...(releaseMode ? { releaseMode } : {}),
   };
-  const st = session ? shownState(session, review, hold) : null;
+  const st = session ? shownState(session, hold) : null;
   const live = isLive(session);
-  const who = useStore((s) => agentWho(taskAgent(session, taskLaunchAgent(s.settings, task.kind))));
   const cls = [
     'card',
     selected ? 'selected' : '',
@@ -396,20 +384,7 @@ export const Card = memo(function Card({ task, session, decisions, linking, rele
   const conflicts = (task.link_conflicts ?? []).filter((c) => !settledIds.includes(c.decision)).sort((a, b) => basisRank(a.basis) - basisRank(b.basis));
   const top = conflicts[0];
   const extraTags = task.tags.slice(CARD_TAGS);
-  // answers waiting for a task already closed say nothing; models still looking do, whatever the column
-  const anyMark = reviewMark(review, live);
-  // the session waits for the models (T-180): its glyph and words say it — the chip «второе мнение…» would say it twice
-  // an order — only on a task in work (a closed one dropped it); the session waits for it to start — its words say it
-  const mark =
-    st === 'review' && (anyMark === 'running' || anyMark === 'queued')
-      ? null
-      : anyMark === 'queued'
-        ? task.status === 'doing'
-          ? anyMark
-          : null
-        : anyMark === 'running' || task.status === 'doing' || task.status === 'backlog'
-          ? anyMark
-          : null;
+  const reviewQueued = task.status === 'doing' && session?.review?.state === 'queued';
   return (
     <article
       className={cls}
@@ -441,15 +416,10 @@ export const Card = memo(function Card({ task, session, decisions, linking, rele
               {releaseLabel(release)}
             </span>
           )}
-          {mark && review && (
-            <span className={REVIEW_CHIP[mark].cls} title={mark === 'pending' ? `${reviewLine(review, reviewPhase(review, live), at, who)} → «Разобрать» в разделе задачи` : reviewLine(review, mark, at, who)}>
-              {REVIEW_CHIP[mark].text}
-            </span>
-          )}
+          {reviewQueued && <span className="chip">ревью после работы</span>}
           {linking && <span className="chip accent">ищу связи…</span>}
           {!task.linked && !linking && !linkError && <span className="chip">не привязана</span>}
           {st === 'waiting' && <span className="waits">{SESSION_STATE_LABEL.waiting}</span>}
-          {st === 'review' && <span className="waits review">{REVIEW_WAIT_LABEL}</span>}
           {st === 'background' && session && <span className="waits agents">{sessionStateLabel(session)}</span>}
           {st === 'limit' && session && <span className="waits limit">{sessionStateLabel(session)}</span>}
           {st === 'needs_input' && <span className="waits">{SESSION_STATE_LABEL.needs_input}</span>}
@@ -459,11 +429,9 @@ export const Card = memo(function Card({ task, session, decisions, linking, rele
           <IcState
             state={live ? st : st === 'crashed' ? 'crashed' : st === 'ended' ? 'ended' : null}
             title={
-              st === 'review' && review
-                ? reviewWaitTitle(review, at)
-                : live && session && (st === 'merge' || st === 'merging' || st === 'release' || st === 'released' || st === 'closed' || st === 'running')
-                  ? shownLabel(session, review, hold)
-                  : sessionTitle(session)
+              live && session && (st === 'merge' || st === 'merging' || st === 'release' || st === 'released' || st === 'closed' || st === 'running')
+                ? shownLabel(session, hold)
+                : sessionTitle(session)
             }
           />
           {(task.status === 'backlog' || task.status === 'doing') && <CardMenu task={task} busy={!!busy} linking={linking} />}

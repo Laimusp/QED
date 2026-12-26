@@ -70,8 +70,8 @@ export function startNotifications(): () => void {
     if (n > prevCount && s.sound) click();
     prevCount = n;
     // the N of «Ждут тебя · N»: every session where Claude waits for the user, looked at or not, of every project — not
-    // one that waits only for review (T-180), automatic merge queue or active release (T-365)
-    badge(s.serverStopped ? 0 : waitingCount(s.sessions, s.away, s.reviews, holdsOf(s)));
+    // one that waits only for automatic merge queue or active release (T-365)
+    badge(s.serverStopped ? 0 : waitingCount(s.sessions, s.away, holdsOf(s)));
   };
   apply();
   return subscribe(apply);

@@ -11,9 +11,8 @@
  * 00:28, 401 → `agy models` 6.3 s → a new token, 200; a fresh token it leaves as it is). The token never leaves this
  * module and the registry: the board gets percentages and reset times only, the journal no token.
  *
- * agy runs with a profile folder of QED's own (`~/.qed/agy-profile` as USERPROFILE and HOME): its lock files then never
- * collide with an interactive agy of the person; the login lives in the Credential Manager of the Windows user and is
- * seen from there.
+ * agy runs with QED's shared Antigravity home (`agyMainHome`, `~/.qed/agy-main` as USERPROFILE and HOME): its lock
+ * files never collide with an interactive agy of the person, and the login lives in the Windows Credential Manager.
  *
  * Limits — what `agy /usage` shows, from Google's Cloud Code endpoint (`CLOUD_CODE_URL`, default the direct address):
  * `loadCodeAssist` (the project and the plan; `ineligibleTiers` with `UNSUPPORTED_LOCATION` — Google refuses the
@@ -22,28 +21,22 @@
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
 import type { HelperLimitWindow, HelperLimitsProblem } from '../../shared/api.js';
 import { isModelValue } from '../../shared/api.js';
+import { agyMainHome } from '../../shared/agypaths.js';
 import { netRequest, savedAgentNetwork } from '../providers/net.js';
-import { qedHome, settingsPath } from '../../shared/settings.js';
+import { settingsPath } from '../../shared/settings.js';
 import { throttleWaitMs, userAgent } from '../limits.js';
 import { killChild } from '../proc.js';
 import { agyRunEnv, cloudCodeUrl as configuredCloudCodeUrl } from '../agy/env.js';
 import { psArgs } from '../psfile.js';
 
-/** The profile folder agy runs with for QED (`~/.qed/agy-profile`; env QED_HOME moves it with the rest). */
-export function agyProfileDir(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(qedHome(env), 'agy-profile');
-}
-
 /**
- * env of an agy run of QED: its own profile folder as the home (created when missing) and agy's own variables (T-250,
- * agy/env.ts): no self-update — `AGY_CLI_DISABLE_AUTO_UPDATE=true` (agy 1.5.14; it replaced the mark of the update
- * check of T-114: no `--bg-updater`, no window of it) — and the way to Google as the user has it (`CLOUD_CODE_URL`).
+ * env for `agy models`: uses QED's shared Antigravity home (`~/.qed/agy-main`, created when missing) and agy's own
+ * variables (T-250, agy/env.ts: no auto-update, CLOUD_CODE_URL).
  */
-export function agyEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const dir = agyProfileDir(env);
+export function agyModelsEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const dir = agyMainHome(env);
   try {
     fs.mkdirSync(dir, { recursive: true });
   } catch {
@@ -284,38 +277,6 @@ export function strongestModel(models: readonly string[]): string | null {
 /** A model without its effort mark: `gemini-3.8-flash-high` → `gemini-3.8-flash` — one model on Google's side. */
 export function modelLine(model: string): string {
   return model.toLowerCase().replace(/[-_.](?:minimal|low|med|medium|high|xhigh|max)$/, '');
-}
-
-/**
- * The model the second opinion turns to when Google has no capacity for `model` (503 «No capacity available», T-218):
- * the strongest Gemini of `ranked` (`rankModels`) of another line — the same model at another effort is the same
- * capacity — that `usable` allows (its quota is not used up). Claude and GPT through agy are not taken (the quota of
- * «Claude и GPT» for what Claude already does). null — none.
- */
-export function fallbackModel(model: string, ranked: readonly string[], usable: (m: string) => boolean = () => true): string | null {
-  const line = modelLine(model);
-  const first = ranked.find((m) => /gemini/i.test(m) && modelLine(m) !== line && usable(m));
-  if (!first) return null;
-  // T-251: the level chosen for `model` is kept in the other line when it has it, else the nearest one below it —
-  // the person who chose «низкая» for speed does not get the slowest level of the fallback
-  const want = levelOf(model);
-  if (!want) return first;
-  const same = ranked.filter((m) => modelLine(m) === modelLine(first) && usable(m));
-  const rank = (m: string) => LEVELS.indexOf(levelOf(m) ?? 'medium');
-  const at = rank(model);
-  const below = same.filter((m) => rank(m) <= at).sort((a, b) => rank(b) - rank(a));
-  return below[0] ?? first;
-}
-
-/** The effort marks of the names, shallow → deep. */
-const LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
-
-/** The effort mark at the end of a model's name; null — none. */
-function levelOf(model: string): (typeof LEVELS)[number] | null {
-  const m = /[-_.](minimal|low|med|medium|high|xhigh|max)$/i.exec(model);
-  if (!m) return null;
-  const w = m[1].toLowerCase();
-  return w === 'med' ? 'medium' : (w as (typeof LEVELS)[number]);
 }
 
 /**

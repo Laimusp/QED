@@ -3,7 +3,7 @@
  * session while the models look and until their answers are typed in; a real question and `needs_input` call anyway.
  */
 import { describe, expect, it } from 'vitest';
-import { asksPerson, atWork, closedSessionOutcome, endsWork, isMergingSession, mergeWaitBlocked, repairSessionKind, reviewHolds, waitsForMerge, waitsForRelease, waitsForReview } from './asks.js';
+import { asksPerson, closedSessionOutcome, isMergingSession, mergeWaitBlocked, repairSessionKind, waitsForMerge, waitsForRelease } from './asks.js';
 import { extractAsk } from './schema.js';
 
 const CLOSE = 'Тебе: закрыть задачу — кнопка «Готово» на карточке или фраза «закрой задачу».';
@@ -24,85 +24,6 @@ describe('asksPerson', () => {
   it('то, что выписывает обработчик Stop (`extractAsk`), читается так же', () => {
     expect(asksPerson(extractAsk(`Сделал.\n\n${CLOSE}`))).toBe(false);
     expect(asksPerson(extractAsk('Нашёл два пути.\nТебе: какой берём?'))).toBe(true);
-  });
-});
-
-describe('reviewHolds', () => {
-  it('держит, пока модели смотрят и пока ответы не ушли в сессию', () => {
-    expect(reviewHolds({ status: 'running' })).toBe(true);
-    expect(reviewHolds({ status: 'ok' })).toBe(true);
-    expect(reviewHolds({ status: 'ok', delivered: '2026-11-03T20:00:00Z' })).toBe(false);
-    expect(reviewHolds({ status: 'ok', outcome: { accepted: 1, rejected: 0, at: '' } })).toBe(false);
-    expect(reviewHolds({ status: 'failed' })).toBe(false);
-    expect(reviewHolds({ status: 'stopped' })).toBe(false);
-    expect(reviewHolds(null)).toBe(false);
-    expect(reviewHolds(undefined)).toBe(false);
-  });
-});
-
-describe('waitsForReview', () => {
-  const running = { status: 'running' as const };
-  it('ждёт тебя без вопроса (или со строкой закрытия) при идущем втором мнении — ждёт второе мнение', () => {
-    expect(waitsForReview({ state: 'waiting' }, running)).toBe(true);
-    expect(waitsForReview({ state: 'waiting', last_ask: CLOSE }, running)).toBe(true);
-  });
-  it('заказ после работы (T-203): держит только сессию, что предложила закрыть задачу', () => {
-    const queued = { status: 'queued' as const };
-    expect(waitsForReview({ state: 'waiting', last_ask: CLOSE }, queued)).toBe(true);
-    // stopped without the offer: the order does not start — the session calls as without it
-    expect(waitsForReview({ state: 'waiting' }, queued)).toBe(false);
-    expect(waitsForReview({ state: 'waiting', last_ask: 'Тебе: какой берём?' }, queued)).toBe(false);
-    expect(waitsForReview({ state: 'running' }, queued)).toBe(false);
-    expect(reviewHolds(queued)).toBe(false);
-  });
-  it('настоящий вопрос, запрос разрешения, работа и второго мнения нет — не оно', () => {
-    expect(waitsForReview({ state: 'waiting', last_ask: 'Тебе: какой берём?' }, running)).toBe(false);
-    expect(waitsForReview({ state: 'needs_input' }, running)).toBe(false);
-    expect(waitsForReview({ state: 'running' }, running)).toBe(false);
-    expect(waitsForReview({ state: 'background' }, running)).toBe(false);
-    expect(waitsForReview({ state: 'waiting' }, null)).toBe(false);
-    expect(waitsForReview({ state: 'waiting' }, { status: 'failed' })).toBe(false);
-  });
-});
-
-describe('endsWork (T-203): конец работы — только строка закрытия задачи', () => {
-  it('строка закрытия задачи и конец анализа — конец работы', () => {
-    expect(endsWork(`Сделал кэш.\n\n- **Проверил:** тесты зелёные\n\n${CLOSE}`)).toBe(true);
-    expect(endsWork(`**${CLOSE}**`)).toBe(true);
-    expect(endsWork('Тебе: закрыть анализ — кнопка «Готово» на карточке или фраза «закрой задачу».')).toBe(true);
-    expect(
-      endsWork(
-        'Вывод: берём кэш\nХочу завести задачу «Сделать кэш» (реализация) — кэш ответов.\nЗачем: быстрее.\nТебе: заводим? Можно поправить; «заведи и в работу» — заведу, закрою анализ и открою её сессию; закрыть анализ — «Готово» или «закрой задачу».',
-      ),
-    ).toBe(true);
-    // a bare label takes the next line
-    expect(endsWork('Сделал.\nТебе:\nзакрыть задачу — кнопка «Готово» на карточке или фраза «закрой задачу».')).toBe(true);
-  });
-  it('остановка на тесты, фоновую работу, вопрос или пересказ строки — не конец', () => {
-    expect(endsWork('Так, всё, мы сделали, давай проверять. Запускаю тесты.')).toBe(false);
-    expect(endsWork('Жду тесты в фоне — напишу, когда пройдут.')).toBe(false);
-    expect(endsWork('Тебе: запускаю 2 субагента или делаю сам?')).toBe(false);
-    expect(endsWork('Тебе: закрыть задачу или доделать?')).toBe(false);
-    expect(endsWork('Тебе: начинаю без него или сначала закрыть анализ?')).toBe(false);
-    expect(endsWork('Строка «Тебе: закрыть задачу — кнопка «Готово»…» зовёт закрытие.')).toBe(false);
-    expect(endsWork(`\`\`\`\n${CLOSE}\n\`\`\``)).toBe(false);
-    expect(endsWork(undefined)).toBe(false);
-    expect(endsWork('')).toBe(false);
-  });
-});
-
-describe('atWork (T-203): Claude ещё работает — второе мнение ждёт конца', () => {
-  it('ход идёт, фоновая работа, окно, лимит, вопрос до конца работы — работает', () => {
-    for (const state of ['starting', 'running', 'background', 'needs_input', 'limit'] as const) expect(atWork({ state })).toBe(true);
-    expect(atWork({ state: 'waiting', last_ask: 'Тебе: какой берём?' })).toBe(true);
-  });
-  it('предложил закрыть задачу, ничего не спросил, сессии нет — не работает', () => {
-    expect(atWork({ state: 'waiting', last_ask: CLOSE })).toBe(false);
-    expect(atWork({ state: 'waiting' })).toBe(false);
-    expect(atWork({ state: 'ended' })).toBe(false);
-    expect(atWork({ state: 'crashed' })).toBe(false);
-    // the end of an analysis asks «заводим?» — and ends the work
-    expect(atWork({ state: 'waiting', last_ask: 'Тебе: заводим?', last_message: 'Вывод: …\nТебе: заводим? Можно поправить; закрыть анализ — «Готово» или «закрой задачу».' })).toBe(false);
   });
 });
 

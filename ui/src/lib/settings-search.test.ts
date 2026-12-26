@@ -159,7 +159,7 @@ function makeCtx(over: Partial<SettingsSearchContext> = {}): SettingsSearchConte
     ],
   };
   const helpers: HelperInfo[] = [
-    { id: 'codex', state: 'off', enabled: false, version: '1', plan: '', account: '', checked_at: null, model: null, effort: null, full_access: false },
+    { id: 'codex', state: 'off', enabled: false, version: '1', plan: '', account: '', checked_at: null, model: null, effort: null },
   ];
   return {
     pc: true,
@@ -223,6 +223,14 @@ describe('settings live search (T-385)', () => {
     const skills = searchSettings(index, 'скиллы');
     expect(skills.length).toBeGreaterThan(0);
     expect(skills.every((h) => h.themeId === 'skills')).toBe(true);
+
+    // T-395: legacy «второе мнение» finds the renamed «Ревью» section and review rows carry expand targets
+    const legacyReview = searchSettings(index, 'второе мнение');
+    expect(legacyReview.length).toBeGreaterThan(0);
+    expect(legacyReview[0]).toMatchObject({ themeId: 'review', where: 'Ревью' });
+    const codexReview = searchSettings(index, 'Codex модель ревью');
+    expect(codexReview.some((h) => h.key === 'rev:codex:model' && h.expand?.kind === 'review-agent' && h.expand.id === 'codex')).toBe(true);
+    expect(index.some((h) => h.key === 'rev:codex:access')).toBe(false);
   });
 
   it('annotates conditional settings with their governing parentKey and reason without enabling them', () => {

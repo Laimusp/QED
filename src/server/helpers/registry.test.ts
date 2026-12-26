@@ -15,7 +15,7 @@ import { helpersRoute } from './routes.js';
 
 const FAKE_CODEX = path.resolve('fixtures/helpers/fake-codex.mjs');
 const FAKE_AGY = path.resolve('fixtures/helpers/fake-agy.mjs');
-const FAKE_CLAUDE = path.resolve('src/server/review/fixtures/fake-review-claude.mjs');
+const FAKE_CLAUDE = path.resolve('fixtures/fake-claude.mjs');
 const MIN = 60_000;
 
 const SUMMARY = (geminiLeft = 0.97, argonLeft = 1) => ({
@@ -184,7 +184,7 @@ const count = (list: string[], what: string) => list.filter((x) => x === what).l
 const settings = () => JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
 
 describe('nothing connected', () => {
-  it('list() spawns nothing; limits and preflight are empty; no request to Google', async () => {
+  it('list() spawns nothing; limits and defaults are empty; no request to Google', async () => {
     const reg = make();
     expect(reg.list().map((h) => [h.id, h.state, h.enabled])).toEqual([
       ['codex', 'off', false],
@@ -192,7 +192,7 @@ describe('nothing connected', () => {
       ['claude', 'off', false],
     ]);
     expect(await reg.limits()).toEqual({ helpers: [] });
-    expect(await reg.preflight()).toEqual([]);
+    expect(reg.defaultReviewAgents()).toEqual([]);
     reg.boardOpened();
     reg.boardClosed();
     expect(runs).toEqual([]);
@@ -201,19 +201,24 @@ describe('nothing connected', () => {
     expect(google.calls).toEqual([]);
   });
 
-  it('the settings opened: --version of both, nothing else', async () => {
+  it('the settings opened: --version of all three, nothing else; programs(true) checks logins without enabling defaults', async () => {
     const reg = make();
     const list = await reg.programs();
     expect(list.map((h) => [h.id, h.state, h.version])).toEqual([
       ['codex', 'off', '9.9.9'],
       ['antigravity', 'off', '1.4.7'],
-      ['claude', 'off', '2.1.316'],
+      ['claude', 'off', '2.1.306'],
     ]);
     expect(runs.sort()).toEqual(['antigravity --version', 'claude --version', 'codex --version']);
     expect(messages.some((m) => m.type === 'helpers')).toBe(true);
     // opened again at once: the kept answer, no second run
     await reg.programs();
     expect(runs).toHaveLength(3);
+    // check=true checks logins and exposes auth_state while keeping enabled=false
+    const checked = await reg.programs(true);
+    expect(checked.every((h) => !h.enabled)).toBe(true);
+    expect(await waitFor(() => reg.list().find((h) => h.id === 'codex')?.auth_state === 'ready')).toBe(true);
+    expect(reg.list().find((h) => h.id === 'codex')).toMatchObject({ enabled: false, state: 'off', auth_state: 'ready' });
   });
 
   it('not installed: missing, no process at all, connect does not enable it', async () => {
@@ -222,8 +227,7 @@ describe('nothing connected', () => {
     expect((await reg.connect('codex')).state).toBe('missing');
     expect(settings().helpers).toBeUndefined();
     expect(runs).toEqual([]);
-    const pre = await reg.preflight();
-    expect(pre).toEqual([]);
+    expect(await reg.reviewCheck('codex')).toMatchObject({ id: 'codex', ok: false });
   });
 });
 
@@ -259,7 +263,7 @@ describe('Codex', () => {
     expect((await reg.connect('codex')).state).toBe('api-key');
     expect((await reg.limits()).helpers[0]).toMatchObject({ problem: 'api-key', windows: [] });
     expect(count(calls(), 'account/rateLimits/read')).toBe(0);
-    expect(await reg.preflight()).toEqual([{ id: 'codex', ok: true, version: '9.9.9' }]);
+    expect(await reg.reviewCheck('codex')).toEqual({ id: 'codex', ok: true, version: '9.9.9' });
   });
 
   it('two connects at once share one check', async () => {
@@ -309,36 +313,41 @@ describe('Codex', () => {
     expect(lim.helpers[0].problem).toBe('offline');
   });
 
-  it('preflight: a used-up window → not ok «лимит до ЧЧ:ММ»', async () => {
+  it('reviewCheck: a used-up window → not ok «лимит до ЧЧ:ММ»', async () => {
     process.env.FAKE_CODEX_USED = '100,40';
     const reg = make();
     await reg.connect('codex');
-    const [p] = await reg.preflight();
+    const p = await reg.reviewCheck('codex');
     expect(p.ok).toBe(false);
     expect(p.reason).toMatch(/^Codex: лимит до (\d\d\.\d\d )?\d\d:\d\d$/);
-    expect(p.version).toBe('9.9.9');
   });
 
-  it('preflight: OpenAI says the usage is reached', async () => {
+  it('reviewCheck: OpenAI says the usage is reached', async () => {
     process.env.FAKE_CODEX_USED = '80,40';
     process.env.FAKE_CODEX_REACHED = '1';
     const reg = make();
     await reg.connect('codex');
-    const [p] = await reg.preflight();
+    const p = await reg.reviewCheck('codex');
     expect(p).toMatchObject({ ok: false });
     expect(p.reason).toMatch(/лимит до/);
   });
 
-  it('preflight: no login → its line', async () => {
+  it('reviewCheck: no login → its line; works for one-off check even when disabled by default', async () => {
     process.env.FAKE_CODEX_ACCOUNT = 'none';
     const reg = make();
-    await reg.connect('codex');
-    const [p] = await reg.preflight();
+    const p = await reg.reviewCheck('codex');
     expect(p).toMatchObject({ id: 'codex', ok: false });
     expect(p.reason).toMatch(/^Codex: не выполнен вход → /);
+    reg.dispose();
+    // now logged in, still disabled by default: one-off reviewCheck succeeds without enabling
+    delete process.env.FAKE_CODEX_ACCOUNT;
+    const reg2 = make();
+    const ok = await reg2.reviewCheck('codex');
+    expect(ok).toMatchObject({ id: 'codex', ok: true, version: '9.9.9' });
+    expect(reg2.defaultReviewAgents()).toEqual([]);
   });
 
-  it('«Отключить»: off, out of the limits and the preflight, the app-server closes', async () => {
+  it('«Отключить»: off, out of limits and defaults, the app-server closes', async () => {
     const reg = make();
     await reg.connect('codex');
     expect(reg.codex.running()).toBe(true);
@@ -346,20 +355,15 @@ describe('Codex', () => {
     expect(info.state).toBe('off');
     expect(settings().helpers.codex.enabled).toBe(false);
     expect((await reg.limits()).helpers).toEqual([]);
-    expect(await reg.preflight()).toEqual([]);
+    expect(reg.defaultReviewAgents()).toEqual([]);
     expect(reg.codex.running()).toBe(false);
   });
 
-  it('T-185: Codex reads only until the person switches full access on; Antigravity has no such choice', async () => {
+  it('T-395: legacy full_access in settings.json is ignored on read and rejected on PATCH', async () => {
+    fs.writeFileSync(settingsFile, JSON.stringify({ helpers: { codex: { enabled: true, full_access: true } } }));
     const reg = make();
-    expect(reg.list().find((h) => h.id === 'codex')?.full_access).toBe(false);
-    const on = await reg.patch('codex', { full_access: true });
-    expect(on.full_access).toBe(true);
-    expect(settings().helpers.codex.full_access).toBe(true);
-    expect((await reg.patch('codex', { full_access: false })).full_access).toBe(false);
-    expect(settings().helpers.codex.full_access).toBe(false);
-    await expect(reg.patch('antigravity', { full_access: true })).rejects.toMatchObject({ status: 400 });
-    await expect(reg.patch('codex', { full_access: 'yes' as unknown as boolean })).rejects.toMatchObject({ status: 400 });
+    expect(reg.list().find((h) => h.id === 'codex')?.enabled).toBe(true);
+    await expect(reg.patch('codex', { full_access: true } as never)).rejects.toMatchObject({ status: 400 });
   });
 
   it('dispose: the app-server process exits', async () => {
@@ -428,12 +432,12 @@ describe('Codex login from the board', () => {
 });
 
 describe('Antigravity', () => {
-  it('connect: the record + agy models with the profile of QED + Google → ready, models, three groups', async () => {
+  it('connect: the record + agy models with shared agy-main home + Google → ready, models, three groups', async () => {
     const reg = make();
     const info = await reg.connect('antigravity');
     expect(info).toMatchObject({ state: 'ready', enabled: true, account: 'g@example.com', version: '1.4.7', model: null });
     expect(info.models?.[0]).toBe('gemini-4-argon-medium');
-    expect(calls().find((c) => c.startsWith('models'))).toBe(`models ${path.join(dir, 'qed-home', 'agy-profile')}`);
+    expect(calls().find((c) => c.startsWith('models'))).toBe(`models ${path.join(dir, 'qed-home', 'agy-main')}`);
     const lim = await reg.limits();
     expect(lim.helpers[0].id).toBe('antigravity');
     expect(lim.helpers[0].windows.map((w) => `${w.group}/${w.kind}/${w.used}`)).toEqual([
@@ -477,7 +481,7 @@ describe('Antigravity', () => {
     const reg = make();
     const info = await reg.connect('antigravity');
     expect(info.state).toBe('blocked');
-    const [p] = await reg.preflight();
+    const p = await reg.reviewCheck('antigravity');
     expect(p).toMatchObject({ id: 'antigravity', ok: false });
   });
 
@@ -581,70 +585,59 @@ describe('Antigravity', () => {
     expect(settings().helpers.antigravity).toEqual({ enabled: true });
   });
 
-  it('preflight: the strongest by default; its quota used up → the next one; the chosen one stays', async () => {
+  it('reviewCheck: the strongest by default; its quota used up → the next one; the chosen one stays', async () => {
     cred = { token: 'tok-1', expiresAt: now + 24 * 3600_000, auth: 'consumer', email: '' };
     const reg = make();
     await reg.connect('antigravity');
     await reg.limits();
-    let [p] = await reg.preflight();
-    expect(p).toEqual({ id: 'antigravity', ok: true, model: 'gemini-4-argon-high', fallback: 'gemini-3.8-flash-high', version: '1.4.7' });
+    let p = await reg.reviewCheck('antigravity');
+    expect(p).toEqual({ id: 'antigravity', ok: true, model: 'gemini-4-argon', effort: 'high', version: '1.4.7' });
     // Argon's week used up → Gemini 3.8 Flash
     google.answer = (method) => (method === 'loadCodeAssist' ? { status: 200, body: { cloudaicompanionProject: 'p' } } : { status: 200, body: method === 'retrieveUserQuotaSummary' ? SUMMARY(0.97, 0) : { buckets: [] } });
     await reg.limits(true);
     now += 61 * MIN;
-    [p] = await reg.preflight();
+    p = await reg.reviewCheck('antigravity');
     expect(p).toMatchObject({ ok: true, model: 'gemini-3.8-flash-high' });
-    expect(p.fallback).toBeUndefined(); // Argon is the only other Gemini line, and its week is used up
     // the person chose Argon: no switch, not ok with the time
     await reg.patch('antigravity', { model: 'gemini-4-argon-high' });
-    [p] = await reg.preflight();
+    p = await reg.reviewCheck('antigravity');
     expect(p.ok).toBe(false);
-    expect(p.model).toBe('gemini-4-argon-high');
     expect(p.reason).toMatch(/^Antigravity: лимит до /);
   });
 
-  it('preflight does not run agy models again while its list is fresh', async () => {
+  it('reviewCheck does not run agy models again while its list is fresh or cached', async () => {
+    cred = { token: 'tok-1', expiresAt: now + 24 * 3600_000, auth: 'consumer', email: '' };
     const reg = make();
     await reg.connect('antigravity');
     const before = count(runs, 'antigravity models');
-    await reg.preflight();
-    await reg.preflight();
+    await reg.reviewCheck('antigravity');
+    await reg.reviewCheck('antigravity');
     expect(count(runs, 'antigravity models')).toBe(before);
-  });
-
-  it('preflight never waits for agy models while a list is known — an hour old too (T-114: the press waited ~5 s)', async () => {
-    const reg = make();
-    await reg.connect('antigravity');
-    const before = count(runs, 'antigravity models');
     now += 61 * MIN;
-    const [p] = await reg.preflight();
-    expect(p).toMatchObject({ id: 'antigravity', ok: true, model: 'gemini-4-argon-high' });
+    const p = await reg.reviewCheck('antigravity');
+    expect(p).toMatchObject({ id: 'antigravity', ok: true, model: 'gemini-4-argon', effort: 'high' });
     expect(count(runs, 'antigravity models')).toBe(before);
   });
 
-  it('T-251: the level of the second opinion — the family at it, the nearest below when it lacks it, the fallback at the same level', async () => {
+  it('T-251 / T-395: reviewCheck resolves Antigravity family + effort cleanly (no fallback)', async () => {
     process.env.FAKE_AGY_MODELS = 'gemini-4-neon-high,gemini-4-neon-xhigh,gemini-4-neon-low,gemini-4-carbon-medium,gemini-4-carbon-high,gemini-4-carbon-low,gemini-3.8-flash-high,gemini-3.8-flash-low';
     const offered: string[] = [];
     const reg = make({ onAgyModels: (out) => offered.push(out) });
     await reg.connect('antigravity');
-    // the board's list of models got the same run: no second `agy models`
     expect(offered).toHaveLength(1);
-    expect(offered[0]).toContain('gemini-4-neon-xhigh	');
-    // nothing chosen: the strongest at «высокая», not its deepest level
-    let [p] = await reg.preflight();
-    expect(p).toMatchObject({ ok: true, model: 'gemini-4-neon-high', fallback: 'gemini-4-carbon-high' });
+    expect(offered[0]).toContain('gemini-4-neon-xhigh\t');
+    // nothing chosen: the strongest at «высокая», not xhigh
+    expect(await reg.reviewCheck('antigravity')).toMatchObject({ ok: true, model: 'gemini-4-neon', effort: 'high' });
     await reg.patch('antigravity', { model: 'gemini-4-neon', effort: 'xhigh' });
-    [p] = await reg.preflight();
-    expect(p).toMatchObject({ ok: true, model: 'gemini-4-neon-xhigh', fallback: 'gemini-4-carbon-high' });
-    // a level alone, for the strongest: low stays low in the fallback too
+    expect(await reg.reviewCheck('antigravity')).toMatchObject({ ok: true, model: 'gemini-4-neon', effort: 'xhigh' });
+    // a level alone, for the strongest: low stays low
     await reg.patch('antigravity', { model: null, effort: 'low' });
-    [p] = await reg.preflight();
-    expect(p).toMatchObject({ ok: true, model: 'gemini-4-neon-low', fallback: 'gemini-4-carbon-low' });
-    // the family's own level when none is chosen (agy lists it first); an older choice — a whole id — runs as it is
+    expect(await reg.reviewCheck('antigravity')).toMatchObject({ ok: true, model: 'gemini-4-neon', effort: 'low' });
+    // the family's own level when none is chosen (agy lists it first); an older choice — a whole id — parses cleanly
     await reg.patch('antigravity', { model: 'gemini-4-carbon', effort: null });
-    expect((await reg.preflight())[0]).toMatchObject({ ok: true, model: 'gemini-4-carbon-medium' });
+    expect(await reg.reviewCheck('antigravity')).toMatchObject({ ok: true, model: 'gemini-4-carbon', effort: 'medium' });
     await reg.patch('antigravity', { model: 'gemini-3.8-flash-low' });
-    expect((await reg.preflight())[0]).toMatchObject({ ok: true, model: 'gemini-3.8-flash-low' });
+    expect(await reg.reviewCheck('antigravity')).toMatchObject({ ok: true, model: 'gemini-3.8-flash', effort: 'low' });
     expect(reg.list().find((h) => h.id === 'antigravity')).toMatchObject({ model: 'gemini-3.8-flash-low', effort: null });
   });
 
@@ -727,7 +720,7 @@ describe('T-241: Claude and the main agent', () => {
     expect(reg.list().map((h) => h.id)).toEqual(['codex', 'antigravity', 'claude']);
     claudeAnswer = claudeNumbers();
     const info = await reg.connect('claude');
-    expect(info).toMatchObject({ id: 'claude', state: 'ready', enabled: true, plan: 'max', version: '2.1.316', model: null });
+    expect(info).toMatchObject({ id: 'claude', state: 'ready', enabled: true, plan: 'max', version: '2.1.306', model: null });
     expect(runs.filter((r) => r.startsWith('claude')).sort()).toEqual(['claude --version']);
     const lim = await reg.limits();
     expect(lim.helpers.map((h) => h.id)).toEqual(['claude']);
@@ -737,7 +730,7 @@ describe('T-241: Claude and the main agent', () => {
       { kind: 'seven_day', group: 'Fable', used: 100, resets_at: claudeNumbers().windows[2].resets_at },
     ]);
     // the week of one family does not stop the review: 5 hours and the week are open
-    expect(await reg.preflight()).toEqual([{ id: 'claude', ok: true, version: '2.1.316' }]);
+    expect(await reg.reviewCheck('claude')).toEqual({ id: 'claude', ok: true, version: '2.1.306' });
     // every read of Anthropic is told here as well, no request of its own
     const gets = claudeGets;
     // LimitsService's cache is its last read: a later get answers the same numbers
@@ -745,10 +738,10 @@ describe('T-241: Claude and the main agent', () => {
     for (const fn of claudeReaders) fn(claudeAnswer);
     expect(claudeGets).toBe(gets);
     expect((await reg.limits()).helpers[0].windows).toEqual([{ kind: 'five_hour', group: '', used: 100, resets_at: claudeAnswer.windows[0].resets_at }]);
-    const pre = await reg.preflight();
-    expect(pre[0]).toMatchObject({ id: 'claude', ok: false });
+    const pre = await reg.reviewCheck('claude');
+    expect(pre).toMatchObject({ id: 'claude', ok: false });
     // `clock` adds «dd.mm» when the reset falls on another day: a run half an hour before midnight crosses it
-    expect(pre[0].reason).toMatch(/^Claude: лимит до (\d{2}\.\d{2} )?\d{2}:\d{2}$/);
+    expect(pre.reason).toMatch(/^Claude: лимит до (\d{2}\.\d{2} )?\d{2}:\d{2}$/);
   });
 
   it('Claude: no login → no-login with the hint; the model and the level are its own choice (T-243)', async () => {
@@ -787,7 +780,7 @@ describe('T-241: Claude and the main agent', () => {
       ['antigravity', 'off'],
       ['claude', 'off'],
     ]);
-    expect(await reg.preflight()).toEqual([]);
+    expect(reg.defaultReviewAgents()).toEqual([]);
     // the main agent back to Claude: the list follows at once
     main = 'claude';
     reg.mainAgentChanged();
@@ -809,7 +802,7 @@ describe('T-241: Claude and the main agent', () => {
       ['antigravity', 'off'],
       ['claude', 'off'],
     ]);
-    expect(await reg.preflight()).toEqual([]);
+    expect(reg.defaultReviewAgents()).toEqual([]);
     // back to a main Codex: Antigravity goes from the list, as before T-252
     main = 'codex';
     reg.mainAgentChanged();
@@ -931,7 +924,7 @@ describe('settings and routes', () => {
   it('writeHelperSettings keeps every other key', () => {
     fs.writeFileSync(settingsFile, JSON.stringify({ link_model: 'opus', helpers: { codex: { enabled: true, extra: 'x' }, future: { a: 1 } } }));
     const s = writeHelperSettings('antigravity', { enabled: true, model: 'gemini-3.8-flash-high' }, settingsFile);
-    expect(s).toEqual({ codex: { enabled: true, full_access: false, model: null, effort: null }, antigravity: { enabled: true, model: 'gemini-3.8-flash-high', effort: null }, claude: { enabled: false, model: null, effort: null } });
+    expect(s).toEqual({ codex: { enabled: true, model: null, effort: null }, antigravity: { enabled: true, model: 'gemini-3.8-flash-high', effort: null }, claude: { enabled: false, model: null, effort: null } });
     expect(settings()).toEqual({ link_model: 'opus', helpers: { codex: { enabled: true, extra: 'x' }, future: { a: 1 }, antigravity: { enabled: true, model: 'gemini-3.8-flash-high' } } });
     writeHelperSettings('antigravity', { model: null }, settingsFile);
     expect(settings().helpers.antigravity).toEqual({ enabled: true });

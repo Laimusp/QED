@@ -587,17 +587,6 @@ export function consentRule(kind?: TaskKind, boardSubagents = false): string {
   );
 }
 
-/** A reminder only. The agent checks that the user actually asked for a review before placing an order. */
-const REVIEW_AFTER_RE = /(?:^|[^\p{L}\p{N}_])второе\s+мнение\s+после\s+работы(?![\p{L}\p{N}_])/iu;
-
-function reviewAfterNote(task: string): string {
-  return (
-    `QED: если пользователь просит второе мнение после работы, сразу закажи его командой \`qed review ${task} --after\`. ` +
-    'Доска запустит проверку, когда предложишь закрыть задачу. Ответы придут командой /qed-review. ' +
-    `Если правки уже закончены, запусти \`qed review ${task}\` сразу. Если доска недоступна, выполни эту команду в конце работы.`
-  );
-}
-
 /**
  * The rule of every session in a QED project about the «Тебе:» line (T-077): it calls the user — the board, a
  * notification on the phone — so it goes only where Claude waits for the user; a wait for its own background work goes
@@ -1830,9 +1819,8 @@ export async function runHook(eventName: string, stdinText: string, env: NodeJS.
           out.stderr += `qed hook: файл сессии после ожидания связей: ${(e as Error).message}\n`;
         }
       }
-      const reviewAfter = task && heard && typeof payload.prompt === 'string' && REVIEW_AFTER_RE.test(payload.prompt) ? reviewAfterNote(task) : '';
       const origin = heard ? await originNote(env) : '';
-      const notice = [origin, tell?.text ?? '', closed, reviewAfter, alerts.map((a) => a.text).join('\n')].filter(Boolean).join('\n\n');
+      const notice = [origin, tell?.text ?? '', closed, alerts.map((a) => a.text).join('\n')].filter(Boolean).join('\n\n');
       if (notice) out.stdout = JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: notice } }) + '\n';
     } else if (blocked) {
       out.stdout = JSON.stringify({ decision: 'block', reason: stopReason(blocked.id, blocked.title) }) + '\n';

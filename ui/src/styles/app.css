@@ -2458,11 +2458,6 @@ body.card-drag.card-drag-no * {
 .card .waits.limit {
   color: var(--err);
 }
-/* «ждёт второе мнение» (T-180): the models look, the server goes on — a quiet label beside the accent glyph, no call */
-.card .waits.review {
-  color: var(--fg-1);
-  font-weight: 400;
-}
 .card .fail {
   color: var(--err);
   font-size: var(--fs-13);
@@ -3458,8 +3453,7 @@ body.card-drag.card-drag-no * {
   font-size: var(--fs-14);
   gap: 6px;
 }
-.panel.narrow .reason,
-.panel.narrow .review-line {
+.panel.narrow .reason {
   flex-wrap: wrap;
 }
 .dock-resizer {
@@ -5952,81 +5946,176 @@ body.card-drag.card-drag-no * {
   font-size: var(--fs-13);
   line-height: var(--lh-tight);
 }
-/* Each model is its own settings group. The section around all the cards has no frame. */
-.set-list:has(> .hl-cards) {
+/* ---------- «Ревью» в настройках (T-395, макет qed-review-preview.html) ---------- */
+.set-list:has(> .rv-section) {
   background: none;
   border: 0;
   box-shadow: none;
 }
-.hl-cards {
+.rv-section {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-3);
-  container-type: inline-size;
 }
-.hl-card .set-text:has(> .set-label:only-child) {
-  flex-basis: auto;
+.rv-list {
+  background: var(--bg-sunk);
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  box-shadow: var(--sink);
+  overflow: hidden;
 }
-.hl-row .set-text {
-  flex-basis: 100%;
+.rv-agent + .rv-agent,
+.rv-row + .rv-row,
+.rv-agent.open .rv-fold {
+  border-top: 1px solid var(--line);
+  box-shadow: var(--row-hi);
+}
+.rv-top {
+  display: flex;
+  align-items: stretch;
+  min-height: 56px;
+}
+.rv-summary {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  min-height: 56px;
+  text-align: left;
+  padding: 12px 12px 12px 16px;
+  gap: 12px;
+  font-weight: 500;
+  background: transparent;
+  border: 0;
+  color: var(--fg-0);
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease);
+}
+.rv-summary:hover {
+  background: var(--fill-1);
+}
+.rv-summary:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.rv-name-col {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
   overflow-wrap: anywhere;
 }
-.hl-head {
-  flex: 1 1 10rem;
-  min-width: 0;
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: var(--sp-1) var(--sp-3);
-}
-.hl-identity {
-  display: inline-flex;
-  align-items: baseline;
-  gap: var(--sp-2);
-}
-.hl-name {
-  font-size: var(--fs-15);
-  font-weight: 600;
+.rv-name-col small {
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-weight: 400;
   line-height: var(--lh-tight);
+  margin-top: 3px;
 }
-.hl-program,
-.hl-state {
+.rv-name-col small.rv-warn,
+.rv-warn {
+  color: var(--warn);
+}
+.rv-values {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 112px;
+  align-items: center;
+  gap: 16px;
+  width: 60%;
+  flex: none;
+  min-width: 0;
+  text-align: right;
+  font-weight: 400;
+  color: var(--fg-0);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rv-values > span,
+.rv-values small {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rv-values small {
   color: var(--fg-1);
   font-size: var(--fs-13);
 }
-.hl-state {
+.rv-summary > svg {
+  flex: none;
+  color: var(--fg-2);
+  transition: transform var(--t-fast) var(--ease);
+}
+.rv-agent.open .rv-summary > svg {
+  transform: rotate(90deg);
+}
+.rv-agent.open .rv-values {
+  display: none;
+}
+.rv-sw-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: flex-end;
+  padding: 0 12px 0 4px;
+  flex: none;
 }
-.hl-state .spin {
+.rv-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  background: var(--bg-sunk);
+  visibility: hidden;
+  transition:
+    grid-template-rows var(--t-slow) var(--ease),
+    visibility 0s var(--t-slow);
+}
+.rv-fold > div {
+  min-height: 0;
+  overflow: hidden;
+}
+.rv-agent.open .rv-fold {
+  grid-template-rows: 1fr;
+  visibility: visible;
+  transition:
+    grid-template-rows var(--t-slow) var(--ease),
+    visibility 0s;
+}
+.rv-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  min-height: var(--ctl-xl);
+  padding: 12px 16px 12px 32px;
+  gap: 8px 24px;
+  font-weight: 500;
+  line-height: var(--lh-tight);
+}
+.rv-row .select {
+  max-width: 100%;
+  margin-left: auto;
+}
+.rv-row-label {
+  color: var(--fg-0);
+}
+.rv-scale {
+  row-gap: 12px;
+}
+.rv-slider-wrap {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+.rv-status-row {
+  gap: 10px 16px;
+}
+.rv-status-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.rv-hint {
+  margin: 12px 16px 0;
+  font-size: var(--fs-13);
   color: var(--fg-1);
-}
-/* On a narrow card, the action stays by the name and the status gets the full width. */
-@container (max-width: 400px) {
-  .hl-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: var(--sp-1) var(--sp-3);
-  }
-  .hl-head {
-    display: contents;
-  }
-  .hl-row .set-control {
-    grid-column: 2;
-    grid-row: 1;
-  }
-  .hl-row .set-text,
-  .hl-state {
-    grid-column: 1 / -1;
-  }
-}
-/* not installed: the row is a quiet fact, nothing to press */
-.hl-row.quiet .hl-name {
-  color: var(--fg-1);
-}
-.hl-row.quiet .hl-state {
-  color: var(--fg-2);
+  line-height: var(--lh-tight);
 }
 /* commands of other programs a person types in a terminal (`codex login`, `agy`) */
 .set-hint code {
@@ -6040,15 +6129,6 @@ body.card-drag.card-drag-no * {
 .set-hint a {
   color: var(--accent);
   text-underline-offset: 3px;
-}
-.hl-fixes {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 8px;
-}
-.hl-fixes .hl-off {
-  margin-left: auto;
 }
 /* the code of Codex's login to type on another device: big enough to read off the screen, selected by one tap */
 .hl-code {
@@ -6179,61 +6259,204 @@ body.card-drag.card-drag-no * {
   color: var(--fg-2);
 }
 
-/* «Второе мнение» next to «Готово»: the primary action takes the first row, the two secondary ones share the second
-   equally. Never narrower than their words (`min-width` stays `auto`): a row too narrow for both wraps them onto a row
-   each instead of cutting «Второе мнение» at its frame (T-087) */
+/* «Ревью» split button next to «Готово» (T-395): primary action on row 1, split button and «Готово» share row 2 */
 .panel-actions.with-review .btn.primary {
   flex: 1 1 100%;
 }
-.panel-actions.with-review > .btn.lg:not(.primary) {
+.panel-actions.with-review > .btn.lg:not(.primary),
+.panel-actions.with-review > .rv-launch {
   flex: 1 1 0;
 }
-/* the line of the second opinion under the buttons: how it goes, «Остановить» / «Разобрать» at its end */
-.review-line {
-  flex: 1 1 100%;
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
+.rv-launch {
+  display: inline-flex;
   min-width: 0;
-  padding-top: 4px;
+  border-radius: var(--r-md);
+  box-shadow: var(--raise);
+  background: var(--bg-ctl);
+  color: var(--fg-0);
+}
+.rv-launch button {
+  min-height: var(--ctl-lg);
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+  transition: background var(--t-fast) var(--ease);
+}
+.rv-launch button:hover:not(:disabled) {
+  background: var(--bg-ctl-hover);
+}
+.rv-launch button:active:not(:disabled) {
+  background: var(--bg-2);
+}
+.rv-launch button:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+.rv-quick {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 10px 0 12px;
+  border-radius: var(--r-md) 0 0 var(--r-md);
+}
+.rv-choose {
+  flex: none;
+  width: var(--ctl);
+  color: var(--fg-1);
+  border-left: 1px solid var(--line);
+  border-radius: 0 var(--r-md) var(--r-md) 0;
+}
+.btn.rv-stop {
+  color: var(--err);
+}
+.rv-panel-status {
+  flex: 1 1 100%;
+  padding-top: 2px;
   font-size: var(--fs-13);
   line-height: var(--lh-tight);
   color: var(--fg-1);
 }
-.rv-glyph {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 18px;
-  color: var(--fg-2);
+
+/* One-off review model chooser popover (<dialog class="rv-pop">) */
+.rv-pop {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: min(352px, calc(100vw - 24px));
+  max-width: none;
+  max-height: calc(100dvh - 24px);
+  padding: 6px;
+  overflow-y: auto;
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-float);
+  background: var(--bg-float);
+  color: var(--fg-0);
+  --bg-ctl: var(--bg-float-ctl);
+  --bg-ctl-hover: var(--bg-float-ctl-hover);
 }
-.review-line.running .rv-glyph {
+.rv-pop[open] {
+  animation: rv-pop-in var(--t-base) var(--ease);
+}
+.rv-pop::backdrop {
+  background: transparent;
+}
+@keyframes rv-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.rv-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px 4px 10px;
+}
+.rv-pop-head h3 {
+  margin: 0;
+  font-size: var(--fs-15);
+  font-weight: 600;
+}
+.rv-pop-list {
+  display: flex;
+  flex-direction: column;
+}
+.rv-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  min-height: var(--ctl-xl);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  font-weight: 500;
+}
+.rv-item:hover {
+  background: var(--fill-1);
+}
+.rv-item.blocked {
+  cursor: default;
   color: var(--fg-1);
 }
-.rv-text {
-  flex: 1;
+.rv-item.blocked:hover {
+  background: transparent;
+}
+.rv-item input {
+  appearance: none;
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  flex: none;
+  border: 1px solid var(--mark-line);
+  border-radius: 5px;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  cursor: inherit;
+}
+.rv-item input:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.rv-item input:checked::after {
+  content: '';
+  width: 8px;
+  height: 4px;
+  margin-top: -2px;
+  border: solid var(--accent-fg);
+  border-width: 0 0 2px 2px;
+  transform: rotate(-45deg);
+}
+.rv-item input:disabled {
+  opacity: 0.45;
+}
+.rv-item-text {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  overflow-wrap: anywhere;
 }
-/* the answers wait for you: the line is the thing to read */
-.review-line.pending .rv-main {
-  color: var(--fg-0);
-  font-weight: 500;
+.rv-item-text small {
+  margin-top: 2px;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+  font-weight: 400;
+  line-height: var(--lh-tight);
 }
-.rv-sub {
-  color: var(--fg-2);
-}
-.rv-sub.warn {
+.rv-item-text small.rv-warn {
   color: var(--warn);
 }
-.rv-act {
-  flex: none;
-  margin: -7px 0 -7px 4px;
+.rv-pop-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 6px 6px;
+}
+.rv-pop.phone {
+  --ctl: 44px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rv-fold,
+  .rv-summary > svg,
+  .rv-pop[open] {
+    transition: none;
+    animation: none;
+  }
 }
 
 /* ---------- «Роли агентов» (T-293, ui/design/roles.md): a role's row, its form, the context and the journal ------------- */

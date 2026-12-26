@@ -24,17 +24,16 @@ import { RELATION_LABEL, taskRef } from '../shared/labels.js';
 import { ANALYSIS_DIR, SESSION_ID_RE, type SessionFile, type Task } from '../shared/schema.js';
 import {
   listSessions,
-  readReview,
   readTask,
   recordsDir,
   releaseDir,
   removeLeftoverWorktreeDirs,
-  reviewDir,
   sessionPath,
   sessionsDir,
   taskExists,
   taskImagesDir,
   taskPath,
+  taskStartPath,
   tasksDir,
   worktreePath,
   worktreeTaskIds,
@@ -42,7 +41,7 @@ import {
 } from '../shared/store.js';
 import { cancelClose } from './close-request.js';
 import { mainCheckoutOf, refuse, rootForTask, sectionSpan, statusPhrase } from './common.js';
-import { LOCK_BUSY, gitPatient, mainBusyReason, mergeLockWaitMs, pidAlive, sessionLive, withMergeLock } from './merge.js';
+import { LOCK_BUSY, gitPatient, mainBusyReason, mergeLockWaitMs, sessionLive, withMergeLock } from './merge.js';
 import { isInside, samePath } from './repo.js';
 
 export interface DeleteResult {
@@ -177,8 +176,6 @@ export function deleteTask(root: string, id: string, opts: { json?: boolean } = 
   const sessionFiles: SessionFile[] = [...(hasWt ? listSessions(wt) : []), ...listSessions(main).filter((s) => s.task === id)];
   const now = Date.now();
   if (sessionFiles.some((s) => sessionLive(s, now))) refuse(json, [`${ref}: с ней работает сессия → закрой терминал задачи и повтори (с доски удаление закрывает её сессии само)`]);
-  const review = readReview(main, id);
-  if (review?.status === 'running' && typeof review.pid === 'number' && pidAlive(review.pid)) refuse(json, [`${ref}: идёт второе мнение → останови его и повтори (qed review ${id} --stop)`]);
 
   const repo = isRepo(main);
   const rel = (abs: string) => path.relative(main, abs).replace(/\\/g, '/');
@@ -212,7 +209,7 @@ export function deleteTask(root: string, id: string, opts: { json?: boolean } = 
       ...candidates,
       ...inMain.filter((e) => !e.closed).map((e) => rel(taskPath(main, e.card.id))),
       rel(taskImagesDir(main, id)),
-      ...[...filesOf(reviewDir(main), id), ...filesOf(releaseDir(main), id)].map(rel),
+      ...filesOf(releaseDir(main), id).map(rel),
     ];
     const tracked = repo ? new Set(git(['ls-files', '--', ...touched], main).stdout.split(/\r?\n/).filter(Boolean)) : new Set<string>();
     const toCommit = candidates.filter((p) => tracked.has(p));
@@ -271,8 +268,9 @@ export function deleteTask(root: string, id: string, opts: { json?: boolean } = 
     removePlan(main, id);
     removeTold(main, id);
     removeFile(path.join(sessionsDir(main), 'resolutions', id));
+    removeFile(taskStartPath(main, id));
     removeFile(taskImagesDir(main, id));
-    for (const f of [...filesOf(reviewDir(main), id), ...filesOf(releaseDir(main), id)]) removeFile(f);
+    for (const f of filesOf(releaseDir(main), id)) removeFile(f);
     // the card last: until it goes, the board shows the task and a repeat finishes what broke off
     for (const f of own) fs.rmSync(f, { force: true });
     removeLeftoverWorktreeDirs(main);

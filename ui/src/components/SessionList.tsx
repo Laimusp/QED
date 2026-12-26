@@ -23,7 +23,7 @@ import { dropdownMenuPlace } from '../lib/menu';
 import { motionEase, motionMs, parseTranslate, planVerticalFlip, type FlipItemInput } from '../lib/motion';
 import { moveItem, withPins } from '../lib/projects';
 import { SESSIONS_ORDERS, clampSessListWidth, movableRow, moveWaitText, sessionBlocks, type SessBlock, type SessRow } from '../lib/sessionlist';
-import { ageText, reviewOf, reviewWaitTitle, reviewWho, shownLabel, shownSince, shownState } from '../lib/sessionstate';
+import { ageText, shownLabel, shownSince, shownState } from '../lib/sessionstate';
 import { askText, chatTitle } from '../lib/text';
 import { activateTab, isLive, sessionsById, setSessListWidth, setSessionsAll, setSessionsOrder, tasksById, useStore } from '../store';
 import { terminals } from '../terminals';
@@ -56,7 +56,6 @@ export function SessionList() {
   const dock = useStore((s) => s.dock);
   const sessions = useStore((s) => s.sessions);
   const tasks = useStore((s) => s.tasks);
-  const reviews = useStore((s) => s.reviews);
   const mergeWaits = useStore((s) => s.mergeWaits);
   const releases = useStore((s) => s.releases);
   const merging = useStore((s) => s.merging);
@@ -93,7 +92,6 @@ export function SessionList() {
         tabs: dock.tabs,
         sessions: sessionsById(sessions),
         tasks: tasksById(tasks),
-        reviews,
         mergeWaits,
         releases,
         merging,
@@ -105,7 +103,7 @@ export function SessionList() {
         looseDrop: liftedChat !== null && !liftedChat.loose,
         sessionOrder,
       }),
-    [order, all, dock.tabs, sessions, tasks, reviews, mergeWaits, releases, merging, away, projects, repo, liftedChat, sessionOrder],
+    [order, all, dock.tabs, sessions, tasks, mergeWaits, releases, merging, away, projects, repo, liftedChat, sessionOrder],
   );
   // signature of real rows (ignores the temporary empty «Без проекта» group mounted during a chat drag)
   const orderSig = list.blocks
@@ -261,26 +259,23 @@ function Row({ r, on, flash, named, now, hint, grab, step, swallowed }: RowProps
   const waits = r.shown === 'waiting' || r.shown === 'needs_input';
   const state = !s
     ? ''
-    : r.shown === 'review' && r.review
-      ? reviewWho(r.review, now, agentWho(agentOf(s)))
-      : waits
-        ? askText(s.last_ask) || SESSION_STATE_LABEL[s.state]
-        : r.live
-          ? shownLabel(s, r.review, r.hold)
-          : s.state === 'crashed'
-            ? SESSION_STATE_LABEL.crashed
-            : SESSION_STATE_LABEL.ended;
+    : waits
+      ? askText(s.last_ask) || SESSION_STATE_LABEL[s.state]
+      : r.live
+        ? shownLabel(s, r.hold)
+        : s.state === 'crashed'
+          ? SESSION_STATE_LABEL.crashed
+          : SESSION_STATE_LABEL.ended;
   // a move waiting for Claude (T-205) says where the chat goes — not over Claude's question
   const said = r.move && !waits ? moveWaitText(r.move, agentWho(agentOf(s))) : state;
   const what = said && named ? `${r.project} · ${said}` : said;
-  const since = s ? shownSince(s, r.shown, r.review, r.hold) : null;
+  const since = s ? shownSince(s, r.shown, r.hold) : null;
   const age = since !== null ? ageText(now - since) : '';
   const who = chat ?? `${s?.task ?? r.id}${r.title ? ` «${r.title}»` : ''}`;
-  const glyphTitle = r.shown === 'review' && r.review ? reviewWaitTitle(r.review, now) : undefined;
   const line = (
     <>
       <span className="sess-line">
-        <IcState state={r.shown} title={glyphTitle ?? agentGlyphTitle(s, r.shown, r.hold)} />
+        <IcState state={r.shown} title={agentGlyphTitle(s, r.shown, r.hold)} />
         {chat !== null ? (
           <>
             <span className="sess-name">{chat}</span>
@@ -1097,7 +1092,6 @@ function WidthHandle({ width }: { width: number }) {
 export function SessionTitle({ sessionId }: { sessionId: string }) {
   const s = useStore((st) => sessionsById(st.sessions).get(sessionId));
   const t = useStore((st) => (s?.task ? tasksById(st.tasks).get(s.task) : undefined));
-  const run = useStore((st) => (s ? reviewOf(s, st.reviews) : undefined));
   const mergeWait = useStore((st) => (s?.task ? st.mergeWaits.get(s.task) : undefined));
   const release = useStore((st) => (s?.task ? st.releases.get(s.task) : undefined));
   const mergeStarted = useStore((st) => (s?.task ? st.merging.get(s.task) : undefined));
@@ -1108,9 +1102,9 @@ export function SessionTitle({ sessionId }: { sessionId: string }) {
       ? { task: t, mergeWait, release, ...(mergeStarted !== undefined ? { merging: true, mergeStarted } : {}), ...(releaseMode ? { releaseMode } : {}) }
       : undefined;
   const live = isLive(s);
-  const st = live ? shownState(s, run, hold) : s.state === 'crashed' ? 'crashed' : 'ended';
+  const st = live ? shownState(s, hold) : s.state === 'crashed' ? 'crashed' : 'ended';
   return (
-    <span className="sess-now" title={`${s.task ? `${s.task}${t ? ` «${t.title}»` : ''}` : chatTitle(s)} · ${live ? shownLabel(s, run, hold) : SESSION_STATE_LABEL[s.state]}`}>
+    <span className="sess-now" title={`${s.task ? `${s.task}${t ? ` «${t.title}»` : ''}` : chatTitle(s)} · ${live ? shownLabel(s, hold) : SESSION_STATE_LABEL[s.state]}`}>
       <IcState state={st} title={agentGlyphTitle(s, st, hold)} />
       {s.task ? (
         <>

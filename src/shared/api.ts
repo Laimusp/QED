@@ -2,8 +2,8 @@
  * HTTP/WS contract between `qed serve` (src/server) and the UI (ui/). SPEC §«HTTP/WS API».
  * From src/ the UI imports only this file and labels.ts (both at runtime) plus schema types.
  */
-import type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, MergeState, QedConfig, RecordStatus, ReleaseConfig, ReleaseMode, ReleaseRun, ReviewRun, SessionState, Task, TaskKind, TaskStatus } from './schema.js';
-export type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, MergeState, QedConfig, RecordStatus, ReleaseConfig, ReleaseMode, ReleaseRun, ReviewRun, SessionState, Task, TaskKind, TaskStatus };
+import type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, MergeState, QedConfig, RecordStatus, ReleaseConfig, ReleaseMode, ReleaseRun, SessionState, Task, TaskKind, TaskStatus } from './schema.js';
+export type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, MergeState, QedConfig, RecordStatus, ReleaseConfig, ReleaseMode, ReleaseRun, SessionState, Task, TaskKind, TaskStatus };
 export {
   DEFAULT_VOICE_HOTKEY,
   VOICE_HOTKEY_OFF,
@@ -53,9 +53,8 @@ export {
 } from './voice-chunking.js';
 
 /**
- * Models QED runs for the second opinion through the program's own login (T-072): Codex, Antigravity and, since T-241,
- * Claude Code itself — a clean `claude -p` that sees only the snapshot, for a board whose main agent is Codex. Here,
- * not in schema.ts: the UI takes this file at runtime, and schema.ts would bring `yaml` along.
+ * Models QED runs for review through the program's own login: Codex, Antigravity and Claude Code.
+ * Here, not in schema.ts: the UI takes this file at runtime, and schema.ts would bring `yaml` along.
  */
 export const HELPER_IDS = ['codex', 'antigravity', 'claude'] as const;
 export type HelperId = (typeof HELPER_IDS)[number];
@@ -152,8 +151,8 @@ export const ROUTES = {
   deviceJobs: '/api/device-jobs', // POST DeviceJobRequest → DeviceJobStatus at once (waiting); /api/device-jobs/:id GET ?wait=1 → DeviceJobStatus once the job ends or after DEVICE_JOB_WAIT_MS (PC, `qed device`)
   deviceAgents: '/api/device-agents', // GET ?session= → DeviceAgentsResponse (PC, `qed device list`)
   // /api/sessions/:id/origin GET → SessionOriginResponse: where the person's last message to the session came from (PC, `qed hook`)
-  // ---- other models: Codex and Antigravity (T-072, SPEC §«Интерфейс» «Другие модели») ----
-  helpers: '/api/helpers', // GET → HelpersResponse (no network: programs found, the last check); /api/helpers/:id PATCH HelperPatchRequest → HelperInfo
+  // ---- other models & review: Codex, Antigravity and Claude Code (SPEC §«Интерфейс» «Ревью») ----
+  helpers: '/api/helpers', // GET [?check=1] → HelpersResponse (programs found, last check; check=1 also checks installed logins without enabling); /api/helpers/:id PATCH HelperPatchRequest → HelperInfo
   // /api/helpers/:id/connect POST → HelperInfo: enabled + the login checked now («Подключить», «Проверить снова»)
   // /api/helpers/codex/login POST HelperLoginRequest → HelperInfo with `login` (Codex's own login in the browser); DELETE → cancels it
   helperLimits: '/api/helpers/limits', // GET → HelperLimitsResponse (connected models only); ?refresh=1 — now (at most once per LIMITS_REFRESH_MIN_MS)
@@ -163,7 +162,7 @@ export const ROUTES = {
   voiceModels: '/api/voice/models', // GET → VoiceModelsResponse: OpenRouter's models of speech to text
   voiceTranscribe: '/api/voice/transcribe', // POST the recording (audio/*) [?id=] → TranscribeResponse
   voiceChunkEvent: '/api/voice/chunk-event', // POST VoiceChunkLogEvent → { ok: true }: chunking diagnostics to server.log without text/audio (T-388)
-  // /api/tasks/:id/review POST ReviewRequest → 202 ReviewRun («Второе мнение»; `after` — after the work: `queued`); DELETE → ReviewRun («Остановить», an order — cancelled)
+  // /api/tasks/:id/review POST ReviewRequest → 202 ReviewStartResponse («Ревью» on live subagents: queued automatically if task session is busy, else running); DELETE → { ok: true } («Отменить» / «Остановить»)
   // ---- commands of the project's config.yaml allowed on this PC (T-185, src/shared/trust.ts) ----
   trust: '/api/trust', // POST TrustRequest → TrustResponse (PC): the commands of the open project the person allowed
   // ---- work activity tracker & Discord Rich Presence (T-316) ----
@@ -246,6 +245,17 @@ export interface RecordSummary {
  * `'turn'` — the session is in or just finished a closing turn (before `endClosedSession` closes it).
  */
 export type SessionClosing = 'turn' | 'bg';
+
+/**
+ * Runtime-only live review state attached to a task's session (T-395):
+ * `'queued'` — ordered while the task agent is busy and will start automatically when the turn finishes;
+ * `'running'` — live read-only reviewer subagents are currently inspecting the task.
+ * Not written into the session file.
+ */
+export interface SessionReviewState {
+  state: 'queued' | 'running';
+  agents: HelperId[];
+}
 
 /** A closed task whose branch is actively being merged or running merge checks right now (T-378). */
 export interface ActiveMergeEntry {
@@ -382,6 +392,11 @@ export interface SessionInfo {
    * without hiding manually opened sessions on already-closed tasks. Not written into the session file.
    */
   closing?: SessionClosing;
+  /**
+   * Runtime-only live review state of this task's session (T-395): queued to start automatically when the agent finishes
+   * its current turn, or running live read-only reviewer subagents right now. Not written into the session file.
+   */
+  review?: SessionReviewState;
 }
 
 /**
@@ -410,17 +425,13 @@ export interface SessionPermission {
  * `repo` — the main checkout of its project (what POST /api/repos takes); `repo_name` — its name, the only mark of a
  * project on the board (no colour, no letter — ui/DESIGN.md): the person's own (`ProjectPrefs.names`, T-076), else the
  * folder's; `title` — its task's title in that project ('' — a chat, or the card is gone).
- * `kind` — `analysis` when its task is one (the letter «А» of its row, T-180); `review` — its task's second opinion
- * while it holds the session (`reviewHolds`: the models look or their answers are about to be typed in) — the board
- * shows «ждёт второе мнение» and does not call (`waitsForReview`); both absent — none, or a server older than T-180.
- * The board gets the second opinions of the open project's tasks only (`AppState.reviews`): this is how it knows them here.
+ * `kind` — `analysis` when its task is one (the letter «А» of its row, T-180); absent — none, or a server older than T-180.
  */
 export interface AwaySession extends SessionInfo {
   repo: string;
   repo_name: string;
   title: string;
   kind?: TaskKind;
-  review?: ReviewRun;
   /** status and merge state of its task's effective card in that project (T-365): tells «ждёт слияния» across projects */
   task_status?: TaskStatus;
   merge?: MergeState;
@@ -522,12 +533,7 @@ export interface AppState {
    * the card in «Готово» says «выложено», «не выложено» or that it is going; a project without releases — []
    */
   releases?: ReleaseRun[];
-  /**
-   * the last second opinion of each task of the open project (`.qed/review/T-NNN.json` of its main checkout, T-072):
-   * the card and the panel show it going, its counts and Claude's outcome; none — [] (absent on older servers)
-   */
-  reviews?: ReviewRun[];
-  /** the models of the second opinion as the server knows them now (HELPER_IDS order; no network to build it); absent on older servers */
+  /** the models available for review as the server knows them now (HELPER_IDS order; no network to build it); absent on older servers */
   helpers?: HelperInfo[];
   /**
    * the pictures of the open project's tasks (`.qed/images/T-NNN/` of its main checkout, not in git; T-094): a task
@@ -2737,7 +2743,9 @@ export interface HelperLogin {
 export interface HelperInfo {
   id: HelperId;
   state: HelperState;
-  /** `helpers.<id>.enabled` of ~/.qed/settings.json: the person pressed «Подключить» (and not «Отключить» after it) */
+  /** Last known login check state even when `enabled` is false (and `state` is `'off'`); absent until checked (T-395) */
+  auth_state?: Extract<HelperState, 'ready' | 'no-login' | 'api-key' | 'blocked' | 'failed'>;
+  /** `helpers.<id>.enabled` of ~/.qed/settings.json: whether this model participates in review by default */
   enabled: boolean;
   /** the program's version as it prints it (`codex-cli 0.154.0` → `0.154.0`); '' — unknown or not installed */
   version: string;
@@ -2748,21 +2756,15 @@ export interface HelperInfo {
   /** `failed`, `blocked`, `no-login`, a lapsed login: one line for a person (Russian, «что не так → что сделать») */
   problem?: string;
   /**
-   * Antigravity: the model the second opinion runs (`helpers.antigravity.model`); null — the strongest `agy models` lists.
-   * Claude (T-241): `helpers.claude.model` — a model of Claude Code's own list; null — Claude Code's default.
+   * Review model (`helpers.<id>.model`): Antigravity — a family or whole id from `agy models` (null — strongest);
+   * Codex — a model from Codex's list (null — its config.toml); Claude — a model from Claude Code's list (null — default).
    */
   model?: string | null;
   /**
-   * T-243: the level of Claude (`helpers.claude.effort`, an `EffortLevel`) and of Codex (`helpers.codex.effort`, a
-   * `CodexEffort`) in the second opinion; T-251: of Antigravity (`helpers.antigravity.effort`, an `AgyEffort` of the
-   * chosen family); null — the model's own; absent — an older server
+   * Review reasoning/thinking effort (`helpers.<id>.effort`): Claude `EffortLevel`, Codex `CodexEffort`,
+   * Antigravity `AgyEffort`; null — the model's own default; absent — an older server.
    */
   effort?: string | null;
-  /**
-   * Codex: the second opinion runs it with full access (`-s danger-full-access`, `helpers.codex.full_access`) — the
-   * person switched it on; false — read-only (`-s read-only`, T-185); absent — an older server
-   */
-  full_access?: boolean;
   /** Antigravity: the models `agy models` listed at the last check, as it names them; absent — not read */
   models?: string[];
   /** Codex: the login started from the board is going — open `url` (and type `code`); gone when it ends */
@@ -2777,14 +2779,12 @@ export interface HelpersResponse {
 }
 
 /**
- * PATCH /api/helpers/:id — «Отключить» (`enabled: false`), the model of Antigravity (null — the strongest), of Claude and
- * Codex (T-243), their level (`effort`: Claude's `EffortLevel`, Codex's `CodexEffort`; null — the model's own), Codex's full access.
+ * PATCH /api/helpers/:id — toggle default participation (`enabled`), set review model (`model`), or set review effort (`effort`).
  */
 export interface HelperPatchRequest {
   enabled?: boolean;
   model?: string | null;
   effort?: string | null;
-  full_access?: boolean;
 }
 
 /** POST /api/helpers/codex/login: `device` — a code to type on any device (a phone has no browser of the PC). */
@@ -2839,26 +2839,24 @@ export interface HelperLimitsResponse {
 /** The server asks each provider this often while the model is connected (as for Claude, LIMITS_TTL_MS). */
 export const HELPER_LIMITS_TTL_MS = LIMITS_TTL_MS;
 
-// ---------- second opinion (T-072): Codex and Antigravity review the task's changes ---------------------
+// ---------- review on live subagents (T-395) -----------------------------------------------------------
 
-/** POST /api/tasks/:id/review — body optional; `repo` — the project it is about (as LinkTaskRequest: another open → 409). */
+/** POST /api/tasks/:id/review — body optional; `repo` — project root; `agents` — one-off override (defaults to enabled helpers). */
 export interface ReviewRequest {
   repo?: string;
-  /** 2 — the second round after a fixed blocker (`qed review T-NNN --round 2` from the session); absent — a new review */
-  round?: 2;
-  /**
-   * true — after the work (T-203: «Второе мнение» on the board, `qed review T-NNN --after`): Claude of the
-   * task is still at it (`atWork`) → the answer is the order (`queued`), the server starts it once Claude offers to
-   * close the task (`endsWork`); the work is over or there is no session → it starts at once. An order already placed
-   * is the answer as it is. Round 1 only.
-   */
-  after?: boolean;
+  agents?: HelperId[];
 }
 
-/** Skill the server types into the task's live session when the answers are in: `/qed-review T-NNN`. */
+/** 202 response of POST /api/tasks/:id/review. */
+export interface ReviewStartResponse {
+  state: 'queued' | 'running';
+  agents: HelperId[];
+  /** Live child subagents spawned immediately when `state === 'running'`. */
+  children?: Array<{ agent: HelperId; session_id: string }>;
+}
+
+/** Skill the server types into the task's live session when the review subagents finish: `/qed-review T-NNN`. */
 export const SKILL_REVIEW = 'qed-review';
-/** One model's time limit (D-2026-10-26-T070): Codex 20 min, agy 25 min, Claude 20 min — then its process tree is killed. */
-export const REVIEW_TIMEOUT_MS: Record<HelperId, number> = { codex: 20 * 60_000, antigravity: 25 * 60_000, claude: 20 * 60_000 };
 
 // ---------- the server process: QED.exe, `qed stop`, «Выключить сервер» on the board -------------------
 
@@ -4193,8 +4191,6 @@ export type ServerMessage =
   | { type: 'release'; task: string; release: ReleaseRun | null }
   /** tasks of the open project actively merging or running merge checks changed (T-378) */
   | { type: 'merging'; tasks: ActiveMergeEntry[] }
-  /** the second opinion of a task of the open project changed (T-072): `review` null — its state file is gone */
-  | { type: 'review'; task: string; review: ReviewRun | null }
   /** the pictures of a task of the open project (T-094): its file names in order; [] — none */
   | { type: 'task-images'; task: string; files: string[] }
   /** Codex / Antigravity changed: connected, a check ended, a login from the board went through (T-072) */

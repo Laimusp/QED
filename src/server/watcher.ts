@@ -1,16 +1,16 @@
 /**
  * chokidar watcher over `.qed/{tasks,decisions,sessions}` of the main checkout and of every task worktree,
  * `.qed/wt` itself to notice worktrees appearing/disappearing, `.qed/config.yaml` of the main checkout
- * (parallel.mode / ai.* / release take effect without a restart), `.qed/release/` of the main checkout (the state of
- * the releases after closings, T-067) and `.qed/review/` of it (the second opinion, T-072: its `.json` states only).
+ * (parallel.mode / ai.* / release take effect without a restart), and `.qed/release/` of the main checkout (the state of
+ * the releases after closings, T-067).
  * Atomic temp files (`*.tmp-*`) are ignored.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { watch, type FSWatcher } from 'chokidar';
-import { QED_DIR, configPath, recordsDir, releaseDir, reviewDir, sessionsDir, tasksDir, worktreesDir } from '../shared/store.js';
+import { QED_DIR, configPath, recordsDir, releaseDir, sessionsDir, tasksDir, worktreesDir } from '../shared/store.js';
 
-export type WatchKind = 'task' | 'record' | 'session' | 'worktree' | 'config' | 'release' | 'review' | 'close';
+export type WatchKind = 'task' | 'record' | 'session' | 'worktree' | 'config' | 'release' | 'close';
 export type WatchEventName = 'add' | 'change' | 'unlink' | 'addDir' | 'unlinkDir';
 
 export interface WatchEvent {
@@ -132,13 +132,6 @@ export function startWatcher(root: string, onEvent: (e: WatchEvent) => void, log
     dirs.set(norm(rel), { kind: 'release', checkout: root, dir: rel });
     watcher.add(rel);
   }
-  // the second opinion runs for the main checkout too (T-072): its states, not its answers and task files
-  const rev = reviewDir(root);
-  ensureDir(rev);
-  if (fs.existsSync(rev)) {
-    dirs.set(norm(rev), { kind: 'review', checkout: root, dir: rev });
-    watcher.add(rev);
-  }
   if (fs.existsSync(cfg)) watcher.add(cfg);
   dirs.set(norm(wtDir), { kind: 'worktree', checkout: root, dir: wtDir });
   if (fs.existsSync(wtDir)) {
@@ -186,7 +179,7 @@ export function startWatcher(root: string, onEvent: (e: WatchEvent) => void, log
     }
     if (event === 'addDir' || event === 'unlinkDir') return;
     const ext = path.extname(abs).toLowerCase();
-    const json = hit.kind === 'session' || hit.kind === 'release' || hit.kind === 'review' || hit.kind === 'close';
+    const json = hit.kind === 'session' || hit.kind === 'release' || hit.kind === 'close';
     if (json ? ext !== '.json' : ext !== '.md') return;
     onEvent({ kind: hit.kind, event: event as WatchEventName, path: abs, checkout: hit.checkout });
   });

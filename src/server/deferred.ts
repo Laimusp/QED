@@ -16,7 +16,7 @@
 import { shorten, taskRef } from '../shared/labels.js';
 import type { Task } from '../shared/schema.js';
 import { startAtFull, startAtMs } from '../shared/startat.js';
-import type { PushNotice } from './review/service.js';
+import type { PushNotice } from './remote/notifier.js';
 import { rootKey } from './state.js';
 
 /** How often the cards are looked at: a task starts no later than this past its time. */

@@ -65,9 +65,6 @@ import type {
   RecordStatus,
   ReleaseMode,
   ReleaseStatus,
-  ReviewHelperStatus,
-  ReviewSeverity,
-  ReviewStatus,
   SessionState,
   TaskFrontmatter,
   TaskKind,
@@ -382,11 +379,6 @@ export function sessionAsleep(s: { state: SessionState; asleep?: string }): bool
 }
 
 /**
- * Сессия ждёт только второе мнение своей задачи (T-180, `waitsForReview` в schema.ts): Claude кончил ход, ничего не
- * спросив, а модели смотрят правки — ход за сервером. Состояние показа, не сессии: не зовёт.
- */
-export const REVIEW_WAIT_LABEL = 'ждёт второе мнение';
-/**
  * Сессия закрытой задачи ждёт в автоматической очереди слияния без препятствий и вопросов (T-365, `waitsForMerge`):
  * сиреневый знак сходящихся веток, не зовёт.
  */
@@ -421,7 +413,7 @@ export const SESSIONS_ORDER_LABEL = { state: 'по состоянию', project:
 export type SessionsOrder = keyof typeof SESSIONS_ORDER_LABEL;
 
 /** Группы списка «Сессии» в порядке «по состоянию» (T-180), сверху вниз; пустой группы нет. */
-export const SESSIONS_GROUP_LABEL = { calls: 'Ждут тебя', review: 'Второе мнение', work: 'Работают', still: 'Стоят' } as const;
+export const SESSIONS_GROUP_LABEL = { calls: 'Ждут тебя', work: 'Работают', still: 'Стоят' } as const;
 export type SessionsGroup = keyof typeof SESSIONS_GROUP_LABEL;
 
 /** Основной агент сессий (T-229, T-249, `AgentKind`): выбор в настройках и пометка сессии не на Claude Code. */
@@ -801,35 +793,8 @@ export const HELPER_LIMITS_PROBLEM_LABEL: Record<HelperLimitsProblem, string> = 
   expired: 'вход Claude Code истёк → напиши что-нибудь в любой сессии Claude: он обновит вход, и цифры вернутся',
 };
 
-/** Кнопка и заголовок: проверка правок задачи моделями других компаний. */
-export const REVIEW_LABEL = 'Второе мнение';
-
-/** Состояние второго мнения — после «Второе мнение: …». */
-export const REVIEW_STATUS_LABEL: Record<ReviewStatus, string> = {
-  queued: 'после работы агента',
-  running: 'смотрят…',
-  ok: 'ответили',
-  failed: 'ответа нет',
-  stopped: 'остановлено',
-};
-
-/** Модель во втором мнении — после названия: «Codex смотрит · 3 мин». */
-export const REVIEW_HELPER_STATUS_LABEL: Record<ReviewHelperStatus, string> = {
-  waiting: 'ждёт очереди',
-  running: 'смотрит',
-  ok: 'ответил',
-  failed: 'не ответил',
-  skipped: 'пропущен',
-  stopped: 'остановлен',
-};
-
-/** Серьёзность замечания — формы для `plural`: «2 серьёзных, 5 мелких». */
-export const REVIEW_SEVERITY_FORMS: Record<ReviewSeverity, readonly [string, string, string]> = {
-  blocker: ['блокирующее', 'блокирующих', 'блокирующих'],
-  major: ['серьёзное', 'серьёзных', 'серьёзных'],
-  minor: ['мелкое', 'мелких', 'мелких'],
-  nit: ['придирка', 'придирки', 'придирок'],
-};
+/** Кнопка и заголовок: проверка правок задачи живыми субагентами (T-395). */
+export const REVIEW_LABEL = 'Ревью';
 
 // ---------- настройки ---------------------------------------------------------
 
@@ -1171,7 +1136,7 @@ export function formatWorkDuration(ms: number): string {
 export const BUILTIN_SKILL_LABEL: Record<BuiltinSkillName, string> = {
   'qed-task': 'Старт и ведение задач',
   'qed-done': 'Закрытие задач',
-  'qed-review': 'Второе мнение',
+  'qed-review': 'Ревью',
   'qed-release': 'Выкладка проекта',
   'qed-visual': 'Макеты и HTML-отчёты',
   'qed-notify': 'Уведомления на телефон',
@@ -1184,7 +1149,7 @@ export const BUILTIN_SKILL_LABEL: Record<BuiltinSkillName, string> = {
 export const BUILTIN_SKILL_HINT: Record<BuiltinSkillName, string> = {
   'qed-task': 'Открытие карточки, опоры и сводка на старте',
   'qed-done': 'Запись решения, слияние ветки и кнопка «Готово»',
-  'qed-review': 'Разбор замечаний других моделей',
+  'qed-review': 'Проверка правок задачи живыми субагентами',
   'qed-release': 'Настройка выкладки после слияния ветки',
   'qed-visual': 'Схемы, интервью и адаптивные HTML-файлы',
   'qed-notify': 'Сообщения от агента на привязанные устройства',

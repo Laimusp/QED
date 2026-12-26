@@ -56,7 +56,6 @@ const STATE_DELTA_TYPES = new Set<ServerMessage['type']>([
   'session-order',
   'link-result',
   'release',
-  'review',
   'task-images',
   'helpers',
   'helper-limits',

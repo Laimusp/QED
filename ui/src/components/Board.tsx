@@ -105,7 +105,6 @@ export function Board() {
   const plans = useStore((s) => s.plans);
   const crossings = useStore((s) => s.crossings);
   const fixing = useStore((s) => s.fixing);
-  const reviews = useStore((s) => s.reviews);
   const images = useStore((s) => s.images);
   const linkErrors = useStore((s) => s.linkErrors);
   const selected = useStore((s) => s.selected);
@@ -263,10 +262,9 @@ export function Board() {
   const renderCards = (list: Task[]) =>
     list.map((t) => {
       const s = sByTask.get(t.id) ?? null;
-      const review = reviews.get(t.id) ?? null;
       const closed = t.status === 'done' || t.status === 'dropped';
-      // closed cards without an active session/review stay out of the 1 s / 30 s clock so React.memo skips them
-      const cardNow = closed && (!s || !isLive(s)) && review?.status !== 'running' ? undefined : now;
+      // closed cards without an active session stay out of the 1 s / 30 s clock so React.memo skips them
+      const cardNow = closed && (!s || !isLive(s)) ? undefined : now;
       const dragged = drag?.id === t.id ? (overRule?.ok ? 'away' : 'origin') : null;
       const open = t.status === 'backlog' || t.status === 'doing' ? openDeps(t, byId) : [];
       const conflicts = t.link_conflicts ?? [];
@@ -286,7 +284,6 @@ export function Board() {
           mergeStarted={merging.get(t.id)}
           releaseMode={releaseMode}
           {...workBeside(t, plans.get(t.id), crossings.get(t.id), fixing.get(t.id), (id) => byId.get(id)?.title)}
-          review={review}
           images={images.get(t.id)?.length ?? 0}
           linkError={linkErrors.get(t.id) ?? null}
           attention={!!s && attention.has(s.session_id)}

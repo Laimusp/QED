@@ -8,7 +8,6 @@ import {
   RECORD_STATUS_LABEL,
   RELEASE_DONE_SESSION_LABEL,
   RELEASE_WAIT_SESSION_LABEL,
-  REVIEW_WAIT_LABEL,
   SESSION_STATE_LABEL,
   TASK_CLOSED_SESSION_LABEL,
   TASK_STATUS_LABEL,
@@ -99,21 +98,19 @@ export function nodeTitle(n: { id: string; kind: 'task' | 'record'; label: strin
   const head = taskRef(n.id, n.label, 60);
   if (n.kind === 'record') return `${head} — ${label(RECORD_STATUS_LABEL, n.status)}`;
   const live =
-    n.live === 'review'
-      ? REVIEW_WAIT_LABEL
-      : n.live === 'merge'
-        ? MERGE_WAIT_SESSION_LABEL
-        : n.live === 'merging'
-          ? MERGE_ACTIVE_SESSION_LABEL
-          : n.live === 'release'
-            ? RELEASE_WAIT_SESSION_LABEL
-            : n.live === 'released'
-              ? RELEASE_DONE_SESSION_LABEL
-              : n.live === 'closed'
-                ? TASK_CLOSED_SESSION_LABEL
-                : n.live === 'running'
-                  ? sessionStateLabel({ state: 'running', agent: n.agent })
-                  : label(SESSION_STATE_LABEL, n.live);
+    n.live === 'merge'
+      ? MERGE_WAIT_SESSION_LABEL
+      : n.live === 'merging'
+        ? MERGE_ACTIVE_SESSION_LABEL
+        : n.live === 'release'
+          ? RELEASE_WAIT_SESSION_LABEL
+          : n.live === 'released'
+            ? RELEASE_DONE_SESSION_LABEL
+            : n.live === 'closed'
+              ? TASK_CLOSED_SESSION_LABEL
+              : n.live === 'running'
+                ? sessionStateLabel({ state: 'running', agent: n.agent })
+                : label(SESSION_STATE_LABEL, n.live);
   return `${head} — ${label(TASK_STATUS_LABEL, n.status)}${live ? `, ${live}` : ''}`;
 }
 

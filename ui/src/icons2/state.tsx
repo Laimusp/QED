@@ -13,16 +13,14 @@ import { IcStateIdle } from './state-idle';
 import { IcStateMerge } from './state-merge';
 import { IcStateNeedsInput } from './state-needs-input';
 import { IcStateRelease } from './state-release';
-import { IcStateReview } from './state-review';
 import { IcStateRunning } from './state-running';
 import { IcStateStarting } from './state-starting';
 import { IcStateWaiting } from './state-waiting';
 
 /**
- * Mirrors SessionState from src/shared/api.ts plus display-only non-calling states (`review` — «ждёт второе мнение»,
- * T-180; `merge` — «ждёт слияния», `merging` — «идёт слияние», `release` — «идёт выкладка», `released` — «выкладка
- * завершена», `closed` — «задача закрыта», T-365, T-378) and `null` (no session); kept local so icons2 stays
- * dependency-free.
+ * Mirrors SessionState from src/shared/api.ts plus display-only non-calling states (`merge` — «ждёт слияния»,
+ * `merging` — «идёт слияние», `release` — «идёт выкладка», `released` — «выкладка завершена»,
+ * `closed` — «задача закрыта», T-365, T-378) and `null` (no session); kept local so icons2 stays dependency-free.
  */
 export type SessionGlyphState =
   | 'running'
@@ -30,7 +28,6 @@ export type SessionGlyphState =
   | 'background'
   | 'limit'
   | 'needs_input'
-  | 'review'
   | 'merge'
   | 'merging'
   | 'release'
@@ -43,7 +40,7 @@ export type SessionGlyphState =
   | undefined;
 
 /**
- * Default tooltip: word for word `SESSION_STATE_LABEL` of src/shared/labels.ts, plus `review`, `merge`, `merging`,
+ * Default tooltip: word for word `SESSION_STATE_LABEL` of src/shared/labels.ts, plus `merge`, `merging`,
  * `release`, `released`, `closed` (copied, not imported; lib/text.test.ts compares).
  */
 export const STATE_GLYPH_LABEL: Record<NonNullable<SessionGlyphState>, string> = {
@@ -53,7 +50,6 @@ export const STATE_GLYPH_LABEL: Record<NonNullable<SessionGlyphState>, string> =
   background: 'ждёт фоновую работу',
   limit: 'кончился лимит',
   needs_input: 'нужен твой ответ',
-  review: 'ждёт второе мнение',
   merge: 'ждёт слияния',
   merging: 'идёт слияние',
   release: 'идёт выкладка',
@@ -71,8 +67,6 @@ const MAP: Record<NonNullable<SessionGlyphState>, { C: (p: IconProps) => ReactEl
   // the stop on the limit (T-100): the gauge of Claude's limits, at the colour of a spent window
   limit: { C: IcGauge, cls: 'st-err' },
   needs_input: { C: IcStateNeedsInput, cls: 'st-warn ic-pulse' },
-  // the models look, the session waits for them (T-180): the accent of the machine's own work — it calls nobody
-  review: { C: IcStateReview, cls: 'st-accent' },
   // closed task waits in the automatic merge queue or is actively merging (T-365, T-378): static lilac branches — calls nobody
   merge: { C: IcStateMerge, cls: 'st-merge' },
   merging: { C: IcStateMerge, cls: 'st-merge' },

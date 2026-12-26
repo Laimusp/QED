@@ -4,8 +4,7 @@
  * antigravity-cli`; a print run (`agy -p` — it knows no such flags, checked on agy 1.5.14) gets HOME and USERPROFILE =
  * `agyMainHome()` and so finds the same `<HOME>/.gemini/antigravity-cli`: the background work goes on with the
  * conversations of the main sessions. HOME and USERPROFILE of the main session itself stay the person's own — the
- * agent's commands (git, ssh, npm) see the real profile; only agy's own data moves. The second opinion's profile
- * (`~/.qed/agy-profile`, src/server/helpers/agy.ts) is another one — they are never mixed.
+ * agent's commands (git, ssh, npm) see the real profile; only agy's own data moves.
  *
  * The layout (agy 1.5.14, `agy acp --gemini-dir G --app-data-dir antigravity-cli` writes `G/antigravity-cli` and
  * `G/config`): `antigravity-cli/conversations/<id>.db` (SQLite of the steps),

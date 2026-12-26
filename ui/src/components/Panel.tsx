@@ -12,7 +12,6 @@ import {
   RELATION_GROUP_LABEL,
   RELATION_LABEL,
   REUSABLE_LABEL,
-  REVIEW_LABEL,
   STALE_LABEL,
   TASK_KIND_LABEL,
   TASK_STATUS_LABEL,
@@ -21,12 +20,11 @@ import {
   standingLine,
   taskRef,
 } from '@shared/labels';
-import { analyzeReview, deleteTask, finishTask, openSession, patchTask, retryLink, setKind, showSession, startReview, stopReview, undefer, unuseRecord } from '../actions';
-import { IcArrowLeft, IcCheck, IcChevronRight, IcClock, IcClose, IcDrop, IcEdit, IcKebab, IcMergePending, IcPause, IcRecord, IcRetry, IcReview, IcStale, IcState, IcStop, IcSwap, IcTerminal, IcTrash } from '../icons2';
+import { deleteTask, finishTask, openSession, patchTask, retryLink, setKind, showSession, startReview, stopReview, undefer, unuseRecord } from '../actions';
+import { IcArrowLeft, IcCheck, IcChevronRight, IcClock, IcClose, IcDrop, IcEdit, IcKebab, IcMergePending, IcPause, IcRecord, IcRetry, IcStale, IcState, IcSwap, IcTerminal, IcTrash } from '../icons2';
 import { DELETE_LABEL, DELETE_WHAT } from '../lib/cardactions';
 import { canMergeAgain, mergeChip, mergeTitle, mergeWaitLine } from '../lib/release';
 import { EDIT_LABEL, EDIT_SUB_LINKING, editSub } from '../lib/edit';
-import { reviewAbout, usableHelpers } from '../lib/helpers';
 import { shownLabel, shownState } from '../lib/sessionstate';
 import { agentWho, glyphTitle, linkAgentOf, taskAgent, taskLaunchAgent } from '../lib/agent';
 import { PHONE_QUERY } from '../lib/mobile';
@@ -46,7 +44,7 @@ import { ChatMarkdown } from './chat/ChatMarkdown';
 import { TaskPictures } from './TaskPictures';
 import { TaskSummary, usePreview } from './TaskSummary';
 import { RecordView } from './RecordView';
-import { CANCEL_ORDER_TITLE, ReviewStatus } from './Review';
+import { ReviewButton, reviewStatusText } from './ReviewButton';
 import { useMedia, useWindowWidth } from './useMedia';
 import { useTaskBody } from './useTaskBody';
 
@@ -399,7 +397,6 @@ function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskD
   const linkError = useStore((s) => s.linkErrors.get(task.id) ?? null);
   const doneErrors = useStore((s) => s.doneErrors.get(task.id) ?? null);
   const helpers = useStore((s) => s.helpers);
-  const review = useStore((s) => s.reviews.get(task.id) ?? null);
   const mergeWait = useStore((s) => s.mergeWaits.get(task.id) ?? null);
   const release = useStore((s) => s.releases.get(task.id) ?? null);
   const mergeStarted = useStore((s) => s.merging.get(task.id));
@@ -544,7 +541,7 @@ function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskD
     );
   };
 
-  // waiting only for its second opinion, merge, active release or pre-close done — its own glyph and words (T-180, T-365, T-378)
+  // waiting only for merge, active release or pre-close done — its own glyph and words (T-365, T-378)
   const hold = {
     task,
     mergeWait,
@@ -552,35 +549,21 @@ function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskD
     ...(mergeStarted ? { merging: true, mergeStarted } : {}),
     ...(releaseMode ? { releaseMode } : {}),
   };
-  const stateIcon = live ? shownState(session!, review, hold) : session?.state === 'crashed' ? 'crashed' : session?.state === 'ended' ? 'ended' : null;
+  const stateIcon = live ? shownState(session!, hold) : session?.state === 'crashed' ? 'crashed' : session?.state === 'ended' ? 'ended' : null;
   const open = () => void run('open', () => openSession(task.id));
   const showSessionState = task.status !== 'backlog' || !!session;
   const description = loading || bodyError ? <BodyWait error={bodyError} /> : <Description task={task} onOpen={asking && !busy && !inflight ? open : undefined} />;
   // a repeated `qed done` of the closed task merges the branch that did not merge (SPEC §«Параллельная работа»)
   const mergeAgain = () => void run('merge', () => patchTask(task.id, 'done'));
   const kind = kindSwitch(kindOf(task));
-  // «Второе мнение» (T-072): a task in work and at least one model connected and logged in; one at a time per task
-  const usable = usableHelpers(helpers);
-  const canReview = task.status === 'doing' && usable.length > 0;
-  // ordered for after the work (T-203): «Отменить» in its place, as «Остановить» while the models look
-  const reviewQueued = review?.status === 'queued' && task.status === 'doing';
-  const reviewGoing = review?.status === 'running' || reviewQueued;
-  const many = usable.length > 1;
-  const reviewWhat = reviewAbout(usable.map((h) => h.id), kindOf(task) === 'analysis');
-  const reviewTitle = reviewQueued
-    ? `Уже заказано — запустится, когда ${who} закончит работу`
-    : reviewGoing
-      ? 'Уже идёт — ход под кнопками'
-      : `${reviewWhat} и ${many ? 'напишут' : 'напишет'} замечания; разберёт их ${who}${live ? ` — пока ${who} работает, запустится, когда он закончит` : ''}`;
-  const askReview = () => void run('review', () => startReview(task.id));
+  // «Ревью» (T-395): split button next to «Готово» on desktop AND phone whenever task is doing and server supports helpers
+  const sessionReview = task.status === 'doing' ? session?.review : undefined;
+  const showReviewControl = task.status === 'doing' && (helpers !== null || !!sessionReview);
+  const askReview = (agents?: Parameters<typeof startReview>[1]) => void run('review', () => startReview(task.id, agents));
   const stopIt = () => void run('stop-review', () => stopReview(task.id));
-  // the line of the review: while the task can still change (or its models still look)
-  const reviewShown = !!review && (canAct || reviewGoing);
   // the menu of the right mouse button on the card (CardActions.tsx, lib/cardactions.ts) offers the same actions under the
   // same conditions: an action added here goes there too
   const more: MoreItem[] = [];
-  // the phone (360 px) has no room for «Второе мнение» beside «Готово» without cutting its words: it leads ⋮ there
-  if (canReview && phone) more.push({ key: 'review', label: REVIEW_LABEL, title: reviewGoing ? reviewTitle : reviewWhat, icon: <IcReview />, onClick: askReview, disabled: reviewGoing });
   if (task.status === 'doing') more.push({ key: 'pause', label: 'Пауза', title: 'Вернуть в очередь', icon: <IcPause />, onClick: () => void run('pause', () => patchTask(task.id, 'pause')) });
   if (!task.linked && !linking) more.push({ key: 'link', label: 'Привязать', title: 'Определить связи с другими задачами заново', icon: <IcRetry />, onClick: () => void retryLink(task.id) });
   if (canMergeAgain(task.merge)) more.push({ key: 'merge', label: 'Влить ветку', title: 'Ещё раз влить ветку задачи в основную', icon: <IcMergePending />, onClick: mergeAgain });
@@ -602,7 +585,7 @@ function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskD
         {(showSessionState || (full && task.tags.length > 0)) && (
           <div className="state-line">
             {showSessionState && <IcState state={stateIcon} size={14} title={glyphTitle(session, stateIcon, hold)} />}
-            {showSessionState && <span className="label">{live && session ? shownLabel(session, review, hold) : sessionTitle(session)}</span>}
+            {showSessionState && <span className="label">{live && session ? shownLabel(session, hold) : sessionTitle(session)}</span>}
             {session && <span className="dim">· {relTime(session.updated)}</span>}
             {full && session?.worktree && <span className="chip">рабочая копия</span>}
             {full && task.tags.map((t) => (
@@ -727,7 +710,7 @@ function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskD
         </button>
       )}
 
-      <div className={`panel-actions${(canReview || reviewGoing) && task.status === 'doing' && !phone && !asking ? ' with-review' : ''}`}>
+      <div className={`panel-actions${showReviewControl && !asking ? ' with-review' : ''}`}>
         {deleting ? (
           <div className="reason confirm" role="group" aria-label={`${DELETE_LABEL} ${task.id}`} onKeyDown={(e) => {
               // the confirmation's own Esc: in «Сессии» it must not stop Claude too (App.tsx)
@@ -777,23 +760,17 @@ function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskD
                 <button className="btn lg primary" disabled={!!busy || inflight} onClick={open}>
                   <IcTerminal /> {live ? 'Показать сессию' : 'Открыть сессию'}
                 </button>
-                {/* next to «Готово»: the models look first, then Claude closes the task (the phone has it in ⋮). While they
-                    look it is «Остановить» — another element (`key`): the second click of a double click is swallowed by the
-                    stray-click guard instead of stopping what the first one started */}
-                {canReview && !phone && !reviewGoing && (
-                  <button key="review" className="btn lg review-btn" disabled={!!busy || inflight} onClick={askReview} title={reviewTitle}>
-                    <IcReview size={16} /> {REVIEW_LABEL}
-                  </button>
-                )}
-                {!phone && reviewGoing && !reviewQueued && (
-                  <button key="stop-review" className="btn lg review-btn" disabled={!!busy || inflight} onClick={stopIt} title="Остановить второе мнение: процессы моделей закроются">
-                    <IcStop size={16} /> Остановить
-                  </button>
-                )}
-                {!phone && reviewQueued && (
-                  <button key="cancel-review" className="btn lg review-btn" disabled={!!busy || inflight} onClick={stopIt} title={CANCEL_ORDER_TITLE}>
-                    <IcClose size={16} /> Отменить
-                  </button>
+                {showReviewControl && (
+                  <ReviewButton
+                    taskId={task.id}
+                    analysis={kindOf(task) === 'analysis'}
+                    who={who}
+                    live={live}
+                    review={sessionReview}
+                    disabled={!!busy || inflight}
+                    onStart={askReview}
+                    onStop={stopIt}
+                  />
                 )}
                 <button
                   className="btn lg"
@@ -810,16 +787,8 @@ function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskD
                 <IcMergePending size={16} /> Влить ветку
               </button>
             )}
-            {reviewShown && review && (
-              <ReviewStatus
-                run={review}
-                live={live}
-                who={who}
-                busy={!!busy || inflight}
-                // the PC has «Остановить» in the row of a task in work, in place of «Второе мнение»
-                onStop={phone || task.status !== 'doing' ? stopIt : undefined}
-                onAnalyze={() => void run('analyze', () => analyzeReview(task.id))}
-              />
+            {sessionReview && (
+              <div className="rv-panel-status">{reviewStatusText(sessionReview, who)}</div>
             )}
           </>
         )}

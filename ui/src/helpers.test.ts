@@ -1,29 +1,47 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AppState, HelperInfo, ReviewRun } from '@shared/api';
+import type { AppState, HelperInfo, SessionInfo } from '@shared/api';
 import { applyServer, applyState, getState, resetStore, setHelperLimits, upsertHelper } from './store';
 
 const base: AppState = { repo: null, tasks: [], records: [], sessions: [], graph: { nodes: [], edges: [] }, recent: [], linking: [], away: [] };
-const codex = (state: HelperInfo['state'], extra: Partial<HelperInfo> = {}): HelperInfo => ({ id: 'codex', state, enabled: true, version: '0.154.0', plan: 'plus', account: '', checked_at: null, ...extra });
-const run = (task: string, status: ReviewRun['status']): ReviewRun => ({ task, status, round: 1, kind: 'code', started: '2026-10-26T12:00:00+03:00', snapshot: '', base: '', helpers: [] });
+const codex = (state: HelperInfo['state'], extra: Partial<HelperInfo> = {}): HelperInfo => ({
+  id: 'codex',
+  state,
+  enabled: true,
+  version: '0.154.0',
+  plan: 'plus',
+  account: '',
+  checked_at: null,
+  ...extra,
+});
+const sess = (extra: Partial<SessionInfo> = {}): SessionInfo => ({
+  session_id: 's1',
+  task: 'T-006',
+  state: 'running',
+  started: '2026-12-26T12:00:00Z',
+  updated: '2026-12-26T12:00:00Z',
+  cwd: 'C:\\a',
+  cols: 120,
+  rows: 30,
+  worktree: true,
+  ...extra,
+});
 
-describe('the store keeps the second opinion and the other models (T-072)', () => {
+describe('the store keeps the other models and session review state (T-072, T-395)', () => {
   afterEach(() => resetStore());
 
-  it('an older server sends neither: no models (the section and the button stay hidden), no reviews', () => {
+  it('an older server sends no helpers: helpers stay null', () => {
     applyState(base);
     expect(getState().helpers).toBeNull();
-    expect(getState().reviews.size).toBe(0);
   });
 
-  it('the state brings the models and the reviews; a message changes or removes a review', () => {
-    applyState({ ...base, helpers: [codex('ready')], reviews: [run('T-006', 'running')] });
+  it('session updates carry live review status (queued / running / cleared)', () => {
+    applyState({ ...base, helpers: [codex('ready')], sessions: [sess({ review: { state: 'queued', agents: ['codex'] } })] });
     expect(getState().helpers?.map((h) => h.state)).toEqual(['ready']);
-    expect(getState().reviews.get('T-006')?.status).toBe('running');
-    applyServer({ type: 'review', task: 'T-006', review: run('T-006', 'ok') });
-    applyServer({ type: 'review', task: 'T-002', review: run('T-002', 'running') });
-    expect(getState().reviews.get('T-006')?.status).toBe('ok');
-    applyServer({ type: 'review', task: 'T-006', review: null });
-    expect([...getState().reviews.keys()]).toEqual(['T-002']);
+    expect(getState().sessions.find((s) => s.session_id === 's1')?.review).toEqual({ state: 'queued', agents: ['codex'] });
+    applyServer({ type: 'session', session: sess({ state: 'background', review: { state: 'running', agents: ['codex', 'claude'] } }) });
+    expect(getState().sessions.find((s) => s.session_id === 's1')?.review).toEqual({ state: 'running', agents: ['codex', 'claude'] });
+    applyServer({ type: 'session', session: sess({ state: 'waiting' }) });
+    expect(getState().sessions.find((s) => s.session_id === 's1')?.review).toBeUndefined();
   });
 
   it('WS `helpers` replaces the models; an answer of a REST call puts its model in place at once', () => {
@@ -43,11 +61,5 @@ describe('the store keeps the second opinion and the other models (T-072)', () =
     setHelperLimits(null);
     expect(getState().helperLimits).toBe(limits);
     expect(getState().helperLimitsDown).toBe(true);
-  });
-
-  it('another project: its own reviews (task numbers repeat across projects)', () => {
-    applyState({ ...base, repo: { root: 'C:\\a', name: 'a', branch: 'main', config: {} as never }, reviews: [run('T-006', 'running')] });
-    applyState({ ...base, repo: { root: 'C:\\b', name: 'b', branch: 'main', config: {} as never } });
-    expect(getState().reviews.size).toBe(0);
   });
 });

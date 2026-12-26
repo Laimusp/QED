@@ -83,13 +83,12 @@ export function startHelperLimits(): () => void {
 }
 
 /**
- * The models as the server sees them now — it looks again whether each program is installed (~0.3 s, no network): the
- * settings window asks on every open, the state may be from before a program was installed. An older server (404) or
- * none — nothing changes (the section stays hidden on a server that does not know them).
+ * The models as the server sees them now (`check = true` also checks installed logins without enabling them).
+ * An older server (404) or none — nothing changes (the section stays hidden on a server that does not know them).
  */
-export async function loadHelpers(): Promise<void> {
+export async function loadHelpers(check = false): Promise<void> {
   try {
-    const r = await rest.helpers();
+    const r = await rest.helpers(check);
     if (Array.isArray(r.helpers)) setState({ helpers: r.helpers });
   } catch {
     /* an old server or none: what the state said stays */
@@ -122,13 +121,13 @@ export const connectHelper = (id: HelperId) => act(id, 'не подключён'
 /** «Отключить»: the model leaves the second opinion and the limits; its own login stays with the program. */
 export const disconnectHelper = (id: HelperId) => act(id, 'не отключён', () => rest.patchHelper(id, { enabled: false }));
 
-/** The model Antigravity looks with; null — the strongest `agy models` lists. */
+/** Toggle whether a model participates in review by default (`enabled`). */
+export const setHelperEnabled = (id: HelperId, enabled: boolean) => (enabled ? connectHelper(id) : disconnectHelper(id));
+
+/** The review model of Codex, Antigravity or Claude; null — agent default. */
 export const setHelperModel = (id: HelperId, model: string | null) => act(id, 'модель не сохранена', () => rest.patchHelper(id, { model }));
 
-/** Codex in the second opinion: full access (files and commands) or read-only — the default (T-185). */
-export const setCodexAccess = (full: boolean) => act('codex', 'доступ не сохранён', () => rest.patchHelper('codex', { full_access: full }));
-
-/** The level of Claude or Codex in the second opinion (T-243): Claude's `--effort`, Codex's `model_reasoning_effort`; null — the model's own. */
+/** The reasoning/thinking level in review; null — the model's own default. */
 export const setHelperEffort = (id: HelperId, effort: string | null) => act(id, 'глубина не сохранена', () => rest.patchHelper(id, { effort }));
 
 /**

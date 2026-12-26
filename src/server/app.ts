@@ -126,13 +126,11 @@ import {
   isTaskNotification,
   nowIso,
   parseSections,
-  reviewHolds,
   withNotesOf,
   type DecisionRecord,
   type MergeState,
   type ReleaseMode,
   type ReleaseRun,
-  type ReviewRun,
   type QedConfig,
   type SessionFile,
   type Task,
@@ -147,14 +145,12 @@ import {
   ensureLooseRoot,
   findRepoRoot,
   listReleases,
-  listReviews,
   listSessions,
   listTaskImages,
   loadConfig,
   looseChatsRoot,
   readActiveMerge,
   readRelease,
-  readReview,
   readSession,
   readTask,
   sessionsDir,
@@ -230,7 +226,8 @@ import type { RemoteService } from './remote/service.js';
 import { ProjectPrefsStore, projectsNextTo } from './projects.js';
 import { SessionOrderStore, sessionGroupKey, sessionOrderNextTo, type MoveOrderOptions } from './sessionorder.js';
 import { isProject, recentPath, pushRecent, usableRecent } from './repos.js';
-import { ReviewService, type PushNotice } from './review/service.js';
+import type { PushNotice } from './remote/notifier.js';
+import { ReviewService } from './review-service.js';
 import { KeyedOrder, Mutex, cliRunner, outputLines, parseJsonOut, type Runner } from './runner.js';
 import { MOVE_SETTLE_MS, alreadyOpen, goMove, moveChat, openSession, relaunchSession, scrubEnv, switchProfile, switchStyle, wakeIdleSession, type OpenedSession } from './sessions.js';
 import { IdleSleepService } from './idlesleep.js';
@@ -495,7 +492,6 @@ interface DiskStateCache {
   briefTasks: Task[];
   records: DecisionRecord[];
   releases: ReleaseRun[];
-  reviews: ReviewRun[];
   images: ReturnType<typeof listTaskImages>;
   plans: ReturnType<typeof listPlans>;
   overlaps: ReturnType<typeof readOverlaps>;
@@ -604,7 +600,7 @@ export class App extends EventEmitter {
   private stateTimer: ReturnType<typeof setTimeout> | null = null;
   private stateDue = 0;
   private stateFirst = 0;
-  /** Watcher-backed cache of disk-read state (tasks/records/releases/reviews/images/plans/overlaps/fixing) for `?slim=1` WS connects (T-282). */
+  /** Watcher-backed cache of disk-read state (tasks/records/releases/images/plans/overlaps/fixing) for `?slim=1` WS connects (T-282). */
   private diskStateCache: DiskStateCache | null = null;
   private readonly lastTaskJson = new Map<string, string>();
   /** each card as the boards were last told it — the last full state or `task` (`broadcastTask`) */
@@ -743,7 +739,7 @@ export class App extends EventEmitter {
   readonly messageFiles: ChatMessageFiles;
   /** persisted server-verified explicit `attach_file` grants per session (T-350) */
   readonly attachments: AttachmentStore;
-  /** the second opinion (T-072): «Второе мнение» runs `qed review --run` in the background, the answers go to the session */
+  /** live-subagent «Ревью» (T-395) */
   readonly reviews: ReviewService;
   /** the merges waiting for the main checkout, tried again by the server; a conflict goes to the task's session (T-117) */
   readonly merges: MergeQueue;
@@ -1001,6 +997,7 @@ export class App extends EventEmitter {
         onTurnEnded: (id: string, outcome: AgyTurnOutcome) => {
           if (outcome.status === 'interrupted' || outcome.status === 'failed') this.cancelChatClose(id);
           this.subagents.onAgyTurnEnded(id, outcome);
+          this.maybeFireQueuedReview(id, outcome.status === 'completed');
         },
         profilePrompt: (info: SessionInfo) => this.profilePromptOf(info),
         rolesPrompt: (info: SessionInfo) => this.rolesPromptOf(info),
@@ -1048,20 +1045,39 @@ export class App extends EventEmitter {
     this.input = new ChatInput((id, data) => this.pty.write(id, data), undefined, this.log);
     this.images = new ChatImages(opts.imageDir, undefined, this.log);
     this.reviews = new ReviewService({
-      runner: this.runner,
       log: this.log,
       root: () => this.root,
       effectiveTask: (id) => this.effectiveTask(id),
-      taskCwd: (id) => this.taskCwd(id),
-      preflight: () => this.helpers.preflight(),
-      liveSession: (root, task) => {
-        const s = this.sessions.liveForIn(root, task);
-        return s && !this.chatInputBlock(s.session_id) ? s.session_id : null;
+      taskIn: (root, id) => (TASK_ID_RE.test(id) ? loadTask(root, id, worktreeRoots(root)) : null),
+      taskCwd: (root, id) => taskCwdIn(root, id),
+      defaultAgents: () => this.helpers.defaultReviewAgents(),
+      checkAgent: (id) => this.helpers.reviewCheck(id),
+      sessionForTask: (root, task) => this.taskReviewSession(root, task),
+      isSessionBusy: (info) =>
+        info.state === 'starting' ||
+        info.state === 'running' ||
+        info.state === 'background' ||
+        info.state === 'limit' ||
+        info.state === 'needs_input' ||
+        this.agents.of(info)?.busy(info.session_id) === true ||
+        this.input.busy(info.session_id),
+      wakeOrResumeSession: async (root, task) => {
+        const asleep = this.sessions.listAllIn(root).find((s) => s.task === task && isIdleAsleep(s));
+        if (asleep) return this.wakeIdleSession(asleep.session_id, { waitReady: true });
+        if (!this.existingTaskSession(root, task)) return null;
+        const opened = await this.openSession({ task, repo: root } as CreateSessionRequest);
+        return opened.session;
       },
-      session: (root, task) => this.sessions.liveForIn(root, task) ?? null,
-      type: (session, text, opts) => this.typeInto(session, text, { system: opts?.system ?? true }),
-      broadcast: (m) => this.broadcast(m),
-      awayChanged: (root, task) => this.awayTaskChanged(root, task),
+      startSubagent: (raw) => this.subagents.start(raw),
+      waitSubagent: (childId, timeoutMs, parentId) => this.subagents.wait(childId, timeoutMs, undefined, parentId),
+      cancelSubagent: (childId, reason) => {
+        this.subagents.cancel(childId, reason);
+      },
+      typeInto: (session, text) => this.typeInto(session, text, { system: true }),
+      publishTaskSession: (root, task) => {
+        const s = this.taskReviewSession(root, task);
+        if (s) this.publish(s);
+      },
       toast: (level, message) => this.toast(level, message),
       notice: (n) => this.emit('notice', n),
     });
@@ -1235,7 +1251,6 @@ export class App extends EventEmitter {
       msg.type === 'task-removed' ||
       msg.type === 'record' ||
       msg.type === 'release' ||
-      msg.type === 'review' ||
       msg.type === 'task-images' ||
       msg.type === 'link-result'
     ) {
@@ -1412,9 +1427,11 @@ export class App extends EventEmitter {
       if (info.state === 'running' || info.state === 'background') this.sleepOf(agentOf(info))?.checkLoad();
       return;
     }
+    const wasBg = info.state === 'background';
     if (this.applySubagentOverlay(info) && this.sessions.isOwned(id)) this.persistSession(info);
     if (info.state !== 'background' && info.background_kinds) delete info.background_kinds;
     this.syncClosing(info);
+    this.syncReview(info);
     this.trackNeeds(info);
     if (this.sessions.belongs(id)) this.broadcast({ type: 'session', session: info });
     else if (this.sessions.isOwned(id)) {
@@ -1423,6 +1440,10 @@ export class App extends EventEmitter {
         this.broadcast({ type: 'away', session: this.awayOf(info, root) });
         this.ensureAwayClosePoll();
       }
+    }
+    if (wasBg && info.state === 'waiting' && info.task) {
+      const root = this.sessions.rootOf(id) ?? this.root;
+      if (root) this.reviews.onTurnEnded(root, info.task, id, info, true);
     }
     if (info.move || this.moveTimers.has(id)) this.pokeMove(id);
     if (this.pendingChatCloses.has(id)) this.pokeChatClose(id);
@@ -1708,21 +1729,41 @@ export class App extends EventEmitter {
     return mode;
   }
 
+  private taskReviewSession(root: string, task: string): SessionInfo | null {
+    return this.sessions.liveForIn(root, task) ?? this.sessions.listAllIn(root).find((s) => s.task === task && isIdleAsleep(s)) ?? null;
+  }
+
+  private syncReview(info: SessionInfo): void {
+    if (info.parent_session || !info.task) {
+      delete info.review;
+      return;
+    }
+    const root = this.sessions.rootOf(info.session_id) ?? this.root;
+    const rev = root ? this.reviews.stateOf(root, info.task) : undefined;
+    if (rev) info.review = rev;
+    else delete info.review;
+  }
+
+  private maybeFireQueuedReview(sessionId: string, completed: boolean): void {
+    const info = this.sessions.get(sessionId);
+    if (!info || info.parent_session || !info.task) return;
+    const root = this.sessions.rootOf(sessionId) ?? this.root;
+    if (root) this.reviews.onTurnEnded(root, info.task, sessionId, info, completed);
+  }
+
   /**
    * A copy of `info` with its project, its task's title, kind, status/merge, queue obstacle, active merge, latest
-   * release, release mode and the second opinion that holds it (T-180, T-365, T-378): the App keeps mutating `info` in
-   * place. The board knows the tasks, reviews, merge waits, active merges and releases of the open project only (`AppState`).
+   * release and release mode (T-180, T-365, T-378): the App keeps mutating `info` in place.
    */
   private awayOf(info: SessionInfo, root: string): AwaySession {
     this.syncClosing(info);
+    this.syncReview(info);
     const card = info.task ? this.cardIn(root, info.task) : null;
     const out: AwaySession = { ...info, repo: root, repo_name: this.projects.name(root), title: card?.title ?? '' };
     if (card?.kind === 'analysis') out.kind = 'analysis';
     if (card?.status) out.task_status = card.status;
     if (card?.merge && card.merge !== 'none') out.merge = card.merge;
     if (info.task && isLiveState(info.state)) {
-      const review = this.holdingReview(root, info.task);
-      if (review) out.review = review;
       const mergeWait = this.merges.waitsOf(root).find((w) => w.task === info.task);
       if (mergeWait) out.merge_wait = mergeWait;
       const activeMerge = this.activeMergesOf(root).find((m) => m.task === info.task);
@@ -1735,12 +1776,6 @@ export class App extends EventEmitter {
       out.release_mode = this.releaseModeOf(root);
     }
     return out;
-  }
-
-  /** The second opinion of a task in `root` while it holds the task's session (`reviewHolds`); null — none. */
-  private holdingReview(root: string, task: string): ReviewRun | null {
-    const run = TASK_ID_RE.test(task) ? readReview(root, task) : null;
-    return reviewHolds(run) ? run : null;
   }
 
   /**
@@ -2418,7 +2453,7 @@ export class App extends EventEmitter {
     const update = this.update.state();
     const build = this.build.state();
     if (!this.root)
-      return { state: { repo: null, tasks: [], records: [], sessions, subagents, graph: { nodes: [], edges: [] }, recent, projects, session_order, linking: [], away, releases: [], reviews: [], helpers, limit_sleep, ...agentSleeps, update, merge_waits: [], merging: [], build }, tasks: [] };
+      return { state: { repo: null, tasks: [], records: [], sessions, subagents, graph: { nodes: [], edges: [] }, recent, projects, session_order, linking: [], away, releases: [], helpers, limit_sleep, ...agentSleeps, update, merge_waits: [], merging: [], build }, tasks: [] };
     const root = this.root;
     const heads = this.heads?.get() ?? { head: null, branch: null }; // read from .git once per state, no git process
     const now = Date.now();
@@ -2438,7 +2473,6 @@ export class App extends EventEmitter {
         briefTasks: t.tasks.map(briefTask),
         records: r.records,
         releases: listReleases(root),
-        reviews: listReviews(root),
         images: listTaskImages(root),
         plans: listPlans(root),
         overlaps: readOverlaps(root),
@@ -2477,7 +2511,6 @@ export class App extends EventEmitter {
       linking: this.linkingIds(),
       away,
       releases: [...releasesByTask.values()],
-      reviews: disk.reviews,
       images: disk.images,
       helpers,
       limit_sleep,
@@ -2848,11 +2881,11 @@ export class App extends EventEmitter {
     if (!task) throw new HttpError(404, { error: `задача ${id} не найдена` });
     const ref = taskRef(task.id, task.title);
     if (task.status !== 'backlog' && task.status !== 'doing') throw new HttpError(409, { error: `${ref} ${TASK_STATUS_LABEL[task.status]} — удалить можно только задачу из очереди или в работе` });
-    if (readReview(root, id)?.status === 'running') {
+    if (this.reviews.hasActiveOrQueued(root, id)) {
       try {
         await this.reviews.stop(id);
       } catch (e) {
-        this.log(`${id}: второе мнение перед удалением не остановлено: ${(e as Error).message}`);
+        this.log(`${id}: ревью перед удалением не остановлено: ${(e as Error).message}`);
       }
     }
     const own = this.sessions.listAllIn(root).filter((s) => s.task === id);
@@ -4097,6 +4130,7 @@ export class App extends EventEmitter {
     else this.scheduleEndedPtyRelease(id);
     if (info.end_reason === END_REASON_TASK_CLOSED || info.end_reason === END_REASON_CHAT_CLOSED) this.removeSessionOrder(id);
     this.idleSleep.onExit(id);
+    this.reviews.onSessionEnded(id);
     this.presence.onSessionEnded(id);
   }
 
@@ -4211,6 +4245,7 @@ export class App extends EventEmitter {
     this.subagentHeldBg.delete(id);
     this.windows.forget(id);
     this.drafts.forget(id);
+    this.reviews.onSessionEnded(id);
     this.removeSessionOrder(id);
     this.broadcast({ type: 'session-removed', id });
     const task = belongs && info.task ? this.effectiveTask(info.task) : null;
@@ -4658,6 +4693,7 @@ export class App extends EventEmitter {
       onTurnEnded: (id, outcome) => {
         if (outcome.status === 'interrupted' || outcome.status === 'failed') this.cancelChatClose(id);
         this.subagents.onCodexTurnEnded(id, outcome);
+        this.maybeFireQueuedReview(id, outcome.status === 'completed');
       },
     };
   }
@@ -4986,7 +5022,7 @@ export class App extends EventEmitter {
     if (info.move) return 'moving';
     const root = this.sessions.rootOf(id);
     if (info.task && root) {
-      if (this.holdingReview(root, info.task)) return 'review';
+      if (this.reviews.hasActiveOrQueued(root, info.task)) return 'review';
       if (this.closeRequested(root, info.task) || this.releaseHolds(root, info.task)) return 'closing';
     }
     return null;
@@ -6506,12 +6542,10 @@ export class App extends EventEmitter {
       this.withChat('итог закрытия с перезапуском', () => this.serverRestart?.turnEnded(info.session_id));
     }
     if (tryEndClosed) this.endClosedSession(info);
-    // the second opinion ordered while Claude worked starts once it offers to close the task (T-203)
-    if (ingest.event === 'stop' && info.task) {
+    // live review ordered while Claude Code worked starts automatically once the turn completes (T-395)
+    if (ingest.event === 'stop' && info.task && !this.agents.of(info)) {
       const of = this.sessions.rootOf(info.session_id) ?? this.root;
-      // the whole message: the session keeps its first 300 characters, the offer to close stands at the end
-      const said = typeof ingest.payload.last_assistant_message === 'string' ? ingest.payload.last_assistant_message : info.last_message;
-      if (of) this.reviews.onTurnEnded(of, info.task, { state: info.state, last_ask: info.last_ask, last_message: said });
+      if (of) this.reviews.onTurnEnded(of, info.task, info.session_id, info, true);
     }
     if (info.task && this.sessions.isOwned(info.session_id) &&
       ['user-prompt-submit', 'stop', 'stop-failure', 'session-end'].includes(ingest.event))
@@ -6756,8 +6790,8 @@ export class App extends EventEmitter {
             const emitTask = (resolved: Task) => {
               const was = this.lastTaskJson.get(resolved.id);
               this.broadcastTask(resolved);
-              // closed, paused or cancelled before Claude ended its work: its ordered second opinion goes (T-203)
-              this.reviews.dropOrder(root, resolved.id, resolved.status);
+              // closed, paused or cancelled before the agent ended its work: its queued review goes (T-395)
+              this.reviews.dropTask(root, resolved.id, resolved.status);
               // a closing of a session joined the waiting branches (T-161): the queue merges them now, not half a minute later
               if (was !== this.lastTaskJson.get(resolved.id)) {
                 if (resolved.status === 'done' && resolved.merge === 'waiting') this.merges.kick();
@@ -6827,10 +6861,6 @@ export class App extends EventEmitter {
           // parallel.mode / ai.* edited by hand, release by `qed release set`: apply without restart
           this.reloadConfig();
           this.broadcastState();
-          return;
-        }
-        case 'review': {
-          this.reviews.onFile(this.root, id, e.event === 'unlink');
           return;
         }
         case 'close': {
@@ -6999,6 +7029,7 @@ export class App extends EventEmitter {
     this.serverRestart?.stop();
     this.deferred.stop();
     this.idleSleep.stop();
+    this.reviews.dispose();
     this.presence.stop();
     this.overlaps.stop();
     for (const id of [...this.claudeReadyWaits.keys()]) this.failClaudeReady(id, new ChatRefusal(409, SEND_NOT_LIVE));

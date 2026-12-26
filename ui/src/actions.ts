@@ -1,5 +1,5 @@
 /** UI actions that span store + REST + terminals. Components call these, not `rest` directly. */
-import { SKILL_DONE, SKILL_REVIEW, agentOf, type AgentKind, type ProjectsUpdate, type SessionInfo, type SessionOrderUpdate, type TaskAction, type TaskKind } from '@shared/api';
+import { agentOf, type AgentKind, type HelperId, type ProjectsUpdate, type SessionInfo, type SessionOrderUpdate, type TaskAction, type TaskKind } from '@shared/api';
 import { agentProgram, agentWho, sessionCaps } from './lib/agent';
 import { RELATION_LABEL, REVIEW_LABEL, TASK_ACTION_LABEL, TASK_KIND_LABEL, taskRef } from '@shared/labels';
 import { ApiError, rest } from './api';
@@ -39,8 +39,6 @@ import {
 import { profileDrafts } from './chat/profileDraft';
 import { drafts, viewOf } from './chat/store';
 import { refusedLines } from './lib/edit';
-import { atWork } from '@shared/asks';
-import { queuedLocal, startingReview, usableHelpers } from './lib/helpers';
 import { applyPrefs, sameRoot } from './lib/projects';
 import { applyOrderUpdate, orderTabs, sessionOrderOf } from './lib/sessionorder';
 import { share } from './lib/share';
@@ -387,111 +385,53 @@ async function typeIntoSession(sessionId: string, text: string): Promise<boolean
 }
 
 /**
- * Closing goes through the project's queue before the session is contacted. Review goes straight to the live session
- * or becomes the first prompt in its new session.
- */
-async function promptTask(taskId: string, skill: typeof SKILL_DONE | typeof SKILL_REVIEW): Promise<void> {
-  const s = getState();
-  const root = s.repo?.root;
-  if (skill === SKILL_DONE) {
-    if (!root) return;
-    try {
-      const r = await rest.requestClose(taskId, root);
-      if (!sameRoot(root, getState().repo?.root)) return;
-      const live = sessionsByTask(getState().sessions).get(taskId);
-      if (live && isLive(live)) showSession(live.session_id, false);
-      if (r.messages?.[0]) addToast('info', r.messages[0]);
-    } catch (e) {
-      fail(e, `${ref(taskId)}: просьба закрыть задачу`);
-    }
-    return;
-  }
-  const prompt = `/${skill} ${taskId}`;
-  const live = sessionsByTask(s.sessions).get(taskId);
-  // the person pressed a button on the board or the panel: the session gets the skill where it is, the screen stays
-  if (live && isLive(live)) {
-    showSession(live.session_id, false);
-    await typeIntoSession(live.session_id, prompt);
-    return;
-  }
-  const dims = terminals.dims(s.dock.active) ?? { cols: 120, rows: 30 };
-  try {
-    const { session, created } = await rest.spawn({ task: taskId, prompt, cols: dims.cols, rows: dims.rows, ...inProject(root) });
-    const here = upsertSession(session, root);
-    if (here) showSession(session.session_id, false);
-    // the skill reaches the session wherever the board is now: the person asked for it
-    if (!created) await typeIntoSession(session.session_id, prompt);
-    else if (here) flashTab(session.session_id);
-  } catch (e) {
-    fail(e, `${ref(taskId)}: сессия не открылась`);
-  }
-}
-
-/**
  * «Готово» asks the project to close the task with a decision record.
  */
 export async function finishTask(taskId: string): Promise<void> {
-  const task = tasksById(getState().tasks).get(taskId);
+  const s = getState();
+  const task = tasksById(s.tasks).get(taskId);
   if (!task) return;
   if (task.status !== 'doing') {
     addToast('info', `${ref(taskId)}: закрыть можно только задачу в работе`);
     return;
   }
-  await promptTask(taskId, SKILL_DONE);
+  const root = s.repo?.root;
+  if (!root) return;
+  try {
+    const r = await rest.requestClose(taskId, root);
+    if (!sameRoot(root, getState().repo?.root)) return;
+    const live = sessionsByTask(getState().sessions).get(taskId);
+    if (live && isLive(live)) showSession(live.session_id, false);
+    if (r.messages?.[0]) addToast('info', r.messages[0]);
+  } catch (e) {
+    fail(e, `${ref(taskId)}: просьба закрыть задачу`);
+  }
 }
 
 /**
- * «Второе мнение» (T-072): the server snapshots the task's changes and runs the connected models in the background; the
- * run comes back with its first state (202) and goes on in WS `review`. A refusal (409: nothing connected, one going
- * already, the task not in work, another project open, no changes) — a toast with the server's lines.
- * From the press on (T-114) the panel, the card and the chat show it starting (`startingReview`): the server's answer
- * takes seconds (the models' check, the snapshot). A refusal brings back what was there — unless the server's state
- * came over WS meanwhile.
- * Pressed while Claude of the task is at its work (T-203, `atWork`) — an order: the server starts it when Claude offers
- * to close the task; the board shows the order from the press on (`queuedLocal`). The server decides by the session
- * it knows (`after`), the board's guess only fills the seconds until its answer.
+ * «Ревью» (T-395): launches live read-only review subagents in the task's session, or queues automatically
+ * when the task's agent is busy. Optional `agents` overrides Settings → «Ревью» defaults for this run only.
  */
-export async function startReview(taskId: string): Promise<boolean> {
+export async function startReview(taskId: string, agents?: HelperId[]): Promise<boolean> {
   const s = getState();
-  const before = s.reviews.get(taskId) ?? null;
-  const ids = usableHelpers(s.helpers).map((h) => h.id);
-  const analysis = tasksById(s.tasks).get(taskId)?.kind === 'analysis';
-  const session = sessionsByTask(s.sessions).get(taskId);
-  const later = !!session && isLive(session) && atWork(session);
-  const starting = ids.length ? (later ? queuedLocal(taskId, ids, analysis) : startingReview(taskId, ids, analysis)) : null;
-  if (starting) applyServer({ type: 'review', task: taskId, review: starting });
   try {
-    const run = await rest.review(taskId, s.repo?.root, true);
-    // the same run already came over WS (the server sends it before the answer) and may be further on by now
-    const now = getState().reviews.get(taskId);
-    if (!now || now === starting || now.started !== run.started) applyServer({ type: 'review', task: taskId, review: run });
+    await rest.review(taskId, s.repo?.root, agents);
     return true;
   } catch (e) {
-    if (starting && getState().reviews.get(taskId) === starting) applyServer({ type: 'review', task: taskId, review: before });
     fail(e, `${ref(taskId)} · ${REVIEW_LABEL.toLowerCase()} не запущено`);
     return false;
   }
 }
 
-/** «Остановить»: the models' processes go; what they answered before stays. */
+/** «Отменить» / «Остановить»: cancels a queued review or stops running reviewer subagents. */
 export async function stopReview(taskId: string): Promise<boolean> {
   try {
-    const run = await rest.stopReview(taskId);
-    applyServer({ type: 'review', task: taskId, review: run });
+    await rest.stopReview(taskId);
     return true;
   } catch (e) {
     fail(e, `${ref(taskId)} · ${REVIEW_LABEL.toLowerCase()} не остановлено`);
     return false;
   }
-}
-
-/**
- * «Разобрать»: the answers wait and the task has no live session — Claude of the task sorts the findings (`/qed-review
- * T-NNN`) in a new session with that first message, or in its live session.
- */
-export async function analyzeReview(taskId: string): Promise<void> {
-  if (!tasksById(getState().tasks).has(taskId)) return;
-  await promptTask(taskId, SKILL_REVIEW);
 }
 
 export async function patchTask(id: string, action: TaskAction, reason?: string, force?: boolean): Promise<boolean> {

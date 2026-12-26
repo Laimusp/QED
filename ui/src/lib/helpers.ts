@@ -1,13 +1,19 @@
 /**
- * The models of the second opinion on the board — Codex, Antigravity, Claude (T-072, T-241, ui/design/other-models.md):
- * which models the second opinion may run, what a settings row says about each, their limits (the gauge next to the
- * main agent's), and the second opinion of a task in words. Pure functions, `now` is a parameter — tests pin the clock.
+ * Review models on the board — Codex, Antigravity, Claude Code (T-395, ui/design/other-models.md):
+ * availability checks, collapsed settings summaries, one-off chooser helpers, and limits gauges for other models.
+ * Pure functions, `now` is a parameter — tests pin the clock.
  */
 import {
   DEFAULT_AGENT,
   HELPER_IDS,
   HELPER_USABLE,
+  isAgyEffort,
+  isCodexEffort,
+  isEffortLevel,
   type AgentKind,
+  type AgyModel,
+  type AgyModelsResponse,
+  type CodexModel,
   type HelperId,
   type HelperInfo,
   type HelperLimitWindow,
@@ -16,34 +22,46 @@ import {
   type LimitWindow,
   type LimitsProblem,
   type LimitsResponse,
-  type ReviewRun,
+  type ModelOption,
 } from '@shared/api';
-import type { ReviewCounts, ReviewHelperRun, ReviewSeverity } from '@shared/schema';
 import {
-  HELPER_INSTALL_HINT,
+  AGY_EFFORT_LABEL,
+  CODEX_EFFORT_LABEL,
+  CODEX_MODEL_UNSET_LABEL,
+  EFFORT_LABEL,
   HELPER_LABEL,
   HELPER_LIMITS_PROBLEM_LABEL,
-  HELPER_LOGIN_HINT,
-  HELPER_STATE_LABEL,
-  HELPER_VENDOR_LABEL,
   LIMIT_WINDOW_LABEL,
   LIMIT_WINDOW_SHORT_LABEL,
-  REVIEW_HELPER_STATUS_LABEL,
-  REVIEW_LABEL,
-  REVIEW_SEVERITY_FORMS,
-  plural,
+  MODEL_DEFAULT_LABEL,
+  modelLabel,
 } from '@shared/labels';
+import { agyChoice, agyFamiliesOfIds, agyModelOf } from './agy';
+import { codexModelLabel, codexModelOf } from './codex';
 import { NOT_STARTED_TEXT, filterVisibleWindows, isAgentHidden, limitLevel, pctText, resetText, shownUsed, type LimitLevel, type LimitsVisibility } from './limits';
 import { clock, parseIso } from './time';
 
 /** A line of words for a hint: a sentence starts with a capital. */
-export const sentence = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
+export const sentence = (s: string): string => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
+
+/** Full product names shown in Settings → «Ревью» and the one-off review chooser (T-395). */
+export const REVIEW_AGENT_LABEL: Record<HelperId, string> = {
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  claude: 'Claude Code',
+};
 
 // ---------- which models -------------------------------------------------------------------------------------------
 
-/** Connected and able to run now (`enabled`, logged in): the second opinion may start with these. */
+/** Enabled and logged in: eligible for limits polling and default review. */
 export function usableHelpers(helpers: readonly HelperInfo[] | null | undefined): HelperInfo[] {
   return (helpers ?? []).filter((h) => h.enabled && HELPER_USABLE.includes(h.state));
+}
+
+/** Enabled default review models in canonical HELPER_IDS order. */
+export function reviewDefaultAgents(helpers: readonly HelperInfo[] | null | undefined): HelperId[] {
+  const byId = new Map((helpers ?? []).map((h) => [h.id, h]));
+  return HELPER_IDS.filter((id) => byId.get(id)?.enabled === true);
 }
 
 /** «Codex и Antigravity», «Codex» — the models by name, joined as a person says it. */
@@ -52,7 +70,7 @@ export function helperNames(ids: readonly HelperId[]): string {
   return names.length > 1 ? `${names.slice(0, -1).join(', ')} и ${names[names.length - 1]}` : (names[0] ?? '');
 }
 
-/** What «Второе мнение» will do (the panel's tooltip, the line under the item of a menu): «Codex и Antigravity посмотрят правки задачи». */
+/** What «Ревью» will do (tooltips / descriptions): «Codex и Antigravity посмотрят правки задачи». */
 export function reviewAbout(ids: readonly HelperId[], analysis: boolean): string {
   return `${helperNames(ids)} ${ids.length > 1 ? 'посмотрят' : 'посмотрит'} ${analysis ? 'разбор и карточку задачи' : 'правки задачи'}`;
 }
@@ -69,26 +87,6 @@ export function helperTitle(id: HelperId, plan: string | undefined): string {
   return p ? `${HELPER_LABEL[id]} · ${p}` : HELPER_LABEL[id];
 }
 
-// ---------- the settings row (ui/design/other-models.md §«Настройки → «Второе мнение»») ----------------------------------------------------------------------
-
-/** What a row can offer: under the text — a way out of a problem; on the right — connect or disconnect. */
-export type HelperAction = 'connect' | 'disconnect' | 'login' | 'cancel-login' | 'recheck';
-
-export interface HelperRowView {
-  /** «подключён · Plus · 5 ч 55 %» — after the model's name on the same line, as its labels go */
-  status: string;
-  /** the dot before the status: ok — connected, warn — connected but stuck, none — not connected; checking — a spinner */
-  tone: 'ok' | 'warn' | 'none' | 'checking';
-  /** what the model gives and where the task's changes go — before it is connected */
-  about: string;
-  /** what to do, one line («что не так → что сделать»); '' — nothing */
-  todo: string;
-  /** the buttons under the text */
-  fixes: HelperAction[];
-  /** the button on the right */
-  main: 'connect' | 'disconnect' | null;
-}
-
 /** «5 ч 55 %» — the fullest window of a model, short; '' when its numbers are not fresh or there are none. */
 export function shortLimit(l: HelperLimits | undefined, now: number): string {
   if (!l || l.problem) return '';
@@ -100,46 +98,116 @@ export function shortLimit(l: HelperLimits | undefined, now: number): string {
   return best ? `${LIMIT_WINDOW_SHORT_LABEL[best.w.kind]} ${pctText(best.used)}` : '';
 }
 
-/**
- * The settings row of a model by its state (the table of the T-070 analysis): what it is, what to do, which buttons.
- * Nothing connected — a quiet row saying what the model would give and where the changes would go.
- */
-export function helperRowView(h: HelperInfo, limits: HelperLimits | undefined, now: number): HelperRowView {
-  const vendor = HELPER_VENDOR_LABEL[h.id];
-  // what the model gives is the theme's name («Второе мнение»); the row says where the task's changes would go
-  const about = `Правки задачи уйдут в ${vendor}`;
-  const state = HELPER_STATE_LABEL[h.state];
-  const off = { about, fixes: [] as HelperAction[] };
-  switch (h.state) {
-    case 'missing':
-      return { ...off, status: state, tone: 'none', todo: sentence(HELPER_INSTALL_HINT[h.id]), main: null };
-    case 'off':
-      return { ...off, status: state, tone: 'none', todo: '', main: 'connect' };
-    case 'checking':
-      return { status: state, tone: 'checking', about: '', todo: '', fixes: [], main: h.enabled ? 'disconnect' : null };
-    case 'ready': {
-      const parts = [state, planLabel(h.plan), shortLimit(limits, now)].filter(Boolean);
-      return { status: parts.join(' · '), tone: 'ok', about: '', todo: '', fixes: [], main: 'disconnect' };
-    }
-    case 'api-key':
-      return { status: state, tone: 'ok', about: '', todo: 'Лимитов подписки нет — платишь за запросы', fixes: [], main: 'disconnect' };
-    case 'no-login':
-      if (h.login) return { status: 'жду вход…', tone: 'checking', about: '', todo: '', fixes: ['cancel-login'], main: 'disconnect' };
-      return { status: state, tone: 'warn', about: '', todo: sentence(HELPER_LOGIN_HINT[h.id]), fixes: h.id === 'codex' ? ['login', 'recheck'] : ['recheck'], main: 'disconnect' };
-    case 'blocked':
-      return { status: state, tone: 'warn', about: '', todo: `Так ответил ${vendor} — второе мнение пойдёт без ${HELPER_LABEL[h.id]}`, fixes: ['recheck'], main: 'disconnect' };
-    case 'failed':
-      return { status: state, tone: 'warn', about: '', todo: h.problem ? sentence(h.problem) : 'Проверка входа не удалась → нажми «Проверить снова»', fixes: ['recheck'], main: 'disconnect' };
+// ---------- Review availability & summary (T-395) ------------------------------------------------------------------
+
+/** Effective auth state even when `enabled` is false (`state === 'off'`). */
+export function effectiveHelperAuth(h: HelperInfo): HelperInfo['state'] {
+  if (h.state === 'missing') return 'missing';
+  if (h.auth_state) return h.auth_state;
+  return h.state;
+}
+
+function exhaustedResetIso(windows: ReadonlyArray<Pick<LimitWindow, 'kind' | 'used' | 'resets_at'>>, fetchedAt: string | null, now: number): string | null | undefined {
+  let found = false;
+  let latest: string | null = null;
+  for (const w of windows) {
+    const used = shownUsed(w, now, fetchedAt);
+    if (used == null || used < 100) continue;
+    found = true;
+    if (w.resets_at && (!latest || w.resets_at > latest)) latest = w.resets_at;
   }
+  return found ? latest : undefined;
 }
 
-/** The tooltip of a row: the program's version, the account, when the login was checked. */
-export function helperRowTitle(h: HelperInfo): string {
-  const parts = [h.version ? `версия ${h.version}` : '', h.account ? `вход: ${h.account}` : '', h.checked_at ? `вход проверен ${clock(h.checked_at)}` : '', h.problem ?? ''];
-  return parts.filter(Boolean).join(' · ');
+/**
+ * Short amber availability issue shown in Settings → «Ревью» and the one-off review chooser, or null when ready.
+ */
+export function reviewAgentIssue(
+  h: HelperInfo,
+  limits: HelperLimits | undefined,
+  claudeLimits: LimitsResponse | null | undefined,
+  now: number,
+): string | null {
+  if (h.state === 'missing') return 'Не установлен';
+  if (h.login) return 'Жду вход…';
+  const auth = effectiveHelperAuth(h);
+  if (auth === 'no-login') return 'Нужен вход';
+  if (auth === 'blocked') return 'Недоступен в регионе';
+  if (auth === 'failed') return 'Вход не проверен';
+
+  // Quota check when fresh numbers exist
+  if (h.id === 'claude') {
+    const src = claudeLimits && !claudeLimits.problem
+      ? exhaustedResetIso(claudeLimits.windows.filter((w) => w.kind !== 'seven_day_model'), claudeLimits.fetched_at, now)
+      : limits && !limits.problem
+        ? exhaustedResetIso(limits.windows.filter((w) => !w.group), limits.fetched_at, now)
+        : undefined;
+    if (src !== undefined) return src ? `Лимит до ${clock(src, now)}` : 'Лимит исчерпан';
+  } else if (limits && !limits.problem) {
+    let windows = limits.windows;
+    if (h.id === 'antigravity') {
+      const m = (h.model ?? '').toLowerCase();
+      const targetGroup = m && /claude|gpt/.test(m) ? 'Claude и GPT' : 'Gemini';
+      const filtered = windows.filter((w) => w.group === targetGroup);
+      if (filtered.length) windows = filtered;
+    }
+    const until = exhaustedResetIso(windows, limits.fetched_at, now);
+    if (until !== undefined) return until ? `Лимит до ${clock(until, now)}` : 'Лимит исчерпан';
+  }
+  return null;
 }
 
-// ---------- limits (ui/design/other-models.md §«Лимиты подключённых моделей») ----------------------------------------------------------------------------------
+export interface ReviewModelCatalogs {
+  claudeModels?: readonly ModelOption[] | null;
+  codexModels?: readonly CodexModel[] | null;
+  agyModels?: readonly AgyModel[] | null;
+  agyDefault?: AgyModelsResponse['default'];
+}
+
+/** Compact model + depth strings shown on the right of a collapsed Settings → «Ревью» row and in the popover. */
+export function reviewAgentSummary(h: HelperInfo, cat: ReviewModelCatalogs): { model: string; effort: string } {
+  if (h.id === 'codex') {
+    const own = (cat.codexModels ?? []).filter((m) => !m.provider);
+    const entry = h.model ? codexModelOf(h.model, own, null) : undefined;
+    const model = entry ? codexModelLabel(entry) : h.model || CODEX_MODEL_UNSET_LABEL;
+    const effort = isCodexEffort(h.effort) ? sentence(CODEX_EFFORT_LABEL[h.effort]) : '';
+    return { model, effort };
+  }
+  if (h.id === 'antigravity') {
+    const own = (cat.agyModels ?? []).filter((m) => !m.provider);
+    const families = own.length ? own : agyFamiliesOfIds(h.models ?? []);
+    const pick = agyChoice(h.model, isAgyEffort(h.effort) ? h.effort : null, families);
+    const fam = pick.model ? agyModelOf(pick.model, families) : undefined;
+    const model = fam ? fam.name : pick.model || 'Самая сильная';
+    const effort = pick.effort ? sentence(AGY_EFFORT_LABEL[pick.effort]) : '';
+    return { model, effort };
+  }
+  const model = h.model ? modelLabel(h.model, cat.claudeModels ?? []) : MODEL_DEFAULT_LABEL;
+  const effort = isEffortLevel(h.effort) ? sentence(EFFORT_LABEL[h.effort]) : '';
+  return { model, effort };
+}
+
+/**
+ * True when clicking «Ревью» directly (LKM) can launch the default agents without opening the chooser popover:
+ * at least one default is enabled and none of the enabled defaults has an issue.
+ */
+export function canQuickReview(
+  helpers: readonly HelperInfo[] | null | undefined,
+  limits: HelperLimitsResponse | null | undefined,
+  claudeLimits: LimitsResponse | null | undefined,
+  now: number,
+): { ok: boolean; defaults: HelperId[] } {
+  const defaults = reviewDefaultAgents(helpers);
+  if (!defaults.length) return { ok: false, defaults: [] };
+  const ok = defaults.every((id) => {
+    const h = helpers?.find((x) => x.id === id);
+    if (!h) return false;
+    return !reviewAgentIssue(h, limits?.helpers.find((l) => l.id === id), claudeLimits, now);
+  });
+  return { ok, defaults };
+}
+
+// ---------- limits (ui/design/other-models.md §«Лимиты подключённых моделей») --------------------------------------
 
 /** Numbers older than this read as stale (the server asks every 3 min while a model is connected). */
 export const HELPER_STALE_MS = 5 * 60_000;
@@ -151,7 +219,7 @@ export function helperLimitsStale(l: HelperLimits, down: boolean, now: number): 
 }
 
 /**
- * Shown beside the second opinion (T-241, T-261): any active non-Claude agent (main, launch rules, fixed header,
+ * Shown beside the review settings (T-241, T-261): any active non-Claude agent (main, launch rules, fixed header,
  * sessions) and Claude alongside them when any non-Claude agent is active.
  */
 export function besideMain(id: HelperId, main: AgentKind | ReadonlySet<AgentKind>): boolean {
@@ -265,222 +333,4 @@ export function helperGaugeTitle(list: readonly HelperLimits[], plans: ReadonlyM
     lines.push(`${helperTitle(l.id, plans.get(l.id))}: ${parts.length ? parts.join(', ') : 'цифр нет'}${problem ? ` (${problem})` : ''}`);
   }
   return lines.join('\n');
-}
-
-// ---------- the second opinion of a task (ui/design/other-models.md §«Второе мнение») ----------------------------------------------------------
-
-const SEVERITIES: readonly ReviewSeverity[] = ['blocker', 'major', 'minor', 'nit'];
-
-/** The findings of every model that answered, summed; null — no model counted any (no answer, or none had its line). */
-export function reviewCounts(run: ReviewRun): ReviewCounts | null {
-  let sum: ReviewCounts | null = null;
-  for (const h of run.helpers) {
-    if (!h.counts) continue;
-    sum ??= { blocker: 0, major: 0, minor: 0, nit: 0 };
-    for (const s of SEVERITIES) sum[s] += h.counts[s];
-  }
-  return sum;
-}
-
-/** «1 блокирующее, 2 серьёзных, 5 мелких» — the severities that have findings; none — «замечаний нет». */
-export function countsText(c: ReviewCounts): string {
-  const parts = SEVERITIES.filter((s) => c[s] > 0).map((s) => `${c[s]} ${plural(c[s], REVIEW_SEVERITY_FORMS[s])}`);
-  return parts.length ? parts.join(', ') : 'замечаний нет';
-}
-
-/** «45 с», «3 мин», «1 ч 05 мин» — how long a model has been looking (ticks every second in the first minute). */
-export function elapsedText(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return `${s} с`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m} мин`;
-  return `${Math.floor(m / 60)} ч ${String(m % 60).padStart(2, '0')} мин`;
-}
-
-/** ms a model has been looking (running) or looked (its end); 0 — not started. */
-export function helperElapsed(h: ReviewHelperRun, now: number): number {
-  const start = parseIso(h.started);
-  if (start == null) return 0;
-  const end = h.status === 'running' ? now : (parseIso(h.ended) ?? now);
-  return Math.max(0, end - start);
-}
-
-/** Models still looking and those that dropped out (failed, skipped, stopped) of a run. */
-const dropped = (h: ReviewHelperRun) => h.status === 'failed' || h.status === 'skipped' || h.status === 'stopped';
-
-/**
- * What the board shows from the press of «Второе мнение» until the server answers (T-114): the review starting with the
- * models that can look — the server checks them and takes the snapshot meanwhile (seconds), its first state replaces it.
- */
-export function startingReview(task: string, ids: readonly HelperId[], analysis: boolean, now: number = Date.now()): ReviewRun {
-  return { task, status: 'running', round: 1, kind: analysis ? 'analysis' : 'code', started: new Date(now).toISOString(), snapshot: '', base: '', helpers: ids.map((id) => ({ id, status: 'waiting' })) };
-}
-
-/**
- * What the board shows from the press of «Второе мнение» while Claude works (T-203) until the server answers: the
- * order with the models that can look — the server's own state replaces it.
- */
-export function queuedLocal(task: string, ids: readonly HelperId[], analysis: boolean, now: number = Date.now()): ReviewRun {
-  return { ...startingReview(task, ids, analysis, now), status: 'queued' };
-}
-
-/**
- * The review is starting (T-114): the board shows it from the press on, the server checks the models and takes the
- * snapshot — no model runs or answered yet and no snapshot taken. A model waiting after the snapshot is in the queue.
- */
-export function reviewStarting(run: ReviewRun): boolean {
-  return run.status === 'running' && !run.snapshot && run.helpers.some((h) => h.status === 'waiting') && run.helpers.every((h) => h.status === 'waiting' || dropped(h));
-}
-
-/**
- * The going review in one line: «Смотрят: Codex · 3 мин, Antigravity · 2 мин»; one dropped out — «Смотрит только
- * Antigravity · 2 мин»; one answered — «Смотрит Antigravity · 2 мин · Codex ответил»; a model in the queue says so;
- * before any of it — «Запускаю Codex и Antigravity…».
- */
-export function progressText(run: ReviewRun, now: number): string {
-  // an order whose work just ended starts the same way (T-203)
-  if (reviewStarting(run) || run.status === 'queued') return `Запускаю ${helperNames(run.helpers.filter((h) => h.status === 'waiting').map((h) => h.id))}…`;
-  const going = run.helpers.filter((h) => h.status === 'running');
-  const waiting = run.helpers.filter((h) => h.status === 'waiting');
-  const answered = run.helpers.filter((h) => h.status === 'ok');
-  const out = run.helpers.some(dropped);
-  const named = (h: ReviewHelperRun) => `${HELPER_LABEL[h.id]} · ${elapsedText(helperElapsed(h, now))}`;
-  const parts: string[] = [];
-  if (going.length > 1) parts.push(`Смотрят: ${going.map(named).join(', ')}`);
-  else if (going.length === 1) parts.push(`${out && !answered.length && !waiting.length ? 'Смотрит только' : 'Смотрит'} ${named(going[0])}`);
-  for (const h of waiting) parts.push(`${HELPER_LABEL[h.id]} ${REVIEW_HELPER_STATUS_LABEL.waiting}`);
-  for (const h of answered) parts.push(`${HELPER_LABEL[h.id]} ${REVIEW_HELPER_STATUS_LABEL.ok}`);
-  return parts.length ? sentence(parts.join(' · ')) : 'Запускаю модели…';
-}
-
-/** The reason without its model's name in front: the server writes «Antigravity: у Google нет мощностей…» (T-218). */
-function ownReason(h: ReviewHelperRun): string {
-  const name = `${HELPER_LABEL[h.id]}:`;
-  const r = h.reason ?? '';
-  return r.startsWith(name) ? r.slice(name.length).trim() : r;
-}
-
-/** «Codex не ответил: не выполнен вход → …» — a line per model that dropped out (or that changed files). */
-export function helperIssues(run: ReviewRun): string[] {
-  const lines: string[] = [];
-  // the reason says it all («не ответил за 20 мин», «нет связи с Google»); without one — the state, except «остановлен»:
-  // the line of a stopped run says it already
-  for (const h of run.helpers) {
-    if (!dropped(h)) continue;
-    if (h.reason) lines.push(`${HELPER_LABEL[h.id]}: ${ownReason(h)}`);
-    else if (h.status !== 'stopped') lines.push(`${HELPER_LABEL[h.id]} ${REVIEW_HELPER_STATUS_LABEL[h.status]}`);
-  }
-  return lines;
-}
-
-/** The models that changed files of the project while they looked: their answers are suspect. */
-export function touchedText(run: ReviewRun): string {
-  const ids = run.helpers.filter((h) => h.touched).map((h) => h.id);
-  if (!ids.length) return '';
-  return `${helperNames(ids)} ${ids.length > 1 ? 'меняли' : 'менял'} файлы — ${ids.length > 1 ? 'их ответы' : 'его ответ'} под вопросом`;
-}
-
-/** The phase of a finished or going review, as the board shows it. */
-export type ReviewPhase = 'queued' | 'running' | 'pending' | 'handing' | 'analysing' | 'outcome' | 'failed' | 'stopped';
-
-/**
- * queued — ordered while Claude works (T-203), starts when Claude offers to close the task;
- * running — the models look; then, after `ok`: pending — the answers wait for Claude and the task has no live session
- * («Разобрать»); handing — a live session, the server is about to type `/qed-review` into it; analysing — typed, Claude
- * sorts the findings; outcome — Claude's verdict is in. failed / stopped as they are.
- */
-export function reviewPhase(run: ReviewRun, liveSession: boolean): ReviewPhase {
-  if (run.status === 'queued') return 'queued';
-  if (run.status === 'running') return 'running';
-  if (run.status === 'failed') return 'failed';
-  if (run.status === 'stopped') return 'stopped';
-  if (run.outcome) return 'outcome';
-  if (run.delivered) return 'analysing';
-  return liveSession ? 'handing' : 'pending';
-}
-
-/** «Второе мнение 12:40» — when the models answered (or started, while nothing ended). */
-function headOf(run: ReviewRun, now: number): string {
-  const at = clock(run.ended ?? run.started, now);
-  return at ? `${REVIEW_LABEL} ${at}` : REVIEW_LABEL;
-}
-
-/**
- * The line under «Второе мнение» on the panel (and the tooltip of the card's mark), by phase:
- * «Смотрят: Codex · 3 мин, …» · «Замечания ждут разбора: 2 серьёзных, 5 мелких» · «Второе мнение 12:40: 2 серьёзных,
- * 5 мелких — разбирает Claude» · «Второе мнение 12:40 · принято 3, отклонено 1» · «… ответа нет: …» · «… остановлено».
- * `who` — the agent of the task's session that sorts the findings (T-241: «разбирает Codex»), as `agentWho` names it.
- */
-export function reviewLine(run: ReviewRun, phase: ReviewPhase, now: number, who = 'Claude'): string {
-  const counts = reviewCounts(run);
-  const found = counts ? countsText(counts) : 'ответ без итога';
-  switch (phase) {
-    case 'queued':
-      return queuedText(run, who);
-    case 'running':
-      return progressText(run, now);
-    case 'pending':
-      return `Замечания ждут разбора: ${found}`;
-    case 'handing':
-      return `${headOf(run, now)}: ${found} — передаю ${who}`;
-    case 'analysing':
-      return `${headOf(run, now)}: ${found} — разбирает ${who}`;
-    case 'outcome': {
-      const o = run.outcome!;
-      return `${headOf(run, now)} · принято ${o.accepted}, отклонено ${o.rejected}`;
-    }
-    // why — the models' own lines under it (`helperIssues`), else the run's reason
-    case 'failed':
-      return `${headOf(run, now)}: ответа нет${run.reason && !helperIssues(run).length ? ` — ${run.reason}` : ''}`;
-    case 'stopped':
-      return `${headOf(run, now)}: остановлено${run.reason && !/остановлено/i.test(run.reason) && !helperIssues(run).length ? ` — ${run.reason}` : ''}`;
-  }
-}
-
-/** «Посмотрят Codex и Antigravity, когда Claude закончит работу» — an order (T-203), the line under «Второе мнение»; `who` — the task's agent. */
-export function queuedText(run: ReviewRun, who = 'Claude'): string {
-  const ids = run.helpers.map((h) => h.id);
-  return `${ids.length > 1 ? 'Посмотрят' : 'Посмотрит'} ${ids.length ? helperNames(ids) : 'модели'}, когда ${who} закончит работу`;
-}
-
-/**
- * The card shows a mark only while it matters: ordered for after the work (quiet, T-203), the models look (accent), or
- * their answers wait for «Разобрать» (warn).
- */
-export function reviewMark(run: ReviewRun | null | undefined, liveSession: boolean): 'queued' | 'running' | 'pending' | null {
-  if (!run) return null;
-  const phase = reviewPhase(run, liveSession);
-  return phase === 'queued' || phase === 'running' || phase === 'pending' ? phase : null;
-}
-
-/** The chat shows the review from its order on (T-203), while it goes and until Claude's verdict is in. */
-export function reviewInChat(run: ReviewRun | null | undefined): boolean {
-  return !!run && (run.status === 'queued' || run.status === 'running' || (run.status === 'ok' && !run.outcome));
-}
-
-/** «Второе мнение · 3 мин» / «Второе мнение · 2 серьёзных, 5 мелких» — the chip over the chat's field. */
-export function reviewChipText(run: ReviewRun, now: number): { long: string; short: string } {
-  if (run.status === 'queued') return { long: `${REVIEW_LABEL} · после работы`, short: `${REVIEW_LABEL} · потом` };
-  if (run.status === 'running') {
-    const going = run.helpers.filter((h) => h.status === 'running');
-    const longest = going.reduce((m, h) => Math.max(m, helperElapsed(h, now)), 0);
-    const t = going.length ? ` · ${elapsedText(longest)}` : reviewStarting(run) ? ' · запуск' : '';
-    return { long: `${REVIEW_LABEL}${t}`, short: `${REVIEW_LABEL}${t}` };
-  }
-  const c = reviewCounts(run);
-  return { long: `${REVIEW_LABEL} · ${c ? countsText(c) : 'ответ без итога'}`, short: REVIEW_LABEL };
-}
-
-/**
- * A model's own line in the chat's list: «смотрит · 3 мин», «ответил · 1 серьёзное, 3 мелких», «не ответил: …»;
- * `starting` (the review is starting, `reviewStarting`) — a waiting model «запускается», not «ждёт очереди».
- */
-export function helperRunText(h: ReviewHelperRun, now: number, starting = false): { main: string; sub: string } {
-  if (starting && h.status === 'waiting') return { main: 'запускается', sub: '' };
-  const label = REVIEW_HELPER_STATUS_LABEL[h.status];
-  // the time only when the run says when the model started
-  const took = h.started ? ` · ${elapsedText(helperElapsed(h, now))}` : '';
-  if (h.status === 'running') return { main: `${label}${took}`, sub: '' };
-  if (h.status === 'ok') return { main: `${label}${took}`, sub: h.counts ? countsText(h.counts) : 'ответ без итога' };
-  return { main: label, sub: ownReason(h) };
 }

@@ -786,23 +786,6 @@ ${'длинное описание задачи '.repeat(800)}
     expect(many).toMatch(/\n… и ещё 3 — в оглавлении \.qed\/INDEX\.md$/);
   });
 
-  it('T-203: a user asking for a second opinion after work gets the board command', async () => {
-    const root = fixtureRepo();
-    const e = env({ QED_TASK: 'T-002' });
-    await runHook('session-start', hookPayload('session-start', { cwd: root }), e);
-    for (const prompt of ['спроси второе мнение после работы', 'ВТОРОЕ МНЕНИЕ ПОСЛЕ РАБОТЫ!', 'второе мнение\nпосле работы']) {
-      const ctx = ctxOf(await runHook('user-prompt-submit', hookPayload('user-prompt-submit', { cwd: root, prompt }), e));
-      expect(ctx, prompt).toContain('`qed review T-002 --after`');
-      expect(ctx).toContain('`qed review T-002` сразу');
-      expect(claimsDone(ctx)).toBe(false);
-    }
-    for (const prompt of ['проверь контакты', 'второе мнение сейчас', 'посмотри второе мнение после выходных', 'второе мнение после работы_1']) {
-      expect((await runHook('user-prompt-submit', hookPayload('user-prompt-submit', { cwd: root, prompt }), e)).stdout, prompt).toBe('');
-    }
-    // a report of background work is no prompt of the person
-    expect((await runHook('user-prompt-submit', hookPayload('user-prompt-submit', { cwd: root, prompt: '<task-notification>второе мнение после работы</task-notification>' }), e)).stdout).toBe('');
-  });
-
   it('the kind notice and the closed records ride together on one prompt', async () => {
     const root = fixtureRepo();
     const e = env({ QED_TASK: 'T-002' });

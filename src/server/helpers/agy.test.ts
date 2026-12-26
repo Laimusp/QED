@@ -7,9 +7,8 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CRED_SCRIPT,
-  agyEnv,
+  agyModelsEnv,
   agyUserAgent,
-  fallbackModel,
   fetchAgyQuota,
   groupName,
   modelGroups,
@@ -84,12 +83,12 @@ describe('the record of the Credential Manager', () => {
   });
 });
 
-describe('agy updates itself only outside QED (T-114, T-250)', () => {
-  it('every env of an agy run of QED says so to agy: AGY_CLI_DISABLE_AUTO_UPDATE=true, the profile its home', () => {
+describe('agy updates itself only outside QED (T-114, T-250, T-395)', () => {
+  it('agyModelsEnv uses shared agy-main home and sets AGY_CLI_DISABLE_AUTO_UPDATE=true', () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-agy-env-'));
     try {
-      const env = agyEnv({ QED_HOME: home, CLOUD_CODE_URL: 'http://127.0.0.1:9999' });
-      expect(env.USERPROFILE).toBe(path.join(home, 'agy-profile'));
+      const env = agyModelsEnv({ QED_HOME: home, CLOUD_CODE_URL: 'http://127.0.0.1:9999' });
+      expect(env.USERPROFILE).toBe(path.join(home, 'agy-main'));
       expect(env.HOME).toBe(env.USERPROFILE);
       expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true');
       expect(env.CLOUD_CODE_URL).toBe('http://127.0.0.1:9999');
@@ -120,21 +119,10 @@ describe('agy models', () => {
     expect(strongestModel([])).toBeNull();
   });
 
-  it('the fallback when Google has no capacity: the strongest Gemini of another line with quota left (T-218)', () => {
-    // agy 1.5.5, 12.11.2026
-    const ranked = rankModels(['gemini-4-argon-medium', 'gemini-4-argon-high', 'gemini-4-hydrogen-high', 'gemini-4-hydrogen-xhigh', 'gemini-3.8-flash-high', 'gemini-3.8-flash-low', 'claude-opus-5-5-high']);
+  it('modelLine strips effort suffixes and ranks Neon first, orchestrators below Flash (T-251)', () => {
     expect(modelLine('gemini-3.8-flash-high')).toBe('gemini-3.8-flash');
     expect(modelLine('gemini-4-hydrogen-xhigh')).toBe('gemini-4-hydrogen');
     expect(modelLine('gemini-2.5-flash')).toBe('gemini-2.5-flash');
-    expect(fallbackModel('gemini-3.8-flash-high', ranked)).toBe('gemini-4-argon-high');
-    // the same model at another effort is the same capacity
-    expect(fallbackModel('gemini-4-argon-high', ranked)).toBe('gemini-4-hydrogen-high');
-    expect(fallbackModel('gemini-4-argon-high', ranked, (m) => !m.includes('hydrogen'))).toBe('gemini-3.8-flash-high');
-    // Claude and GPT through agy are never the fallback
-    expect(fallbackModel('gemini-3.8-flash-high', ['gemini-3.8-flash-low', 'claude-opus-5-5-high'])).toBeNull();
-  });
-
-  it('agy 1.5.14 (22.11): Neon first in agy order, orchestrators below Flash, the level kept by the fallback (T-251)', () => {
     const list = ['gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-4-neon-low', 'gemini-4-carbon-medium', 'gemini-4-carbon-high', 'gemini-4-carbon-low', 'gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gemini-3.8-flash-high', 'gemini-3.8-flash-low', 'claude-sonnet-5-5-high', 'gpt-oss-120b-medium', 'claude-opus-5-5-high'];
     const ranked = rankModels(list);
     expect(ranked.slice(0, 6)).toEqual(['gemini-4-neon-xhigh', 'gemini-4-neon-high', 'gemini-4-neon-low', 'gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low']);
@@ -142,11 +130,6 @@ describe('agy models', () => {
     expect(modelVersion('claude-opus-5-5-high')).toEqual([5, 5]);
     expect(modelVersion('gpt-oss-120b-medium')).toEqual([]);
     expect(modelVersion('gemini-3.8-flash')).toEqual([3, 8]);
-    // a low level chosen for speed stays low in the other line; one the line lacks — the nearest below
-    expect(fallbackModel('gemini-4-neon-low', ranked)).toBe('gemini-4-carbon-low');
-    expect(fallbackModel('gemini-4-neon-xhigh', ranked)).toBe('gemini-4-carbon-high');
-    expect(fallbackModel('gemini-4-neon-low', ranked, (m) => m !== 'gemini-4-carbon-low')).toBe('gemini-4-carbon-high');
-    expect(fallbackModel('gemini-pro-orchestrator', ranked)).toBe('gemini-4-neon-xhigh');
   });
 
   it('the groups a model spends', () => {

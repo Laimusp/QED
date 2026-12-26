@@ -56,7 +56,6 @@ const ties = (n: number) => `${n} ${plural(n, ['связь', 'связи', 'св
 export function Graph() {
   const tasks = useStore((s) => s.tasks);
   const sessions = useStore((s) => s.sessions);
-  const reviews = useStore((s) => s.reviews);
   const mergeWaits = useStore((s) => s.mergeWaits);
   const releases = useStore((s) => s.releases);
   const merging = useStore((s) => s.merging);
@@ -119,7 +118,7 @@ export function Graph() {
       const mergeStarted = merging.get(id);
       const state =
         session && isLive(session)
-          ? shownState(session, reviews.get(id), {
+          ? shownState(session, {
               task: t,
               mergeWait: mergeWaits.get(id),
               release: releases.get(id),
@@ -142,7 +141,7 @@ export function Graph() {
         return { ...task.link_reasons, ...Object.fromEntries([...(task.builds_on ?? []), ...(task.link_conflicts ?? [])].map((x) => [x.decision, x.reason])) };
       }),
     };
-  }, [points, byTask, byRecord, network, focus, matches, live, reviews, mergeWaits, releases, merging, releaseMode, decisions]);
+  }, [points, byTask, byRecord, network, focus, matches, live, mergeWaits, releases, merging, releaseMode, decisions]);
 
   function choose(id: string | null, touch: boolean) {
     if (phone && touch && id && preview !== id) {
@@ -232,7 +231,7 @@ export function Graph() {
           <button className="btn" onClick={() => choose(pick.id, false)}>
             {session && isLive(session) && (
               <IcState
-                state={shownState(session, reviews.get(pick.id), {
+                state={shownState(session, {
                   task: byTask.get(pick.id),
                   mergeWait: mergeWaits.get(pick.id),
                   release: releases.get(pick.id),

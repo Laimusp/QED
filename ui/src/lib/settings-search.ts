@@ -15,6 +15,7 @@ import {
   type AgyModelsResponse,
   type CodexModelsResponse,
   type DeviceInfo,
+  type HelperId,
   type HelperInfo,
   type ModelProfile,
   type ModelsResponse,
@@ -55,6 +56,7 @@ export type SettingsExpandTarget =
   | { kind: 'provider'; id: string }
   | { kind: 'limits' }
   | { kind: 'role-context' }
+  | { kind: 'review-agent'; id: HelperId }
   | { kind: 'device-rights'; id: string }
   | { kind: 'addr-details' }
   | { kind: 'winter' };
@@ -112,7 +114,7 @@ export const THEME_TITLES: Record<string, string> = {
   providers: 'Провайдеры и профили',
   chats: 'Чаты и лимиты',
   roles: 'Роли и субагенты',
-  review: 'Второе мнение',
+  review: 'Ревью',
   skills: 'Навыки и инструменты',
   voice: 'Голосовой ввод',
   discord: 'Статус в Discord',
@@ -590,42 +592,35 @@ export function buildSettingsSearchIndex(ctx: SettingsSearchContext): SettingsSe
     });
   }
 
-  // ---------- 5. Второе мнение ----------
+  // ---------- 5. Ревью ----------
   if (hasApp('review')) {
     for (const h of ctx.helpers ?? []) {
-      const name = HELPER_LABEL[h.id];
+      const name = h.id === 'claude' ? 'Claude Code' : HELPER_LABEL[h.id];
       const extraName = h.id === 'codex' ? 'GPT OpenAI' : h.id === 'antigravity' ? 'Gemini Google' : 'Claude Code Anthropic';
+      const expand: SettingsExpandTarget = { kind: 'review-agent', id: h.id };
       push({
         key: `rev:${h.id}`,
         themeId: 'review',
         label: name,
-        syn: `второе мнение проверка правок подключение вход review ревью ${extraName} ${h.model ?? ''}`,
+        syn: `ревью второе мнение проверка правок подключение вход review ${extraName} ${h.model ?? ''}`,
       });
       if (h.state !== 'missing') {
         push({
           key: `rev:${h.id}:model`,
           themeId: 'review',
           label: `Модель ${name}`,
-          context: 'Второе мнение',
-          syn: `модель ${extraName} ${h.model ?? ''} ревью`,
+          context: 'Ревью',
+          syn: `модель ${extraName} ${h.model ?? ''} ревью второе мнение`,
+          expand,
         });
         if (h.effort !== undefined) {
           push({
             key: `rev:${h.id}:effort`,
             themeId: 'review',
             label: `Глубина размышлений ${name}`,
-            context: 'Второе мнение',
-            syn: `effort thinking размышления ${extraName} ревью`,
-          });
-        }
-        if (h.id === 'codex' && h.full_access !== undefined) {
-          push({
-            key: 'rev:codex:access',
-            themeId: 'review',
-            label: 'Доступ Codex',
-            context: 'Второе мнение',
-            syn: 'только чтение полный доступ права файлы команды',
-            ...(h.enabled ? {} : { parentKey: 'rev:codex', reason: 'Подключите Codex' }),
+            context: 'Ревью',
+            syn: `effort thinking размышления ${extraName} ревью второе мнение`,
+            expand,
           });
         }
       }

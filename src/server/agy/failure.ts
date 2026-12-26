@@ -7,10 +7,28 @@
  * [не проверено] the shape of a quota / 503 error inside ACP: not seen live on 22.11 — the text of any field is read.
  */
 import { oneLine, shorten } from '../../shared/labels.js';
-import { failureKind } from '../review/answer.js';
 import { isObj, str } from './items.js';
 
 export type AgyFailureKind = 'quota' | 'capacity' | 'blocked' | 'eligibility' | 'login' | 'network' | 'other';
+
+const QUOTA_RE = /quota|rate[ _-]?limit|usage limit|resource[_ ]exhausted|resource has been exhausted|too many requests|\b429\b|limit reached|insufficient_quota/i;
+const LOGIN_RE = /not logged in|please log ?in|log ?in required|login required|run \/?login|codex login|unauthori[sz]ed|\b401\b|invalid api key|reauthenticate|authentication|no credentials|sign in/i;
+const NETWORK_RE = /ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|getaddrinfo|network|stream disconnected|connection (?:refused|reset|closed|error)|error sending request|dns error|tls handshake|proxy/i;
+const ELIGIBILITY_RE = /eligibility check failed|not eligible for antigravity|verifying your account|finishing verifying|eligibility verdict/i;
+const CAPACITY_RE = /no capacity available|UNAVAILABLE \(code 503\)|experiencing high traffic/i;
+const UNSUPPORTED_LOCATION_RE = /UNSUPPORTED_LOCATION|not available in your (?:country|region)|location is not supported/i;
+const NOT_FOUND_RE = /ENOENT|is not recognized as an internal or external command|не является внутренней или внешней|command not found|no such file or directory/i;
+
+function failureKind(text: string): AgyFailureKind {
+  if (NOT_FOUND_RE.test(text)) return 'other';
+  if (UNSUPPORTED_LOCATION_RE.test(text)) return 'blocked';
+  if (ELIGIBILITY_RE.test(text)) return 'eligibility';
+  if (CAPACITY_RE.test(text)) return 'capacity';
+  if (QUOTA_RE.test(text)) return 'quota';
+  if (LOGIN_RE.test(text)) return 'login';
+  if (NETWORK_RE.test(text)) return 'network';
+  return 'other';
+}
 
 export interface AgyFailure {
   kind: AgyFailureKind;
@@ -41,8 +59,7 @@ export function agyFailure(raw: unknown): AgyFailure {
   const stopReason = isObj(raw) && typeof raw.stopReason === 'string' && raw.stopReason ? raw.stopReason : '';
   if (stopReason) return { kind: 'other', stop: 'unknown', text: `Ошибка Antigravity: ${STOP_TEXT[stopReason] ?? stopReason}` };
   const words = failureWords(raw);
-  const found = failureKind(words);
-  const kind: AgyFailureKind = found === 'missing' ? 'other' : found;
+  const kind: AgyFailureKind = failureKind(words);
   const message = isObj(raw) ? str(raw.message) : '';
   const detail = shorten(oneLine(message || words), 300) || 'ход оборвался';
   switch (kind) {

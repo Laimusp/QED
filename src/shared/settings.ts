@@ -205,22 +205,20 @@ export function readSettings(file: string = settingsPath()): BoardSettings {
 }
 
 /**
- * Codex and Antigravity (T-072): `helpers.<id>` of the same file — `enabled` (the person pressed «Подключить»), and for
- * Antigravity `model` (QED runs agy with a profile folder of its own, where agy's own settings are not: the model is
- * passed explicitly; null — the strongest `agy models` lists). Codex `full_access` (T-185): the second opinion runs
- * Codex with `-s danger-full-access` — only when the person switched it on; else `-s read-only`. Written by the server
- * only (src/server); read by the server and `qed review`. Anything malformed reads as not connected, read-only.
+ * Review settings for Codex, Antigravity and Claude Code (T-072, T-395): `helpers.<id>` of `~/.qed/settings.json` —
+ * `enabled` (participates in review by default), `model`, and `effort`. Legacy keys (such as `full_access`) are safely
+ * ignored on read so older settings files continue to load cleanly.
  */
 export interface HelperSettings {
   /** T-243: `model` — of Codex's own list, null — its config.toml's; `effort` — its level, null — the model's own */
-  codex: { enabled: boolean; full_access: boolean; model: string | null; effort: CodexEffort | null };
+  codex: { enabled: boolean; model: string | null; effort: CodexEffort | null };
   /**
    * T-251: `model` — a family of agy's list (`gemini-4-neon`) or a whole id of it (`gemini-4-neon-high`, an older choice);
    * null — the strongest; `effort` — its level, null — the model's own (the level of a whole id)
    */
   antigravity: { enabled: boolean; model: string | null; effort: AgyEffort | null };
   /**
-   * Claude Code as a model of the second opinion (T-241): `model` — of Claude Code's list; null — its default; `effort`
+   * Claude Code for review (T-241): `model` — of Claude Code's list; null — its default; `effort`
    * (T-243) — its `--effort`, null — Claude Code's own
    */
   claude: { enabled: boolean; model: string | null; effort: EffortLevel | null };
@@ -233,7 +231,7 @@ export function helperSettingsFromRaw(raw: Record<string, unknown>): HelperSetti
   const ag = of('antigravity');
   const cl = of('claude');
   return {
-    codex: { enabled: cx.enabled === true, full_access: cx.full_access === true, model: isModelValue(cx.model) ? cx.model : null, effort: isCodexEffort(cx.effort) ? cx.effort : null },
+    codex: { enabled: cx.enabled === true, model: isModelValue(cx.model) ? cx.model : null, effort: isCodexEffort(cx.effort) ? cx.effort : null },
     antigravity: { enabled: ag.enabled === true, model: isModelValue(ag.model) ? ag.model : null, effort: isAgyEffort(ag.effort) ? ag.effort : null },
     claude: { enabled: cl.enabled === true, model: isModelValue(cl.model) ? cl.model : null, effort: isEffortLevel(cl.effort) ? cl.effort : null },
   };

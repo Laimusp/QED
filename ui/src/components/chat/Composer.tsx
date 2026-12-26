@@ -13,8 +13,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import { CHAT_IMAGES_MAX, formatVoiceHotkey, isIdleAsleep, matchesVoiceHotkey, profileAgent, providerModelProfiles, type ChatAgent, type ChatItem, type ModelProfile, type SessionPermission, type SlashCommand } from '@shared/api';
 import { PERMISSION_MODE_LABEL, SESSION_STATE_LABEL, endReasonLabel, modelLabel, toolLabel } from '@shared/labels';
-import type { ReviewRun } from '@shared/api';
-import { stopReview } from '../../actions';
 import { sessionLabelFromState } from '../../chat/actions';
 import { modelPicks, usePickShown } from '../../chat/picks';
 import { chatPromptOf, isEmptyChatForProfileDraft, isStartedChatForProfileDraft, profileDrafts } from '../../chat/profileDraft';
@@ -38,17 +36,15 @@ import {
   subscribeComposerDraft,
   type VoiceAskContext,
 } from '../../chat/voiceSend';
-import { IcArrowLeft, IcArrowUp, IcCheck, IcChevronDown, IcChevronRight, IcClose, IcEdit, IcRetry, IcReview, IcSpinner, IcStateNeedsInput, IcStop, IcTerminal } from '../../icons2';
+import { IcArrowLeft, IcArrowUp, IcCheck, IcChevronDown, IcChevronRight, IcClose, IcEdit, IcRetry, IcSpinner, IcStateNeedsInput, IcStop, IcTerminal } from '../../icons2';
 import { MAC, macEscape } from '../../lib/appwindow';
 import type { ChatDropTarget } from '../../lib/chatdrop';
-import { reviewChipText, reviewInChat, reviewLine, reviewPhase } from '../../lib/helpers';
 import { catalogFacts, isProviderModelId, moneyHint, sessionMoney, sessionProfile } from '../../lib/providers';
 import { loadProfiles } from '../../profiles';
 import { loadProviders } from '../../providers';
 import { loadAgyModels, loadCodexModels, loadModels, noAnswerStyle } from '../../settings';
 import { addToast, useStore } from '../../store';
 import { sessionLabel } from '../../chat/actions';
-import { ReviewMenu } from '../Review';
 import { PhotoButton, PhotoInput, PhotoMenuItems, Shots, newShot, pastedPictures, toBase64, usePhotoAttach, usePhotoMenuMode, type Shot } from '../Shots';
 import { AgentsMenu, agentsWords } from './Agents';
 import { CodexMenu, codexChipName } from './CodexMenu';
@@ -403,35 +399,6 @@ function Ended({ model, inLayer, onLayerBack }: { model: ChatModel; inLayer?: bo
 }
 
 /**
- * The task's second opinion over the field (T-072, ui/design/other-models.md §«Второе мнение»), as «Агенты»: while the models look — a turning ring
- * and the time; then the findings until Claude's verdict is in. A click lists the models (and «Остановить»). Its own
- * component: the time ticks here, not in the whole field.
- */
-function ReviewChip({ run, task, open, onToggle }: { run: ReviewRun; task: string; open: boolean; onToggle: () => void }) {
-  const running = run.status === 'running';
-  const now = useNow(running) || Date.now();
-  const text = reviewChipText(run, now);
-  const who = useAgentWho();
-  return (
-    <>
-      <button
-        type="button"
-        className={`cmp-chip agents review${open ? ' on' : ''}${running ? ' live' : ''}`}
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        title={reviewLine(run, reviewPhase(run, true), now, who)}
-        onClick={onToggle}
-      >
-        {running ? <IcSpinner size={14} className="spin" /> : <IcReview size={16} />}
-        <span className="cmp-long">{text.long}</span>
-        <span className="cmp-short">{text.short}</span>
-      </button>
-      {open && <ReviewMenu run={run} live now={now} onStop={() => void stopReview(task)} who={who} />}
-    </>
-  );
-}
-
-/**
  * Keyed by the session in ChatView: another session starts with its own draft. `onSent` — the feed goes to its bottom;
  * `field` — the text, which the cards focus («Доработать», own words of a question); `onWords` — the field holds words
  * or not (the cards' buttons take them), `send` — sends them as Enter does (those buttons).
@@ -542,7 +509,7 @@ export function Composer({
   const stashed = useSyncExternalStore(subscribeStash, () => stashes.peek(sid), () => stashes.peek(sid));
   /** why a pasted picture did not go in ('' — nothing to say) */
   const [shotWhy, setShotWhy] = useState('');
-  const [menu, setMenu] = useState<'none' | 'photo' | 'commands' | 'agents' | 'review'>('none');
+  const [menu, setMenu] = useState<'none' | 'photo' | 'commands' | 'agents'>('none');
   const [agyMenuPage, setAgyMenuPage] = useState<'main' | 'model'>('main');
   const tools = useRef<HTMLDivElement>(null);
   const card = useRef<HTMLDivElement>(null);
@@ -579,8 +546,6 @@ export function Composer({
   useEffect(() => {
     if (!voiceSet) void loadVoice();
   }, []);
-  const task = model.session.task;
-  const review = useStore((s) => (task ? s.reviews.get(task) : undefined));
   const close = useRef(() => {
     setMenu('none');
     setAgyMenuPage('main');
@@ -1279,7 +1244,6 @@ ${text}` : back);
                 }}
               />
             )}
-            {task && review && reviewInChat(review) && <ReviewChip run={review} task={task} open={menu === 'review'} onToggle={() => setMenu((m) => (m === 'review' ? 'none' : 'review'))} />}
             <span className="cmp-gap" />
             {voiceSet && can && <MicButton onStart={voice.start} hotkey={voiceHotkeyLabel} />}
             {canStop && (

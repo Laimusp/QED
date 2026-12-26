@@ -586,133 +586,6 @@ export function normalizeReleaseRun(v: unknown): ReleaseRun | null {
   return out;
 }
 
-// ---------- second opinion (T-072, D-2026-10-26-T070) ----------------------------------------------
-
-/**
- * The last second opinion of a task — `.qed/review/T-NNN.json` of the main checkout (SPEC §«Раскладка»): the state of this PC,
- * not in git (the folder has its own `.gitignore` «*», as `.qed/release/`). queued — ordered while Claude works (T-203):
- * the board's server starts it when the task's session offers to close the task (`closesWork`), its `started` is when
- * it was ordered and `helpers` the models usable then (waiting); running — the models are looking;
- * ok — at least one answered: the answers wait for Claude (`delivered`, then `outcome`); failed — none answered;
- * stopped — «Остановить» (an order cancelled — stopped too). «running» with a dead `pid` reads as stopped «проверка
- * прервана» (the server went down).
- */
-export const REVIEW_STATUSES = ['queued', 'running', 'ok', 'failed', 'stopped'] as const;
-export type ReviewStatus = (typeof REVIEW_STATUSES)[number];
-
-/**
- * One model of the review: waiting — in the queue (one agy per server, two Codex at most); running; ok — answered;
- * failed — fell, no login, out of quota, timed out, or no answer; skipped — not connected or not usable at the start;
- * stopped — «Остановить».
- */
-export const REVIEW_HELPER_STATUSES = ['waiting', 'running', 'ok', 'failed', 'skipped', 'stopped'] as const;
-export type ReviewHelperStatus = (typeof REVIEW_HELPER_STATUSES)[number];
-
-/** Severity of a finding — the format of the answer (`[blocker] файл:строка — …`) used by the second opinion. */
-export const REVIEW_SEVERITIES = ['blocker', 'major', 'minor', 'nit'] as const;
-export type ReviewSeverity = (typeof REVIEW_SEVERITIES)[number];
-export type ReviewCounts = Record<ReviewSeverity, number>;
-
-export interface ReviewHelperRun {
-  id: HelperId;
-  status: ReviewHelperStatus;
-  started?: string;
-  ended?: string;
-  /** the model's process while it runs */
-  pid?: number;
-  /** ms: a moment `pid` surely was that process — taken by its parent holding it; a stop kills by it (T-198) */
-  pid_at?: number;
-  /** the program's version, and the model it ran ('' or absent — unknown: Codex takes its own config.toml) */
-  version?: string;
-  model?: string;
-  /** the answer's file name in `.qed/review/` (`T-072.r1.codex.md`); absent — no answer */
-  answer?: string;
-  /** findings by severity, counted from the answer's lines; absent — an answer without its ВЕРДИКТ line */
-  counts?: ReviewCounts;
-  /** failed / skipped / stopped: why, one line for a person */
-  reason?: string;
-  /** the model changed files of the project (the task's copy, branches or stash of the main checkout): answer suspect */
-  touched?: boolean;
-}
-
-export interface ReviewOutcome {
-  accepted: number;
-  rejected: number;
-  at: string;
-  /** one line: what Claude fixed or why nothing */
-  summary?: string;
-}
-
-export interface ReviewRun {
-  task: string;
-  status: ReviewStatus;
-  /** 1; 2 — the one automatic round after a blocker was fixed */
-  round: number;
-  /** code — the models look at the task's changes; analysis — at its analysis and card («оцени идею и удобство») */
-  kind: 'code' | 'analysis';
-  started: string;
-  ended?: string;
-  /** the `qed review` process running it (status running): a dead one — the review was cut off */
-  pid?: number;
-  /** ms: a moment `pid` surely was that process — taken by the process itself; a stop kills by it (T-198) */
-  pid_at?: number;
-  /** tree hash of the snapshot the models read (a copy of the index after `git add -A`): their lines are by it */
-  snapshot: string;
-  /** the commit the diff is taken from (where the task's branch forked) */
-  base: string;
-  helpers: ReviewHelperRun[];
-  /** ISO time the server typed `/qed-review T-NNN` into the task's live session; absent — the answers wait for one */
-  delivered?: string;
-  /** Claude's verdict after `/qed-review` (`qed review T-NNN --outcome`) */
-  outcome?: ReviewOutcome;
-  /** failed / stopped: why, one line */
-  reason?: string;
-}
-
-function countsOf(v: unknown): ReviewCounts | undefined {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
-  const r = v as Record<string, unknown>;
-  const n = (x: unknown) => (typeof x === 'number' && Number.isInteger(x) && x >= 0 ? x : 0);
-  return { blocker: n(r.blocker), major: n(r.major), minor: n(r.minor), nit: n(r.nit) };
-}
-
-export function normalizeReviewRun(v: unknown): ReviewRun | null {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
-  const r = v as Record<string, unknown>;
-  const task = str(r.task);
-  const status = str(r.status) as ReviewStatus;
-  if (!TASK_ID_RE.test(task) || !REVIEW_STATUSES.includes(status)) return null;
-  const round = typeof r.round === 'number' && Number.isInteger(r.round) && r.round > 0 ? r.round : 1;
-  const helpers: ReviewHelperRun[] = [];
-  for (const h of Array.isArray(r.helpers) ? r.helpers : []) {
-    if (!h || typeof h !== 'object') continue;
-    const x = h as Record<string, unknown>;
-    const hs = str(x.status) as ReviewHelperStatus;
-    if (!isHelperId(x.id) || !REVIEW_HELPER_STATUSES.includes(hs)) continue;
-    const o: ReviewHelperRun = { id: x.id, status: hs };
-    for (const k of ['started', 'ended', 'version', 'model', 'answer', 'reason'] as const) if (x[k] != null && str(x[k])) o[k] = str(x[k]);
-    if (typeof x.pid === 'number' && Number.isInteger(x.pid) && x.pid > 0) o.pid = x.pid;
-    if (o.pid && typeof x.pid_at === 'number' && Number.isFinite(x.pid_at) && x.pid_at > 0) o.pid_at = x.pid_at;
-    const c = countsOf(x.counts);
-    if (c) o.counts = c;
-    if (x.touched === true) o.touched = true;
-    helpers.push(o);
-  }
-  const out: ReviewRun = { task, status, round, kind: r.kind === 'analysis' ? 'analysis' : 'code', started: str(r.started), snapshot: str(r.snapshot), base: str(r.base), helpers };
-  if (r.ended != null && str(r.ended)) out.ended = str(r.ended);
-  if (typeof r.pid === 'number' && Number.isInteger(r.pid) && r.pid > 0) out.pid = r.pid;
-  if (out.pid && typeof r.pid_at === 'number' && Number.isFinite(r.pid_at) && r.pid_at > 0) out.pid_at = r.pid_at;
-  if (r.delivered != null && str(r.delivered)) out.delivered = str(r.delivered);
-  if (r.reason != null && str(r.reason)) out.reason = str(r.reason);
-  const oc = r.outcome && typeof r.outcome === 'object' && !Array.isArray(r.outcome) ? (r.outcome as Record<string, unknown>) : null;
-  if (oc) {
-    const n = (x: unknown) => (typeof x === 'number' && Number.isInteger(x) && x >= 0 ? x : 0);
-    out.outcome = { accepted: n(oc.accepted), rejected: n(oc.rejected), at: str(oc.at) };
-    if (oc.summary != null && str(oc.summary)) out.outcome.summary = str(oc.summary);
-  }
-  return out;
-}
-
 function mergeRelease(v: unknown): ReleaseConfig {
   const r = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   const command = typeof r?.command === 'string' ? oneLineOf(r.command) : '';
@@ -1685,14 +1558,10 @@ export function startBases(t: { body: string }): string[] {
 
 export {
   asksPerson,
-  atWork,
   closedSessionOutcome,
-  endsWork,
   isMergingSession,
   mergeWaitBlocked,
   repairSessionKind,
-  reviewHolds,
   waitsForMerge,
   waitsForRelease,
-  waitsForReview,
 } from './asks.js';

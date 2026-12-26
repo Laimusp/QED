@@ -114,11 +114,11 @@ describe('orderProjects: «Открытые» never jump', () => {
     };
     const list = [away('c', SCI, 'waiting', undefined, { task_status: 'done', merge: 'waiting' })];
     const order = orderProjects([], QED, sessions, list);
-    expect(openProjects(order, QED, sessions, list, undefined, holds)).toEqual([
+    expect(openProjects(order, QED, sessions, list, holds)).toEqual([
       { root: QED.root, name: 'qed', live: 2, waiting: 0, current: true },
       { root: SCI, name: 'shop-api', live: 1, waiting: 0, current: false },
     ]);
-    const menu = projectMenu(NO_PREFS, order, QED, sessions, list, [], undefined, holds);
+    const menu = projectMenu(NO_PREFS, order, QED, sessions, list, [], holds);
     expect(menu.opened.map((p) => [p.name, p.live, p.waiting])).toEqual([
       ['qed', 2, 0],
       ['shop-api', 1, 0],

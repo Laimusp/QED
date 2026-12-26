@@ -604,7 +604,7 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     sendJson(res, 202, closed);
     return;
   }
-  // «Второе мнение» and «Остановить» (T-072): the PC board and the devices alike
+  // «Ревью» and «Отменить» / «Остановить» (T-395): live read-only review subagents, PC and devices alike
   m = matchPath(p, `${ROUTES.tasks}/:id/review`);
   if (m && method === 'POST') {
     const body = asObject(await readJson(req));
@@ -927,10 +927,17 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     return;
   }
 
-  // no repo needed: Codex and Antigravity belong to the person (T-072, helpers/routes.ts); the PC board and the devices alike
+  // no repo needed: review models belong to the person (helpers/routes.ts); the PC board and the devices alike
   if (isHelpersPath(p)) {
     const body = method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
-    const r = await helpersRoute(app.helpers, { method, path: p, refresh: url.searchParams.get('refresh') === '1', body, device: device !== null });
+    const r = await helpersRoute(app.helpers, {
+      method,
+      path: p,
+      refresh: url.searchParams.get('refresh') === '1',
+      check: url.searchParams.get('check') === '1',
+      body,
+      device: device !== null,
+    });
     sendJson(res, r.status, r.body);
     return;
   }
