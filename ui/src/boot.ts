@@ -11,10 +11,11 @@ import { backEntries } from './lib/phonesessions';
 import { ReattachGate } from './lib/reattach';
 import { loadHelpers, startHelperLimits } from './helpers';
 import { startLimits } from './limits';
+import { startStatsSummary } from './stats';
 import { startNotifications } from './notify';
 import { updateMeDevice } from './remote/access';
 import { applyServerSettings, loadCodexModels, loadModels, loadSettings } from './settings';
-import { acceptsInput, applyServer, clearAttention, closeCardMenu, closeTab, getState, isLive, openRecord, revived, selectTask, sessionById, sessionsById, setConn, setDockOpen, setPickerOpen, setSettingsTheme, subscribe, tabDropped } from './store';
+import { acceptsInput, applyServer, clearAttention, closeCardMenu, closeTab, getState, isLive, openRecord, revived, selectTask, sessionById, sessionsById, setConn, setDockOpen, setPickerOpen, setSettingsTheme, setStatsOpen, subscribe, tabDropped } from './store';
 import mobileCss from './styles/mobile.css?inline';
 import { terminals } from './terminals';
 
@@ -229,6 +230,7 @@ export function boot(opts: BootOptions = {}): void {
   ws.connect();
   startNotifications();
   startLimits();
+  startStatsSummary();
   // Codex and Antigravity (T-072): their limits are asked only while one of them is connected
   startHelperLimits();
   // what a stall's line tells of the board (T-208): what it holds and shows
@@ -302,7 +304,7 @@ function watchBack(): void {
   /** a layer other than the list of sessions and pop-up menus (the list and menus over it are counted apart) */
   const layered = (): boolean => {
     const s = getState();
-    return s.settingsOpen || !!s.editing || s.newTaskOpen || (s.dock.open && s.dock.tabs.length > 0) || !!s.selected || s.busy.size > 0;
+    return s.settingsOpen || s.statsOpen || !!s.editing || s.newTaskOpen || (s.dock.open && s.dock.tabs.length > 0) || !!s.selected || s.busy.size > 0;
   };
   /** a theme of the settings window is open over its list of themes */
   const settingsTheme = (): boolean => {
@@ -370,6 +372,7 @@ function watchBack(): void {
     // every other menu closes on Esc (its own listener on the document); the store does not see it — `later` looks again
     if (menuOpen()) document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
     const s = getState();
+    if (s.statsOpen) setStatsOpen(false);
     if (s.pickerOpen) setPickerOpen(false);
     if (s.dock.open && s.dock.tabs.length > 0) setDockOpen(false);
     if (s.panelRecord) openRecord(null);

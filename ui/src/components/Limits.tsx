@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode, type Ref } from 'react';
 import { AGENT_KINDS, LIMIT_SLEEP_AT, type AgentKind, type LimitSleep, type LimitWindow, type LimitsResponse } from '@shared/api';
 import { HELPER_LABEL, LIMITS_PROBLEM_LABEL } from '@shared/labels';
-import { IcArrowLeft, IcGauge, IcRetry, IcSettings, IcStale } from '../icons2';
+import { IcArrowLeft, IcGauge, IcRetry, IcSettings, IcStale, IcStats } from '../icons2';
 import { refreshHelperLimits } from '../helpers';
 import { refreshLimits } from '../limits';
 import { effectiveHeaderLimitAgent, headerLimitAgent, wantedLimitAgents } from '../lib/agent';
@@ -31,7 +31,7 @@ import { PHONE_QUERY } from '../lib/mobile';
 import { sleepLine, sleepOrder, sleepThresholdCardLine } from '../lib/sleep';
 import { parseIso } from '../lib/time';
 import { useCanSettings } from '../remote/RemoteSection';
-import { useStore } from '../store';
+import { setStatsOpen, useStore } from '../store';
 import { HelperLimitsSections, useHelperLimitsShown } from './HelperLimits';
 import { wakeAgents } from './LimitSleep';
 import { LimitBar as Bar, useCardDismiss as useDismiss, useCardPlacement, useClock as useNow } from './LimitBar';
@@ -139,6 +139,8 @@ export interface LimitsCardProps extends LimitsWho {
   allHidden?: boolean;
   /** T-364: this agent has live windows, but every single one of them is hidden */
   emptyWindowsHidden?: boolean;
+  /** T-401: fixed bottom footer below the scrollable body (stats entry on phone & narrow windows) */
+  footer?: ReactNode;
 }
 
 /** Another agent's sleep at its own limit and its «Разбудить» (T-252: with three agents there may be two). */
@@ -198,6 +200,7 @@ export function LimitsCard({
   customizeBody,
   allHidden = false,
   emptyWindowsHidden = false,
+  footer,
 }: LimitsCardProps) {
   const [busy, setBusy] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -350,6 +353,7 @@ export function LimitsCard({
           </>
         )}
       </div>
+      {!customizing && footer && <div className="lc-foot">{footer}</div>}
     </div>
   );
 }
@@ -771,6 +775,7 @@ export interface LimitsMiniViewProps extends LimitsWho {
   onBack?: () => void;
   customizeBody?: ReactNode;
   allHidden?: boolean;
+  footer?: ReactNode;
 }
 
 /**
@@ -802,6 +807,7 @@ export function LimitsMiniView({
   onBack,
   customizeBody,
   allHidden = false,
+  footer,
 }: LimitsMiniViewProps) {
   const stale = limitsStale(limits, down, now);
   const hit = limitHit(limits, down);
@@ -855,6 +861,7 @@ export function LimitsMiniView({
           customizeBody={customizeBody}
           allHidden={allHidden}
           emptyWindowsHidden={allWindowsHidden}
+          footer={footer}
         >
           {helpers}
         </LimitsCard>
@@ -878,11 +885,31 @@ export function LimitsMini() {
   const wrap = useRef<HTMLDivElement>(null);
   const place = useCardPlacement(open, wrap, !phone);
   const models = useHelperLimitsShown();
+  const statsSummary = useStore((s) => s.statsSummary);
+  const statsOpen = useStore((s) => s.statsOpen);
   useDismiss(open, setOpen, wrap, false);
   useEffect(() => {
     if (!open || !canSettings) setCustomizing(false);
   }, [open, canSettings]);
   if (!m) return null;
+
+  const streak = statsSummary?.streak_current ?? 0;
+  const statsFooter = (
+    <button
+      type="button"
+      className={`lc-stats-btn${statsOpen ? ' on' : ''}`}
+      onClick={() => {
+        setOpen(false);
+        setStatsOpen(true);
+      }}
+    >
+      <span className="lc-stats-left">
+        <IcStats size={16} />
+        <span>Статистика</span>
+      </span>
+      {streak > 0 && <span className="lc-stats-streak">{streak} дн.</span>}
+    </button>
+  );
 
   const toggle = () => {
     place.measure();
@@ -912,6 +939,7 @@ export function LimitsMini() {
         onCustomize={canSettings ? () => setCustomizing(true) : undefined}
         onBack={canSettings ? () => setOpen(false) : undefined}
         customizeBody={<LimitsCustomize />}
+        footer={phone ? statsFooter : undefined}
       />
     );
   }
@@ -941,6 +969,7 @@ export function LimitsMini() {
       onCustomize={canSettings ? () => setCustomizing(true) : undefined}
       onBack={() => setCustomizing(false)}
       customizeBody={<LimitsCustomize />}
+      footer={phone ? statsFooter : undefined}
     />
   );
 }

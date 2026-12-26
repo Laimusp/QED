@@ -210,6 +210,8 @@ import { LimitsService } from './limits.js';
 import { BuildWatch } from './build.js';
 import { DeferredStarts } from './deferred.js';
 import { TempCleanService } from './tempclean.js';
+import { StatsService, defaultStatsPaths } from './stats/service.js';
+import type { StatsPaths } from './stats/indexer.js';
 import { DONE_TIMEOUT_MS, MERGE_CALLS_FILE, MERGE_RETRY_MS, MergeQueue, editorAt, type ReleaseFrom } from './mergequeue.js';
 import { ModelsService } from './models.js';
 import { CommandsService } from './slash.js';
@@ -386,6 +388,9 @@ export interface AppOptions {
   tempCleanPollMs?: number;
   tempCleanPauseMs?: number;
   tempCleanNow?: () => number;
+  /** usage statistics service / path overrides (T-401) */
+  stats?: StatsService;
+  statsPaths?: StatsPaths;
 }
 
 export interface App {
@@ -756,6 +761,8 @@ export class App extends EventEmitter {
   readonly build: BuildWatch;
   /** background cleanup of orphaned QED test temp folders/files older than 24h (T-392): `qed serve` starts it, tests leave it off */
   readonly tempClean: TempCleanService;
+  /** unified usage statistics across Claude Code, Codex and Antigravity (T-401): WAL SQLite in dedicated worker process */
+  readonly stats: StatsService;
   /**
    * `last_ask` the chat gave a session while a question or the plan waits in it (`onChatAsks`): the session is
    * «ждёт тебя» then — Claude Code shows no window, so no Notification says it
@@ -1210,6 +1217,13 @@ export class App extends EventEmitter {
       now: opts.tempCleanNow,
       log: this.log,
     });
+    this.stats =
+      opts.stats ??
+      new StatsService({
+        paths: opts.statsPaths ?? defaultStatsPaths(path.dirname(this.settingsFile)),
+        timeZone: () => readSettings(this.settingsFile).time_zone ?? undefined,
+        log: this.log,
+      });
     // T-239: the branches of the tasks in work compared every few minutes; a conflict found — a toast, the sessions hear it from the files
     this.overlaps = new OverlapWatch({
       runner: this.runner,
@@ -7115,6 +7129,7 @@ export class App extends EventEmitter {
     this.stopping = true;
     // Signal background temp cleanup immediately so any active pacing sleep or dir handle exits in parallel with shutdown.
     this.tempClean.stop();
+    this.stats.stop();
     clearInterval(this.sessionTimer);
     for (const id of this.openingWithoutPid.keys()) this.releaseOpening(id);
     const keep = opts.keep === true && this.pty.keepsSessions === true;

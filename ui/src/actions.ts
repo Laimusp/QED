@@ -29,6 +29,7 @@ import {
   setDoneErrors,
   setPickerOpen,
   setState,
+  setStatsOpen,
   setTaskImages,
   tabDropped,
   tabsToOpen,
@@ -161,6 +162,7 @@ export async function goToSession(sessionId: string, select = false): Promise<bo
     const s = getState();
     const session = sessionsById(s.sessions).get(sessionId);
     if (!session || tabDropped(session)) return false;
+    if (s.statsOpen) setStatsOpen(false);
     if (select && session.task && tasksById(s.tasks).has(session.task)) selectTask(session.task);
     showSession(sessionId);
     return true;
@@ -188,7 +190,8 @@ export async function goToSession(sessionId: string, select = false): Promise<bo
  * stays active while the session is folded away; no open tab — the list of sessions rises from under the board.
  */
 export function openLastSession(): void {
-  const { dock } = getState();
+  const { dock, statsOpen } = getState();
+  if (statsOpen) setStatsOpen(false);
   const id = dock.active && dock.tabs.includes(dock.active) ? dock.active : (dock.tabs[dock.tabs.length - 1] ?? null);
   if (!id) return setPickerOpen(true);
   setPickerOpen(false);

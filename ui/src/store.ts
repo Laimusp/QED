@@ -34,6 +34,7 @@ import type {
   SessionOrder,
   SessionState,
   SettingsResponse,
+  StatsSummaryResponse,
   Task,
   TaskStatus,
   UpdateState,
@@ -292,6 +293,10 @@ export interface UiState {
   limits: LimitsResponse | null;
   /** the server could not be asked at all (it is down): the limits block says so instead of old numbers */
   limitsDown: boolean;
+  /** full-width usage statistics screen open under the header (T-401) */
+  statsOpen: boolean;
+  /** lightweight streak & indexing summary for the header button and LimitsCard footer (T-401) */
+  statsSummary: StatsSummaryResponse | null;
   /**
    * the server was switched off from this board (Settings → «Сервер QED»): the board gives way to «Сервер QED выключен»
    * until the server is back — the first `state` of a connection opened after the stop (`markServerStopped`)
@@ -463,6 +468,8 @@ function initial(): UiState {
     voiceModels: null,
     limits: null,
     limitsDown: false,
+    statsOpen: false,
+    statsSummary: null,
     serverStopped: false,
     remote: null,
   };
@@ -1407,7 +1414,7 @@ export function setGraphVisible(visible: boolean): void {
 export function setView(view: View): void {
   if (view === 'graph' && !state.graphVisible) return;
   lsSet(LS.view, view);
-  setState((s) => ({ view, ...(view !== s.view ? panelFor(s, view, s.dock.active) : {}) }));
+  setState((s) => ({ view, statsOpen: false, ...(view !== s.view ? panelFor(s, view, s.dock.active) : {}) }));
 }
 /** Ctrl+Tab, Ctrl+Shift+F: the board ↔ «Сессии»; the graph is not in the round — from it «Сессии», back to the board. */
 export function toggleSessions(): void {
@@ -1837,6 +1844,18 @@ export function setEditing(editing: string | null): void {
 /** null = the server did not answer: the last numbers stay, the block marks them as not refreshed. */
 export function setLimits(limits: LimitsResponse | null): void {
   setState((s) => (limits ? { limits, limitsDown: false } : { limitsDown: true, limits: s.limits }));
+}
+
+export function setStatsOpen(statsOpen: boolean): void {
+  setState((s) => (s.statsOpen === statsOpen ? {} : { statsOpen }));
+}
+
+export function toggleStatsOpen(): void {
+  setState((s) => ({ statsOpen: !s.statsOpen }));
+}
+
+export function setStatsSummary(statsSummary: StatsSummaryResponse | null): void {
+  setState({ statsSummary });
 }
 
 /** Fresh limits of the connected models; null = the server did not answer: the last numbers stay, marked as old. */

@@ -35,6 +35,8 @@ import { restartFiles, restartProject, type RestartArgs } from './restart-files.
 import type { Runner } from './runner.js';
 import type { UpdateService } from './update/service.js';
 import type { DiscordAppIconResolver } from './presence/appicon.js';
+import type { StatsService } from './stats/service.js';
+import type { StatsPaths } from './stats/indexer.js';
 import type { DiscordDetectableCache } from './presence/detectable.js';
 import type { DiscordIpcClient } from './presence/ipc.js';
 import type { OsMonitor, OsSample } from './presence/win32.js';
@@ -121,6 +123,10 @@ export interface StartOptions {
   tempCleanPollMs?: number;
   tempCleanPauseMs?: number;
   tempCleanNow?: () => number;
+  /** background usage statistics indexer (`<QED_HOME>/stats.sqlite`, T-401; `qed serve` — on, tests — off) */
+  stats?: boolean;
+  statsService?: StatsService;
+  statsPaths?: StatsPaths;
   /** the model providers (T-134); tests pass one with a key store in a temp folder */
   providers?: ProvidersService;
   /** the models Codex offers (T-229); tests pass one with a fake read (T-231) */
@@ -194,6 +200,8 @@ export async function startServer(o: StartOptions): Promise<RunningServer> {
     tempCleanPollMs: o.tempCleanPollMs,
     tempCleanPauseMs: o.tempCleanPauseMs,
     tempCleanNow: o.tempCleanNow,
+    stats: o.statsService,
+    statsPaths: o.statsPaths,
   });
   const staticDir = o.staticDir === undefined ? defaultStaticDir() : o.staticDir;
   const server = http.createServer(createRequestHandler(app, { staticDir, log }));
@@ -246,6 +254,7 @@ export async function startServer(o: StartOptions): Promise<RunningServer> {
   if (o.updates) app.update.start();
   if (o.buildCheck) app.build.start();
   if (o.tempClean) app.tempClean.start();
+  if (o.stats) app.stats.start();
   const url = `http://${host === '::1' ? '[::1]' : host}:${port}`;
 
   const remote = o.remote || null;
@@ -461,7 +470,7 @@ export async function runServe(o: ServeCliOptions): Promise<void> {
   try {
     srv = await startServer({
       root, port, log: say, onShutdown, remote: new RemoteService({ log: say, access }), limitSleep: true, chatNotes: true, idleSleep: true, presence: true,
-      deferredStarts: true, overlaps: true, updates: true, buildCheck: true, tempClean: true, dev: o.dev === true,
+      deferredStarts: true, overlaps: true, updates: true, buildCheck: true, tempClean: true, stats: true, dev: o.dev === true,
       ...(port !== 0 ? { restart: { logFile: o.log ? path.resolve(o.log) : undefined } } : {}), ...(pty ? { pty } : {}),
     });
   } catch (e) {

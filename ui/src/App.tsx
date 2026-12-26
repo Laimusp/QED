@@ -13,6 +13,7 @@ import { Panel } from './components/Panel';
 import { RepoPicker } from './components/RepoPicker';
 import { ServerStopped } from './components/ServerStopped';
 import { Settings } from './components/Settings';
+import { StatsView } from './components/StatsView';
 import { TaskInput } from './components/TaskInput';
 import { TerminalDock } from './components/TerminalDock';
 import { Toasts } from './components/Toasts';
@@ -25,7 +26,7 @@ import { PHONE_QUERY, matches } from './lib/mobile';
 import { stopClaude } from './chat/actions';
 import { chatHub } from './chat/store';
 import { isVoiceHotkeyCapturing } from './voice/hotkey';
-import { activateNeighbour, activateTabIndex, escStopsSession, getState, inSessions, openRecord, revealSessions, selectTask, setNewTaskOpen, setSearch, toggleDock, toggleSessions, useStore } from './store';
+import { activateNeighbour, activateTabIndex, escStopsSession, getState, inSessions, openRecord, revealSessions, selectTask, setNewTaskOpen, setSearch, setStatsOpen, toggleDock, toggleSessions, useStore } from './store';
 
 function inTerminal(target: EventTarget | null): boolean {
   return target instanceof Element && !!target.closest('.xterm');
@@ -126,6 +127,11 @@ function useShortcuts() {
         }
         if (inTextField(e.target)) return;
         const s = getState();
+        if (s.statsOpen) {
+          e.preventDefault();
+          setStatsOpen(false);
+          return;
+        }
         // «Сессии» is a section, not a layer (T-220): the task on the right stays; Esc anywhere else in it — the chat's
         // feed, the list, the panel — stops Claude of the shown session, as «Стоп»
         if (inSessions(s)) {
@@ -172,6 +178,7 @@ export function App() {
   const dockWidth = useStore((s) => s.dock.width);
   const selected = useStore((s) => s.selected);
   const settingsOpen = useStore((s) => s.settingsOpen);
+  const statsOpen = useStore((s) => s.statsOpen);
   const editing = useStore((s) => s.editing);
   const stopped = useStore((s) => s.serverStopped);
   const newTask = useStore((s) => s.newTaskOpen);
@@ -224,11 +231,12 @@ export function App() {
   }
   // «Сессии» lies over the board (ui/design/sessions.md): the board stays laid out under it — its columns keep their scroll for
   // the way back — and the panel of the task moves into «Сессии», beside the session
-  const app = ['app', layout !== 'phone' && `dock-${layout}`, panelFloats(layout, width, dockWidth) && 'panel-float'].filter(Boolean).join(' ');
+  const app = ['app', layout !== 'phone' && `dock-${layout}`, panelFloats(layout, width, dockWidth) && 'panel-float', statsOpen && 'stats-open'].filter(Boolean).join(' ');
   const style = layout === 'right' ? ({ '--dock-w': `${clampDockWidth(dockWidth, width)}px` } as CSSProperties) : undefined;
   return (
     <div className={app} style={style}>
       <Header />
+      {statsOpen && <StatsView />}
       {!phone && <TaskInput />}
       <main className="workspace">
         {/* keyed by repo: optimistic columns and timers of one repo never leak into another with the same task ids */}

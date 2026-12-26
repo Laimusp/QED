@@ -82,6 +82,10 @@ import {
   type SettingsResponse,
   type SettingsUpdate,
   type ShutdownResponse,
+  type StatsHarnessFilter,
+  type StatsPeriod,
+  type StatsResponse,
+  type StatsSummaryResponse,
   type TranscribeResponse,
   type UpdateRequest,
   type UpdateState,
@@ -211,6 +215,14 @@ export const rest = {
   task: (id: string, repo: string) => request<TaskResponse>('GET', `${ROUTES.tasks}/${encodeURIComponent(id)}?repo=${encodeURIComponent(repo)}`),
   /** Claude subscription windows; `refresh` asks Anthropic now instead of the server's minute-old copy. */
   limits: (refresh = false) => request<LimitsResponse>('GET', refresh ? `${ROUTES.limits}?refresh=1` : ROUTES.limits),
+  /** Lightweight usage stats summary for the header entry button (T-401). */
+  statsSummary: () => request<StatsSummaryResponse>('GET', ROUTES.statsSummary),
+  /** Full unified usage statistics across Claude Code, Codex and Antigravity (T-401). */
+  stats: (period: StatsPeriod = 'all', harness: StatsHarnessFilter = 'all', refresh = false) => {
+    const qs = new URLSearchParams({ period, harness });
+    if (refresh) qs.set('refresh', '1');
+    return request<StatsResponse>('GET', `${ROUTES.stats}?${qs.toString()}`);
+  },
   /** «Разбудить сейчас» (T-101): the agents asleep at the limit go on before the reset. */
   wakeAgents: () => request<LimitSleepResponse>('DELETE', ROUTES.limitSleep),
   /** …and the sessions on Codex asleep at Codex's own limit (T-232). */

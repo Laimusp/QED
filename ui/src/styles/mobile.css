@@ -107,7 +107,8 @@
   /* the fields of the file viewer (T-309): a text, a query, a cell, a page number — 16 px at least, also zoomed out */
   .file-view input,
   .file-view textarea,
-  .file-view select {
+  .file-view select,
+  .stats-pane select {
     font-size: max(16px, 1em);
   }
 }
@@ -209,7 +210,9 @@
   .fab,
   .cmp-btn,
   .chat button,
-  .chat a {
+  .chat a,
+  .stats-pane button,
+  .stats-pane select {
     touch-action: manipulation;
   }
   /* no pull-to-refresh over the board: a column pulled past its top would reload the page */
@@ -1562,5 +1565,111 @@
   }
   .rv-choose {
     width: 44px;
+  }
+
+  /* Unified usage statistics screen on phones (T-401, ui/design/stats.md) */
+  .topbar .stats-btn {
+    display: none !important;
+  }
+  .stats-pane {
+    top: calc(var(--app-top, 0px) + var(--header-h));
+    height: calc(var(--app-h, 100dvh) - var(--header-h));
+    bottom: auto;
+  }
+  .stats-main {
+    padding: 14px 12px 32px;
+    gap: 12px;
+  }
+  .st-head {
+    gap: 8px;
+  }
+  .st-head-title {
+    order: 1;
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 4px 10px;
+  }
+  .st-head .st-close {
+    order: 2;
+    width: 44px;
+    height: 44px;
+    margin-left: auto;
+  }
+  .st-head .st-period {
+    order: 3;
+    flex: 1 0 100%;
+    width: 100%;
+    margin-left: 0;
+    height: 44px;
+  }
+  .st-head .st-period button {
+    flex: 1;
+    justify-content: center;
+    padding: 0 4px;
+    font-size: var(--fs-13);
+  }
+  .st-controls {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .st-controls .seg {
+    display: none;
+  }
+  .st-controls .st-select {
+    display: block;
+    width: 100%;
+  }
+  .st-hero {
+    grid-template-columns: 1fr 1fr;
+    padding: 0;
+  }
+  .st-hero article {
+    padding: 14px;
+    border-left: 0;
+    box-shadow: none;
+  }
+  .st-hero article:first-child {
+    grid-column: span 2;
+    border-bottom: 1px solid var(--line);
+  }
+  .st-hero article:nth-child(3) {
+    border-left: 1px solid var(--line);
+  }
+  .st-hero article:first-child .st-num {
+    font-size: 36px;
+  }
+  .st-num {
+    font-size: 26px;
+  }
+  .st-unit {
+    font-size: 14px;
+  }
+  .st-hero .st-scope {
+    display: none;
+  }
+  .st-hero .st-scope-select {
+    display: block;
+    width: 100%;
+    height: 40px;
+    font-size: var(--fs-13);
+  }
+  .st-day-sheet {
+    display: block;
+  }
+  .st-two {
+    grid-template-columns: 1fr;
+  }
+  .st-records {
+    grid-template-columns: 1fr 1fr;
+  }
+  .st-records article {
+    padding: 12px 14px;
+  }
+  .st-records strong {
+    font-size: 18px;
+  }
+  .st-more {
+    min-height: 44px;
   }
 }

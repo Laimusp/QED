@@ -10,6 +10,7 @@ import { startRemote } from './remote/start';
 import './styles/tokens.css';
 import './styles/app.css';
 import './styles/chat.css';
+import './styles/stats.css';
 import './styles/winter.css';
 
 const errors: string[] = [];

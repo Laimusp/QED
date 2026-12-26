@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { goToSession, openLastSession, openRepo, pickRepo } from '../actions';
-import { IcBoard, IcChevronDown, IcClose, IcFolderOpen, IcGraph, IcRepo, IcSearch, IcSettings, IcSoundOff, IcSoundOn, IcState, IcTerminal } from '../icons2';
+import { IcBoard, IcChevronDown, IcClose, IcFolderOpen, IcGraph, IcRepo, IcSearch, IcSettings, IcSoundOff, IcSoundOn, IcState, IcStats, IcTerminal } from '../icons2';
 import { PHONE_QUERY } from '../lib/mobile';
 import { folderName, projectMenu, projectName, waitsElsewhere } from '../lib/projects';
 import { plural, waitingCount, waitingRows } from '../lib/text';
-import { getState, liveCount, projectOpened, setSearch, setSettingsOpen, setSound, setView, tasksById, useStore } from '../store';
+import { getState, liveCount, projectOpened, setSearch, setSettingsOpen, setSound, setView, tasksById, toggleStatsOpen, useStore } from '../store';
 import { Brand } from './Brand';
 import { HelperLimits } from './HelperLimits';
 import { Limits, LimitsMini } from './Limits';
@@ -14,6 +14,7 @@ import { WinterSpacer } from './Winter';
 import { useMedia } from './useMedia';
 
 const SESSIONS_FORMS: [string, string, string] = ['сессия', 'сессии', 'сессий'];
+const DAYS_FORMS: [string, string, string] = ['день', 'дня', 'дней'];
 /**
  * The limits' whole block fits the header from here: the project, «Доска / Граф / Сессии», the search, «Ждут тебя», two
  * windows with their reset times, the sound and the settings; narrower — the gauge.
@@ -168,6 +169,34 @@ export function PastePath({ onDone, autoFocus = true }: { onDone?: (before: stri
   );
 }
 
+/** Header entry to unified usage statistics (T-401): 3 adaptive tiers via CSS; hidden on phone (lives in LimitsCard footer). */
+export function StatsButton() {
+  const statsOpen = useStore((s) => s.statsOpen);
+  const summary = useStore((s) => s.statsSummary);
+  const streak = summary?.streak_current ?? 0;
+  const hasStreak = streak > 0;
+  const title = hasStreak ? `Статистика · ${streak} дн.` : 'Статистика';
+  const aria = hasStreak ? `Статистика, ${plural(streak, DAYS_FORMS)} подряд` : 'Статистика';
+  return (
+    <button
+      type="button"
+      className={`btn stats-btn${hasStreak ? '' : ' icon stats-empty'}${statsOpen ? ' stats-active' : ''}`}
+      onClick={toggleStatsOpen}
+      aria-pressed={statsOpen}
+      aria-label={aria}
+      title={title}
+    >
+      <IcStats size={16} />
+      {hasStreak && (
+        <span className="stats-btn-num">
+          {streak}
+          <span className="stats-btn-unit"> дн.</span>
+        </span>
+      )}
+    </button>
+  );
+}
+
 export function Header() {
   const repo = useStore((s) => s.repo);
   const recent = useStore((s) => s.recent);
@@ -185,6 +214,7 @@ export function Header() {
   const conn = useStore((s) => s.conn);
   const sound = useStore((s) => s.sound);
   const settingsOpen = useStore((s) => s.settingsOpen);
+  const statsOpen = useStore((s) => s.statsOpen);
   const phone = useMedia(PHONE_QUERY);
   /** room for the limits' whole block; narrower — their gauge, as on the phone (T-057) */
   const wideHeader = useMedia(LIMITS_BLOCK_QUERY) && !phone;
@@ -306,11 +336,11 @@ export function Header() {
         )}
       </div>
       <div className="seg" role="tablist">
-        <button className={shown === 'board' ? 'on' : ''} onClick={() => setView('board')} role="tab" aria-selected={shown === 'board'} title={phone ? undefined : 'Доска (Ctrl+Tab — к сессиям и обратно)'}>
+        <button className={!statsOpen && shown === 'board' ? 'on' : ''} onClick={() => setView('board')} role="tab" aria-selected={!statsOpen && shown === 'board'} title={phone ? undefined : 'Доска (Ctrl+Tab — к сессиям и обратно)'}>
           <IcBoard size={16} /> Доска
         </button>
         {graphVisible && (
-          <button className={shown === 'graph' ? 'on' : ''} onClick={() => setView('graph')} role="tab" aria-selected={shown === 'graph'}>
+          <button className={!statsOpen && shown === 'graph' ? 'on' : ''} onClick={() => setView('graph')} role="tab" aria-selected={!statsOpen && shown === 'graph'}>
             <IcGraph size={16} /> Граф
           </button>
         )}
@@ -329,10 +359,10 @@ export function Header() {
           </button>
         ) : (
           <button
-            className={shown === 'sessions' ? 'on' : ''}
+            className={!statsOpen && shown === 'sessions' ? 'on' : ''}
             onClick={() => setView('sessions')}
             role="tab"
-            aria-selected={shown === 'sessions'}
+            aria-selected={!statsOpen && shown === 'sessions'}
             aria-label={`Сессии: ${plural(live, SESSIONS_FORMS)}`}
             title={`Сессии — ${live ? `живых: ${live}` : 'живых нет'} (Ctrl+Tab, Ctrl+Shift+F)`}
           >
@@ -381,6 +411,7 @@ export function Header() {
       ) : (
         <LimitsMini />
       )}
+      {!phone && <StatsButton />}
       <button className={`btn icon ghost sound-btn${sound ? ' on' : ''}`} onClick={() => setSound(!sound)} title={sound ? 'Звук уведомлений: вкл' : 'Звук уведомлений: выкл'}>
         {sound ? <IcSoundOn /> : <IcSoundOff />}
       </button>

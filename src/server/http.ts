@@ -32,6 +32,8 @@ import {
   ROUTES,
   VOICE_AUDIO_BYTES_MAX,
   isAgyEffort,
+  isStatsHarnessFilter,
+  isStatsPeriod,
   profileAgent,
   type AgentCheckResponse,
   type AgentSetupResponse,
@@ -72,6 +74,8 @@ import {
   type RoleLogResponse,
   type RoleRulesResponse,
   type SessionOrder,
+  type StatsResponse,
+  type StatsSummaryResponse,
   type WorkPresenceSnapshot,
 } from '../shared/api.js';
 import { AGENT_LABEL, DNS_KEY_SOURCE, DNS_PROVIDER_LABEL, oneLine, shorten } from '../shared/labels.js';
@@ -989,6 +993,20 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     const r = await app.limits.get(url.searchParams.get('refresh') === '1');
     const threshold = app.sleep.thresholdInfo();
     sendJson(res, 200, threshold ? { ...r, sleep_threshold: threshold } : r);
+    return;
+  }
+  // no repo needed: unified usage statistics across Claude Code, Codex and Antigravity (T-401)
+  if (p === ROUTES.statsSummary && method === 'GET') {
+    sendJson(res, 200, (await app.stats.getSummary()) satisfies StatsSummaryResponse);
+    return;
+  }
+  if (p === ROUTES.stats && method === 'GET') {
+    const rawPeriod = url.searchParams.get('period') ?? 'all';
+    const rawHarness = url.searchParams.get('harness') ?? 'all';
+    if (!isStatsPeriod(rawPeriod)) throw new HttpError(400, { error: 'неверный период статистики: ожидается all, 90d, 30d или 7d' });
+    if (!isStatsHarnessFilter(rawHarness)) throw new HttpError(400, { error: 'неверная среда статистики: ожидается all, claude, codex или antigravity' });
+    const refresh = url.searchParams.get('refresh') === '1';
+    sendJson(res, 200, (await app.stats.getStats(rawPeriod, rawHarness, refresh)) satisfies StatsResponse);
     return;
   }
   // «Разбудить сейчас» (T-101): the PC board and the devices alike

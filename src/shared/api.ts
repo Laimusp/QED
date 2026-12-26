@@ -167,6 +167,9 @@ export const ROUTES = {
   trust: '/api/trust', // POST TrustRequest → TrustResponse (PC): the commands of the open project the person allowed
   // ---- work activity tracker & Discord Rich Presence (T-316) ----
   presence: '/api/presence', // GET → WorkPresenceSnapshot: unified live work state for Settings UI, Discord RPC, and external consumers
+  // ---- unified usage statistics across Claude Code, Codex, and Antigravity (T-401) ----
+  stats: '/api/stats', // GET ?period=all|90d|30d|7d&harness=all|claude|codex|antigravity[&refresh=1] → StatsResponse
+  statsSummary: '/api/stats/summary', // GET → StatsSummaryResponse: lightweight streak & indexing status for the header entry
 } as const;
 
 // ---------- state --------------------------------------------------------------
@@ -4565,4 +4568,121 @@ export function claudeChatArgs(sessionId: string, prompt?: string, settings?: st
 /** Command line to continue the past chat `sessionId`: Claude Code keeps its id and writes on in its journal (T-060). */
 export function claudeResumeArgs(sessionId: string, settings?: string): string[] {
   return ['--resume', sessionId, ...(settings ? ['--settings', settings] : [])];
+}
+
+// ---------- usage statistics (T-401) -----------------------------------------------------------
+
+export const STATS_PERIODS = ['all', '90d', '30d', '7d'] as const;
+export type StatsPeriod = (typeof STATS_PERIODS)[number];
+export const isStatsPeriod = (v: unknown): v is StatsPeriod =>
+  typeof v === 'string' && (STATS_PERIODS as readonly string[]).includes(v);
+
+export const STATS_HARNESSES = ['all', 'claude', 'codex', 'antigravity'] as const;
+export type StatsHarnessFilter = (typeof STATS_HARNESSES)[number];
+export const isStatsHarnessFilter = (v: unknown): v is StatsHarnessFilter =>
+  typeof v === 'string' && (STATS_HARNESSES as readonly string[]).includes(v);
+
+export type StatsTokenMode = 'total' | 'non_cache' | 'io_only';
+export type StatsSessionScope = 'single' | 'tree';
+/** 0 = activity only, 1 = total tokens only (no 4-bucket breakdown), 2 = full 4-bucket breakdown. */
+export type StatsDayQuality = 0 | 1 | 2;
+
+export interface StatsTokens {
+  total: number;
+  input_uncached: number;
+  cache_read: number;
+  cache_write: number;
+  output_total: number;
+  reasoning_thought: number;
+}
+
+export interface StatsDayHarness {
+  harness: AgentKind;
+  tokens: StatsTokens;
+  sessions: number;
+  active: boolean;
+  quality: StatsDayQuality;
+}
+
+export interface StatsDay {
+  /** Local YYYY-MM-DD */
+  day: string;
+  parts: StatsDayHarness[];
+}
+
+export interface StatsSessionRecord {
+  harness: AgentKind;
+  value: number;
+  own: number;
+  children: number;
+  has_builtin_sub: boolean;
+}
+
+export interface StatsHeaviestByMode {
+  single: Record<StatsTokenMode, StatsSessionRecord | null>;
+  tree: Record<StatsTokenMode, StatsSessionRecord | null>;
+}
+
+export interface StatsStreak {
+  current: number;
+  record: number;
+  record_start: string | null;
+  record_end: string | null;
+  active_today: boolean;
+  active_days: number;
+  total_days: number;
+  first_day: string | null;
+  last_day: string | null;
+}
+
+export interface StatsHarnessItem {
+  harness: AgentKind;
+  tokens: StatsTokens;
+  breakdown_complete: boolean;
+  user_sessions: number;
+  builtin_subagents: number;
+  qed_subagents: number;
+  /** Length 24: session starts per local hour 00..23 */
+  hours: number[];
+  streak: StatsStreak;
+  longest_active_ms: number;
+}
+
+export interface StatsModelRow {
+  model: string;
+  harnesses: AgentKind[];
+  tokens: StatsTokens;
+  breakdown_complete: boolean;
+}
+
+export interface StatsSummaryResponse {
+  streak_current: number;
+  streak_record: number;
+  active_today: boolean;
+  indexing: boolean;
+  updated_at: string | null;
+}
+
+export interface StatsResponse {
+  period: StatsPeriod;
+  harness: StatsHarnessFilter;
+  today: string;
+  range_start: string | null;
+  range_end: string;
+  indexing: boolean;
+  updated_at: string | null;
+  tokens: StatsTokens;
+  breakdown_complete: boolean;
+  user_sessions: number;
+  streak: StatsStreak;
+  longest_session: { harness: AgentKind; active_ms: number } | null;
+  heaviest: StatsHeaviestByMode;
+  best_day: Record<StatsTokenMode, { day: string; value: number } | null>;
+  best_cache_day: { day: string; hit_pct: number } | null;
+  days: StatsDay[];
+  /** Length 24 */
+  hours: number[];
+  harnesses: StatsHarnessItem[];
+  all_harnesses_tokens: StatsTokens;
+  models: StatsModelRow[];
 }
