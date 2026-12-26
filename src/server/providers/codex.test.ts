@@ -3,10 +3,14 @@
  * Codex's words, and the `-c` overrides of the session's app-server — the relay's address and the key command, never
  * the key.
  */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { Provider, ProviderModel } from '../../shared/api.js';
 import { codexModelOf, codexProblem, codexProviderArgs, codexRelayUrl, codexTarget, providerCodexModels, qedProviderOf, responsesRoot, thinkLevelOf } from './codex.js';
 import { SERVICES } from './known.js';
+import { learnedServices, serviceById, serviceOfUrl } from './services.js';
 import type { ServiceInfo } from './types.js';
 
 const model = (over: Partial<ProviderModel> = {}): ProviderModel => ({
@@ -49,6 +53,13 @@ describe('the providers Codex can reach (T-231)', () => {
     expect(responsesRoot(provider(), serviceOf('openrouter'))).toBe('https://openrouter.ai/api/v1');
     expect(responsesRoot(provider({ service: 'opencode-go', base_url: 'https://opencode.ai/inference/go/anthropic' }), serviceOf('opencode-go'))).toBe('https://opencode.ai/inference/go/openai/v1');
     expect(responsesRoot(provider({ service: 'opencode', base_url: 'https://opencode.ai/inference/anthropic' }), serviceOf('opencode'))).toBe('https://opencode.ai/inference/openai/v1');
+    expect(responsesRoot(provider({ service: 'wokey', base_url: 'https://api.wokey.ai' }), serviceOf('wokey'))).toBe('https://api.wokey.ai/v1');
+    // T-404: legacy Wokey providers (service: null or stale learned service without responses_url) resolve same-origin Responses root
+    expect(responsesRoot(provider({ service: null, base_url: 'https://api.wokey.ai' }), null)).toBe('https://api.wokey.ai/v1');
+    expect(responsesRoot(provider({ service: 'api.wokey.ai', base_url: 'https://api.wokey.ai' }), { responses_url: undefined })).toBe('https://api.wokey.ai/v1');
+    // Host isolation: never redirect keys to another host/subdomain
+    expect(responsesRoot(provider({ service: null, base_url: 'https://custom.wokey.ai' }), null)).toBeNull();
+    expect(responsesRoot(provider({ service: null, base_url: 'https://api.wokey.ai.evil.com' }), null)).toBeNull();
     expect(responsesRoot(provider({ service: 'openai', format: 'openai-responses', base_url: 'https://api.openai.com/v1/' }), serviceOf('openai'))).toBe('https://api.openai.com/v1');
     expect(responsesRoot(provider({ service: null, base_url: 'https://ollama.com' }), null)).toBe('https://ollama.com/v1');
     expect(responsesRoot(provider({ service: null, base_url: 'http://localhost:11434' }), null)).toBe('http://localhost:11434/v1');
@@ -113,5 +124,132 @@ describe('the providers Codex can reach (T-231)', () => {
     expect(qedProviderOf('openai')).toBeNull();
     expect(qedProviderOf(undefined)).toBeUndefined();
     expect([thinkLevelOf('none'), thinkLevelOf('ultra'), thinkLevelOf('high'), thinkLevelOf('huge')]).toEqual(['off', 'max', 'high', null]);
+  });
+
+  it('T-404: stale learned Wokey description without responses_url is enriched on load without touching other hosts or providers', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-wokey-upgrade-'));
+    const env = { QED_HOME: home };
+    try {
+      const dir = path.join(home, 'services');
+      fs.mkdirSync(dir, { recursive: true });
+      // Existing learned description written before Wokey became built-in (no responses_url, no openai_url)
+      fs.writeFileSync(
+        path.join(dir, 'api.wokey.ai.json'),
+        JSON.stringify({
+          id: 'api.wokey.ai',
+          name: 'Wokey AI',
+          hosts: ['api.wokey.ai'],
+          format: 'anthropic',
+          base_url: 'https://api.wokey.ai',
+          currency: 'USD',
+          catalog: 'models',
+          levels: { kind: 'effort' },
+          cache: 'marks',
+          notes: ['Пользовательская заметка'],
+          models: [{ id: 'claude-opus-5-6', name: 'Claude Opus 5.6', context: 1_000_000, output: 128_000, price: { input: 1, output: 5, cache_read: 0.1, cache_write: 1.25 }, levels: ['xhigh'] }],
+        }),
+      );
+      // Unrelated learned service spoofing a built-in id on a different host must NEVER receive built-in Wokey URLs
+      fs.writeFileSync(
+        path.join(dir, 'wokey.json'),
+        JSON.stringify({
+          id: 'wokey',
+          name: 'Custom Host',
+          hosts: ['llm.example.invalid'],
+          format: 'anthropic',
+          base_url: 'https://llm.example.invalid',
+          currency: 'USD',
+          catalog: 'models',
+          levels: { kind: 'effort' },
+          cache: 'auto',
+          notes: [],
+        }),
+      );
+      // Regional OpenRouter learned file on eu.openrouter.ai must NEVER receive openrouter.ai responses_url
+      fs.writeFileSync(
+        path.join(dir, 'eu.openrouter.ai.json'),
+        JSON.stringify({
+          id: 'eu.openrouter.ai',
+          name: 'OpenRouter EU',
+          hosts: ['eu.openrouter.ai'],
+          format: 'anthropic',
+          base_url: 'https://eu.openrouter.ai/api',
+          currency: 'USD',
+          catalog: 'openrouter',
+          levels: { kind: 'effort' },
+          cache: 'marks',
+          notes: [],
+        }),
+      );
+
+      const enriched = serviceById('api.wokey.ai', env);
+      expect(enriched).toMatchObject({
+        id: 'api.wokey.ai',
+        format: 'anthropic',
+        base_url: 'https://api.wokey.ai',
+        openai_url: 'https://api.wokey.ai/v1',
+        responses_url: 'https://api.wokey.ai/v1',
+        catalog_url: 'https://api.wokey.ai/v1/models',
+        cache: 'marks',
+        notes: ['Пользовательская заметка'],
+      });
+      expect(serviceOfUrl('https://api.wokey.ai', env)?.responses_url).toBe('https://api.wokey.ai/v1');
+      expect(serviceOfUrl('https://wokey.ai/docs/responses', env)).toMatchObject({ id: 'wokey', responses_url: 'https://api.wokey.ai/v1' });
+
+      // Existing provider appears in Codex immediately without re-entering key or re-checking
+      const existingWokey = provider({
+        id: 'wk000001',
+        name: 'Wokey AI',
+        base_url: 'https://api.wokey.ai',
+        service: 'api.wokey.ai',
+        format: 'anthropic',
+        key_hint: 'sk-…test',
+        models: [model({ id: 'claude-opus-5-6', name: 'Claude Opus 5.6', levels: ['xhigh'], default_level: 'xhigh' })],
+      });
+      const deepseekOnly = provider({
+        id: 'ds000001',
+        name: 'DeepSeek',
+        base_url: 'https://api.deepseek.com/anthropic',
+        service: 'deepseek',
+        format: 'anthropic',
+        models: [model({ id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' })],
+      });
+      const customHost = provider({
+        id: 'cu000001',
+        name: 'Custom Host',
+        base_url: 'https://llm.example.invalid',
+        service: 'wokey',
+        format: 'anthropic',
+        models: [model({ id: 'custom-1', name: 'Custom 1' })],
+      });
+      const euOr = provider({
+        id: 'eu000001',
+        name: 'OpenRouter EU',
+        base_url: 'https://eu.openrouter.ai/api',
+        service: 'eu.openrouter.ai',
+        format: 'anthropic',
+        models: [model({ id: 'or-1', name: 'OR 1' })],
+      });
+
+      const list = providerCodexModels([existingWokey, deepseekOnly, customHost, euOr], (sid) => serviceById(sid, env));
+      expect(list).toEqual([
+        {
+          value: 'claude-opus-5-6',
+          name: 'Claude Opus 5.6',
+          description: '',
+          efforts: ['xhigh'],
+          default_effort: 'xhigh',
+          is_default: false,
+          provider: 'wk000001',
+          provider_name: 'Wokey AI',
+        },
+      ]);
+      // Verify the foreign learned descriptions were NOT polluted with built-in URLs
+      const allLearned = learnedServices(env);
+      expect(allLearned.find((s) => s.id === 'wokey')?.responses_url).toBeUndefined();
+      expect(allLearned.find((s) => s.id === 'eu.openrouter.ai')?.responses_url).toBeUndefined();
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 });

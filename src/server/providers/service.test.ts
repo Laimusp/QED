@@ -216,4 +216,81 @@ describe('model providers: connect, models, check, documentation (T-134)', () =>
     expect(await keys().get(b.id)).toBeNull();
     expect(logs.some((l) => l.includes('удалён'))).toBe(true);
   });
+
+  it('T-404: re-checking and learning preserve Anthropic format, manual edits, and responses_url for Codex', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-providers-recheck-'));
+    const tmpSettings = path.join(tmpHome, 'settings.json');
+    const tmpKeys = fileKeyStore(path.join(tmpHome, 'provider-keys.json'));
+    const tmpEnv = { QED_HOME: tmpHome };
+    // Local fake learned service mirroring a dual-protocol Anthropic + Responses gateway
+    const svcDir = path.join(tmpHome, 'services');
+    fs.mkdirSync(svcDir, { recursive: true });
+    const learnedPath = path.join(svcDir, '127.0.0.1.json');
+    fs.writeFileSync(
+      learnedPath,
+      JSON.stringify({
+        id: '127.0.0.1',
+        name: 'Dual Gateway',
+        hosts: ['127.0.0.1'],
+        format: 'anthropic',
+        base_url: anth.base,
+        openai_url: `${anth.base}/v1`,
+        responses_url: `${anth.base}/v1`,
+        currency: 'USD',
+        catalog: 'models',
+        levels: { kind: 'effort' },
+        cache: 'marks',
+        notes: ['Заметка сервиса'],
+      }),
+    );
+    let nextDraft: DocsResult | null = null;
+    const localSvc = new ProvidersService({
+      settingsFile: tmpSettings,
+      log: () => undefined,
+      keys: tmpKeys,
+      env: tmpEnv,
+      modelsDev: async () => null,
+      cacheWaitMs: 1,
+      docs: (): DocsRunning => ({ done: Promise.resolve({ result: nextDraft, error: nextDraft ? null : 'нет' }), stop: () => undefined }),
+    });
+    try {
+      const connected = await localSvc.connect({ base_url: anth.base, key: anth.key });
+      expect(connected.provider).toMatchObject({ format: 'anthropic', base_url: anth.base, service: '127.0.0.1' });
+      await localSvc.addModel(connected.provider.id, { model: 'deepseek-v4-flash' });
+      await localSvc.editModel(connected.provider.id, { model: 'deepseek-v4-flash', set: { levels: ['xhigh'], default_level: 'xhigh' } });
+      // Re-check connection preserves format, base_url, service, and manual level edits
+      const rechecked = await localSvc.check(connected.provider.id, {});
+      expect(rechecked.provider).toMatchObject({ format: 'anthropic', base_url: anth.base, service: '127.0.0.1' });
+      expect(rechecked.provider.models[0]).toMatchObject({ levels: ['xhigh'], default_level: 'xhigh', edited: ['levels', 'default_level'] });
+      // Docs + model check triggers learn() → responses_url must stay in the saved learned file
+      nextDraft = {
+        found: true,
+        sources: ['https://docs.example.invalid'],
+        target: null,
+        name: 'Dual Gateway',
+        format: 'anthropic',
+        anthropic_base_url: anth.base,
+        openai_base_url: `${anth.base}/v1`,
+        currency: 'USD',
+        models: [{ id: 'deepseek-v4-flash', name: 'DeepSeek', context: 1_000_000, output: 128_000, price: null, levels: ['xhigh'], default_level: 'xhigh', route: null }],
+        cache: 'marks',
+        sticky_header: null,
+        sticky_body_field: null,
+        sticky: null,
+        strict: null,
+        extra_body: null,
+        extra_headers: null,
+        notes: [],
+        summary: [],
+        todo: [],
+      };
+      localSvc.startDocs(connected.provider.id);
+      await new Promise((r) => setTimeout(r, 25));
+      await localSvc.check(connected.provider.id, { model: 'deepseek-v4-flash' });
+      const saved = JSON.parse(fs.readFileSync(learnedPath, 'utf8')) as { responses_url?: string; format?: string; cache?: string };
+      expect(saved).toMatchObject({ format: 'anthropic', responses_url: `${anth.base}/v1`, cache: 'marks' });
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

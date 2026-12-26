@@ -196,7 +196,7 @@ describe('multi-agent model profiles: Codex and Antigravity (T-283)', () => {
     notes: [],
     checked_at: null,
   };
-  const ANTH_ONLY_PROVIDER: Provider = { ...RESPONSES_PROVIDER, id: 'an445566', name: 'AnthropicOnly', service: null };
+  const ANTH_ONLY_PROVIDER: Provider = { ...RESPONSES_PROVIDER, id: 'an445566', name: 'AnthropicOnly', base_url: 'https://api.deepseek.com/anthropic', service: null };
 
   it('parses and persists Codex (own + Responses provider) and Antigravity profiles', () => {
     const codexOwn = parseProfileSave(

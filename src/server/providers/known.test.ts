@@ -8,6 +8,7 @@ const IDS = [
   'opencode-go',
   'opencode',
   'anymodel',
+  'wokey',
   'vercel',
   'huggingface',
   'newapi',
@@ -62,12 +63,12 @@ describe('SERVICES', () => {
     expect(SERVICES.filter((s) => s.format === 'anthropic' && !s.base_url).map((s) => s.id).sort()).toEqual(['alibaba', 'ark', 'bedrock', 'foundry', 'newapi']);
   });
 
-  it('the formats of the reports: 17 with an Anthropic address, the OpenAI ones wait for the translator, Replicate is unfit', () => {
+  it('the formats of the reports: 18 with an Anthropic address, the OpenAI ones wait for the translator, Replicate is unfit', () => {
     const of = (f: string) => SERVICES.filter((s) => s.format === f).map((s) => s.id).sort();
     expect(of('openai-chat')).toEqual(['gemini', 'gigachat', 'mistral', 'mws']);
     expect(of('openai-responses')).toEqual(['openai', 'xai']);
     expect(of('none')).toEqual(['replicate']);
-    expect(of('anthropic')).toHaveLength(17);
+    expect(of('anthropic')).toHaveLength(18);
     for (const id of ['openai', 'gemini', 'xai', 'mistral', 'mws', 'gigachat']) expect(byId(id).notes.join(' '), id).toMatch(/переходник/);
     expect(byId('replicate').notes.join(' ')).toMatch(/нет вызова инструментов/);
   });
@@ -94,6 +95,15 @@ describe('SERVICES', () => {
     expect(byId('opencode-go').key_url).toBe('https://opencode.ai/inference/go/v1/usage');
     expect(byId('opencode-go').usage_url).toBe('https://opencode.ai/inference/go/v1/usage');
     expect(byId('opencode').sticky).toEqual({ headers: { 'x-opencode-session': '{session}' } });
+    expect(byId('wokey')).toMatchObject({
+      format: 'anthropic',
+      base_url: 'https://api.wokey.ai',
+      openai_url: 'https://api.wokey.ai/v1',
+      responses_url: 'https://api.wokey.ai/v1',
+      catalog: 'models',
+      catalog_url: 'https://api.wokey.ai/v1/models',
+      cache: 'marks',
+    });
   });
 
   it('a reader of its own has its list address; the services that list nothing are `none`', () => {
@@ -179,6 +189,12 @@ describe('recognize', () => {
     ['https://anymodel.org/v1', 'anymodel'],
     ['anymodel.org', 'anymodel'],
     ['https://anymodel.org/en/use/claude-code', 'anymodel'],
+    ['https://wokey.ai', 'wokey'],
+    ['https://api.wokey.ai', 'wokey'],
+    ['https://api.wokey.ai/v1', 'wokey'],
+    ['https://wokey.ai/docs/clients', 'wokey'],
+    ['https://wokey.ai/docs/responses', 'wokey'],
+    ['https://wokey.ai/docs/codex', 'wokey'],
     ['https://ai-gateway.vercel.sh/claude-code', 'vercel'],
     ['https://ai-gateway.vercel.sh/v1/chat/completions', 'vercel'],
     ['https://vercel.com/docs/ai-gateway/coding-agents/claude-code', 'vercel'],
@@ -258,6 +274,8 @@ describe('recognize', () => {
     'http://localhost:3000',
     'https://openrouter.ai.evil.com/api',
     'https://evilopenrouter.ai',
+    'https://api.wokey.ai.evil.com',
+    'https://evilwokey.ai',
     'https://cloud.ru/',
     'https://vercel.com/',
     'https://github.com/other/repo',
@@ -313,6 +331,9 @@ describe('anthropicBase', () => {
     expect(base('https://api.deepseek.com/v1')).toEqual(['https://api.deepseek.com/anthropic', 'https://api.deepseek.com']);
     expect(base('https://ai-gateway.vercel.sh/v1')).toEqual(['https://ai-gateway.vercel.sh/claude-code', 'https://ai-gateway.vercel.sh']);
     expect(base('https://anymodel.org/v1')).toEqual(['https://anymodel.org']);
+    expect(base('https://wokey.ai')).toEqual(['https://api.wokey.ai', 'https://wokey.ai']);
+    expect(base('https://api.wokey.ai/v1')).toEqual(['https://api.wokey.ai']);
+    expect(base('https://wokey.ai/docs/clients')).toEqual(['https://api.wokey.ai']);
     expect(base('https://api.proxyapi.ru/anthropic/v1/')).toEqual(['https://api.proxyapi.ru', 'https://api.proxyapi.ru/anthropic']);
     expect(base('https://foundation-models.api.cloud.ru/v1')).toEqual(['https://foundation-models.api.cloud.ru']);
   });
@@ -378,6 +399,9 @@ describe('openaiBase', () => {
     expect(base('https://openrouter.ai/api')).toEqual(['https://openrouter.ai/api/v1', 'https://openrouter.ai/api']);
     expect(base('https://opencode.ai/inference/go')[0]).toBe('https://opencode.ai/inference/go/openai/v1');
     expect(base('https://opencode.ai/inference')[0]).toBe('https://opencode.ai/inference/openai/v1');
+    expect(base('https://api.wokey.ai')).toEqual(['https://api.wokey.ai/v1', 'https://api.wokey.ai']);
+    expect(base('https://api.wokey.ai/v1/responses')).toEqual(['https://api.wokey.ai/v1']);
+    expect(base('https://wokey.ai/docs/responses')).toEqual(['https://api.wokey.ai/v1']);
     expect(base('https://api.deepseek.com/anthropic')).toEqual(['https://api.deepseek.com', 'https://api.deepseek.com/anthropic/v1', 'https://api.deepseek.com/anthropic']);
     expect(base('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions')).toEqual(['https://generativelanguage.googleapis.com/v1beta/openai']);
     expect(base('https://api.openai.com/v1/responses')).toEqual(['https://api.openai.com/v1']);

@@ -17,6 +17,7 @@ import {
   estimateGeminiTokens,
   isTitleGeneratorRequest,
   localTitleFromRequest,
+  normalizeGeminiToolSchema,
   readGeminiRequest,
   refusedAnthropicField,
 } from './gemini.js';
@@ -140,6 +141,138 @@ describe('Gemini request parsing (T-303)', () => {
         { type: 'text', text: 'Next?' },
       ],
     });
+  });
+
+  it('normalizes numeric protobuf Type enums (agy server run 1.6.3), stringified int64 bounds, uppercase parametersJsonSchema, empty schemas, and preserves properties literally named type/nullable (T-404)', () => {
+    const req = readGeminiRequest(
+      {
+        contents: [{ role: 'user', parts: [{ text: 'run tools' }] }],
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                // Exact wire shape captured from agy server run 1.6.3 on gemini-4-neon-xhigh
+                name: 'read_file',
+                description: 'Read a file',
+                parameters: {
+                  type: 6,
+                  properties: {
+                    Path: { type: 1, minLength: '1', description: 'Absolute path' },
+                    StartLine: { type: 3, minimum: 1 },
+                    FPS: { type: 2 },
+                    IsDaemon: { type: 4 },
+                    Tags: { type: 5, items: { type: 1 }, minItems: '1', maxItems: '12' },
+                    Nested: {
+                      type: 6,
+                      properties: {
+                        type: { type: 1, enum: ['a', 'b'] },
+                        nullable: { type: 4, description: 'literal property named nullable' },
+                        minLength: { type: 3 },
+                      },
+                      required: ['type'],
+                    },
+                  },
+                  required: ['Path'],
+                },
+              },
+              {
+                // parametersJsonSchema with uppercase Gemini types, TYPE_ prefix, array types, and $defs
+                name: 'upper_pjs',
+                description: 'Uppercase PJS',
+                parametersJsonSchema: {
+                  $schema: 'https://json-schema.org/draft/2020-12/schema',
+                  type: 'OBJECT',
+                  additionalProperties: false,
+                  properties: {
+                    kind: { type: ['STRING', 'NULL'], nullable: true },
+                    count: { type: 'TYPE_INTEGER', maxLength: '10' },
+                    meta: { $ref: '#/$defs/Meta' },
+                  },
+                  $defs: {
+                    Meta: { type: 'TYPE_OBJECT', properties: { flag: { type: 'BOOLEAN' } } },
+                  },
+                },
+              },
+              {
+                // Empty parametersJsonSchema with non-empty parameters fallback
+                name: 'empty_pjs_with_params',
+                description: 'Fallback to parameters',
+                parametersJsonSchema: {},
+                parameters: { type: 6, properties: { q: { type: 1 } }, required: ['q'] },
+              },
+              {
+                // Empty schema / missing type / TYPE_UNSPECIFIED (0)
+                name: 'zero_args',
+                description: 'No args',
+                parametersJsonSchema: {},
+              },
+              {
+                name: 'unspecified_root',
+                description: 'Unspecified type 0',
+                parameters: { type: 0, properties: { x: { type: '7' } } },
+              },
+            ],
+          },
+        ],
+      },
+      { model: model.id, level: 'high', stream: true, session: 's-404' },
+    );
+    expect(typeof req).not.toBe('string');
+    if (typeof req === 'string') return;
+
+    expect(req.tools[0].schema).toEqual({
+      type: 'object',
+      properties: {
+        Path: { type: 'string', minLength: 1, description: 'Absolute path' },
+        StartLine: { type: 'integer', minimum: 1 },
+        FPS: { type: 'number' },
+        IsDaemon: { type: 'boolean' },
+        Tags: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 12 },
+        Nested: {
+          type: 'object',
+          properties: {
+            type: { type: 'string', enum: ['a', 'b'] },
+            nullable: { type: 'boolean', description: 'literal property named nullable' },
+            minLength: { type: 'integer' },
+          },
+          required: ['type'],
+        },
+      },
+      required: ['Path'],
+    });
+    expect(req.tools[1].schema).toEqual({
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        kind: { type: ['string', 'null'] },
+        count: { type: 'integer', maxLength: 10 },
+        meta: { $ref: '#/$defs/Meta' },
+      },
+      $defs: {
+        Meta: { type: 'object', properties: { flag: { type: 'boolean' } } },
+      },
+    });
+    expect(req.tools[2].schema).toEqual({ type: 'object', properties: { q: { type: 'string' } }, required: ['q'] });
+    expect(req.tools[3].schema).toEqual({ type: 'object', properties: {} });
+    expect(req.tools[4].schema).toEqual({ type: 'object', properties: { x: { type: 'null' } } });
+
+    const built = anthropicUpstreamRequest(req, {
+      provider: provider({ name: 'Wokey AI', base_url: 'https://api.wokey.ai' }),
+      model,
+      service: null,
+      level: 'high',
+      drop: new Set(),
+      src: 'p1/m1',
+      session: 's-404',
+    });
+    const outTools = built.body.tools as Array<{ name: string; input_schema: Json }>;
+    expect(outTools).toHaveLength(5);
+    for (const t of outTools) {
+      expect(t.input_schema.type, t.name).toBe('object');
+      expect(t.input_schema.$schema, t.name).toBeUndefined();
+    }
+    expect(normalizeGeminiToolSchema({ type: 'TYPE_UNSPECIFIED' })).toEqual({ type: 'object', properties: {} });
   });
 
   it('detects title-generator requests and synthesizes a short local title; estimates tokens', () => {

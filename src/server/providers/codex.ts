@@ -21,6 +21,7 @@
  * between turns (`turn/start` `model`), another provider — only in a new conversation.
  */
 import { BRIDGE_UNFIT_SERVICES, isModelValue, type CodexEffort, type CodexModel, type Provider, type ProviderModel, type ThinkLevel } from '../../shared/api.js';
+import { recognize } from './known.js';
 import { hostOf } from './store.js';
 import type { ServiceInfo } from './types.js';
 
@@ -60,6 +61,19 @@ export function responsesRoot(p: Pick<Provider, 'base_url' | 'format' | 'service
     u = new URL(p.base_url);
   } catch {
     return null;
+  }
+  // Legacy providers saved before a host became built-in (`service: null` or stale learned entry) still resolve
+  // same-origin built-in Responses roots without touching other hosts (T-404).
+  const builtin = recognize(p.base_url);
+  if (builtin?.responses_url && !BRIDGE_UNFIT_SERVICES.includes(builtin.id)) {
+    try {
+      const b = new URL(builtin.responses_url);
+      if (b.protocol === u.protocol && b.host.toLowerCase() === u.host.toLowerCase()) {
+        return builtin.responses_url.replace(/\/+$/, '');
+      }
+    } catch {
+      /* ignore */
+    }
   }
   const host = hostOf(p.base_url);
   if (host === 'ollama.com') return 'https://ollama.com/v1';

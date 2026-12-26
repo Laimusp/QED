@@ -56,21 +56,104 @@ const ANTHROPIC_DROP_KEYS: Record<AnthropicDropField, readonly string[]> = {
 export const DEFAULT_ANTHROPIC_MAX_TOKENS = 16_384;
 const MEDIA_TOKENS = 1600;
 
-/** Gemini Schema `type` enum (`OBJECT`, `STRING`, …) → JSON Schema lowercase type, recursively. */
-function lowerGeminiSchema(v: unknown): Json {
-  const walk = (x: unknown): unknown => {
-    if (Array.isArray(x)) return x.map(walk);
-    if (!isObj(x)) return x;
-    const out: Json = {};
-    for (const [k, val] of Object.entries(x)) {
-      if (k === 'type' && typeof val === 'string') out.type = val.toLowerCase();
-      else if (k === 'nullable') continue;
-      else out[k] = walk(val);
-    }
-    return out;
+/** Protobuf enum values of `google.ai.generativelanguage.v1beta.Type` / `google.cloud.aiplatform.v1.Type` (observed live on `agy server run` 1.6.3, T-404). */
+const GEMINI_PROTO_TYPES: Readonly<Record<number, string>> = {
+  1: 'string',
+  2: 'number',
+  3: 'integer',
+  4: 'boolean',
+  5: 'array',
+  6: 'object',
+  7: 'null',
+};
+
+const JSON_SCHEMA_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'array', 'object', 'null']);
+/** Protobuf `int64` JSON Schema keywords that proto-JSON encodes as decimal strings (`"1"`, `"12"`). */
+const INT64_SCHEMA_KEYS = new Set(['minItems', 'maxItems', 'minLength', 'maxLength', 'minProperties', 'maxProperties']);
+const SCHEMA_MAP_KEYS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
+const SCHEMA_SINGLE_KEYS = new Set(['additionalItems', 'contains', 'not', 'if', 'then', 'else', 'propertyNames', 'unevaluatedItems', 'unevaluatedProperties']);
+const SCHEMA_LIST_KEYS = new Set(['anyOf', 'oneOf', 'allOf', 'prefixItems']);
+
+function normalizeSchemaType(val: unknown): string | string[] | undefined {
+  const one = (v: unknown): string | null => {
+    if (typeof v === 'number' && Number.isInteger(v)) return GEMINI_PROTO_TYPES[v] ?? null;
+    if (typeof v !== 'string') return null;
+    const trimmed = v.trim();
+    if (/^\d+$/.test(trimmed)) return GEMINI_PROTO_TYPES[Number(trimmed)] ?? null;
+    const low = trimmed.toLowerCase().replace(/^type_/, '');
+    return JSON_SCHEMA_TYPES.has(low) ? low : null;
   };
-  const r = walk(v);
-  return isObj(r) ? r : { type: 'object', properties: {} };
+  if (Array.isArray(val)) {
+    const list = [...new Set(val.map(one).filter((t): t is string => t !== null))];
+    return list.length === 1 ? list[0] : list.length > 1 ? list : undefined;
+  }
+  return one(val) ?? undefined;
+}
+
+/** Normalizes a Gemini `Schema` or JSON Schema node recursively into standard JSON Schema without altering property names. */
+function normalizeSchemaNode(v: unknown, depth = 0): Json {
+  if (!isObj(v) || depth > 40) return {};
+  const out: Json = {};
+  for (const [k, val] of Object.entries(v)) {
+    if (k === 'nullable') continue;
+    if (k === 'type') {
+      const t = normalizeSchemaType(val);
+      if (t !== undefined) out.type = t;
+      continue;
+    }
+    if (INT64_SCHEMA_KEYS.has(k)) {
+      if (typeof val === 'number' && Number.isInteger(val) && val >= 0) out[k] = val;
+      else if (typeof val === 'string' && /^\d+$/.test(val.trim())) {
+        const n = Number(val.trim());
+        if (Number.isSafeInteger(n)) out[k] = n;
+      }
+      continue;
+    }
+    if (SCHEMA_MAP_KEYS.has(k)) {
+      if (isObj(val)) {
+        const mapped: Json = {};
+        for (const [pk, pv] of Object.entries(val)) {
+          mapped[pk] = isObj(pv) ? normalizeSchemaNode(pv, depth + 1) : pv;
+        }
+        out[k] = mapped;
+      }
+      continue;
+    }
+    if (k === 'additionalProperties') {
+      out[k] = isObj(val) ? normalizeSchemaNode(val, depth + 1) : val;
+      continue;
+    }
+    if (k === 'items') {
+      if (Array.isArray(val)) out[k] = val.map((it) => (isObj(it) ? normalizeSchemaNode(it, depth + 1) : it));
+      else if (isObj(val)) out[k] = normalizeSchemaNode(val, depth + 1);
+      continue;
+    }
+    if (SCHEMA_SINGLE_KEYS.has(k)) {
+      out[k] = isObj(val) ? normalizeSchemaNode(val, depth + 1) : val;
+      continue;
+    }
+    if (SCHEMA_LIST_KEYS.has(k)) {
+      if (Array.isArray(val)) out[k] = val.map((it) => (isObj(it) ? normalizeSchemaNode(it, depth + 1) : it));
+      continue;
+    }
+    out[k] = val;
+  }
+  return out;
+}
+
+/**
+ * Normalizes a Gemini `functionDeclaration` parameter schema (`parametersJsonSchema` or `parameters`) into a valid
+ * JSON Schema root object (`type: 'object'`, lowercase types, integer bounds). Handles numeric protobuf `Type` enums
+ * (`1`..`7`, observed on `agy server run` 1.6.3), uppercase/prefixed `Type` names (`OBJECT`, `TYPE_STRING`), empty or
+ * missing root `type`, and protobuf stringified `int64` bounds (`minLength: "1"`, `maxItems: "12"`).
+ */
+export function normalizeGeminiToolSchema(v: unknown): Json {
+  const out = isObj(v) ? normalizeSchemaNode(v) : {};
+  out.type = 'object';
+  if (!isObj(out.properties) && !Array.isArray(out.anyOf) && !Array.isArray(out.oneOf) && !Array.isArray(out.allOf)) {
+    out.properties = {};
+  }
+  return out;
 }
 
 /** Extracts joined text from Gemini `systemInstruction` (`{ parts: [{ text }] }` or string). */
@@ -319,12 +402,10 @@ export function readGeminiRequest(v: unknown, opts: ReadGeminiOptions): ARequest
       if (!isObj(t) || !Array.isArray(t.functionDeclarations)) continue;
       for (const d of t.functionDeclarations) {
         if (!isObj(d) || typeof d.name !== 'string' || !d.name) continue;
-        const schema = isObj(d.parametersJsonSchema)
-          ? d.parametersJsonSchema
-          : isObj(d.parameters)
-            ? lowerGeminiSchema(d.parameters)
-            : { type: 'object', properties: {} };
-        tools.push({ name: d.name, description: str(d.description), schema });
+        const hasPjs = isObj(d.parametersJsonSchema) && Object.keys(d.parametersJsonSchema).length > 0;
+        const hasParams = isObj(d.parameters) && Object.keys(d.parameters).length > 0;
+        const rawSchema = hasPjs ? d.parametersJsonSchema : hasParams ? d.parameters : (d.parametersJsonSchema ?? d.parameters);
+        tools.push({ name: d.name, description: str(d.description), schema: normalizeGeminiToolSchema(rawSchema) });
       }
     }
   }
@@ -459,7 +540,7 @@ export function anthropicUpstreamRequest(
     body.tools = r.tools.map((t) => ({
       name: t.name,
       description: t.description,
-      input_schema: plainSchema(t.schema),
+      input_schema: plainSchema(normalizeGeminiToolSchema(t.schema)),
     }));
     // Omit default `auto` tool_choice: services like Ollama cloud reject `tool_choice` altogether
     if (r.toolChoice && r.toolChoice.type !== 'auto' && !drop.has('tool_choice')) {

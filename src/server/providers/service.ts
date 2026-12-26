@@ -929,9 +929,10 @@ export class ProvidersService {
   private async checkConnection(id: string): Promise<ProviderReport> {
     const p = this.get(id);
     const key = await this.keyOf(p);
-    // Recognize newly built-in services for legacy providers saved with service: null (m1, T-371)
-    const recognized = p.service ? null : serviceOfUrl(p.base_url, this.env);
-    const service = this.service(p) ?? recognized;
+    // Recognize newly built-in services for legacy providers saved with service: null or a missing learned file (m1, T-371, T-404)
+    const currentService = this.service(p);
+    const recognized = currentService ? null : serviceOfUrl(p.base_url, this.env);
+    const service = currentService ?? recognized;
     const proxy = this.proxyFor(p);
     const found = await detectFormat(p.base_url, service, { key, proxy }, p.format);
     if ('error' in found) {

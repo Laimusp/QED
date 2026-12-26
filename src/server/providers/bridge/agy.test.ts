@@ -309,4 +309,91 @@ describe('AgyBridge (/llm/agy/<sessionId>/*) (T-303)', () => {
     expect(up.seen[2].path).toBe('/v1/responses');
     expect(up.seen[2].headers.authorization).toBe('Bearer sk-real-resp-secret');
   });
+
+  it('T-404: normalizes numeric protobuf tool schemas (agy server run 1.6.3) and completes a tool-call round-trip on Anthropic upstream', async () => {
+    targets.set('s-proto', { token: 'tok-proto', provider: 'anth0001', model: model.id, effort: 'high' });
+    let turn = 0;
+    up.setReply((r, res) => {
+      turn++;
+      const tools = (r.body.tools ?? []) as Array<{ name: string; input_schema: Record<string, unknown> }>;
+      // Simulate strict Anthropic/Wokey validator: reject anything whose input_schema.type !== 'object'
+      for (let i = 0; i < tools.length; i++) {
+        if (tools[i].input_schema?.type !== 'object') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: `tools.${i}.custom.input_schema.type: Input should be 'object'` } }));
+          return;
+        }
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (turn === 1) {
+        res.end(
+          [
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","usage":{"input_tokens":50}}}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"Path\\":\\"notes.txt\\"}"}}\n\n',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ].join(''),
+        );
+      } else {
+        res.end(
+          [
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m2","usage":{"input_tokens":80}}}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Содержимое получено: OK"}}\n\n',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ].join(''),
+        );
+      }
+    });
+
+    const protoTools = [
+      {
+        functionDeclarations: [
+          {
+            name: 'read_file',
+            description: 'Read a file',
+            parameters: {
+              type: 6,
+              properties: { Path: { type: 1, minLength: '1' }, Limit: { type: 3 } },
+              required: ['Path'],
+            },
+          },
+        ],
+      },
+    ];
+
+    const r1 = await post(
+      `${baseUrl}/s-proto/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse`,
+      { contents: [{ role: 'user', parts: [{ text: 'Прочитай notes.txt' }] }], tools: protoTools },
+      { 'x-goog-api-key': 'tok-proto' },
+    );
+    expect(r1.status).toBe(200);
+    expect(r1.text).toContain('"functionCall":{"id":"toolu_1","name":"read_file","args":{"Path":"notes.txt"}}');
+    expect((up.seen[0].body.tools as Array<{ input_schema: unknown }>)[0].input_schema).toEqual({
+      type: 'object',
+      properties: { Path: { type: 'string', minLength: 1 }, Limit: { type: 'integer' } },
+      required: ['Path'],
+    });
+
+    const r2 = await post(
+      `${baseUrl}/s-proto/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse`,
+      {
+        contents: [
+          { role: 'user', parts: [{ text: 'Прочитай notes.txt' }] },
+          { role: 'model', parts: [{ functionCall: { id: 'toolu_1', name: 'read_file', args: { Path: 'notes.txt' } } }] },
+          { role: 'model', parts: [{ functionResponse: { id: 'toolu_1', name: 'read_file', response: { output: 'hello world' } } }] },
+        ],
+        tools: protoTools,
+      },
+      { 'x-goog-api-key': 'tok-proto' },
+    );
+    expect(r2.status).toBe(200);
+    expect(r2.text).toContain('Содержимое получено: OK');
+    const msgs = up.seen[1].body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    expect(msgs[2]).toEqual({ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'hello world' }] });
+  });
 });

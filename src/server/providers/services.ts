@@ -71,6 +71,48 @@ export function serviceFromRaw(v: unknown): ServiceInfo | null {
   };
 }
 
+function sameOrigin(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  try {
+    const x = new URL(a);
+    const y = new URL(b);
+    return x.protocol === y.protocol && x.host.toLowerCase() === y.host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Enriches a learned service with missing built-in same-origin endpoints (`responses_url`, `openai_url`, `catalog_url`)
+ * when a previously learned host later gains built-in metadata (T-404). Matches strictly by URL/host — never by id alone
+ * and never across different origins so keys are never redirected to another host.
+ */
+function enrichWithBuiltin(s: ServiceInfo): ServiceInfo {
+  let builtin: ServiceInfo | null = null;
+  for (const url of [s.base_url, s.openai_url, s.responses_url]) {
+    if (!url) continue;
+    builtin = recognize(url, []);
+    if (builtin) break;
+  }
+  if (!builtin) {
+    for (const h of s.hosts) {
+      const host = h.replace(/^\./, '');
+      if (!host) continue;
+      builtin = recognize(`https://${host}`, []);
+      if (builtin) break;
+    }
+  }
+  if (!builtin) return s;
+  const anchor = s.base_url ?? s.openai_url ?? s.responses_url;
+  const sameHost = (url: string | undefined): url is string =>
+    !!url && (anchor ? sameOrigin(anchor, url) : s.hosts.some((h) => sameOrigin(`https://${h.replace(/^\./, '')}`, url)));
+  const patch: Partial<ServiceInfo> = {};
+  if (!s.responses_url && sameHost(builtin.responses_url)) patch.responses_url = builtin.responses_url;
+  if (!s.openai_url && sameHost(builtin.openai_url)) patch.openai_url = builtin.openai_url;
+  if (!s.catalog_url && sameHost(builtin.catalog_url)) patch.catalog_url = builtin.catalog_url;
+  return Object.keys(patch).length ? { ...s, ...patch } : s;
+}
+
 /** The learned descriptions of this machine. */
 export function learnedServices(env: NodeJS.ProcessEnv = process.env): ServiceInfo[] {
   const dir = servicesDir(env);
@@ -84,7 +126,7 @@ export function learnedServices(env: NodeJS.ProcessEnv = process.env): ServiceIn
   for (const n of names) {
     try {
       const s = serviceFromRaw(JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')));
-      if (s) out.push(s);
+      if (s) out.push(enrichWithBuiltin(s));
     } catch {
       // a broken file is no description
     }
