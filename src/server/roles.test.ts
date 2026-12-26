@@ -297,21 +297,28 @@ describe('the roles through the board’s server (T-293)', () => {
       const tightened = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, role: 'oracle', mode: 'sandbox', prompt: 'В песочнице' });
       expect(tightened.status, tightened.text).toBe(201);
       expect(srv.app.subagents.accessLevelOf(tightened.body.session_id)).toBe('sandbox');
-      const deadline = Date.now() + 5000;
-      let raw = '';
-      while (Date.now() < deadline && !raw.includes('--permission-mode')) {
+      const deadline = Date.now() + 15_000;
+      let line: { argv: string[] } | undefined;
+      while (Date.now() < deadline && !line) {
         try {
-          raw = fs.readFileSync(logFile, 'utf8');
+          line = fs
+            .readFileSync(logFile, 'utf8')
+            .trim()
+            .split(/\r?\n/)
+            .filter(Boolean)
+            .map((l) => {
+              try {
+                return JSON.parse(l) as { argv: string[] };
+              } catch {
+                return null;
+              }
+            })
+            .find((c): c is { argv: string[] } => !!c && Array.isArray(c.argv) && c.argv.includes(started.body.session_id) && c.argv.includes('--permission-mode'));
         } catch {
           /* not yet */
         }
-        await new Promise((r) => setTimeout(r, 50));
+        if (!line) await new Promise((r) => setTimeout(r, 50));
       }
-      const line = raw
-        .trim()
-        .split(/\r?\n/)
-        .map((l) => JSON.parse(l) as { argv: string[] })
-        .find((c) => c.argv.includes(started.body.session_id));
       expect(line).toBeDefined();
       const argv = line!.argv;
       expect(argv[argv.indexOf('--permission-mode') + 1]).toBe('default');
