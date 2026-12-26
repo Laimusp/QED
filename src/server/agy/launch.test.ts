@@ -114,7 +114,7 @@ describe('Antigravity launch systemPrompt and style priority (T-276)', () => {
     }
   });
 
-  it('T-307: qedAgyMcpServers attaches built-in HTTP MCP bridge for normal/write sessions and omits it for read-only children or max depth', () => {
+  it('T-307 / T-391: qedAgyMcpServers attaches built-in HTTP MCP bridge for normal sessions and upward-only child sessions (read-only / max depth)', () => {
     expect(qedAgyMcpServers(4242, 'sess-1')).toEqual([
       { type: 'http', name: 'qed', url: 'http://127.0.0.1:4242/mcp?session=sess-1', headers: [] },
     ]);
@@ -126,15 +126,25 @@ describe('Antigravity launch systemPrompt and style priority (T-276)', () => {
       { type: 'http', name: 'qed', url: 'http://127.0.0.1:4242/mcp?session=sess-1', headers: [] },
     ]);
 
+    // T-391: read-only / sandbox children keep QED's local MCP bridge so `reply_to_parent` works safely (`mcp/server.ts` exposes only `reply_to_parent`).
     const roServers = agyMcpServersFor({ session_id: 'sub-ro', parent_session: 'p1', subagent_depth: 1 }, 4242, true);
-    expect(roServers).toEqual([]);
+    expect(roServers).toEqual([
+      { type: 'http', name: 'qed', url: 'http://127.0.0.1:4242/mcp?session=sub-ro', headers: [] },
+    ]);
     const roChild = sessionParams({ cwd, answer_style: 'default', parent_session: 'p1' }, home, { readOnly: true, mcpServers: roServers });
-    expect(roChild.mcpServers).toBeUndefined();
+    expect(roChild.mcpServers).toEqual(roServers);
 
+    // T-391: children at max nesting depth keep QED's local MCP bridge for `reply_to_parent` + `attach_file` (spawn tools hidden by `mcp/server.ts`).
     const deepServers = agyMcpServersFor({ session_id: 'sub-deep', parent_session: 'p1', subagent_depth: 2 }, 4242);
-    expect(deepServers).toEqual([]);
+    expect(deepServers).toEqual([
+      { type: 'http', name: 'qed', url: 'http://127.0.0.1:4242/mcp?session=sub-deep', headers: [] },
+    ]);
     const deepChild = sessionParams({ cwd, answer_style: 'default', parent_session: 'p1' }, home, { mcpServers: deepServers });
-    expect(deepChild.mcpServers).toBeUndefined();
+    expect(deepChild.mcpServers).toEqual(deepServers);
+
+    // Non-child read-only or depth-max sessions still omit QED MCP.
+    expect(agyMcpServersFor({ session_id: 'root-ro' }, 4242, true)).toEqual([]);
+    expect(agyMcpServersFor({ session_id: 'root-deep', subagent_depth: 2 }, 4242)).toEqual([]);
   });
 
   it('T-360: writeHostSpec(port=0) configures portFile, clears stale portFile on reuse, verifies tokenHash, and cleans up on dropHostFiles', () => {

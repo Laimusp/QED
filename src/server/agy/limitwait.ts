@@ -52,6 +52,8 @@ export interface AgyLimitWaitHost {
   run(fn: () => Promise<unknown>, kind?: 'user' | 'auto'): void;
   /** delivery failed after waking (e.g. selected model unavailable): record a clear error note and restore waiting state (T-363) */
   onDeliverFailed?(why: string): void;
+  /** limit sleep ended with a parked hidden system wake or after draining parked messages idle (T-391) */
+  onWakeIdle?(): void;
   log(line: string): void;
 }
 
@@ -72,6 +74,8 @@ export class AgyLimitWait {
   private limitStop = false;
   /** the going on after a Stop's block waits; its words */
   private stopGoOn: { note: string | null } | null = null;
+  /** a hidden QED system wake deferred into limit sleep: notifies `onWakeIdle` when limit wakes without setting `goOn` (T-391) */
+  private systemWake = false;
   private parked: Parked[] = [];
   /** parked user messages handed to `host.run` after wake, tracked until delivery finishes or Esc cancels them (В15) */
   private draining: Draining[] = [];
@@ -84,9 +88,9 @@ export class AgyLimitWait {
     return this.wait !== null;
   }
 
-  /** Something goes by itself once they wake: a failed turn, a Stop's going on, a held/draining message. */
+  /** Something goes by itself once they wake: a failed turn, a Stop's going on, a parked system wake, or a held/draining message. */
   get pending(): boolean {
-    return this.limitStop || this.stopGoOn !== null || this.hasParked;
+    return this.limitStop || this.stopGoOn !== null || this.systemWake || this.hasParked;
   }
 
   /** Actively sleeping at the limit gate or holding/delivering queued user messages / Stop continuation (excludes bare `limitStop` when auto-sleep is off). */
@@ -131,6 +135,13 @@ export class AgyLimitWait {
     return true;
   }
 
+  /** Parks a hidden QED system wake at the limit gate without creating a user row or setting `goOn` (T-391). */
+  parkSystemWake(): boolean {
+    if (!this.park()) return false;
+    this.systemWake = true;
+    return true;
+  }
+
   /**
    * The turn failed on Antigravity's limit: the numbers are read now; asleep on them — it goes on once the limit is
    * back. Not asleep (no window at the cap: a quota of a model of its own, the setting off) — it stays «кончился
@@ -158,6 +169,7 @@ export class AgyLimitWait {
   rewound(): void {
     this.limitStop = false;
     this.stopGoOn = null;
+    this.systemWake = false;
     this.leaveIfIdle();
   }
 
@@ -200,9 +212,11 @@ export class AgyLimitWait {
     if (this.closed) return;
     const goOn = this.limitStop;
     const stop = this.stopGoOn;
+    const wake = this.systemWake;
     const parked = this.parked;
     this.limitStop = false;
     this.stopGoOn = null;
+    this.systemWake = false;
     this.parked = [];
     const note = [goOn ? AGY_LIMIT_BACK_NOTE : null, stop?.note ?? null].filter((x): x is string => !!x).join('\n\n') || null;
     if (parked.length) {
@@ -225,12 +239,22 @@ export class AgyLimitWait {
           } finally {
             const idx = this.draining.indexOf(entry);
             if (idx >= 0) this.draining.splice(idx, 1);
+            if (this.draining.length === 0 && !this.closed && !this.host.active() && !this.wait) {
+              this.host.onWakeIdle?.();
+            }
           }
         }, 'user');
       });
       return;
     }
-    if (!goOn && !stop) return;
+    if (!goOn && !stop) {
+      if (wake) {
+        this.host.run(async () => {
+          if (!this.closed && !this.host.active() && !this.wait) this.host.onWakeIdle?.();
+        }, 'auto');
+      }
+      return;
+    }
     this.host.run(async () => {
       if (this.host.active()) return;
       if (goOn) this.host.resumed();
@@ -255,6 +279,7 @@ export class AgyLimitWait {
     this.wait = null;
     this.limitStop = false;
     this.stopGoOn = null;
+    this.systemWake = false;
     const parked = this.parked;
     this.parked = [];
     const draining = this.draining.splice(0);

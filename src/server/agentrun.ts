@@ -690,7 +690,7 @@ async function pollSubagent(
       reconnect404Since = null;
       retryAttempt = 0;
       last = parsed;
-      if (last.status !== 'running') break;
+      if (last.status !== 'running' || last.phase === 'waiting_parent') break;
     }
     if (cancelled) {
       const kept = await cancelSubagentOnServer(port, sessionId);
@@ -707,6 +707,16 @@ async function pollSubagent(
   }
   if (!last) throw new Error(`субагент не дал ответа (разговор агента ${sessionId})`);
 
+  if (last.phase === 'waiting_parent' && last.pending_question) {
+    if (o.json) {
+      out(JSON.stringify({ ...last, waiting_parent: true }) + '\n');
+      return;
+    }
+    const kind = last.pending_question.kind === 'blocker' ? 'блокер' : 'вопрос';
+    out(`Субагент (${AGENT_LABEL[last.agent]}) на паузе и ждёт ответа родителя (${kind}):\n${last.pending_question.message}\n`);
+    err(`разговор агента ${last.session_id} (ответить — qed agent --resume ${last.session_id} --agent ${last.agent} --stdin)\n`);
+    return;
+  }
   if (last.status === 'needs_input') {
     if (o.json) {
       out(JSON.stringify({ ...last, needs_input: true }) + '\n');

@@ -27,7 +27,7 @@ import type { AgyEffort, AgyModel, HookEvent, SessionAgyRequest, SessionInfo, Su
 import { agyMainData } from '../../shared/agypaths.js';
 import { AGY_EFFORT_LABEL, oneLine, shorten } from '../../shared/labels.js';
 import { LIMITS, awaitedWork, nowIso, stopAsk } from '../../shared/schema.js';
-import type { AgentHost, DriverSendOptions } from '../agent/driver.js';
+import type { AgentHost, DriverSendOptions, SystemWakeResult } from '../agent/driver.js';
 import { hookPayload, type HookOutput } from '../agent/hooks.js';
 import { ChatRefusal } from '../chat/asks.js';
 import { SEND_NOT_LIVE } from '../chat/input.js';
@@ -161,6 +161,8 @@ export class AgySession {
   private readonly pending = new Set<string>();
   /** prompts QED sent that go on after a Stop's block: their Stop never blocks again (`stop_hook_active`) */
   private readonly goingOn = new Set<string>();
+  /** prompts QED sent as hidden subagent system wakes: never set `stop_hook_active` and never clear open `this.ask` (T-391) */
+  private readonly systemWakes = new Set<string>();
   /** the prompts of the turn under way and the newest one's id */
   private turnHasGoOn = false;
   /** the model's words since the last call of the turn: the Stop's `last_assistant_message` */
@@ -305,9 +307,9 @@ export class AgySession {
       active: () => this.isWorking(),
       putRow: (item) => this.chatRef?.putItem(item),
       dropRow: (row, back) => this.chatRef?.dropItem(row, back),
-      deliver: (payload, note) => {
+      deliver: async (payload, note) => {
         const p = payload as { parts: ReadonlyArray<Record<string, unknown>>; context?: ReadonlyArray<string> };
-        return this.deliver(p.parts, note, undefined, p.context);
+        await this.deliver(p.parts, note, undefined, p.context);
       },
       goOn: (note) => this.goOn(note),
       stopped: async () => {
@@ -344,6 +346,7 @@ export class AgySession {
         void this.noteError(why);
         void this.hook('stop', { last_assistant_message: '', stop_hook_active: true, background_tasks: [] });
       },
+      onWakeIdle: () => this.notifyParentIdleIfReady(),
       log: (line) => this.app.log(line),
     });
   }
@@ -526,6 +529,7 @@ export class AgySession {
           if (this.serverPort) this.restoreShared();
           if (!this.serverPort && wasBusy && !this.isWorking()) this.scheduleTurnEnd(this.endOfTurn());
           else if (!this.pendingStops.size && wasBg && !this.isWorking() && !this.bg.hasAwaited() && this.seq > prevSeq) this.reconcileBackground();
+          this.notifyParentIdleIfReady();
           this.app.log(`сессия ${this.id}: связь с Antigravity восстановлена`);
           return;
         } catch (e) {
@@ -656,6 +660,7 @@ export class AgySession {
       }
       this.markReady();
       this.maybeOpenTerminal();
+      if (!prompt) this.notifyParentIdleIfReady();
     } catch (e) {
       if (!promptSent && opts.prompt) await opts.onPromptFailed?.().catch(() => undefined);
       const why = (e as Error).message || 'разговор Antigravity не начат';
@@ -698,6 +703,7 @@ export class AgySession {
       } else if (info.state === 'waiting' && this.bg.hasAwaited()) this.lifecycle(() => this.finishSelfTurn());
     }
     this.maybeOpenTerminal();
+    this.notifyParentIdleIfReady();
   }
 
   private lostPrompt(): string | undefined {
@@ -800,6 +806,61 @@ export class AgySession {
     });
   }
 
+  private notifyParentIdleIfReady(): void {
+    if (this.closed || !this.sessionId || !this.client?.isOpen()) return;
+    if (!this.readyResolved && !this.serverPort) return;
+    if (this.rewinding || this.reloading || this.needReload) return;
+    if (!this.serverPort && (this.tui || this.wantTerminal || this.returnFailed)) return;
+    if (this.isWorking() || this.pendingSends.length > 0 || this.pendingAnswers > 0 || this.wait.hasParked) return;
+    if (this.hasOpenAsk() || this.wait.waiting || this.wait.held) return;
+    this.app.onParentIdleForWake?.(this.id);
+  }
+
+  /**
+   * Delivers a hidden QED system wake (subagent mailbox batch) into an idle Antigravity session (T-391):
+   * - Supports both shared server (`agy server run`) and legacy ACP modes without creating fake user messages live or on reload.
+   * - Never sets `goOn: true` (preserves real Stop hooks / never sets `stop_hook_active`).
+   * - Never interrupts an active turn, queued human input, open `ask_question`, rewind, legacy open TUI, or limit sleep.
+   */
+  deliverSystemWake(payload: string): Promise<SystemWakeResult> {
+    const text = payload.trim();
+    if (!text) return Promise.resolve({ status: 'delivered' });
+    const run = this.queue.then(() => this.deliverSystemWakeNow(text));
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async deliverSystemWakeNow(payload: string): Promise<SystemWakeResult> {
+    if (this.closed || !this.sessionId || !this.client?.isOpen() || (!this.readyResolved && !this.serverPort)) {
+      return { status: 'deferred', reason: 'not_ready' };
+    }
+    if (this.rewinding || this.reloading || this.needReload) {
+      return { status: 'deferred', reason: 'rewinding' };
+    }
+    if (!this.serverPort && (this.tui || this.wantTerminal || this.returnFailed)) {
+      return { status: 'deferred', reason: 'tui_open' };
+    }
+    if (this.hasOpenAsk()) {
+      return { status: 'deferred', reason: 'open_ask' };
+    }
+    if (this.isWorking() || this.pendingSends.length > 0 || this.pendingAnswers > 0 || this.wait.hasParked) {
+      return { status: 'deferred', reason: 'busy' };
+    }
+    if (this.wait.waiting || this.wait.held || this.wait.park()) {
+      this.wait.parkSystemWake();
+      return { status: 'deferred', reason: 'limit_sleep' };
+    }
+    try {
+      const promptId = await this.deliver([], payload, { hidden: true, systemWake: true }, [], { strictDelivery: true });
+      if (!promptId) return { status: 'deferred', reason: 'not_ready' };
+      this.markRunning();
+      this.app.onSystemWakeStarted?.(this.id);
+      return { status: 'delivered', turnId: promptId, threadId: this.sessionId };
+    } catch (e) {
+      return { status: 'failed', error: (e as Error).message || 'не удалось доставить пробуждение Antigravity' };
+    }
+  }
+
   private async sendNow(text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void> {
     this.need();
     if (!this.sessionId) throw new ChatRefusal(409, 'Antigravity ещё не готов — подожди, пока запустится, и отправь снова');
@@ -807,10 +868,14 @@ export class AgySession {
     if (handoff) await handoff;
     if (this.needReload && !(this.serverPort && this.isWorking())) await this.reloadConversation();
     const trimmed = text.trim();
-    if (trimmed.startsWith('/') && !images.length && (await this.command(trimmed))) return;
+    if (trimmed.startsWith('/') && !images.length && (await this.command(trimmed))) {
+      opts?.onWakeSkipped?.();
+      return;
+    }
     if (this.serverPort && this.ask) {
       if (images.length) throw new ChatRefusal(409, 'Antigravity ждёт ответ → отправь картинки после ответа');
       if (!trimmed) return;
+      opts?.onWakeSkipped?.();
       await this.answerShared(this.ask.callId, { [this.ask.question]: text });
       return;
     }
@@ -830,7 +895,17 @@ export class AgySession {
     const h = await this.hook('user-prompt-submit', { prompt: text });
     const msgCtx = h.context.trim() ? [h.context] : [];
     // Keep per-message hook context on the parked message itself (not in shared `this.context`) so Esc drops it cleanly (В13).
-    if (asleep && this.wait.holdMessage(text, { parts, context: msgCtx }, images.length)) return;
+    if (asleep && this.wait.holdMessage(text, { parts, context: msgCtx }, images.length)) {
+      opts?.onWakeSkipped?.();
+      return;
+    }
+    if (opts?.systemWakeContext?.trim()) {
+      if (this.isWorking()) {
+        opts.onWakeSkipped?.();
+      } else {
+        msgCtx.push(opts.systemWakeContext.trim());
+      }
+    }
     await this.deliver(parts, null, undefined, msgCtx, opts);
   }
 
@@ -844,12 +919,12 @@ export class AgySession {
     mark?: Record<string, unknown>,
     extraContext: ReadonlyArray<string> = [],
     opts?: DriverSendOptions,
-  ): Promise<void> {
+  ): Promise<string | null> {
     const pendingCtx = [...this.context];
     const ctx = [...(note ? [note] : []), ...pendingCtx, ...extraContext];
     const prompt = [...ctx.filter((t) => t.trim()).map((t) => qedContextPart(t)), ...parts];
-    if (!prompt.length) return;
-    await this.prompt(
+    if (!prompt.length) return null;
+    return this.prompt(
       prompt,
       mark,
       () => {
@@ -869,23 +944,25 @@ export class AgySession {
     mark?: Record<string, unknown>,
     onBeforeSend?: () => void,
     opts?: DriverSendOptions,
-  ): Promise<void> {
+  ): Promise<string | null> {
     const c = this.need();
     const sid = this.sessionId;
-    if (!sid) return;
+    if (!sid) return null;
     if (!this.isWorking()) await this.syncModel({ strict: true });
     onBeforeSend?.();
     const id = c.nextId();
     if (mark) c.mark({ ...mark, prompt: id });
     if (mark?.goOn) this.goingOn.add(id);
+    if (mark?.systemWake) this.systemWakes.add(id);
     const waitAcceptance = !!opts?.onAccepted || !!opts?.strictDelivery;
+    const acceptTimeoutMs = mark?.systemWake ? 10_000 : 30_000;
     let acceptPromise: Promise<{ accepted: boolean; error?: string }> | null = null;
     if (waitAcceptance) {
       acceptPromise = new Promise<{ accepted: boolean; error?: string }>((resolve) => {
         const timer = setTimeout(() => {
           this.promptWaits.delete(id);
           resolve({ accepted: false, error: 'Antigravity не подтвердил принятие сообщения вовремя' });
-        }, 30_000);
+        }, acceptTimeoutMs);
         timer.unref?.();
         this.promptWaits.set(id, { resolve, timer });
       });
@@ -899,6 +976,7 @@ export class AgySession {
       if (outcome.accepted) opts?.onAccepted?.();
       else if (opts?.strictDelivery) throw new ChatRefusal(409, outcome.error || 'Antigravity не принял сообщение');
     }
+    return id;
   }
 
   /** Esc of the chat: cancels queued messages waiting for startup/handoff or Antigravity's limit, and stops any turn under way. */
@@ -1460,6 +1538,7 @@ export class AgySession {
     const run = this.queue.then(fn).finally(() => {
       this.rewinding = false;
       this.maybeOpenTerminal();
+      this.notifyParentIdleIfReady();
     });
     this.queue = run.catch(() => undefined);
     return run;
@@ -1591,6 +1670,7 @@ export class AgySession {
       if (owned) {
         this.rewinding = false;
         this.maybeOpenTerminal();
+        this.notifyParentIdleIfReady();
       }
     }
   }
@@ -1704,6 +1784,7 @@ export class AgySession {
       if (this.serverPort && this.isWorking() && info.state === 'waiting') info.state = 'running';
     }
     this.app.changed(info);
+    if (!this.ask) this.notifyParentIdleIfReady();
   }
 
   private markRunning(): void {
@@ -1743,6 +1824,7 @@ export class AgySession {
     this.pending.clear();
     this.pendingStops.clear();
     this.goingOn.clear();
+    this.systemWakes.clear();
     this.models.reset();
     this.authState = 'unknown';
     this.replayedTerminalModel = false;
@@ -1765,6 +1847,7 @@ export class AgySession {
     const m = e.m;
     if (e.d === 'e') {
       if (m.ev === 'mark' && m.goOn && str(m.prompt)) this.goingOn.add(str(m.prompt));
+      if (m.ev === 'mark' && m.systemWake && str(m.prompt)) this.systemWakes.add(str(m.prompt));
       if (m.ev === 'mark' && typeof m.handledStop === 'number') this.pendingStops.delete(m.handledStop);
       if (m.ev === 'tui') {
         const open = m.open === true;
@@ -1781,7 +1864,10 @@ export class AgySession {
         } else {
           this.tui = false;
           this.settleTuiWaiters(null);
-          if (live) this.maybeOpenTerminal();
+          if (live) {
+            this.maybeOpenTerminal();
+            this.notifyParentIdleIfReady();
+          }
         }
       }
       if (m.ev === 'start' || m.ev === 'exit') {
@@ -1850,8 +1936,9 @@ export class AgySession {
           this.cancelSent = false;
         }
         if (this.goingOn.delete(id)) this.turnHasGoOn = true;
-        // the person's words answer the open question (the board's card, or typed instead)
-        if (this.ask && !p.shared) {
+        const isSystemWake = this.systemWakes.delete(id);
+        // the person's words answer the open question (the board's card, or typed instead); hidden wakes never clear open `this.ask` (T-391)
+        if (this.ask && !p.shared && !isSystemWake) {
           this.ask = null;
           if (live) this.askChanged();
         }
@@ -2172,6 +2259,7 @@ export class AgySession {
       if (!this.isWorking()) {
         this.pendingAnswer = '';
         this.app.onTurnEnded?.(this.id, { status: 'failed', answer: '', error: f.text });
+        this.notifyParentIdleIfReady();
       }
       this.maybeOpenTerminal();
       return;
@@ -2214,6 +2302,7 @@ export class AgySession {
       this.pendingAnswer = last;
     }
     this.maybeOpenTerminal();
+    this.notifyParentIdleIfReady();
   }
 
   /** agy 1.6 also returns end_turn after a whole batch was cancelled, without a model answer. */
@@ -2313,6 +2402,7 @@ export class AgySession {
       this.reportAnswer(answer);
     }
     this.maybeOpenTerminal();
+    this.notifyParentIdleIfReady();
   }
 
   /** Subagents work past their spawn: agy's files of them are looked at every `agentPollMs` while there are some. */

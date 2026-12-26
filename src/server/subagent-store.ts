@@ -6,7 +6,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgyEffort, ChatAgent, CodexEffort, SubagentAccessLevel, SubagentStatus } from '../shared/api.js';
+import type { AgyEffort, ChatAgent, CodexEffort, SubagentAccessLevel, SubagentPhase, SubagentStatus, SubagentWakePolicy } from '../shared/api.js';
 import { writeFileAtomic } from '../shared/store.js';
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -17,6 +17,15 @@ export interface PersistedSubagent {
   agent: ChatAgent;
   /** Unlike a plaque, a wait distinguishes interruption by the user from a closed session. */
   status?: SubagentStatus;
+  /** T-391: internal lifecycle phase (`waiting_children`, `waiting_parent`, `finalizing`, etc.). */
+  phase?: SubagentPhase;
+  /** T-391: wake policy (`barrier`, `each`, `manual`) and wave grouping id. */
+  wake_policy?: SubagentWakePolicy;
+  wave_id?: string;
+  turn_gen?: number;
+  /** T-391 (P1-19): original full report length when `agent.result` was truncated at `AGENT_RESULT_MAX` (full text stored in `report-<childId>.txt`). */
+  full_result_chars?: number;
+  pending_question?: { kind: 'question' | 'blocker'; message: string; at: string };
   request_id?: string;
   /** All parent tool_use ids bound to this child (initial launch + resumed calls, T-307). */
   tool_uses?: string[];
@@ -85,6 +94,31 @@ export class SubagentStore {
 
   private indexFile(): string {
     return path.join(this.dir, 'index.json');
+  }
+
+  private fullReportFile(childId: string): string {
+    return path.join(this.dir, `report-${childId}.txt`);
+  }
+
+  /** Persists a full UTF-8 child report (> `AGENT_RESULT_MAX`) separately from the plaque summary (T-391, P1-19). */
+  saveFullReport(childId: string, text: string): void {
+    if (!isSafeId(childId)) return;
+    try {
+      fs.mkdirSync(this.dir, { recursive: true });
+      writeFileAtomic(this.fullReportFile(childId), text);
+    } catch (e) {
+      this.log?.(`субагенты: не удалось сохранить полный отчёт ${childId}: ${(e as Error).message}`);
+    }
+  }
+
+  /** Reads a persisted full child report if present (`null` when not stored separately). */
+  readFullReport(childId: string): string | null {
+    if (!isSafeId(childId)) return null;
+    try {
+      return fs.readFileSync(this.fullReportFile(childId), 'utf8');
+    } catch {
+      return null;
+    }
   }
 
   private loadIndex(): Map<string, string> {
@@ -234,7 +268,7 @@ export class SubagentStore {
       return null;
     }
     for (const name of entries) {
-      if (!name.endsWith('.json') || name === 'index.json') continue;
+      if (!name.endsWith('.json') || name === 'index.json' || name.startsWith('mailbox-')) continue;
       const pid = name.slice(0, -5);
       if (!isSafeId(pid)) continue;
       const hit = this.loadParent(pid).get(childId);

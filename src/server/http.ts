@@ -692,8 +692,19 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
         res.once('close', onClose);
       }, owner);
       if (sync && aborted) app.subagents.onSyncWaitAborted(m.id);
-      if (answer.status === 'running' && app.subagents.restarting) throw new HttpError(503, { error: 'Сервер QED перезапускается' });
-      if (!res.writableEnded && !res.destroyed) sendJson(res, 200, answer);
+      if (answer.status === 'running' && answer.phase !== 'waiting_parent' && app.subagents.restarting) {
+        throw new HttpError(503, { error: 'Сервер QED перезапускается' });
+      }
+      if (!res.writableEnded && !res.destroyed) {
+        const ackParent = owner ?? app.subagents.parentOf(m.id);
+        if (ackParent && !aborted) {
+          if (answer.status !== 'running') app.subagents.acknowledgeChildEvents(ackParent, m.id);
+          else if (answer.phase === 'waiting_parent') {
+            app.subagents.acknowledgeChildEvents(ackParent, m.id, { kinds: ['question', 'blocker', 'update'] });
+          }
+        }
+        sendJson(res, 200, answer);
+      }
     } finally {
       if (onClose) res.off('close', onClose);
     }
@@ -1058,6 +1069,8 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     if (update.agent_permissions === 'safe') app.onPermissionsTightened();
     // idle sleep applies at once: lowering the timeout or enabling it re-checks live sessions (T-312)
     if ('idle_sleep' in update || 'idle_sleep_minutes' in update) app.idleSleep.poke();
+    // event-driven vs blocking subagent delivery applies live across active parents (T-391)
+    if ('subagent_delivery' in update) app.subagents.onDeliveryModeChanged(settings.subagent_delivery ?? 'events');
     // the drafts too (T-148): every board learns it at once; off — the server forgets the drafts it holds
     if ('draft_sync' in update) app.setDraftSync(settings.draft_sync);
     if ('updates_enabled' in update || 'update_source' in update) app.update.settingsChanged();

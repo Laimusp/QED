@@ -1799,7 +1799,17 @@ const QED_AGENT_SHELL = new Set(['Bash', 'PowerShell']);
 const MCP_QED_CALL = 'mcp__qed__call_agent';
 const MCP_QED_START = 'mcp__qed__start_agent';
 const MCP_QED_PLAQUE = new Set([MCP_QED_CALL, MCP_QED_START]);
-const MCP_QED_NON_PLAQUE = new Set(['mcp__qed__wait_agent', 'mcp__qed__send_to_agent', 'mcp__qed__list_agents', 'mcp__qed__close_chat', 'mcp__qed__attach_file']);
+const MCP_QED_NON_PLAQUE = new Set([
+  'mcp__qed__wait_agent',
+  'mcp__qed__send_to_agent',
+  'mcp__qed__read_agent',
+  'mcp__qed__stop_agent',
+  'mcp__qed__reply_to_parent',
+  'mcp__qed__message_parent',
+  'mcp__qed__list_agents',
+  'mcp__qed__close_chat',
+  'mcp__qed__attach_file',
+]);
 const MCP_MOVED_BG_RE = /\bmoved to the background as task ([A-Za-z0-9_-]+)\b/i;
 const MCP_BG_TASK_NOTE_RE = /^MCP task ([A-Za-z0-9_-]+)(?:\s+\(([^)]+)\))?/;
 const QED_AGENT_CMD_RE = /(?:^|[\n;&|(]|(?:-c|-lc|-Command)\s+["']?)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:&\s*)?(?:"[^"]*qed(?:\.cmd)?"|'[^']*qed(?:\.cmd)?'|qed(?:\.cmd)?|node\s+\S*cli\.js)\s+agent\b([^\n;&|]*)/i;

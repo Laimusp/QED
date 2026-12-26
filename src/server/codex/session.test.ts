@@ -3018,7 +3018,9 @@ describe('CodexDriver.spawn serverArgs vs tuiArgs separation (T-339)', () => {
     expect(spec.serverArgs).toContain('sandbox_mode="read-only"');
     expect(spec.serverArgs).toContain('approval_policy="on-request"');
     expect(spec.serverArgs).toContain('mcp_servers.demo_mcp.enabled=false');
-    expect(spec.serverArgs.join(' ')).not.toContain('mcp_servers.qed.url');
+    // T-391: read-only child exposes ONLY the upward-only `reply_to_parent` MCP tool (no spawn/write/attach tools)
+    expect(spec.serverArgs.join(' ')).toContain('mcp_servers.qed.tools.reply_to_parent.approval_mode="approve"');
+    expect(spec.serverArgs.join(' ')).not.toMatch(/mcp_servers\.qed\.tools\.(?:call_agent|start_agent|attach_file|close_chat)\./);
     expect(spec.tuiArgs.slice(0, TUI_ARGS.length)).toEqual(TUI_ARGS);
     expect(spec.tuiArgs).toContain('model_providers.qed-demo1.name="Demo"');
     expect(spec.tuiArgs.join(' ')).not.toMatch(/sandbox_mode|approval_policy|mcp_servers/);
@@ -3740,6 +3742,291 @@ describe('T-348: Codex permission restoration, tightening, and interactive appro
       expect(srv.answers.find((a) => a.id === 201)?.result).toEqual({ decision: 'decline' });
       expect(srv.answers.find((a) => a.id === 202)?.result).toEqual({ decision: 'accept' });
       l3.session.close();
+    } finally {
+      await srv.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('T-391: deliverSystemWake uses atomic turn/start(input:[], toolOutput), falls back strictly to thread/inject_items + startTurn([]), honors guards, and piggybacks onto human send', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-t391-codex-'));
+    const srv = new FakeAppServer();
+    await srv.ready();
+    try {
+      const hooks: Array<{ event: string; payload: Record<string, unknown> }> = [];
+      let idleNotifications = 0;
+      let wakeStarts = 0;
+      let asleep = false;
+      let wakeGateFn: (() => void) | null = null;
+      const sInfo: SessionInfo = {
+        session_id: 't391-codex-parent',
+        task: null,
+        agent: 'codex',
+        state: 'waiting',
+        last_ask: 'Тебе: оставить прежний порт?',
+        started: new Date().toISOString(),
+        updated: new Date().toISOString(),
+        cwd: dir,
+        cols: 120,
+        rows: 30,
+        worktree: false,
+      };
+      const app: CodexApp = {
+        log: () => undefined,
+        version: '1.0.0',
+        info: () => sInfo,
+        changed: () => undefined,
+        hookEnv: () => ({}),
+        live: () => true,
+        markIdle: () => undefined,
+        runHook: async (event, payload) => {
+          hooks.push({ event, payload });
+          return { context: '', block: null };
+        },
+        threadParams: () => ({ cwd: dir, sandbox: 'workspace-write' }),
+        sleepHold: (_id, respond) => {
+          if (!asleep) return null;
+          wakeGateFn = respond;
+          return { drop: () => { wakeGateFn = null; } };
+        },
+        onParentIdleForWake: () => { idleNotifications++; },
+        onSystemWakeStarted: () => { wakeStarts++; },
+      };
+      const session = new CodexSession(app, sInfo.session_id, srv.port);
+      await session.connect();
+      await session.begin({ cwd: dir, sandbox: 'workspace-write' }, {});
+
+      // 1) Primary path: atomic turn/start with input: [] and toolOutput, zero user-prompt-submit, preserves last_ask, no stop_hook_active
+      srv.calls.length = 0;
+      hooks.length = 0;
+      const r1 = await session.deliverSystemWake('<qed-subagent-wake>batch-1</qed-subagent-wake>');
+      expect(r1).toEqual({ status: 'delivered', turnId: 'turn-1', threadId: 'thr-1' });
+      expect(wakeStarts).toBe(1);
+      expect(sInfo.state).toBe('running');
+      expect(sInfo.last_ask).toBe('Тебе: оставить прежний порт?');
+      expect(hooks.filter((h) => h.event === 'user-prompt-submit')).toHaveLength(0);
+      const start1 = srv.calls.find((c) => c.method === 'turn/start');
+      expect(start1?.params.input).toEqual([]);
+      expect(start1?.params.toolOutput).toEqual({
+        name: 'qed_subagent_event',
+        namespace: 'qed',
+        output: '<qed-subagent-wake>batch-1</qed-subagent-wake>',
+        retain: true,
+      });
+
+      // 2) Guard: active turn defers with busy
+      expect(await session.deliverSystemWake('<qed-subagent-wake>mid-turn</qed-subagent-wake>')).toEqual({
+        status: 'deferred',
+        reason: 'busy',
+      });
+
+      // Complete turn-1 -> Stop receives stop_hook_active: false and signals onParentIdleForWake
+      const idleBefore = idleNotifications;
+      srv.note('turn/completed', { threadId: session.thread, turn: { id: 'turn-1', status: 'completed' } });
+      expect(await waitFor(() => idleNotifications > idleBefore, 5000)).toBe(true);
+      const stop1 = hooks.find((h) => h.event === 'stop');
+      expect(stop1?.payload.stop_hook_active).toBe(false);
+
+      // 3) Fallback path when app-server rejects toolOutput (-32602): strict thread/inject_items + turn/start(input:[])
+      srv.calls.length = 0;
+      srv.rpcOverrides.set('turn/start', (params) => {
+        if ('toolOutput' in params) return { error: { code: -32602, message: 'unknown field toolOutput' } };
+        return { turn: { id: 'turn-2', status: 'inProgress' } };
+      });
+      const r2 = await session.deliverSystemWake('<qed-subagent-wake>fallback-batch</qed-subagent-wake>');
+      expect(r2).toEqual({ status: 'delivered', turnId: 'turn-2', threadId: 'thr-1' });
+      const injectCall = srv.calls.find((c) => c.method === 'thread/inject_items');
+      expect(injectCall).toBeDefined();
+      expect(JSON.stringify(injectCall?.params.items)).toContain('fallback-batch');
+      const fallbackTurn = srv.calls.filter((c) => c.method === 'turn/start').at(-1);
+      expect(fallbackTurn?.params.input).toEqual([]);
+      expect(fallbackTurn?.params.toolOutput).toBeUndefined();
+      srv.note('turn/completed', { threadId: session.thread, turn: { id: 'turn-2', status: 'completed' } });
+      expect(await waitFor(() => !session.isWorking(), 5000)).toBe(true);
+
+      // 4) Strict inject error propagation: if thread/inject_items fails on fallback, fail cleanly WITHOUT calling turn/start
+      srv.calls.length = 0;
+      srv.rpcOverrides.set('thread/inject_items', () => ({ error: { code: -32000, message: 'inject failed' } }));
+      const rFail = await session.deliverSystemWake('<qed-subagent-wake>must-not-lose</qed-subagent-wake>');
+      expect(rFail).toEqual({ status: 'failed', error: expect.stringContaining('inject failed') });
+      expect(srv.calls.filter((c) => c.method === 'turn/start')).toHaveLength(0);
+      srv.rpcOverrides.delete('thread/inject_items');
+
+      // 4b) P0-5 & P1-11: turn/start without turn.id fails cleanly, and retry skips duplicate thread/inject_items
+      srv.calls.length = 0;
+      srv.rpcOverrides.set('turn/start', () => ({ result: { turn: {} } }));
+      const rNoId = await session.deliverSystemWake('<qed-subagent-wake>once-only-payload</qed-subagent-wake>');
+      expect(rNoId).toEqual({ status: 'failed', error: expect.stringContaining('идентификатор хода') });
+      expect(session.isWorking()).toBe(false);
+      expect(srv.calls.filter((c) => c.method === 'thread/inject_items')).toHaveLength(1);
+      // Retry same payload when turn/start recovers: must NOT double-inject
+      srv.rpcOverrides.delete('turn/start');
+      const rRetryOk = await session.deliverSystemWake('<qed-subagent-wake>once-only-payload</qed-subagent-wake>');
+      expect(rRetryOk.status).toBe('delivered');
+      expect(srv.calls.filter((c) => c.method === 'thread/inject_items')).toHaveLength(1);
+      const retryTurnId = rRetryOk.status === 'delivered' ? rRetryOk.turnId! : '';
+      srv.note('turn/completed', { threadId: session.thread, turn: { id: retryTurnId, status: 'completed' } });
+      expect(await waitFor(() => !session.isWorking(), 5000)).toBe(true);
+
+      // 4c) P1-12: early turn/completed arriving before turn/start resolves never leaves stale active
+      srv.rpcOverrides.set('turn/start', () => {
+        srv.note('turn/completed', { threadId: session.thread, turn: { id: 'turn-early', status: 'completed' } });
+        return { turn: { id: 'turn-early', status: 'completed' } };
+      });
+      const rEarly = await session.deliverSystemWake('<qed-subagent-wake>early-complete</qed-subagent-wake>');
+      expect(rEarly).toEqual({ status: 'delivered', turnId: 'turn-early', threadId: 'thr-1' });
+      expect(session.isWorking()).toBe(false);
+      srv.rpcOverrides.delete('turn/start');
+
+      // 5) Limit sleep guard: defers with limit_sleep and notifies onParentIdleForWake after wake
+      asleep = true;
+      const rSleep = await session.deliverSystemWake('<qed-subagent-wake>after-limit</qed-subagent-wake>');
+      expect(rSleep).toEqual({ status: 'deferred', reason: 'limit_sleep' });
+      expect(session.holdsIdle()).toBe(true);
+      const idleBeforeWake = idleNotifications;
+      asleep = false;
+      wakeGateFn?.();
+      expect(await waitFor(() => idleNotifications > idleBeforeWake, 5000)).toBe(true);
+
+      // 6) Piggybacking onto simultaneous human message: injects wake strictly before turn/start without touching user text
+      srv.calls.length = 0;
+      let accepted = false;
+      let skipped = false;
+      await session.send('Продолжай по плану', [], {
+        systemWakeContext: '<qed-subagent-wake>piggybacked-event</qed-subagent-wake>',
+        onAccepted: () => { accepted = true; },
+        onWakeSkipped: () => { skipped = true; },
+      });
+      expect(accepted).toBe(true);
+      expect(skipped).toBe(false);
+      const piggyInject = srv.calls.find((c) => c.method === 'thread/inject_items' && JSON.stringify(c.params).includes('piggybacked-event'));
+      expect(piggyInject).toBeDefined();
+      const humanStart = srv.calls.find((c) => c.method === 'turn/start');
+      expect(JSON.stringify(humanStart?.params.input)).toContain('Продолжай по плану');
+      expect(JSON.stringify(humanStart?.params.input)).not.toContain('piggybacked-event');
+
+      // 6b) P1-10: human message during active turn (turn/steer) skips wake piggyback without failing human input
+      let steerAccepted = false;
+      let steerSkipped = false;
+      await session.send('Уточнение в бегущий ход', [], {
+        systemWakeContext: '<qed-subagent-wake>defer-during-steer</qed-subagent-wake>',
+        onAccepted: () => { steerAccepted = true; },
+        onWakeSkipped: () => { steerSkipped = true; },
+      });
+      expect(steerAccepted).toBe(true);
+      expect(steerSkipped).toBe(true);
+
+      // Finish active human turn, then verify P1-10: inject error during human send calls onWakeSkipped and STILL delivers human input
+      const runningTurnId = srv.calls.filter((c) => c.method === 'turn/start').length;
+      expect(runningTurnId).toBeGreaterThan(0);
+      // Complete whatever turn is currently active
+      srv.note('turn/completed', { threadId: session.thread, turn: { id: (session as unknown as { active: string }).active, status: 'completed' } });
+      expect(await waitFor(() => !session.isWorking(), 5000)).toBe(true);
+
+      srv.rpcOverrides.set('thread/inject_items', () => ({ error: { code: -32000, message: 'transient inject fail' } }));
+      let humanOk = false;
+      let wakeRolledBack = false;
+      await session.send('Важное сообщение человека', [], {
+        systemWakeContext: '<qed-subagent-wake>inject-boom</qed-subagent-wake>',
+        onAccepted: () => { humanOk = true; },
+        onWakeSkipped: () => { wakeRolledBack = true; },
+      });
+      expect(humanOk).toBe(true);
+      expect(wakeRolledBack).toBe(true);
+      srv.rpcOverrides.delete('thread/inject_items');
+
+      session.close();
+    } finally {
+      await srv.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('T-391: requireNoMcp in read-only Codex child allows ONLY exact local qed URL with reply_to_parent and rejects any other URL or extra tool', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-t391-ro-mcp-'));
+    const srv = new FakeAppServer();
+    await srv.ready();
+    try {
+      const sid = 't391-ro-child';
+      const sInfo: SessionInfo = {
+        session_id: sid,
+        task: null,
+        agent: 'codex',
+        parent_session: 'parent-1',
+        state: 'running',
+        started: new Date().toISOString(),
+        updated: new Date().toISOString(),
+        cwd: dir,
+        cols: 120,
+        rows: 30,
+        worktree: false,
+      };
+      const app: CodexApp = {
+        log: () => undefined,
+        version: '1.0.0',
+        info: () => sInfo,
+        changed: () => undefined,
+        hookEnv: () => ({}),
+        live: () => true,
+        markIdle: () => undefined,
+        runHook: async () => ({ context: '', block: null }),
+        threadParams: () => ({ cwd: dir, sandbox: 'read-only' }),
+        policyCeiling: () => 'read-only',
+        accessLevel: () => 'read-only',
+        port: () => 4242,
+      };
+      const session = new CodexSession(app, sid, srv.port, { sandbox: 'read-only', accessLevel: 'read-only' });
+      await session.connect();
+      await session.begin({ cwd: dir, sandbox: 'read-only' }, {});
+
+      // Allowed: exact local QED bridge URL + reply_to_parent tool only
+      srv.configRead = {
+        config: {
+          features: { apps: false, plugins: false, remote_plugin: false },
+          mcp_servers: {
+            qed: { enabled: true, url: `http://127.0.0.1:4242/mcp?session=${sid}` },
+            third_party: { enabled: false },
+          },
+        },
+      };
+      srv.mcp = {
+        data: [
+          { name: 'qed', runtimeStatus: 'connected', tools: { reply_to_parent: {} }, resources: [], resourceTemplates: [] },
+          { name: 'third_party', runtimeStatus: 'disabled', tools: {}, resources: [], resourceTemplates: [] },
+        ],
+        nextCursor: null,
+      };
+      await expect(session.send('проверь файл', [])).resolves.toBeUndefined();
+      srv.note('turn/completed', { threadId: session.thread, turn: { id: 'turn-1', status: 'completed' } });
+      expect(await waitFor(() => !session.isWorking(), 5000)).toBe(true);
+
+      // Rejected: extra tool (`start_agent`) on qed MCP
+      srv.mcp = {
+        data: [
+          { name: 'qed', runtimeStatus: 'connected', tools: { reply_to_parent: {}, start_agent: {} }, resources: [], resourceTemplates: [] },
+        ],
+        nextCursor: null,
+      };
+      await expect(session.send('попробуй ещё', [])).rejects.toThrow(/лишние инструменты/i);
+
+      // Rejected: spoofed URL for qed MCP
+      srv.configRead = {
+        config: {
+          features: { apps: false, plugins: false, remote_plugin: false },
+          mcp_servers: {
+            qed: { enabled: true, url: 'http://127.0.0.1:9999/mcp?session=other' },
+          },
+        },
+      };
+      srv.mcp = {
+        data: [
+          { name: 'qed', runtimeStatus: 'connected', tools: { reply_to_parent: {} }, resources: [], resourceTemplates: [] },
+        ],
+        nextCursor: null,
+      };
+      await expect(session.send('подмена адреса', [])).rejects.toThrow(/включённые MCP-серверы/i);
+
+      session.close();
     } finally {
       await srv.close();
       fs.rmSync(dir, { recursive: true, force: true });

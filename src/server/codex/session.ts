@@ -19,12 +19,12 @@
  * The session's id stays QED's own (the pty, the card, `.qed/sessions/<id>.json`); the thread is its attribute
  * (`SessionInfo.codex_thread`).
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ChatQuestion, ChatQuestionItem, ChatUserItem, CodexEffort, HookEvent, OptionalSkillName, SessionInfo, SessionPermission, SubagentAccessLevel } from '../../shared/api.js';
-import { PERMISSION_HOOK_TIMEOUT_S, isCodexEffort, isOptionalSkill, narrowSubagentAccess } from '../../shared/api.js';
+import { PERMISSION_HOOK_TIMEOUT_S, QED_MCP_CHILD_TOOLS, QED_MCP_SERVER_NAME, isCodexEffort, isOptionalSkill, narrowSubagentAccess, qedMcpUrl } from '../../shared/api.js';
 import { codexHome } from '../../shared/journal.js';
 import { shorten } from '../../shared/labels.js';
 import { parseCodexQuestionReplyText } from '../../shared/quick-reply.js';
@@ -33,7 +33,7 @@ import { PACKAGE_ROOT } from '../../shared/self.js';
 import { qedHome } from '../../shared/settings.js';
 import { qedProviderOf } from '../providers/codex.js';
 import { writeFileAtomic } from '../../shared/store.js';
-import type { DriverSendOptions } from '../agent/driver.js';
+import type { DriverSendOptions, SystemWakeResult } from '../agent/driver.js';
 import { ChatRefusal } from '../chat/asks.js';
 import { SEND_NOT_LIVE } from '../chat/input.js';
 import { relPath } from '../chat/parse.js';
@@ -436,6 +436,12 @@ export interface CodexApp {
   onTurnEnded?(id: string, outcome: CodexTurnOutcome): void;
   /** User submitted a message directly in Codex's native terminal (T-390). */
   onTerminalUserInput?(id: string): void;
+  /** Server HTTP port for verifying QED's built-in child MCP bridge URL in read-only mode (T-391). */
+  port?(): number;
+  /** Parent session became idle and eligible to receive queued subagent mailbox wake events (T-391). */
+  onParentIdleForWake?(id: string): void;
+  /** Hidden system wake turn started on this session (T-391: never treat as human action). */
+  onSystemWakeStarted?(id: string): void;
   /** current maximum sandbox allowed for this session by owner settings & read-only status (T-348) */
   policyCeiling?(info: SessionInfo): CodexSandbox;
   /** T-393: three-level subagent access level (`full`, `read-only`, `sandbox`) */
@@ -681,6 +687,18 @@ export class CodexSession {
   private readonly ours = new Set<string>();
   /** turns that go on after a Stop's block: their Stop never blocks again (`stop_hook_active`) */
   private readonly goingOn = new Set<string>();
+  /** turns started by a hidden QED system wake (subagent mailbox delivery): never set `stop_hook_active` (T-391) */
+  private readonly systemWakes = new Set<string>();
+  /** completed turn IDs on the current thread so an early `turn/completed` before `turn/start` resolves cannot leave stale `active` (P1-12) */
+  private readonly completedTurns = new Set<string>();
+  /** `${thread}:${sha256}` digests already injected via `thread/inject_items` so retries never double-inject (P1-11) */
+  private readonly injectedWakeDigests = new Set<string>();
+  /** true once `turn/start` rejected `toolOutput` on this app-server (falls back to strict `thread/inject_items` + `startTurn([])`, T-391) */
+  private toolOutputUnsupported = false;
+  /** human `send()` calls currently queued or in flight: gives human input strict priority over system wakes (T-391) */
+  private pendingSends = 0;
+  /** true when a hidden system wake deferred into `sleepWait` so `woke()` re-notifies the mailbox coordinator (T-391) */
+  private parkedSystemWake = false;
   /** our messages' ids (`clientUserMessageId`): a message with another id was typed in Codex's terminal */
   private readonly sent = new Set<string>();
   private readonly held = new Map<string, HeldQuestion>();
@@ -1068,6 +1086,8 @@ export class CodexSession {
       if (prompt) {
         await this.send(prompt, []);
         promptSent = true;
+      } else {
+        this.app.onParentIdleForWake?.(this.id);
       }
     } catch (e) {
       if (!promptSent && opts.prompt) await opts.onPromptFailed?.().catch(() => undefined);
@@ -1119,11 +1139,17 @@ export class CodexSession {
       /* the state comes with the next turn */
     }
     const id = typeof last.id === 'string' ? last.id : '';
-    if (!id) return;
+    if (!id) {
+      this.active = null;
+      this.app.onParentIdleForWake?.(this.id);
+      return;
+    }
     if (last.status === 'inProgress') {
       this.active = id;
       return;
     }
+    // P1-16: latest turn finished while disconnected — clear any stale pre-disconnect `active` id before running `turnEnded`.
+    this.active = null;
     const info = this.app.info(this.id);
     // the server restarted while the session slept at Codex's limit: it goes on once the limit is back (T-232)
     if (info?.state === 'limit' && last.status === 'failed' && failureKind((last.error as TurnEnd['error']) ?? null) === 'rate_limit') {
@@ -1131,7 +1157,10 @@ export class CodexSession {
       this.sleepBegan();
       return;
     }
-    if (!info || (info.state !== 'running' && info.state !== 'starting' && !(info.state === 'needs_input' && this.heldPerms.size === 0))) return;
+    if (!info || (info.state !== 'running' && info.state !== 'starting' && !(info.state === 'needs_input' && this.heldPerms.size === 0))) {
+      this.app.onParentIdleForWake?.(this.id);
+      return;
+    }
     let text = '';
     try {
       const items: { data?: unknown[] } = await rpc.request('thread/items/list', { threadId: thread, turnId: id, limit: 200 });
@@ -1230,6 +1259,7 @@ export class CodexSession {
       this.hasPendingInput() ||
       this.sleepWait !== null ||
       this.parkedGoOn ||
+      this.parkedSystemWake ||
       this.held.size > 0 ||
       this.heldPerms.size > 0 ||
       this.runningAgentCount() > 0 ||
@@ -1245,9 +1275,94 @@ export class CodexSession {
    * time: the next waits for the one before it.
    */
   send(text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void> {
-    const run = this.queue.then(() => this.sendNow(text, images, opts));
+    this.pendingSends++;
+    const run = this.queue.then(async () => {
+      try {
+        await this.sendNow(text, images, opts);
+      } finally {
+        this.pendingSends = Math.max(0, this.pendingSends - 1);
+      }
+    });
     this.queue = run.catch(() => undefined);
     return run;
+  }
+
+  /**
+   * Delivers a hidden QED system wake (subagent mailbox batch) into an idle Codex thread (T-391):
+   * - Never interrupts an active turn (`active`), queued human input (`pendingSends` / `parked`), open asks/approvals (`held` / `heldPerms`), rewind, or limit sleep.
+   * - Primary path (verified live on codex-cli 0.177.3): atomic `turn/start` with `input: []` and `toolOutput` (zero fake `userMessage`, zero `stop_hook_active`).
+   * - Fallback path (older app-server rejecting `toolOutput`): strict `thread/inject_items` (errors checked, never swallowed) + `startTurn([])` with `systemWake: true` (strictly `goesOn = false`).
+   */
+  deliverSystemWake(payload: string): Promise<SystemWakeResult> {
+    const text = payload.trim();
+    if (!text) return Promise.resolve({ status: 'delivered' });
+    const run = this.queue.then(() => this.deliverSystemWakeNow(text));
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private isToolOutputUnsupportedError(e: unknown): boolean {
+    if (!(e instanceof CodexRpcError)) return false;
+    if (e.code === -32602 || e.code === -32601) return true;
+    return /toolOutput|tool_output|unknown field|invalid params|unsupported/i.test(e.message);
+  }
+
+  private async deliverSystemWakeNow(payload: string): Promise<SystemWakeResult> {
+    const rpc = this.rpc;
+    const thread = this.thread;
+    if (this.closed || !rpc || (typeof rpc.isOpen === 'function' && !rpc.isOpen()) || !thread || !this.threadLoaded) {
+      return { status: 'deferred', reason: 'not_ready' };
+    }
+    if (this.rewinding || this.reloading) {
+      return { status: 'deferred', reason: 'rewinding' };
+    }
+    if (this.active !== null || this.pendingSends > 0 || this.deliveringParked > 0 || this.parked.length > 0) {
+      return { status: 'deferred', reason: 'busy' };
+    }
+    if (this.held.size > 0 || this.heldPerms.size > 0) {
+      return { status: 'deferred', reason: 'open_ask' };
+    }
+    if (this.sleepWait !== null || this.park()) {
+      this.parkedSystemWake = true;
+      return { status: 'deferred', reason: 'limit_sleep' };
+    }
+
+    const WAKE_RPC_TIMEOUT_MS = 10_000;
+    try {
+      let turnId = '';
+      if (!this.toolOutputUnsupported) {
+        try {
+          turnId = await this.startTurn([], undefined, false, {
+            systemWake: true,
+            rpcTimeoutMs: WAKE_RPC_TIMEOUT_MS,
+            toolOutput: {
+              name: 'qed_subagent_event',
+              namespace: QED_MCP_SERVER_NAME,
+              output: payload,
+              retain: true,
+            },
+          });
+        } catch (e) {
+          if (!this.isToolOutputUnsupportedError(e)) throw e;
+          this.toolOutputUnsupported = true;
+        }
+      }
+      if (!turnId) {
+        await this.injectWakeOnce(payload, WAKE_RPC_TIMEOUT_MS);
+        turnId = await this.startTurn([], undefined, false, { systemWake: true, rpcTimeoutMs: WAKE_RPC_TIMEOUT_MS });
+      }
+      const info = this.app.info(this.id);
+      if (info && info.state !== 'running') {
+        info.state = 'running';
+        delete info.background_kinds;
+        info.updated = nowIso();
+        this.app.changed(info);
+      }
+      this.app.onSystemWakeStarted?.(this.id);
+      return { status: 'delivered', turnId, threadId: thread };
+    } catch (e) {
+      return { status: 'failed', error: (e as Error).message || 'не удалось доставить пробуждение Codex' };
+    }
   }
 
   private async sendNow(text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void> {
@@ -1271,8 +1386,22 @@ export class CodexSession {
     this.sent.add(clientUserMessageId);
     // still asleep after the hook (it may wait for the link search): else they woke meanwhile and it goes now
     if (asleep && this.sleepWait) {
+      opts?.onWakeSkipped?.();
       this.holdMessage(text, input, clientUserMessageId, images.length);
       return;
+    }
+    if (opts?.systemWakeContext?.trim()) {
+      // P1-10 & P1-11: never inject onto an active `turn/steer` and never let a wake injection failure block human input.
+      if (this.active) {
+        opts.onWakeSkipped?.();
+      } else {
+        try {
+          await this.injectWakeOnce(opts.systemWakeContext, 10_000);
+        } catch (e) {
+          this.app.log(`сессия ${this.id}: не удалось прикрепить сводку субагентов к сообщению пользователя — доставлю отдельно: ${(e as Error).message}`);
+          opts.onWakeSkipped?.();
+        }
+      }
     }
     await this.deliver(input, clientUserMessageId, opts);
   }
@@ -1280,7 +1409,7 @@ export class CodexSession {
   /** True only when `turn/steer` received an explicit JSON-RPC error proving the expected turn is no longer active (T-390). */
   private isConfirmedTurnEndedForSteer(e: unknown, expectedTurnId: string, rpc: CodexRpc): boolean {
     if (!(e instanceof CodexRpcError)) return false;
-    if (this.rpc !== rpc || !rpc.isOpen()) return false;
+    if (this.rpc !== rpc || (typeof rpc.isOpen === 'function' && !rpc.isOpen())) return false;
     if (/thread\s+not\s+loaded/i.test(e.message)) return false;
     if (this.active !== expectedTurnId) return true;
     return /\b(?:no active turn|expected(?:\s+active)?\s+turn|turn\s+(?:id\s+)?(?:mismatch|not\s+found|not\s+active|not\s+in\s+progress|already\s+(?:ended|completed|finished|interrupted)|ended|completed|finished))\b/i.test(
@@ -1360,13 +1489,29 @@ export class CodexSession {
     }
     const configDisabled = new Set<string>();
     const configEnabled: string[] = [];
+    const port = this.app.port?.() ?? 0;
+    const expectedQedUrl = this.isSubagent() && port > 0 ? qedMcpUrl(port, this.id) : null;
+    let allowedQedChildMcp = false;
     if (cfg.mcp_servers !== undefined && cfg.mcp_servers !== null) {
       if (!isPlainObj(cfg.mcp_servers)) {
         throw new ChatRefusal(409, 'Codex вернул некорректный раздел mcp_servers при проверке MCP (config/read) → запуск для чтения заблокирован');
       }
       for (const [name, entry] of Object.entries(cfg.mcp_servers)) {
-        if (isPlainObj(entry) && entry.enabled === false) configDisabled.add(name);
-        else configEnabled.push(name);
+        if (isPlainObj(entry) && entry.enabled === false) {
+          configDisabled.add(name);
+        } else if (
+          expectedQedUrl &&
+          name === QED_MCP_SERVER_NAME &&
+          isPlainObj(entry) &&
+          entry.enabled === true &&
+          typeof entry.url === 'string' &&
+          entry.url === expectedQedUrl
+        ) {
+          // T-391: read-only / sandbox child subagent may keep QED's local upward-only `reply_to_parent` bridge.
+          allowedQedChildMcp = true;
+        } else {
+          configEnabled.push(name);
+        }
       }
     }
     if (configEnabled.length) {
@@ -1425,6 +1570,18 @@ export class CodexSession {
       const hasToolsError = raw.toolsError !== undefined && raw.toolsError !== null && raw.toolsError !== '';
       const runtime = typeof raw.runtimeStatus === 'string' ? raw.runtimeStatus : null;
 
+      if (allowedQedChildMcp && name === QED_MCP_SERVER_NAME) {
+        const toolKeys = isPlainObj(raw.tools) ? Object.keys(raw.tools) : null;
+        const onlyChildTools = toolKeys !== null && toolKeys.every((k) => (QED_MCP_CHILD_TOOLS as readonly string[]).includes(k));
+        if (!onlyChildTools || hasResources || hasTemplates || hasPlugin || hasToolsError) {
+          throw new ChatRefusal(
+            409,
+            `Встроенный MCP «${name}» в режиме чтения содержит лишние инструменты или ресурсы → запуск для чтения заблокирован`,
+          );
+        }
+        continue;
+      }
+
       if (!configDisabled.has(name)) {
         throw new ChatRefusal(
           409,
@@ -1455,29 +1612,51 @@ export class CodexSession {
     }
   }
 
-  private async startTurn(input: Array<Record<string, unknown>>, clientUserMessageId?: string, goesOn = false): Promise<void> {
+  private async startTurn(
+    input: Array<Record<string, unknown>>,
+    clientUserMessageId?: string,
+    goesOn = false,
+    wake?: {
+      systemWake?: boolean;
+      rpcTimeoutMs?: number;
+      toolOutput?: { name: string; namespace: string | null; output: string; retain?: boolean };
+    },
+  ): Promise<string> {
     const rpc = this.rpc;
     const thread = this.thread;
-    if (!rpc || !thread) return;
+    if (this.closed || !rpc || (typeof rpc.isOpen === 'function' && !rpc.isOpen()) || !thread || !this.threadLoaded) {
+      throw new Error('Codex не готов к запуску хода');
+    }
     const info = this.app.info(this.id);
     const sandbox = this.effectiveSandbox();
     if (sandbox === 'read-only') await this.requireNoMcp(rpc);
-    const r: { turn?: { id?: unknown } } = await rpc.request('turn/start', {
-      threadId: thread,
-      input,
-      ...(clientUserMessageId ? { clientUserMessageId } : {}),
-      approvalPolicy: approvalPolicyOf(sandbox),
-      sandboxPolicy: sandboxPolicyOf(sandbox, this.sandboxWritableRoots(sandbox)),
-      ...(info?.codex_model ? { model: info.codex_model } : {}),
-      ...(info?.codex_effort ? { effort: info.codex_effort } : {}),
-    });
-    const id = typeof r.turn?.id === 'string' ? r.turn.id : null;
-    if (id) {
-      this.ours.add(id);
-      if (goesOn) this.goingOn.add(id);
+    const r: { turn?: { id?: unknown } } = await rpc.request(
+      'turn/start',
+      {
+        threadId: thread,
+        input,
+        ...(clientUserMessageId ? { clientUserMessageId } : {}),
+        ...(wake?.toolOutput ? { toolOutput: wake.toolOutput } : {}),
+        approvalPolicy: approvalPolicyOf(sandbox),
+        sandboxPolicy: sandboxPolicyOf(sandbox, this.sandboxWritableRoots(sandbox)),
+        ...(info?.codex_model ? { model: info.codex_model } : {}),
+        ...(info?.codex_effort ? { effort: info.codex_effort } : {}),
+      },
+      wake?.rpcTimeoutMs,
+    );
+    const id = typeof r.turn?.id === 'string' && r.turn.id.trim() ? r.turn.id.trim() : null;
+    if (!id) {
+      throw new Error('Codex не вернул идентификатор хода (turn/start)');
+    }
+    this.ours.add(id);
+    if (goesOn) this.goingOn.add(id);
+    if (wake?.systemWake) this.systemWakes.add(id);
+    // P1-12: never re-activate a turn whose `turn/completed` notification arrived before the `turn/start` RPC response resolved.
+    if (!this.completedTurns.has(id)) {
       this.active ??= id;
     }
     this.limitStop = false;
+    return id;
   }
 
   /** Esc of the chat: cancels held approvals and stops the turn under way; none — what waits for Codex's limit is called off (T-232, T-348). */
@@ -1668,6 +1847,10 @@ export class CodexSession {
       return await run;
     } finally {
       this.rewinding = false;
+      // P1-15: re-check pending subagent wake queue once rewind completes or fails.
+      if (!this.closed && !this.active && !this.sleepWait && !this.held.size && !this.heldPerms.size) {
+        this.app.onParentIdleForWake?.(this.id);
+      }
     }
   }
 
@@ -2582,8 +2765,14 @@ export class CodexSession {
       info.state = this.active ? 'running' : 'waiting';
       delete info.last_ask;
       this.app.changed(info);
+      if (!this.active && !this.sleepWait && !this.held.size && !this.heldPerms.size) {
+        this.app.onParentIdleForWake?.(this.id);
+      }
     } else if (hadPerm) {
       this.app.changed(info);
+      if (!this.active && !this.sleepWait && !this.held.size && !this.heldPerms.size) {
+        this.app.onParentIdleForWake?.(this.id);
+      }
     }
   }
 
@@ -2998,7 +3187,7 @@ export class CodexSession {
     }
     if (method === 'turn/started' && main) {
       const id = obj(p.turn).id;
-      if (typeof id === 'string') this.active = id;
+      if (typeof id === 'string' && !this.completedTurns.has(id)) this.active = id;
       // a turn of its own (the terminal's, ours): the one that failed on the limit does not go on by itself
       this.limitStop = false;
       this.leaveIfIdle();
@@ -3038,6 +3227,10 @@ export class CodexSession {
     if (method === 'turn/completed' && main) {
       const t = obj(p.turn);
       const end: TurnEnd = { id: String(t.id ?? ''), status: String(t.status ?? ''), error: (t.error as TurnEnd['error']) ?? null };
+      if (end.id) {
+        this.completedTurns.add(end.id);
+        if (this.completedTurns.size > 100) this.completedTurns.delete(this.completedTurns.values().next().value!);
+      }
       if (this.active === end.id) this.active = null;
       if (end.id) this.cancelHeldApprovals(end.id, false);
       // the answer of the turn is read now, before later notifications change the chat
@@ -3141,13 +3334,18 @@ export class CodexSession {
 
   private async turnEnded(end: TurnEnd, answer: string): Promise<void> {
     const goesOn = this.goingOn.delete(end.id);
+    const wasSystemWake = this.systemWakes.delete(end.id);
     this.ours.delete(end.id);
     if (end.status === 'failed') {
       const kind = failureKind(end.error);
+      if (wasSystemWake) {
+        this.app.log(`сессия ${this.id}: системное пробуждение Codex (${end.id}) завершилось сбоем (${kind}): ${end.error?.message || 'без описания'}`);
+      }
       await this.hook('stop-failure', { error: kind, error_details: end.error?.message ?? '', last_assistant_message: end.error?.message ? `Ошибка Codex: ${end.error.message}` : '' });
       if (kind === 'rate_limit') await this.limitStopped();
       if (!this.active) {
         this.app.onTurnEnded?.(this.id, { status: 'failed', answer: '', ...(end.error?.message ? { error: end.error.message } : {}) });
+        if (!this.sleepWait && !this.held.size && !this.heldPerms.size) this.app.onParentIdleForWake?.(this.id);
       }
       return;
     }
@@ -3182,6 +3380,9 @@ export class CodexSession {
       this.app.onTurnEnded?.(this.id, { status: 'completed', answer: last });
     } else {
       this.pendingAnswer = last;
+    }
+    if (!this.active && !this.sleepWait && !this.held.size && !this.heldPerms.size) {
+      this.app.onParentIdleForWake?.(this.id);
     }
   }
 
@@ -3242,9 +3443,11 @@ export class CodexSession {
     const thr = this.thread;
     const goOn = this.limitStop;
     const stopGoOn = this.parkedGoOn;
+    const systemWake = this.parkedSystemWake;
     const parked = this.parked;
     this.limitStop = false;
     this.parkedGoOn = false;
+    this.parkedSystemWake = false;
     this.parked = [];
     if (goOn) {
       this.lifecycle(async () => {
@@ -3264,12 +3467,24 @@ export class CodexSession {
             await this.deliver(m.input, m.client).catch((e: unknown) => this.app.log(`сессия ${this.id}: сообщение после сна у лимита не отправлено: ${(e as Error).message}`));
           } finally {
             this.deliveringParked = Math.max(0, this.deliveringParked - 1);
+            // P1-14: if all parked human sends finished (or failed) without starting a turn, re-check pending subagent wakes.
+            if (this.deliveringParked === 0 && !this.closed && !this.rewinding && thr === this.thread && !this.active && !this.sleepWait && !this.held.size && !this.heldPerms.size) {
+              this.app.onParentIdleForWake?.(this.id);
+            }
           }
         });
       }
       return;
     }
-    if (!goOn && !stopGoOn) return;
+    if (!goOn && !stopGoOn) {
+      if (systemWake) {
+        this.lifecycle(async () => {
+          if (this.closed || this.rewinding || thr !== this.thread || this.active || this.sleepWait) return;
+          this.app.onParentIdleForWake?.(this.id);
+        });
+      }
+      return;
+    }
     this.lifecycle(async () => {
       if (this.closed || this.rewinding || gen !== this.rewindGen || thr !== this.thread || this.active) return;
       const info = this.app.info(this.id);
@@ -3284,7 +3499,7 @@ export class CodexSession {
 
   /** Nothing of the session waits for Codex's limit any more: it leaves the gate (the board no longer says it sleeps). */
   private leaveIfIdle(): void {
-    if (!this.sleepWait || this.limitStop || this.parkedGoOn || this.parked.length) return;
+    if (!this.sleepWait || this.limitStop || this.parkedGoOn || this.parkedSystemWake || this.parked.length) return;
     this.sleepWait.drop();
     this.sleepWait = null;
   }
@@ -3298,6 +3513,7 @@ export class CodexSession {
     this.sleepWait = null;
     this.limitStop = false;
     this.parkedGoOn = false;
+    this.parkedSystemWake = false;
     const parked = this.parked;
     this.parked = [];
     for (const m of parked) this.chatRef?.dropItem(m.row, back);
@@ -3395,6 +3611,28 @@ export class CodexSession {
       await rpc.request('thread/inject_items', { threadId: this.thread, items: [developerItem(text)] });
     } catch (e) {
       this.app.log(`сессия ${this.id}: указание QED не передано Codex: ${(e as Error).message}`);
+    }
+  }
+
+  /** Strict developer-message injection that propagates errors to the caller (never swallows, T-391). */
+  async injectStrict(text: string, timeoutMs?: number): Promise<void> {
+    const rpc = this.rpc;
+    if (!rpc || !this.thread) throw new Error('Codex не подключён к потоку для доставки события');
+    if (!text.trim()) return;
+    await rpc.request('thread/inject_items', { threadId: this.thread, items: [developerItem(text)] }, timeoutMs);
+  }
+
+  /** Idempotent strict developer injection per thread so a failed `turn/start` after `thread/inject_items` never double-injects on retry (P1-11). */
+  private async injectWakeOnce(text: string, timeoutMs?: number): Promise<void> {
+    const thread = this.thread;
+    const trimmed = text.trim();
+    if (!thread || !trimmed) return;
+    const digest = `${thread}:${createHash('sha256').update(trimmed).digest('hex')}`;
+    if (this.injectedWakeDigests.has(digest)) return;
+    await this.injectStrict(trimmed, timeoutMs);
+    this.injectedWakeDigests.add(digest);
+    if (this.injectedWakeDigests.size > 100) {
+      this.injectedWakeDigests.delete(this.injectedWakeDigests.values().next().value!);
     }
   }
 

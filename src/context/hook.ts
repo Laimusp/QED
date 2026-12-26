@@ -28,6 +28,7 @@ import {
   backgroundSeen,
   claimsDone,
   hasSessionCrons,
+  inputOriginOf,
   isTaskNotification,
   nowIso,
   startBases,
@@ -227,9 +228,9 @@ function conversationReplaced(event: HookEvent, payload: Payload): boolean {
   return event === 'session-end' && (payload.reason === 'clear' || payload.reason === 'resume');
 }
 
-/** The user replied: a prompt they sent — not a turn Claude Code started because background work reported back. */
+/** The user replied: a prompt they sent — not a turn started by background work or a hidden QED system wake (T-391). */
 function userAnswered(event: HookEvent, payload: Payload): boolean {
-  return event === 'user-prompt-submit' && !isTaskNotification(payload);
+  return event === 'user-prompt-submit' && inputOriginOf(payload) === 'human';
 }
 
 /** The kind the session was told about `task`; a kind told about another task (a chat bound to one later) is none. */
@@ -572,7 +573,7 @@ export function analysisRule(taskId: string): string {
  * known — both). It rides with the card and with the hint without a task, so it comes back after `/clear` and a
  * compaction, when the skill's text is gone. No «готово»/«сделано» — Claude may repeat it.
  */
-export function consentRule(kind?: TaskKind, boardSubagents = false): string {
+export function consentRule(kind?: TaskKind, boardSubagents = false, eventDriven?: boolean): string {
   const analysis = `вид «${TASK_KIND_LABEL.analysis}» — по одному на независимый вопрос или вариант, обычно 2–3`;
   const task = `вид «${TASK_KIND_LABEL.task}» — обычно ни одного, только на большую часть, которая не задевает твоих правок`;
   const howMany = kind === 'analysis' ? analysis : kind === 'task' ? task : `${analysis}; ${task}`;
@@ -582,7 +583,7 @@ export function consentRule(kind?: TaskKind, boardSubagents = false): string {
     'перед `qed new` — какую задачу, какого вида и зачем; затем строка «Тебе: …» и ждать ответа. ' +
     `Сколько субагентов: ${howMany}; малая работа — всё сам. ` +
     'Без вопроса — если пользователь сам велел или заранее разрешил («без вопросов», «даю контроль»): тогда одной строкой скажи, что делаешь. ' +
-    qedSubagentRule(boardSubagents) + ' ' +
+    qedSubagentRule(boardSubagents, eventDriven !== undefined ? { eventDriven } : undefined) + ' ' +
     'Это правило доски главнее общих советов звать субагентов (навык qed-task, «Субагенты и новые задачи»).'
   );
 }
@@ -693,6 +694,8 @@ export interface RenderCardOptions {
   disabledSkills?: readonly OptionalSkillName[];
   /** T-373: true when board subagents priority is active for this session */
   boardSubagents?: boolean;
+  /** T-391: true when event-driven subagent delivery is active for this session (Antigravity/Codex unless `wait`). */
+  eventDrivenSubagents?: boolean;
   /** T-376: resolved storage paths & guard flag for `storageRule` */
   storage?: StorageContext;
 }
@@ -723,7 +726,7 @@ export function renderCard(t: Task, titleOf: TitleOf = noTitles, opts: RenderCar
   const now = startNowRule(t, titleOf);
   const rules = [
     ...(kind === 'analysis' ? [analysisRule(t.id)] : []),
-    consentRule(kind, opts.boardSubagents === true),
+    consentRule(kind, opts.boardSubagents === true, opts.eventDrivenSubagents),
     ...(now ? [now] : []),
     ASK_RULE,
     fileRule(opts.disabledSkills),
@@ -848,6 +851,7 @@ export function sessionStartHint(
   disabledSkills?: readonly OptionalSkillName[],
   boardSubagents = false,
   storage?: StorageContext,
+  eventDrivenSubagents?: boolean,
 ): string {
   const doing = tasks.filter((t) => t.status === 'doing');
   const shown = doing.slice(0, HINT_MAX_TASKS).map((t) => taskRef(t.id, t.title));
@@ -858,7 +862,7 @@ export function sessionStartHint(
     board ? BOARD_CHAT_START_RULE : `Начать задачу: /${SKILL_TASK} T-NNN.`,
     `Прошлые решения — оглавление ${indexRef(root)}: строка на решение, запись целиком — .qed/decisions/<номер>.md.`,
     OUTSIDE_TASKS_RULE,
-    consentRule(undefined, boardSubagents),
+    consentRule(undefined, boardSubagents, eventDrivenSubagents),
     ASK_RULE,
     fileRule(disabledSkills),
     storageRule(storage),
@@ -884,12 +888,13 @@ export function looseChatHint(
   disabledSkills?: readonly OptionalSkillName[],
   boardSubagents = false,
   storage?: StorageContext,
+  eventDrivenSubagents?: boolean,
 ): string {
   return [
     `QED: чат без проекта — ты работаешь в папке ${root}: задач, записей решений и git здесь нет.`,
     'Нужен проект — человек перетащит строку этого чата в «Сессиях» доски на нужный проект: разговор продолжится в его папке.',
     LOOSE_TASK_RULE,
-    consentRule(undefined, boardSubagents),
+    consentRule(undefined, boardSubagents, eventDrivenSubagents),
     ASK_RULE,
     fileRule(disabledSkills),
     storageRule(storage),
@@ -1084,6 +1089,7 @@ export function sessionStart(
   disabledSkills?: readonly OptionalSkillName[],
   boardSubagents = false,
   storage?: StorageContext,
+  eventDrivenSubagents?: boolean,
 ): SessionStartShown {
   let t: Task | null = card ?? null;
   if (card === undefined) {
@@ -1094,8 +1100,8 @@ export function sessionStart(
   if (!t) {
     return {
       text: isLooseRoot(root)
-        ? looseChatHint(root, board, disabledSkills, boardSubagents, storage)
-        : sessionStartHint(root, listTasksSafe(root).tasks, board, disabledSkills, boardSubagents, storage),
+        ? looseChatHint(root, board, disabledSkills, boardSubagents, storage, eventDrivenSubagents)
+        : sessionStartHint(root, listTasksSafe(root).tasks, board, disabledSkills, boardSubagents, storage, eventDrivenSubagents),
       candidates: [],
     };
   }
@@ -1146,10 +1152,10 @@ export function sessionStart(
   const noteOf = openAnalysisNote(root);
   // the fullest form of the blocks that fits next to the card cut as far as it goes (the candidates may get no room)
   const sizeOf = ([n, f, d, c]: [string, string, string, string]) => pics.length + gist.length + n.length + f.length + d.length + c.length + footer.length;
-  const [nearby, feet, disputed, coord] = forms.find((v) => renderCard(t, titleOf, { noteOf, settled, disabledSkills, boardSubagents, storage, max: cap - sizeOf(v) }).length + sizeOf(v) <= cap) ?? forms[forms.length - 1];
+  const [nearby, feet, disputed, coord] = forms.find((v) => renderCard(t, titleOf, { noteOf, settled, disabledSkills, boardSubagents, eventDrivenSubagents, storage, max: cap - sizeOf(v) }).length + sizeOf(v) <= cap) ?? forms[forms.length - 1];
   const fixed = pics.length + gist.length + nearby.length + feet.length + disputed.length + coord.length + footer.length;
   const want = cands.length ? candHead.length + cands.join('\n').length : 0;
-  let text = renderCard(t, titleOf, { noteOf, settled, disabledSkills, boardSubagents, storage, max: cap - fixed - Math.min(want, CANDIDATES_RESERVE_CHARS) });
+  let text = renderCard(t, titleOf, { noteOf, settled, disabledSkills, boardSubagents, eventDrivenSubagents, storage, max: cap - fixed - Math.min(want, CANDIDATES_RESERVE_CHARS) });
   // поля карточки и «Связи» сами больше лимита — режем хвост карточки, лимит Claude Code (10 000) нарушать нельзя
   if (text.length + fixed > cap) text = `${text.slice(0, Math.max(0, cap - fixed - 2))} …`;
 
@@ -1650,6 +1656,18 @@ function boardSubagentsOf(env: NodeJS.ProcessEnv): boolean {
   }
 }
 
+function eventDrivenSubagentsOf(env: NodeJS.ProcessEnv): boolean | undefined {
+  if (!env.QED_SESSION?.trim()) return undefined;
+  const model = env.QED_MODEL?.trim().toLowerCase();
+  if (model !== 'codex' && model !== 'antigravity') return false;
+  try {
+    const file = settingsPath(env.QED_HOME ? env : process.env);
+    return readSettings(file).subagent_delivery !== 'wait';
+  } catch {
+    return true;
+  }
+}
+
 export async function runHook(eventName: string, stdinText: string, env: NodeJS.ProcessEnv = process.env): Promise<HookResult> {
   const out: HookResult = { stdout: '', stderr: '' };
   try {
@@ -1766,9 +1784,10 @@ export async function runHook(eventName: string, stdinText: string, env: NodeJS.
     const roles = event === 'session-start' ? rolesBlock(env, out) : '';
     const disabledSkills = event === 'session-start' ? disabledSkillsOf(env) : [];
     const boardSubagents = event === 'session-start' ? boardSubagentsOf(env) : false;
+    const eventDrivenSubagents = event === 'session-start' ? eventDrivenSubagentsOf(env) : undefined;
     const storage = event === 'session-start' ? storageContextOf(env) : undefined;
     try {
-      if (event === 'session-start') start = sessionStart(root, task, out, told.card, !!env.QED_SESSION?.trim(), roles ? roles.length + 2 : 0, disabledSkills, boardSubagents, storage);
+      if (event === 'session-start') start = sessionStart(root, task, out, told.card, !!env.QED_SESSION?.trim(), roles ? roles.length + 2 : 0, disabledSkills, boardSubagents, storage, eventDrivenSubagents);
     } catch (e) {
       out.stderr += `qed hook: контекст старта: ${(e as Error).message}\n`;
     }

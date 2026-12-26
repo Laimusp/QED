@@ -753,4 +753,26 @@ describe('T-211: the model of linking and of the sessions — the chat menu’s 
     expect(getState().settings?.settings.board_subagents).toBe(false);
     expect(getState().toasts.at(-1)?.message).toBe('Приоритет субагентов доски не сохранён: нужно право Настройки');
   });
+
+  it('T-391: choose({ subagent_delivery }) patches events/wait delivery mode and surfaces dedicated failure toast', async () => {
+    const full = resp(null, 'max', { board_subagents: true, subagent_delivery: 'events' });
+    get.mockResolvedValueOnce(full);
+    await loadSettings();
+
+    patch.mockImplementation(async (u: SettingsUpdate) => {
+      const cur = getState().settings ?? full;
+      return { ...cur, settings: { ...cur.settings, ...u } };
+    });
+
+    choose({ subagent_delivery: 'wait' });
+    expect(patch).toHaveBeenLastCalledWith({ subagent_delivery: 'wait' });
+    await tick();
+    expect(getState().settings?.settings.subagent_delivery).toBe('wait');
+
+    patch.mockRejectedValueOnce(new ApiError(403, 'нужно право Настройки'));
+    choose({ subagent_delivery: 'events' });
+    await tick();
+    expect(getState().settings?.settings.subagent_delivery).toBe('wait');
+    expect(getState().toasts.at(-1)?.message).toBe('Режим ожидания субагентов не сохранён: нужно право Настройки');
+  });
 });

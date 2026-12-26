@@ -337,6 +337,35 @@ export function isTaskNotification(payload: Record<string, unknown>): boolean {
   return typeof payload.prompt === 'string' && payload.prompt.trimStart().startsWith('<task-notification>');
 }
 
+/** Envelope tag wrapping QED's hidden event-driven subagent wake messages (T-391). */
+export const SYSTEM_WAKE_TAG = 'qed-subagent-wake';
+
+/** Unified origin classification for incoming session turn payloads across Claude Code, Codex, and Antigravity (T-391). */
+export type InputOrigin = 'human' | 'system_wake' | 'task_notification';
+
+/**
+ * True when a hook/turn payload represents a QED hidden system wake (subagent mailbox event delivery, T-391):
+ * must never be treated as human input (does not rename chat, clear `last_ask`, or distort work presence).
+ */
+export function isSystemWakePayload(payload: Record<string, unknown>): boolean {
+  if (payload.system_wake === true || payload.input_origin === 'system_wake') return true;
+  if (typeof payload.prompt !== 'string') return false;
+  const trimmed = payload.prompt.trimStart();
+  if (trimmed.startsWith(`<${SYSTEM_WAKE_TAG}`)) return true;
+  if (trimmed.startsWith('<qed-context>')) {
+    const inner = trimmed.slice('<qed-context>'.length).trimStart();
+    if (inner.startsWith(`<${SYSTEM_WAKE_TAG}`)) return true;
+  }
+  return false;
+}
+
+/** Classifies a hook/turn payload into a single canonical origin (`human`, `system_wake`, or `task_notification`, T-391). */
+export function inputOriginOf(payload: Record<string, unknown>): InputOrigin {
+  if (isSystemWakePayload(payload)) return 'system_wake';
+  if (isTaskNotification(payload)) return 'task_notification';
+  return 'human';
+}
+
 /**
  * The line a Stop leaves the user waiting on (SPEC §«Сессии, обработчики, живое состояние», `last_ask`): `extractAsk` of
  * the last message. While work Claude waits for still runs (`awaitedWork`), the offer to close the task («Тебе: закрыть

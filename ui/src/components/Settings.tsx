@@ -1515,15 +1515,22 @@ function StorageDirInput({
   );
 }
 
-type SwitchPreference = 'git_skip_hooks' | 'git_trust_directories' | 'updates_enabled' | 'agent_permissions' | 'board_subagents' | 'protect_home_root';
+type SwitchPreference = 'git_skip_hooks' | 'git_trust_directories' | 'updates_enabled' | 'agent_permissions' | 'board_subagents' | 'subagent_delivery' | 'protect_home_root';
 
 function PreferenceSwitch({ field, rowKey, label, hint, rowToggle = false }: { field: SwitchPreference; rowKey: string; label: string; hint?: string; rowToggle?: boolean }) {
   const saved = useStore((s) => s.settings?.settings[field]);
   const settingsError = useStore((s) => s.settingsError);
   const error = settingsError ?? saveError(useStore((s) => s.settingsSaveError), [field]);
   if (saved === undefined) return null;
-  const on = settingsError ? null : saved === true || saved === 'full';
-  const apply = (next: boolean) => choose(field === 'agent_permissions' ? { agent_permissions: next ? 'full' : 'safe' } : { [field]: next });
+  const on = settingsError ? null : saved === true || saved === 'full' || saved === 'events';
+  const apply = (next: boolean) =>
+    choose(
+      field === 'agent_permissions'
+        ? { agent_permissions: next ? 'full' : 'safe' }
+        : field === 'subagent_delivery'
+          ? { subagent_delivery: next ? 'events' : 'wait' }
+          : { [field]: next },
+    );
   return (
     <SettingRow
       label={label}
@@ -1556,18 +1563,27 @@ function AgyBridgeFamilyRow() {
 
 function useBoardSubagentsShown(): boolean {
   const can = useCanSettings();
-  const has = useStore((s) => s.settings?.settings.board_subagents !== undefined);
+  const has = useStore((s) => s.settings?.settings.board_subagents !== undefined || s.settings?.settings.subagent_delivery !== undefined);
   return can && has;
 }
 function BoardSubagentsRow() {
   return (
-    <PreferenceSwitch
-      field="board_subagents"
-      rowKey="boardSubagents"
-      label="Субагенты через доску QED"
-      hint="Для каждого субагента откроется свой чат"
-      rowToggle
-    />
+    <>
+      <PreferenceSwitch
+        field="board_subagents"
+        rowKey="boardSubagents"
+        label="Субагенты через доску QED"
+        hint="Для каждого субагента откроется свой чат"
+        rowToggle
+      />
+      <PreferenceSwitch
+        field="subagent_delivery"
+        rowKey="subagentDelivery"
+        label="Не блокировать чат при ожидании субагентов"
+        hint="Antigravity и Codex отвечают сразу, итоги субагентов приходят скрытым событием"
+        rowToggle
+      />
+    </>
   );
 }
 

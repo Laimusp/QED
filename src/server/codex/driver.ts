@@ -9,7 +9,7 @@ import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
 import type { SessionFile } from '../../shared/schema.js';
 import { selfCommand } from '../../shared/self.js';
 import { readProfiles } from '../../shared/settings.js';
-import type { AgentDriver, DrivenLaunch, DrivenRewind, DriverSendOptions } from '../agent/driver.js';
+import type { AgentDriver, DrivenLaunch, DrivenRewind, DriverSendOptions, SystemWakeResult } from '../agent/driver.js';
 import { HttpError, type App } from '../app.js';
 import { ChatRefusal } from '../chat/asks.js';
 import { SEND_NOT_LIVE } from '../chat/input.js';
@@ -142,14 +142,17 @@ export class CodexDriver implements AgentDriver {
       env = hostEnv(info, app.port, process.env, network);
       port = await freePort();
       const boardSubagents = chosen.board_subagents !== false;
-      const attachMcp = app.port > 0 && sandbox !== 'read-only' && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
+      const readOnlyChildMcp = app.port > 0 && sandbox === 'read-only' && !!info.parent_session;
+      // T-391: attach QED MCP for all child sessions (including depth >= SUBAGENT_DEPTH_MAX) so they always have `reply_to_parent`;
+      // `mcp/server.ts` enforces read-only (`reply_to_parent` only) and max-depth (`reply_to_parent` + `attach_file` only) restrictions.
+      const attachMcp = (app.port > 0 && sandbox !== 'read-only') || readOnlyChildMcp;
       const providerArgs = codexProviderArgs(providers, serviceOf, bridgeBase(app.port), selfCommand(), id);
       const serverArgs = [
         ...providerArgs,
         '-c', `sandbox_mode="${sandbox}"`, '-c', `approval_policy="${full ? 'never' : 'on-request'}"`,
         ...(sandbox === 'read-only' ? await readOnlyMcpArgs(info.cwd, env) : disabledMcpArgs(chosen.blocked_mcps)),
         ...(boardSubagents ? CODEX_DISABLE_SUBAGENTS_FLAGS : []),
-        ...(attachMcp ? qedCodexMcpArgs(app.port, id, full) : []),
+        ...(attachMcp ? qedCodexMcpArgs(app.port, id, full, readOnlyChildMcp) : []),
       ];
       spec = writeHostSpec(id, port, serverArgs, { tuiArgs: providerArgs, headless: opts.headless });
     } catch (e) {
@@ -185,6 +188,7 @@ export class CodexDriver implements AgentDriver {
     const profilePrompt = opts.noPrompt || !profileUsesBackgroundPrompt(prof) ? undefined : prof?.prompt;
     const customDelivery = !!prof && (profileLayoutSwitch(prof) || profileSendMode(prof) === 'file');
     const boardSubagents = chosen.board_subagents !== false;
+    const eventDriven = chosen.subagent_delivery !== 'wait';
     const opening = this.sessions.start(
       id,
       threadParams(
@@ -199,6 +203,7 @@ export class CodexDriver implements AgentDriver {
         boardSubagents,
         { dirs: typeof app.storageDirs === 'function' ? app.storageDirs(chosen) : resolveStorageDirs(chosen), protectHomeRoot: chosen.protect_home_root !== false },
         info.parent_session ? accessLevel : undefined,
+        eventDriven,
       ),
       { thread, prompt: out?.text, onPromptFailed: out?.rollback },
     ).catch((e: unknown) => {
@@ -265,6 +270,12 @@ export class CodexDriver implements AgentDriver {
 
   send(id: string, text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void> {
     return this.live(id).send(text, images, opts);
+  }
+
+  deliverSystemWake(id: string, payload: string): Promise<SystemWakeResult> {
+    const s = this.sessions.get(id);
+    if (!s) return Promise.resolve({ status: 'deferred', reason: 'not_ready' });
+    return s.deliverSystemWake(payload);
   }
 
   interrupt(id: string): Promise<void> {

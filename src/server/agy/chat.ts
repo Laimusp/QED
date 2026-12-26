@@ -48,6 +48,8 @@ interface PromptMark {
   answers?: Record<string, string>;
   /** shows no row of the person */
   hidden?: boolean;
+  /** hidden QED subagent system wake: never absorbs an open `ask_question` card (T-391) */
+  systemWake?: boolean;
 }
 
 /** The rows in order, changed the way `ChatOp`s change them (a new row goes at the end). */
@@ -497,7 +499,7 @@ export class AgyConversation {
       this.lastText = '';
       const mark = this.marks.get(id);
       const { text, images } = promptText(p.prompt);
-      if (this.ask && this.ask.ask && !p.shared) {
+      if (this.ask && this.ask.ask && !p.shared && !mark?.systemWake) {
         // the open question: answered by this prompt (the board's answer, or the person's own words instead)
         const answers = mark?.answers ?? (text ? { [this.ask.questions[0]?.question ?? '']: text } : {});
         const card: ChatQuestionItem = { ...this.ask, answers };
@@ -1123,6 +1125,7 @@ export class AgyConversation {
         if (typeof m.ask === 'string') mark.ask = m.ask;
         if (isObj(m.answers)) mark.answers = Object.fromEntries(Object.entries(m.answers).filter((x): x is [string, string] => typeof x[1] === 'string'));
         if (m.hidden === true) mark.hidden = true;
+        if (m.systemWake === true) mark.systemWake = true;
         this.marks.set(prompt, mark);
         if (this.marks.size > 2_000) this.marks.delete(this.marks.keys().next().value!);
         return;

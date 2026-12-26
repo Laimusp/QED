@@ -548,6 +548,23 @@ describe('read-only policy for --mode plan subagents (T-306)', () => {
       expect((await evaluateAgyReadOnlyHook(JSON.stringify(agyEnvRead), { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'read-only' })).decision).toBe('deny');
       expect((await evaluateAgyReadOnlyHook(JSON.stringify(agyExtRead), { QED_CWD: repo, QED_SUBAGENT_ACCESS: 'sandbox' })).decision).toBe('deny');
       expect((await evaluateAgyReadOnlyHook(JSON.stringify(agyExtRead), { QED_CWD: repo })).decision).toBe('deny');
+
+      // 6) T-391: upward-only `reply_to_parent` (and alias `message_parent`) allowed in read-only & sandbox, while all other MCP tools stay strictly denied
+      for (const level of ['read-only', 'sandbox'] as const) {
+        for (const name of ['mcp_qed_reply_to_parent', 'mcp__qed__reply_to_parent', 'mcp_qed_message_parent', 'mcp__qed__message_parent']) {
+          const agyReply = { hookEventName: 'PreToolUse', toolCall: { name, kind: 'other', args: { kind: 'question', message: 'уточни?' } } };
+          expect(isReadOnlyAgyTool(agyReply, repo, { accessLevel: level })).toBe(true);
+          expect(isReadOnlyAgyPermission(agyReply, { cwd: repo, accessLevel: level })).toBe(true);
+          expect(isReadOnlyClaudeTool({ tool_name: name, tool_input: { kind: 'question', message: 'уточни?' } }, { accessLevel: level, cwd: repo })).toEqual({ allow: true });
+          expect(canAutoAllowReadOnlyClaudePermission({ tool_name: name, tool_input: { kind: 'question', message: 'уточни?' } }, { cwd: repo, allowFull: true, accessLevel: level })).toBe(true);
+        }
+        for (const denied of ['mcp_qed_call_agent', 'mcp_qed_start_agent', 'mcp_qed_attach_file', 'mcp__qed__call_agent', 'mcp__qed__start_agent', 'mcp__qed__attach_file', 'mcp__other__read']) {
+          const agyOther = { hookEventName: 'PreToolUse', toolCall: { name: denied, kind: 'other', args: {} } };
+          expect(isReadOnlyAgyTool(agyOther, repo, { accessLevel: level })).toBe(false);
+          expect(isReadOnlyAgyPermission(agyOther, { cwd: repo, accessLevel: level })).toBe(false);
+          expect(isReadOnlyClaudeTool({ tool_name: denied, tool_input: {} }, { accessLevel: level, cwd: repo }).allow).toBe(false);
+        }
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

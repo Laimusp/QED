@@ -1191,6 +1191,8 @@ export interface BoardSettings extends Record<LaunchAgentSetting, AgentKind | nu
   disabled_skills?: OptionalSkillName[];
   /** T-373: route ordinary subagents in Claude Code, Codex and Antigravity through live QED board subagents (MCP `qed`); on by default */
   board_subagents?: boolean;
+  /** T-391: how subagent results are delivered to Antigravity and Codex parents ('events' = non-blocking event wake, default; 'wait' = legacy blocking wait_agent). Claude Code stays on compatible wait_agent. */
+  subagent_delivery?: SubagentDeliveryMode;
   /** T-376: block writing non-dot files/new 1st-level folders in home root (~) and OS system folders across all 3 engines; on by default */
   protect_home_root?: boolean;
   /** T-376: root folder for new projects; null — auto-detected from projects.json/recent.json or standard candidates */
@@ -3769,6 +3771,48 @@ export const SUBAGENT_PER_PARENT_MAX = 6;
 
 export type SubagentStatus = 'running' | 'needs_input' | 'done' | 'interrupted' | 'failed' | 'stopped';
 
+/** T-391: how subagent outcomes reach Antigravity and Codex parents ('events' = non-blocking mailbox wake; 'wait' = legacy blocking wait_agent). */
+export const SUBAGENT_DELIVERY_MODES = ['events', 'wait'] as const;
+export type SubagentDeliveryMode = (typeof SUBAGENT_DELIVERY_MODES)[number];
+export const DEFAULT_SUBAGENT_DELIVERY: SubagentDeliveryMode = 'events';
+export const isSubagentDeliveryMode = (v: unknown): v is SubagentDeliveryMode =>
+  typeof v === 'string' && (SUBAGENT_DELIVERY_MODES as readonly string[]).includes(v);
+
+/** T-391: wake policy chosen on `start_agent` in event-driven mode (`barrier` default, `each`, or `manual`). */
+export const SUBAGENT_WAKE_POLICIES = ['barrier', 'each', 'manual'] as const;
+export type SubagentWakePolicy = (typeof SUBAGENT_WAKE_POLICIES)[number];
+export const DEFAULT_SUBAGENT_WAKE_POLICY: SubagentWakePolicy = 'barrier';
+export const isSubagentWakePolicy = (v: unknown): v is SubagentWakePolicy =>
+  typeof v === 'string' && (SUBAGENT_WAKE_POLICIES as readonly string[]).includes(v);
+
+/** T-391: internal assignment lifecycle phase separating model turn end from subagent task completion. */
+export const SUBAGENT_PHASES = [
+  'running',
+  'waiting_children',
+  'waiting_parent',
+  'finalizing',
+  'needs_input',
+  'done',
+  'interrupted',
+  'failed',
+  'stopped',
+] as const;
+export type SubagentPhase = (typeof SUBAGENT_PHASES)[number];
+export const isSubagentPhase = (v: unknown): v is SubagentPhase =>
+  typeof v === 'string' && (SUBAGENT_PHASES as readonly string[]).includes(v);
+
+/** T-391: event kinds persisted in the parent's subagent mailbox. */
+export const SUBAGENT_EVENT_KINDS = ['completed', 'failed', 'interrupted', 'needs_input', 'question', 'blocker', 'update'] as const;
+export type SubagentEventKind = (typeof SUBAGENT_EVENT_KINDS)[number];
+export const isSubagentEventKind = (v: unknown): v is SubagentEventKind =>
+  typeof v === 'string' && (SUBAGENT_EVENT_KINDS as readonly string[]).includes(v);
+
+/** T-391: message kinds a child subagent can send upward via `reply_to_parent`. */
+export const SUBAGENT_PARENT_MESSAGE_KINDS = ['update', 'question', 'blocker'] as const;
+export type SubagentParentMessageKind = (typeof SUBAGENT_PARENT_MESSAGE_KINDS)[number];
+export const isSubagentParentMessageKind = (v: unknown): v is SubagentParentMessageKind =>
+  typeof v === 'string' && (SUBAGENT_PARENT_MESSAGE_KINDS as readonly string[]).includes(v);
+
 /**
  * Three-level access restriction model for live QED subagents (T-393):
  * - `'full'` (Level 1, default): runs with board `agent_permissions` settings without extra restriction (never escalates `safe` to `full`).
@@ -3840,6 +3884,8 @@ export interface CreateSubagentRequest {
   cwd?: string;
   /** start asynchronously (`qed agent start`) */
   detach?: boolean;
+  /** T-391: wake policy for event-driven delivery (`barrier` default, `each`, or `manual`) */
+  wake_policy?: SubagentWakePolicy;
   /**
    * T-293, T-393: a role of the settings (`AgentRole.id` or its name, `qed agent --role`): its agent, model or profile,
    * level and rights — `agent`, `model`, `provider` then are refused; `effort` goes over the role's; for a role of
@@ -3884,6 +3930,12 @@ export interface SubagentWaitResponse {
   needs_input_reason?: string;
   /** T-350: confirmed files explicitly attached by this finished non-read-only child subagent */
   files?: ChatFile[];
+  /** T-391: internal lifecycle phase (`waiting_children`, `waiting_parent`, `finalizing`, etc.) */
+  phase?: SubagentPhase;
+  /** T-391: pending upward question/blocker when `phase === 'waiting_parent'` */
+  pending_question?: { kind: 'question' | 'blocker'; message: string; at: string };
+  /** T-391: configured wake policy for this child */
+  wake_policy?: SubagentWakePolicy;
 }
 
 /** The chat of a session as the server holds it now: what a board gets when it opens the chat (`chat-open`). */
@@ -4353,9 +4405,23 @@ export function mcpDenyRules(names: readonly string[] = []): string[] {
 
 /** Built-in QED MCP server name exposed to Claude Code, Codex and Antigravity sessions (T-307). */
 export const QED_MCP_SERVER_NAME = 'qed';
-/** Tool names exposed by the built-in QED MCP bridge (`/mcp?session=<id>`). */
-export const QED_MCP_TOOLS = ['call_agent', 'start_agent', 'wait_agent', 'send_to_agent', 'list_agents', 'close_chat', 'attach_file'] as const;
-export type QedMcpTool = (typeof QED_MCP_TOOLS)[number];
+/** Tool names exposed by the built-in QED MCP bridge (`/mcp?session=<id>`) to root chats. */
+export const QED_MCP_TOOLS = [
+  'call_agent',
+  'start_agent',
+  'wait_agent',
+  'send_to_agent',
+  'read_agent',
+  'stop_agent',
+  'list_agents',
+  'close_chat',
+  'attach_file',
+] as const;
+/** Child-only tools exposed by the built-in QED MCP bridge to subagent sessions (T-391). */
+export const QED_MCP_CHILD_TOOLS = ['reply_to_parent'] as const;
+/** All tool names handled by the built-in QED MCP bridge (for Codex tool preapproval and non-plaque filtering). */
+export const QED_MCP_ALL_TOOLS = [...QED_MCP_TOOLS, ...QED_MCP_CHILD_TOOLS] as const;
+export type QedMcpTool = (typeof QED_MCP_ALL_TOOLS)[number];
 /** Full MCP tool name for a QED bridge tool (`mcp__qed__call_agent`, etc.). */
 export const qedMcpToolName = (tool: QedMcpTool): string => `mcp__${QED_MCP_SERVER_NAME}__${tool}`;
 /** Streamable HTTP MCP URL for a live QED session (`http://127.0.0.1:<port>/mcp?session=<id>`). */
@@ -4363,19 +4429,32 @@ export const qedMcpUrl = (port: number, sessionId: string): string => `http://${
 
 /** Explain how to launch a visible child without disabling third-party MCP servers (when `board_subagents` is off). */
 export const QED_SUBAGENT_RULE =
-  'Чтобы открыть субагента в отдельном чате доски QED, используй MCP `qed` (`call_agent`, `start_agent`, `wait_agent`, `list_agents`) или команду `qed agent` (список — `qed agent --list`).';
+  'Чтобы открыть субагента в отдельном чате доски QED, используй MCP `qed` (`start_agent`, `call_agent`, `wait_agent`, `send_to_agent`, `read_agent`, `stop_agent`, `list_agents`) или команду `qed agent` (список — `qed agent --list`).';
 
-/** Mandatory board-subagent rule injected when `board_subagents` is enabled (default, T-373, T-393). */
+const QED_EVENT_DRIVEN_CLAUSE =
+  'В событийном режиме запускай субагентов через `start_agent` (политика `wake_policy`: `"barrier"` по умолчанию на группу, `"each"` — сразу по каждому, `"manual"` — без автопробуждения) и освобождай ход без блокирующего `wait_agent` — доска сама разбудит тебя скрытым уведомлением со сводкой итогов (полный отчёт — `read_agent`, уточнение — `send_to_agent`, остановка — `stop_agent`). ';
+
+const QED_COMPAT_WAIT_CLAUSE =
+  'Для одного субагента используй `call_agent`, для параллельной работы — `start_agent` и `wait_agent` (уточнение — `send_to_agent`, чтение полного отчёта — `read_agent`, остановка — `stop_agent`). ';
+
+/** Mandatory board-subagent rule injected when `board_subagents` is enabled (default, T-373, T-393, T-391). */
 export const QED_BOARD_SUBAGENT_RULE =
-  'В настройках доски QED включён приоритет субагентов доски: всех обычных субагентов (включая свою модель и свою среду) обязательно запускай через живых субагентов доски — MCP `qed` (`call_agent`, `start_agent`, `wait_agent`, `list_agents`) или команду `qed agent` (список — `qed agent --list`), а не встроенные субагенты программы (`Agent`/`Task`, `invoke_subagent`, `spawn_agent`). ' +
+  'В настройках доски QED включён приоритет субагентов доски: всех обычных субагентов (включая свою модель и свою среду) обязательно запускай через живых субагентов доски — MCP `qed` (`start_agent`, `call_agent`, `wait_agent`, `send_to_agent`, `read_agent`, `stop_agent`, `list_agents`) или команду `qed agent` (список — `qed agent --list`), а не встроенные субагенты программы (`Agent`/`Task`, `invoke_subagent`, `spawn_agent`). ' +
   'Если не указывать `agent` и `model`, откроется живой субагент текущей среды и модели с наследованием профиля. ' +
   'По умолчанию (без `mode`) субагент получает права из настроек доски без урезания — даже для анализа и чтения; не ограничивай его по своей инициативе. ' +
   'Ограничивай `mode` только по прямой просьбе пользователя (или для роли «только совет»): «только чтение / без правок / ничего не меняй» → `mode: "read-only"` (инструменты записи, правки и удаления отключены, но разрешены чтение вне рабочей папки с защитой секретов и скрипты анализа вроде Python; предупреждение: Python и shell-скрипты технически могут менять диск — использовать аккуратно и строго на чтение); «только своя папка / в песочнице / из папки не выходи» → `mode: "sandbox"` (строго своя папка и белый список простых команд чтения без Python). ' +
   'Специальные встроенные субагенты, которые текстовый субагент не заменит (например, `image-generator` в Antigravity), оставляй встроенными.';
 
-/** Returns the session subagent routing rule according to `board_subagents`. */
-export function qedSubagentRule(boardSubagents = true): string {
-  return boardSubagents ? QED_BOARD_SUBAGENT_RULE : QED_SUBAGENT_RULE;
+/** Returns the session subagent routing rule according to `board_subagents` and active delivery mode (T-391). */
+export function qedSubagentRule(boardSubagents = true, opts?: { eventDriven?: boolean }): string {
+  const base = boardSubagents ? QED_BOARD_SUBAGENT_RULE : QED_SUBAGENT_RULE;
+  const delivery =
+    opts?.eventDriven === true
+      ? QED_EVENT_DRIVEN_CLAUSE.trimEnd()
+      : opts?.eventDriven === false
+        ? QED_COMPAT_WAIT_CLAUSE.trimEnd()
+        : '';
+  return delivery ? `${base} ${delivery}` : base;
 }
 
 /** Special built-in Antigravity subagent `TypeName` values that a text board subagent cannot replace (T-373). */

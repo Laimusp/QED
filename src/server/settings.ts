@@ -5,7 +5,7 @@
  * a missing, broken or hand-edited file never stops them: a value this server does not know reads as «not chosen»,
  * keys it does not know are kept on write.
  */
-import { AGENT_KINDS, AGY_EFFORTS, ANSWER_STYLES, CODEX_EFFORTS, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, EFFORT_LEVELS, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LAUNCH_AGENT_SETTINGS, LIMIT_SLEEP_AT, LIMIT_WINDOWS_PER_AGENT_MAX, PROFILE_ID_RE, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isCoreSkill, isEffortLevel, isLaunchAgentSetting, isModelValue, isOptionalSkill, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, type AgentKind, type AgyEffort, type AgyModel, type BoardSettings, type CodexModel, type EffortLevel, type HelperId, type LimitsWindowMap, type ModelOption, type OptionalSkillName, type QedConfig, type SettingsResponse, type SettingsUpdate } from '../shared/api.js';
+import { AGENT_KINDS, AGY_EFFORTS, ANSWER_STYLES, CODEX_EFFORTS, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, EFFORT_LEVELS, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LAUNCH_AGENT_SETTINGS, LIMIT_SLEEP_AT, LIMIT_WINDOWS_PER_AGENT_MAX, PROFILE_ID_RE, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isCoreSkill, isEffortLevel, isLaunchAgentSetting, isModelValue, isOptionalSkill, isSubagentDeliveryMode, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, type AgentKind, type AgyEffort, type AgyModel, type BoardSettings, type CodexModel, type EffortLevel, type HelperId, type LimitsWindowMap, type ModelOption, type OptionalSkillName, type QedConfig, type SettingsResponse, type SettingsUpdate } from '../shared/api.js';
 import { AGENT_LABEL, AGY_EFFORT_LABEL, ANSWER_STYLE_LABEL, CODEX_EFFORT_LABEL, EFFORT_LABEL, LAUNCH_AGENT_LABEL, idleSleepDuration } from '../shared/labels.js';
 import { agyChoiceProblem, agySplitChoice } from './agy/models.js';
 import { linkAi } from '../shared/schema.js';
@@ -73,6 +73,9 @@ export function parseSettingsUpdate(
     } else if (k === 'board_subagents') {
       if (typeof v !== 'boolean') return `приоритет субагентов доски ${JSON.stringify(v)} — нужно true или false`;
       out.board_subagents = v;
+    } else if (k === 'subagent_delivery') {
+      if (!isSubagentDeliveryMode(v)) return `режим доставки субагентов ${JSON.stringify(v)} — нужно events или wait`;
+      out.subagent_delivery = v;
     } else if (k === 'protect_home_root') {
       if (typeof v !== 'boolean') return `защита корня домашней папки ${JSON.stringify(v)} — нужно true или false`;
       out.protect_home_root = v;
@@ -327,6 +330,10 @@ export function settingsLog(update: SettingsUpdate, s: BoardSettings, nameOf: (i
     out.push(`отключённые встроенные навыки: ${s.disabled_skills?.length ? s.disabled_skills.map((n) => `/${n}`).join(', ') : 'нет — все включены'}`);
   if ('board_subagents' in update)
     out.push(`субагенты через доску QED: ${s.board_subagents !== false ? 'включены — обычные субагенты идут в живые чаты доски' : 'выключены — своя модель использует встроенных субагентов'}`);
+  if ('subagent_delivery' in update)
+    out.push(
+      `доставка ответов субагентов (Antigravity и Codex): ${s.subagent_delivery === 'wait' ? 'ожидание через wait_agent' : 'события без блокировки хода'}`,
+    );
   if ('protect_home_root' in update)
     out.push(`защита корня домашней папки: ${s.protect_home_root !== false ? 'включена — запись в корень ~ и системные папки блокируется' : 'выключена'}`);
   if ('projects_dir' in update)

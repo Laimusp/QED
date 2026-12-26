@@ -1338,13 +1338,13 @@ export async function spawnPty(
     if (claudeArgs.includes('--mcp-config')) throw new HttpError(409, { error: 'В режиме чтения подключать MCP нельзя → запусти отдельный разговор' });
     claudeArgs = ['--strict-mcp-config', ...claudeArgs];
   }
-  // T-307: attach built-in QED MCP bridge before `--session-id`/`--resume` (variadic `--mcp-config` stops at the next `--` flag).
-  // Skip for restricted child subagents (`read-only` / `sandbox`) and children already at `SUBAGENT_DEPTH_MAX`.
+  // T-307, T-391: attach built-in QED MCP bridge before `--strict-mcp-config`/`--session-id`/`--resume` (variadic `--mcp-config` stops at the next `--` flag).
+  // Child sessions always attach the local QED MCP bridge (under `--strict-mcp-config` in restricted mode so third-party MCPs remain isolated);
+  // `mcp/server.ts` + `readonly-policy.ts` expose ONLY `reply_to_parent` in restricted mode and `reply_to_parent` + `attach_file` at max depth.
   const attachMcp =
     app.port > 0 &&
     !claudeArgs.includes('--mcp-config') &&
-    !readOnly &&
-    (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
+    ((!readOnly && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX) || !!info.parent_session);
   const effectiveArgs = attachMcp ? ['--mcp-config', qedClaudeMcpConfig(app.port, id), ...claudeArgs] : claudeArgs;
   let launch: { file: string; args: string[] } | null = null;
   const cancelled = () => (!!info.parent_session && app.subagents.shuttingDown) || app.sessions.get(id) !== info || !isLiveState(info.state);

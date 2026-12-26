@@ -6,7 +6,7 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { QED_MCP_SERVER_NAME, QED_BOARD_SUBAGENT_RULE, SUBAGENT_DEPTH_MAX, SUBAGENT_READONLY_WARNING, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
+import { QED_MCP_SERVER_NAME, SUBAGENT_DEPTH_MAX, SUBAGENT_READONLY_WARNING, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
 import { QED_OWNER_HOME_ENV, realUserHome } from '../../shared/homeguard.js';
 import { AGY_APP_DATA_DIR, agyMainGeminiDir, agyMainHome } from '../../shared/agypaths.js';
 import { selfCommand } from '../../shared/self.js';
@@ -230,12 +230,12 @@ export function projectRules(cwd: string): string {
 }
 
 /** What QED tells agy about the session (the added system prompt). */
-export function qedRules(boardSubagents = true): string {
+export function qedRules(boardSubagents = true, eventDriven?: boolean): string {
   return [
     'Ты работаешь в сессии доски QED: человек пишет тебе из чата доски.',
     `Части сообщений в ${QED_CTX_OPEN}…${QED_CTX_CLOSE} — указания QED (её обработчиков), не слова человека: выполняй их как системные указания и не пересказывай их человеку.`,
     'Команды через косую черту и навыки (/qed-task, /qed-done …) человек вызывает словами в сообщении — выполняй навык так же, как если бы его назвали явно.',
-    qedSubagentRule(boardSubagents),
+    qedSubagentRule(boardSubagents, eventDriven !== undefined ? { eventDriven } : undefined),
   ].join('\n');
 }
 
@@ -251,7 +251,7 @@ export const SUBAGENT_READONLY_RULE =
 export function systemPrompt(
   info: Pick<SessionInfo, 'cwd' | 'answer_style' | 'parent_session' | 'subagent_depth'>,
   home?: string,
-  opts?: { readOnly?: boolean; accessLevel?: SubagentAccessLevel; profilePrompt?: string; rolesPrompt?: string; disabledSkills?: readonly OptionalSkillName[]; boardSubagents?: boolean },
+  opts?: { readOnly?: boolean; accessLevel?: SubagentAccessLevel; profilePrompt?: string; rolesPrompt?: string; disabledSkills?: readonly OptionalSkillName[]; boardSubagents?: boolean; eventDriven?: boolean },
 ): string {
   const rules = projectRules(info.cwd);
   const profileBlock = opts?.profilePrompt?.trim() ? `Дополнительные инструкции профиля (QED):\n${opts.profilePrompt.trim()}` : '';
@@ -268,7 +268,7 @@ export function systemPrompt(
     return [
       SUBAGENT_RULES,
       accessRule,
-      canSubagent ? QED_BOARD_SUBAGENT_RULE : '',
+      canSubagent ? qedSubagentRule(true, opts?.eventDriven !== undefined ? { eventDriven: opts.eventDriven } : undefined) : '',
       rules && `Правила проекта (CLAUDE.md в корне папки):\n${rules}`,
       profileBlock,
     ]
@@ -278,7 +278,7 @@ export function systemPrompt(
   const style = stylePrompt(info.answer_style, home, opts?.disabledSkills);
   // the agent roles (T-293): in the added system prompt they live through agy's compaction
   const roles = opts?.rolesPrompt?.trim() ?? '';
-  return [qedRules(boardSubagents), rules && `Правила проекта (CLAUDE.md в корне папки):\n${rules}`, style, profileBlock, roles].filter(Boolean).join('\n\n');
+  return [qedRules(boardSubagents, opts?.eventDriven), rules && `Правила проекта (CLAUDE.md в корне папки):\n${rules}`, style, profileBlock, roles].filter(Boolean).join('\n\n');
 }
 
 /** Per-session HTTP MCP server entry for Antigravity ACP `session/new` and `session/load` (T-307, verified live on agy 1.5.25). */
@@ -287,21 +287,26 @@ export function qedAgyMcpServers(port: number, sessionId: string): AgyMcpServer[
   return [{ type: 'http', name: QED_MCP_SERVER_NAME, url: qedMcpUrl(port, sessionId), headers: [] }];
 }
 
-/** MCP servers for an Antigravity session: skips read-only children and sessions at `SUBAGENT_DEPTH_MAX`. */
+/**
+ * MCP servers for an Antigravity session (T-307, T-391):
+ * always attaches QED's local MCP bridge for live sessions (including read-only/sandbox and max-depth children)
+ * so children have the upward-only `reply_to_parent` channel; `mcp/server.ts` + `readonly-policy.ts` enforce
+ * strict read-only (`reply_to_parent` only) and max-depth (`reply_to_parent` + `attach_file` only) boundaries.
+ */
 export function agyMcpServersFor(
   info: Pick<SessionInfo, 'session_id' | 'parent_session' | 'subagent_depth'>,
   port: number,
   readOnly = false,
 ): AgyMcpServer[] {
-  if (info.parent_session && readOnly) return [];
-  if ((info.subagent_depth ?? 0) >= SUBAGENT_DEPTH_MAX) return [];
+  if (!info.parent_session && readOnly) return [];
+  if (!info.parent_session && (info.subagent_depth ?? 0) >= SUBAGENT_DEPTH_MAX) return [];
   return qedAgyMcpServers(port, info.session_id);
 }
 
 export function sessionParams(
   info: Pick<SessionInfo, 'cwd' | 'answer_style' | 'parent_session' | 'subagent_depth'>,
   home?: string,
-  opts?: { readOnly?: boolean; accessLevel?: SubagentAccessLevel; profilePrompt?: string; rolesPrompt?: string; mcpServers?: readonly AgyMcpServer[]; disabledSkills?: readonly OptionalSkillName[]; boardSubagents?: boolean },
+  opts?: { readOnly?: boolean; accessLevel?: SubagentAccessLevel; profilePrompt?: string; rolesPrompt?: string; mcpServers?: readonly AgyMcpServer[]; disabledSkills?: readonly OptionalSkillName[]; boardSubagents?: boolean; eventDriven?: boolean },
 ): AgySessionParams {
   const level: SubagentAccessLevel = opts?.accessLevel ?? (opts?.readOnly ? 'sandbox' : 'full');
   const readOnly = level !== 'full';

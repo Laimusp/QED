@@ -11,7 +11,7 @@ import { chatEffortEnv, chatModelEnv, inheritedEffort, parseSettingsUpdate, read
 import { parseAgyModelList } from './agy/models.js';
 import { networkFile, networkFromRaw } from './voice/network.js';
 
-const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], board_subagents: true, protect_home_root: true, projects_dir: null, artifacts_dir: null, git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
+const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], board_subagents: true, subagent_delivery: 'events' as const, protect_home_root: true, projects_dir: null, artifacts_dir: null, git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
 
 describe('board settings file (~/.qed/settings.json)', () => {
   let dir: string;
@@ -736,6 +736,31 @@ describe('what the server says and logs', () => {
       expect(on).toEqual(NONE);
       expect(settingsLog({ board_subagents: true }, on)).toEqual([
         'субагенты через доску QED: включены — обычные субагенты идут в живые чаты доски',
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('T-391: subagent_delivery defaults to events, validates events/wait, persists and logs', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-subagent-delivery-'));
+    const file = path.join(dir, 'settings.json');
+    try {
+      expect(readSettings(file).subagent_delivery).toBe('events');
+      expect(parseSettingsUpdate({ subagent_delivery: 'events' })).toEqual({ subagent_delivery: 'events' });
+      expect(parseSettingsUpdate({ subagent_delivery: 'wait' })).toEqual({ subagent_delivery: 'wait' });
+      for (const bad of ['auto', '', true, 1, null, []]) {
+        expect(parseSettingsUpdate({ subagent_delivery: bad })).toBeTypeOf('string');
+      }
+      const wait = writeSettings({ subagent_delivery: 'wait' }, file);
+      expect(wait).toEqual({ ...NONE, subagent_delivery: 'wait' });
+      expect(settingsLog({ subagent_delivery: 'wait' }, wait)).toEqual([
+        'доставка ответов субагентов (Antigravity и Codex): ожидание через wait_agent',
+      ]);
+      const events = writeSettings({ subagent_delivery: 'events' }, file);
+      expect(events).toEqual(NONE);
+      expect(settingsLog({ subagent_delivery: 'events' }, events)).toEqual([
+        'доставка ответов субагентов (Antigravity и Codex): события без блокировки хода',
       ]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

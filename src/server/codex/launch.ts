@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { QED_BOARD_SUBAGENT_RULE, QED_MCP_SERVER_NAME, QED_MCP_TOOLS, SUBAGENT_DEPTH_MAX, SUBAGENT_READONLY_WARNING, SUBAGENT_SANDBOX_RULE, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
+import { QED_MCP_ALL_TOOLS, QED_MCP_CHILD_TOOLS, QED_MCP_SERVER_NAME, SUBAGENT_DEPTH_MAX, SUBAGENT_READONLY_WARNING, SUBAGENT_SANDBOX_RULE, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
 import { storageRoutingRule, type ResolvedStorageDirs } from '../../shared/homeguard.js';
 import { selfCommand } from '../../shared/self.js';
 import { writeFileAtomic } from '../../shared/store.js';
@@ -119,10 +119,11 @@ export function disabledMcpArgs(names: readonly string[] = [], env: NodeJS.Proce
 export const CODEX_QED_MCP_TIMEOUT_SEC = 7_200;
 
 /**
- * Per-session `-c mcp_servers.qed.*` flags for `codex app-server` (T-307): connects Codex to QED's built-in
- * Streamable HTTP MCP bridge. Only full mode preapproves the bridge's tools.
+ * Per-session `-c mcp_servers.qed.*` flags for `codex app-server` (T-307, T-391): connects Codex to QED's built-in
+ * Streamable HTTP MCP bridge. Only full mode preapproves the bridge's tools. When `readOnlyChild` is true, preapproves
+ * only the upward-only `reply_to_parent` tool (the server itself exposes no other tools in read-only/sandbox mode).
  */
-export function qedCodexMcpArgs(port: number, sessionId: string, full = false): string[] {
+export function qedCodexMcpArgs(port: number, sessionId: string, full = false, readOnlyChild = false): string[] {
   if (!Number.isInteger(port) || port <= 0 || !sessionId) return [];
   const url = qedMcpUrl(port, sessionId);
   const args: string[] = [
@@ -133,8 +134,14 @@ export function qedCodexMcpArgs(port: number, sessionId: string, full = false): 
     '-c',
     `mcp_servers.${QED_MCP_SERVER_NAME}.tool_timeout_sec=${CODEX_QED_MCP_TIMEOUT_SEC}`,
   ];
-  if (full) for (const tool of QED_MCP_TOOLS) {
-    args.push('-c', `mcp_servers.${QED_MCP_SERVER_NAME}.tools.${tool}.approval_mode="approve"`);
+  if (readOnlyChild) {
+    for (const tool of QED_MCP_CHILD_TOOLS) {
+      args.push('-c', `mcp_servers.${QED_MCP_SERVER_NAME}.tools.${tool}.approval_mode="approve"`);
+    }
+  } else if (full) {
+    for (const tool of QED_MCP_ALL_TOOLS) {
+      args.push('-c', `mcp_servers.${QED_MCP_SERVER_NAME}.tools.${tool}.approval_mode="approve"`);
+    }
   }
   return args;
 }
@@ -246,6 +253,7 @@ export function threadParams(
   boardSubagents = true,
   storage?: CodexStorageInstructionOptions,
   accessLevel?: SubagentAccessLevel,
+  eventDriven?: boolean,
 ): ThreadParams {
   // live child subagents return detailed technical answers to their parent rather than owner-facing answer styles
   const canSubagent = sandbox !== 'read-only' && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
@@ -255,13 +263,14 @@ export function threadParams(
       : info.parent_session && accessLevel === 'sandbox'
         ? SUBAGENT_SANDBOX_RULE
         : undefined;
+  const ruleOpts = eventDriven !== undefined ? { eventDriven } : undefined;
   const parts = [
     accessRule,
     info.parent_session
       ? boardSubagents && canSubagent
-        ? QED_BOARD_SUBAGENT_RULE
+        ? qedSubagentRule(true, ruleOpts)
         : undefined
-      : qedSubagentRule(boardSubagents),
+      : qedSubagentRule(boardSubagents, ruleOpts),
     customDelivery && canSubagent ? CODEX_PROFILE_SUBAGENT_RULE : undefined,
     storage && sandbox !== 'read-only' ? storageRoutingRule(storage.dirs, storage.protectHomeRoot) : undefined,
     info.parent_session ? undefined : stylePrompt(info.answer_style, home, disabledSkills),

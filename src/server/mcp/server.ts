@@ -14,10 +14,16 @@ import path from 'node:path';
 import {
   CHAT_FILES_MAX,
   CHAT_SESSION_HEADER,
+  DEFAULT_SUBAGENT_WAKE_POLICY,
   QED_MCP_SERVER_NAME,
+  SUBAGENT_DEPTH_MAX,
+  SUBAGENT_PARENT_MESSAGE_KINDS,
   SUBAGENT_PROMPT_MAX,
+  SUBAGENT_WAKE_POLICIES,
   agentOf,
+  isSubagentParentMessageKind,
   isSubagentProgram,
+  isSubagentWakePolicy,
   type AgyModel,
   type CodexModel,
   type ModelOption,
@@ -48,6 +54,11 @@ import {
 import { WAIT_SLICE_DEFAULT_MS } from '../subagent.js';
 
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
+
+/** True when a blocking `wait_agent`/`call_agent` call must return immediately (terminal status or child paused waiting for parent, P0-1). */
+function isWaitSettled(st: Pick<SubagentWaitResponse, 'status' | 'phase'>): boolean {
+  return st.status !== 'running' || st.phase === 'waiting_parent';
+}
 /** Interval for SSE keepalive comments / progress heartbeats during long `call_agent` / `wait_agent` waits. */
 export const MCP_SSE_KEEPALIVE_MS = 15_000;
 /**
@@ -123,7 +134,7 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
   {
     name: 'start_agent',
     description:
-      'Запустить живого дочернего субагента QED асинхронно: сразу создаёт кликабельную плашку живого чата и возвращает session_id. Удобно для параллельного запуска нескольких агентов с последующим wait_agent.',
+      'Запустить живого дочернего субагента QED асинхронно: сразу создаёт кликабельную плашку живого чата и возвращает session_id. В событийном режиме (Antigravity и Codex по умолчанию) после запуска не вызывай блокирующий wait_agent — освободи ход, и доска сама разбудит тебя скрытым уведомлением, когда группа субагентов закончит работу.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -141,6 +152,12 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
           description:
             'Уровень прав субагента во всех трёх средах: без mode или full — обычные права из настроек доски (по умолчанию, в том числе для анализа и чтения); read-only («только чтение / без правок / ничего не меняй») — запрет инструментов записи и MCP, но открыто чтение внешних путей без секретов и скрипты анализа вроде Python (предупреждение: Python/shell технически могут менять файлы, субагент обязан не вносить изменений); sandbox («только своя папка / в песочнице / из папки не выходи»; синоним plan) — строгая изоляция в рабочей папке и короткий список команд чтения без Python и внешних путей. Ограничивай только по явной просьбе пользователя.',
         },
+        wake_policy: {
+          type: 'string',
+          enum: [...SUBAGENT_WAKE_POLICIES],
+          description:
+            'Политика автоматического пробуждения родителя в событийном режиме (Antigravity и Codex): barrier (по умолчанию — одно скрытое пробуждение после окончания всей группы субагентов этого хода), each (пробуждение по мере окончания каждого субагента), manual (без автопробуждения, забирать через read_agent или wait_agent). Срочные question/blocker от субагента будят поверх barrier.',
+        },
         resume: { type: 'string', description: 'UUID дочернего разговора. Уровень ограничений (read-only / sandbox) сохраняется даже после остановки.' },
         no_prompt: { type: 'boolean', description: 'Использовать только модель профиля без его системных инструкций.' },
         cwd: { type: 'string', description: 'Рабочая папка субагента (по умолчанию папка родительской сессии).' },
@@ -152,7 +169,7 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
   {
     name: 'wait_agent',
     description:
-      'Дождаться окончания живого субагента, запущенного через start_agent (или прерванного ожидания call_agent), либо проверить его текущий статус без ожидания (non_blocking: true).',
+      'Дождаться окончания живого субагента, запущенного через start_agent (или прерванного ожидания call_agent), либо проверить его текущий статус без ожидания (non_blocking: true). В событийном режиме Antigravity и Codex используй только non_blocking: true или жди автоматического уведомления без wait_agent.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -168,17 +185,48 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
   {
     name: 'send_to_agent',
     description:
-      'Отправить уточнение или новое указание живому дочернему субагенту по session_id прямо в текущий ход без остановки (или продолжить тот же разговор, если прошлый ход уже кончился). Новой плашки не создаёт; для получения итога вызови wait_agent.',
+      'Отправить уточнение, ответ на вопрос или новое указание живому дочернему субагенту по session_id прямо в текущий ход без остановки (или продолжить тот же разговор, если ход кончился или субагент ждёт ответа родителя). Новой плашки не создаёт.',
     inputSchema: {
       type: 'object',
       properties: {
         session_id: { type: 'string', description: 'UUID разговора субагента из start_agent, call_agent или list_agents(children: true).' },
-        message: { type: 'string', description: 'Текст уточнения или нового указания для субагента (UTF-8, до 500 000 символов).' },
+        message: { type: 'string', description: 'Текст уточнения или ответа для субагента (UTF-8, до 500 000 символов).' },
       },
       required: ['session_id', 'message'],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'read_agent',
+    description:
+      'Прочитать полный отчёт, статус, открытый вопрос и прикреплённые файлы дочернего субагента по session_id без блокировки (поддерживает постраничное чтение offset / max_chars, чтобы не раздувать контекст).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: 'UUID разговора субагента из start_agent, call_agent или list_agents(children: true).' },
+        offset: { type: 'number', description: 'Смещение в символах для чтения длинного ответа частями (по умолчанию 0).' },
+        max_chars: { type: 'number', description: 'Максимум символов за один вызов (от 500 до 120000, по умолчанию 32000).' },
+      },
+      required: ['session_id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'stop_agent',
+    description:
+      'Остановить дочернего субагента по session_id (например, если задача больше не актуальна или нужно снять ожидание группы barrier).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: 'UUID разговора субагента из start_agent, call_agent или list_agents(children: true).' },
+        reason: { type: 'string', description: 'Короткая причина остановки (необязательно).' },
+      },
+      required: ['session_id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'list_agents',
@@ -230,10 +278,40 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
   },
 ];
 
+const QED_MCP_REPLY_TO_PARENT_DEF: McpToolDef = {
+  name: 'reply_to_parent',
+  description:
+    'Передать своему непосредственному родительскому агенту промежуточное обновление (update), вопрос (question) или блокер (blocker). При wait_reply: true (по умолчанию для question/blocker) субагент после конца текущего хода встанет на паузу с нулевым расходом токенов до ответа родителя через send_to_agent или ответа пользователя.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      kind: {
+        type: 'string',
+        enum: [...SUBAGENT_PARENT_MESSAGE_KINDS],
+        description: 'Тип сообщения родителю: update (статус), question (вопрос, будит родителя сразу), blocker (блокер, будит родителя сразу).',
+      },
+      message: { type: 'string', description: 'Короткий и конкретный текст сообщения родителю.' },
+      wait_reply: {
+        type: 'boolean',
+        description: 'Поставить этого субагента в ожидание ответа родителя после окончания текущего хода (по умолчанию true для question/blocker, false для update).',
+      },
+    },
+    required: ['kind', 'message'],
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+};
+
 const SERVER_INSTRUCTIONS =
   'После обрыва связи продолжай ждать через wait_agent по прежнему session_id. Если номер потерян, вызови list_agents с children: true. Не повторяй запуск. ' +
   'Если во время ожидания пользователь написал сообщение в чат, wait_agent / call_agent вернёт управление без остановки субагента — сначала обработай сообщение пользователя, затем продолжи через wait_agent или уточни субагенту через send_to_agent. ' +
-  'Единый MCP-мост доски QED: call_agent и start_agent открывают живой дочерний чат с кликабельной плашкой — без agent и model субагент запускается на среде, модели и профиле текущей сессии, без mode действуют обычные права из настроек доски (другие модели и роли — list_agents, параллельная работа — start_agent + wait_agent, уточнение на лету — send_to_agent, продолжить — resume); ограничения прав ставь только по явной просьбе пользователя («только чтение / без правок / ничего не меняй» → mode: "read-only", запрет инструментов записи, но открыты чтение внешних путей без секретов и Python/shell для анализа без изменения диска; «только своя папка / в песочнице / из папки не выходи» → mode: "sandbox", строгая папка и короткий список команд чтения без Python; plan — синоним sandbox); attach_file явно прикрепляет файлы с диска (включая TXT) кнопками в чат; close_chat закрывает текущий обычный чат без задачи по явной просьбе пользователя после конца хода.';
+  'Единый MCP-мост доски QED: call_agent и start_agent открывают живой дочерний чат с кликабельной плашкой — без agent и model субагент запускается на среде, модели и профиле текущей сессии, без mode действуют обычные права из настроек доски (другие модели и роли — list_agents, параллельная работа — start_agent + wait_agent, уточнение на лету — send_to_agent, чтение полного отчёта — read_agent, остановка — stop_agent, продолжить — resume); ограничения прав ставь только по явной просьбе пользователя («только чтение / без правок / ничего не меняй» → mode: "read-only", запрет инструментов записи, но открыты чтение внешних путей без секретов и Python/shell для анализа без изменения диска; «только своя папка / в песочнице / из папки не выходи» → mode: "sandbox", строгая папка и короткий список команд чтения без Python; plan — синоним sandbox); attach_file явно прикрепляет файлы с диска (включая TXT) кнопками в чат; close_chat закрывает текущий обычный чат без задачи по явной просьбе пользователя после конца хода.';
+
+const EVENT_DRIVEN_INSTRUCTIONS =
+  'Событийный режим субагентов QED активен: запускай дочерних субагентов через start_agent (wake_policy: "barrier" по умолчанию на группу, "each" на каждого, "manual" без автопробуждения) и освобождай ход без блокирующего wait_agent — доска сама разбудит тебя скрытым уведомлением со сводкой, когда группа закончит работу или пришлёт срочный вопрос/блокер. ' +
+  'Для чтения полного отчёта и файлов используй read_agent, для уточнений и ответов на вопросы субагента — send_to_agent, для остановки — stop_agent, для проверки статуса без ожидания — wait_agent(non_blocking: true). ' +
+  'После обрыва связи или перезапуска доски не запускай субагента повторно — потерянные номера можно посмотреть через list_agents(children: true). ' +
+  'Без agent и model субагент запускается на среде, модели и профиле текущей сессии, без mode действуют обычные права из настроек доски; ограничения прав (mode: "read-only" / "sandbox") ставь только по явной просьбе пользователя; attach_file прикрепляет файлы с диска кнопками в чат; close_chat закрывает обычный чат без задачи по явной просьбе пользователя.';
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
@@ -603,6 +681,8 @@ export class QedMcpBridge {
     switch (method) {
       case 'initialize': {
         const clientVersion = typeof params.protocolVersion === 'string' && params.protocolVersion.trim() ? params.protocolVersion.trim() : DEFAULT_PROTOCOL_VERSION;
+        const sid = parentRaw ? this.app.sessions.resolve(parentRaw) : '';
+        const eventDriven = !!sid && this.app.subagents.isEventDrivenParent(sid);
         return {
           jsonrpc: '2.0',
           id,
@@ -614,7 +694,7 @@ export class QedMcpBridge {
               title: 'QED Board Subagents',
               version: packageVersion() || '0.1.0',
             },
-            instructions: SERVER_INSTRUCTIONS,
+            instructions: eventDriven ? EVENT_DRIVEN_INSTRUCTIONS : SERVER_INSTRUCTIONS,
           },
         };
       }
@@ -623,9 +703,19 @@ export class QedMcpBridge {
       case 'tools/list': {
         const sid = parentRaw ? this.app.sessions.resolve(parentRaw) : '';
         const info = sid ? this.app.sessions.get(sid) : undefined;
-        if (sid && this.app.subagents.isReadOnly(sid)) return { jsonrpc: '2.0', id, result: { tools: [] } };
-        const hideClose = !!info && (!!info.task || !!info.parent_session);
-        const tools = hideClose ? QED_MCP_TOOL_DEFS.filter((t) => t.name !== 'close_chat') : QED_MCP_TOOL_DEFS;
+        const isChild = !!info?.parent_session;
+        if (sid && this.app.subagents.isReadOnly(sid)) {
+          // Safe upward-only communication channel for read-only / sandbox children without loosening write/spawn blocks (T-391).
+          return { jsonrpc: '2.0', id, result: { tools: isChild ? [QED_MCP_REPLY_TO_PARENT_DEF] : [] } };
+        }
+        // Children at max nesting depth still keep `reply_to_parent` and `attach_file` while hiding spawn tools (T-391).
+        if (isChild && (info.subagent_depth ?? 0) >= SUBAGENT_DEPTH_MAX) {
+          const attachDef = QED_MCP_TOOL_DEFS.find((t) => t.name === 'attach_file');
+          return { jsonrpc: '2.0', id, result: { tools: attachDef ? [QED_MCP_REPLY_TO_PARENT_DEF, attachDef] : [QED_MCP_REPLY_TO_PARENT_DEF] } };
+        }
+        const hideClose = !!info && (!!info.task || isChild);
+        const base = hideClose ? QED_MCP_TOOL_DEFS.filter((t) => t.name !== 'close_chat') : QED_MCP_TOOL_DEFS;
+        const tools = isChild ? [...base, QED_MCP_REPLY_TO_PARENT_DEF] : base;
         return { jsonrpc: '2.0', id, result: { tools } };
       }
       case 'resources/list':
@@ -650,9 +740,16 @@ export class QedMcpBridge {
     res: http.ServerResponse,
     onProgress?: (msg?: string) => void,
   ): Promise<McpToolResult> {
-    if (parentRaw && this.app.subagents.isReadOnly(parentRaw)) return errTool('В режиме чтения инструменты MCP недоступны.');
     const name = typeof params.name === 'string' ? params.name.trim() : '';
     const args = isObj(params.arguments) ? params.arguments : {};
+    if (parentRaw && this.app.subagents.isReadOnly(parentRaw)) {
+      const sid = this.app.sessions.resolve(parentRaw);
+      const info = this.app.sessions.get(sid);
+      if (info?.parent_session && (name === 'reply_to_parent' || name === 'message_parent')) {
+        return this.toolReplyToParent(args, params, parentRaw);
+      }
+      return errTool('В режиме чтения инструменты MCP недоступны.');
+    }
     switch (name) {
       case 'list_agents':
         return this.toolListAgents(args, parentRaw);
@@ -664,12 +761,21 @@ export class QedMcpBridge {
         return this.toolWaitAgent(args, parentRaw, req, res, onProgress);
       case 'send_to_agent':
         return this.toolSendToAgent(args, parentRaw);
+      case 'read_agent':
+        return this.toolReadAgent(args, parentRaw);
+      case 'stop_agent':
+        return this.toolStopAgent(args, parentRaw);
+      case 'reply_to_parent':
+      case 'message_parent':
+        return this.toolReplyToParent(args, params, parentRaw);
       case 'close_chat':
         return this.toolCloseChat(parentRaw);
       case 'attach_file':
         return this.toolAttachFile(args, params, parentRaw);
       default:
-        return errTool(`неизвестный инструмент «${name}» → доступны: call_agent, start_agent, wait_agent, send_to_agent, list_agents, close_chat, attach_file`);
+        return errTool(
+          `неизвестный инструмент «${name}» → доступны: call_agent, start_agent, wait_agent, send_to_agent, read_agent, stop_agent, list_agents, close_chat, attach_file, reply_to_parent`,
+        );
     }
   }
 
@@ -894,6 +1000,7 @@ export class QedMcpBridge {
       ...(args.desc !== undefined ? { desc: args.desc } : {}),
       ...(args.effort !== undefined ? { effort: args.effort } : {}),
       ...(args.mode !== undefined ? { mode: args.mode } : {}),
+      ...(args.wake_policy !== undefined ? { wake_policy: args.wake_policy } : {}),
       ...(args.resume !== undefined ? { resume: args.resume } : {}),
       ...(args.no_prompt === true ? { no_prompt: true } : {}),
       ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
@@ -911,6 +1018,24 @@ export class QedMcpBridge {
     const childId = started.body.session_id;
     const modelInfo = [AGENT_LABEL[started.body.agent], started.body.model, started.body.role ? `роль «${started.body.role}»` : ''].filter(Boolean).join(', ');
     if (detach) {
+      const eventDriven = this.app.subagents.isEventDrivenParent(parent.parentId);
+      const wakePolicy = isSubagentWakePolicy(args.wake_policy) ? args.wake_policy : DEFAULT_SUBAGENT_WAKE_POLICY;
+      if (eventDriven) {
+        const wakeHint =
+          wakePolicy === 'manual'
+            ? `Политика пробуждения: manual (без автопробуждения) — проверяй через read_agent(session_id="${childId}") или wait_agent(session_id="${childId}", non_blocking: true).`
+            : wakePolicy === 'each'
+              ? `Политика пробуждения: each — не вызывай блокирующий wait_agent; освободи ход, и QED сам разбудит тебя скрытым уведомлением сразу после окончания этого субагента.`
+              : `Политика пробуждения: barrier — не вызывай блокирующий wait_agent; запусти остальных субагентов этой группы и освободи ход, а QED сам разбудит тебя одним скрытым уведомлением со сводкой всех итогов.`;
+        return okTool(
+          [
+            started.replay ? `Повторный вызов относится к прежнему субагенту (${modelInfo}).` : `Субагент запущен в фоне (${modelInfo}).`,
+            `session_id: ${childId}`,
+            wakeHint,
+            `Уточнить задачу — send_to_agent, прочитать полный отчёт — read_agent, остановить — stop_agent.`,
+          ].join('\n'),
+        );
+      }
       return okTool(
         [
           started.replay ? `Повторный вызов относится к прежнему субагенту (${modelInfo}).` : `Субагент запущен в фоне (${modelInfo}).`,
@@ -946,7 +1071,13 @@ export class QedMcpBridge {
     if (args.non_blocking === true) {
       try {
         const st = this.app.subagents.statusOrPersisted(rawId, parent.parentId);
-        return this.formatWaitResult(st, true);
+        // P1-1: polling a settled or `waiting_parent` child acknowledges its queued mailbox events so no duplicate wake fires afterwards.
+        if (st.status !== 'running') {
+          this.app.subagents.acknowledgeChildEvents(parent.parentId, rawId);
+        } else if (st.phase === 'waiting_parent') {
+          this.app.subagents.acknowledgeChildEvents(parent.parentId, rawId, { kinds: ['question', 'blocker', 'update'] });
+        }
+        return this.formatWaitResult(st, true, false, parent.parentId);
       } catch (e) {
         if (e instanceof HttpError) return errTool(httpErrorText(e));
         return errTool((e as Error).message || 'субагент не найден');
@@ -987,6 +1118,10 @@ export class QedMcpBridge {
 
     const last = sent.wait;
     const meta = this.formatSubagentMeta(last);
+    const eventDriven = this.app.subagents.isEventDrivenParent(parent.parentId);
+    const nextHint = eventDriven
+      ? `Не вызывай блокирующий wait_agent — освободи ход, и QED сам разбудит тебя скрытым уведомлением, когда субагент закончит работу.`
+      : `Для ожидания ответа вызови wait_agent с session_id="${last.session_id}".`;
     if (sent.outcome === 'needs_input') {
       const { who, what, where } = this.describeNeedsInput(last);
       return okTool(
@@ -994,7 +1129,9 @@ export class QedMcpBridge {
           `Уточнение не отправлено: субагент ждёт подтверждения пользователя (${who} · ${meta}).`,
           `Что просит: ${what}.`,
           `Где подтвердить пользователю: ${where}.`,
-          `Не отправляй уточнение повторно до ответа человека; сообщи пользователю коротко, что ждёт подтверждения, а после ответа продолжи через send_to_agent или wait_agent с session_id="${last.session_id}".`,
+          eventDriven
+            ? `Не отправляй уточнение повторно до ответа человека; сообщи пользователю коротко, что ждёт подтверждения, и освободи ход.`
+            : `Не отправляй уточнение повторно до ответа человека; сообщи пользователю коротко, что ждёт подтверждения, а после ответа продолжи через send_to_agent или wait_agent с session_id="${last.session_id}".`,
         ].join('\n'),
       );
     }
@@ -1002,7 +1139,7 @@ export class QedMcpBridge {
       return okTool(
         [
           `Уточнение передано работающему субагенту без остановки текущего хода (${meta}).`,
-          `Для ожидания итогового ответа вызови wait_agent с session_id="${last.session_id}".`,
+          nextHint,
         ].join('\n'),
       );
     }
@@ -1010,7 +1147,7 @@ export class QedMcpBridge {
       return okTool(
         [
           `Субагент ещё запускается: уточнение поставлено в очередь и уйдёт сразу после старта (${meta}).`,
-          `Для ожидания итогового ответа вызови wait_agent с session_id="${last.session_id}".`,
+          nextHint,
         ].join('\n'),
       );
     }
@@ -1018,7 +1155,7 @@ export class QedMcpBridge {
       return okTool(
         [
           `Прошлый ход субагента уже кончился — уточнение отправлено продолжением того же живого разговора (${meta}).`,
-          `Для ожидания ответа вызови wait_agent с session_id="${last.session_id}".`,
+          nextHint,
         ].join('\n'),
       );
     }
@@ -1032,6 +1169,123 @@ export class QedMcpBridge {
     return okTool(
       `Уточнение не отправлено: субагент уже не принимает сообщения (${reason} · ${meta}). При необходимости запусти нового субагента через call_agent или start_agent.${tail}`,
     );
+  }
+
+  private toolReadAgent(args: Record<string, unknown>, parentRaw: string): McpToolResult {
+    const parent = this.resolveParent(parentRaw);
+    if ('error' in parent) return errTool(parent.error);
+    const rawId = typeof args.session_id === 'string' ? args.session_id.trim().toLowerCase() : '';
+    if (!SESSION_ID_RE.test(rawId)) return errTool('session_id должен быть UUID разговора субагента из start_agent, call_agent или list_agents');
+    const offset = args.offset !== undefined && args.offset !== null ? Number(args.offset) : 0;
+    const maxChars = args.max_chars !== undefined && args.max_chars !== null ? Number(args.max_chars) : 32_000;
+    if (!Number.isFinite(offset) || offset < 0) return errTool('offset должен быть неотрицательным числом');
+    if (!Number.isFinite(maxChars) || maxChars < 500 || maxChars > 120_000) return errTool('max_chars должен быть числом от 500 до 120000');
+
+    let res;
+    try {
+      res = this.app.subagents.readChild(parent.parentId, rawId, { offset, maxChars });
+    } catch (e) {
+      if (e instanceof HttpError) return errTool(httpErrorText(e));
+      return errTool((e as Error).message || 'субагент не найден');
+    }
+
+    const header = [
+      `session_id=${res.session_id}`,
+      `agent=${res.agent}`,
+      res.model ? `model=${res.model}` : '',
+      `status=${res.status}`,
+      res.phase !== res.status ? `phase=${res.phase}` : '',
+      res.steps !== undefined ? `steps=${res.steps}` : '',
+      res.duration_ms !== undefined ? `${Math.round(res.duration_ms / 1000)} с` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const lines: string[] = [`[QED read_agent: ${header}]`];
+    if (res.description) lines.push(`Описание: ${res.description}`);
+    if (res.error) lines.push(`Ошибка: ${res.error}`);
+    if (res.pending_question) {
+      lines.push(
+        `Открытый ${res.pending_question.kind === 'blocker' ? 'блокер' : 'вопрос'} родителю (ждёт ответа, 0 токенов): ${res.pending_question.message}`,
+      );
+      lines.push(`Ответь через send_to_agent(session_id="${res.session_id}", message="...") или останови через stop_agent.`);
+    }
+    if (res.text) {
+      lines.push('', res.text);
+      if (res.has_more) {
+        const nextOffset = res.offset + res.returned_chars;
+        lines.push(
+          '',
+          `[Показано ${res.offset}..${nextOffset} из ${res.total_chars} симв. Для продолжения вызови read_agent(session_id="${res.session_id}", offset=${nextOffset}).]`,
+        );
+      }
+    } else if (!res.error && !res.pending_question) {
+      lines.push(res.last ? `Последний шаг: ${res.last}` : '(текст ответа пока пуст)');
+    }
+    if (res.files?.length) {
+      lines.push('', `Прикреплённые файлы: ${res.files.map((f) => `${f.name} (${f.path})`).join(', ')}`);
+    }
+    return okTool(lines.join('\n'));
+  }
+
+  private toolStopAgent(args: Record<string, unknown>, parentRaw: string): McpToolResult {
+    const parent = this.resolveParent(parentRaw);
+    if ('error' in parent) return errTool(parent.error);
+    const rawId = typeof args.session_id === 'string' ? args.session_id.trim().toLowerCase() : '';
+    if (!SESSION_ID_RE.test(rawId)) return errTool('session_id должен быть UUID разговора субагента из start_agent, call_agent или list_agents');
+    if (args.reason !== undefined && typeof args.reason !== 'string') return errTool('reason должен быть строкой');
+
+    let stopped;
+    try {
+      stopped = this.app.subagents.stopChild(parent.parentId, rawId, typeof args.reason === 'string' ? args.reason : undefined);
+    } catch (e) {
+      if (e instanceof HttpError) return errTool(httpErrorText(e));
+      return errTool((e as Error).message || 'не удалось остановить субагента');
+    }
+    return okTool(
+      stopped.already_finished
+        ? `Субагент (${AGENT_LABEL[stopped.agent]}, session_id=${stopped.session_id}) уже завершил работу со статусом ${stopped.status} — результат сохранён и доступен через read_agent(session_id="${stopped.session_id}").`
+        : `Субагент остановлен (${AGENT_LABEL[stopped.agent]}, session_id=${stopped.session_id}): ${stopped.reason}.`,
+    );
+  }
+
+  private toolReplyToParent(
+    args: Record<string, unknown>,
+    params: Record<string, unknown>,
+    parentRaw: string,
+  ): McpToolResult {
+    const self = this.resolveParent(parentRaw);
+    if ('error' in self) return errTool(self.error);
+    const kind = args.kind;
+    if (!isSubagentParentMessageKind(kind)) {
+      return errTool(`неизвестный тип сообщения «${String(kind ?? '')}» → укажи update, question или blocker`);
+    }
+    const message = typeof args.message === 'string' ? args.message.trim() : '';
+    if (!message) return errTool('сообщение родителю пустое → передай текст в поле message');
+    if (args.wait_reply !== undefined && typeof args.wait_reply !== 'boolean') {
+      return errTool('поле wait_reply должно быть true или false');
+    }
+    const toolUseId = extractMcpToolUseId(params);
+
+    let res;
+    try {
+      res = this.app.subagents.replyToParent(self.parentId, {
+        kind,
+        message,
+        ...(args.wait_reply !== undefined ? { waitReply: args.wait_reply } : {}),
+        ...(toolUseId ? { toolUseId } : {}),
+      });
+    } catch (e) {
+      if (e instanceof HttpError) return errTool(httpErrorText(e));
+      return errTool((e as Error).message || 'не удалось отправить сообщение родителю');
+    }
+
+    if (res.wait_reply) {
+      return okTool(
+        `Сообщение (${res.kind}, seq=${res.seq}) передано родителю. Закончи текущий ход без дальнейших действий — QED переведёт тебя в ожидание ответа родителя (0 токенов) и продолжит этот разговор, когда поступит ответ.`,
+      );
+    }
+    return okTool(`Сообщение (${res.kind}, seq=${res.seq}) передано родителю. Продолжай работу.`);
   }
 
   private restartWait(childId: string): McpToolResult {
@@ -1116,7 +1370,7 @@ export class QedMcpBridge {
       // Hold here while user input for this parent is being prepared/delivered so a new long wait never starts past it (T-390).
       while (st.inFlightInputs > 0 && !waitEntry.interruptedByUser && !aborted && !this.app.subagents.restarting) {
         const cur = this.safeChildStatus(childId, parentId);
-        if (cur && cur.status !== 'running') {
+        if (cur && isWaitSettled(cur)) {
           last = cur;
           break;
         }
@@ -1145,18 +1399,18 @@ export class QedMcpBridge {
           activeStop = null;
           settledStop = null;
         }
-        if (last.status !== 'running') break;
+        if (isWaitSettled(last)) break;
       }
 
       for (;;) {
         if (aborted || waitEntry.interruptedByUser) break;
-        if (last && last.status !== 'running') break;
+        if (last && isWaitSettled(last)) break;
         if (this.app.subagents.restarting) return this.restartWait(childId);
         const left = deadline - Date.now();
         if (left <= 0) {
           if (cappedByClient) {
             const cur = last ?? this.app.subagents.statusOrPersisted(childId, parentId);
-            return this.formatWaitResult(cur, true, true);
+            return this.formatWaitResult(cur, true, true, parentId);
           }
           const mins = Math.max(1, Math.round(timeoutMs / 60_000));
           return errTool(
@@ -1180,7 +1434,7 @@ export class QedMcpBridge {
         } finally {
           activeStop = null;
         }
-        if (last.status !== 'running') break;
+        if (isWaitSettled(last)) break;
         if (waitEntry.interruptedByUser) break;
         if (this.app.subagents.restarting) return this.restartWait(childId);
         if (onProgress && !aborted) {
@@ -1195,8 +1449,12 @@ export class QedMcpBridge {
 
     // Explicitly distinguish user-input interruption from HTTP disconnect (`aborted`): NEVER call `onSyncWaitAborted` on user input (T-390).
     if (waitEntry.interruptedByUser) {
-      const cur = (last && last.status !== 'running' ? last : null) ?? this.safeChildStatus(childId, parentId) ?? last;
-      if (cur && cur.status !== 'running') return this.formatWaitResult(cur, false);
+      const cur = (last && isWaitSettled(last) ? last : null) ?? this.safeChildStatus(childId, parentId) ?? last;
+      if (cur && isWaitSettled(cur)) {
+        if (cur.status !== 'running') this.app.subagents.acknowledgeChildEvents(parentId, childId);
+        else if (cur.phase === 'waiting_parent') this.app.subagents.acknowledgeChildEvents(parentId, childId, { kinds: ['question', 'blocker', 'update'] });
+        return this.formatWaitResult(cur, false, false, parentId);
+      }
       return this.formatUserInputInterrupt(childId, cur);
     }
     if (aborted) {
@@ -1205,7 +1463,12 @@ export class QedMcpBridge {
       return errTool(`ожидание субагента прервано (session_id: ${childId})`);
     }
     if (!last) return errTool(`субагент не дал ответа (session_id: ${childId})`);
-    return this.formatWaitResult(last, false);
+    if (last.status !== 'running') {
+      this.app.subagents.acknowledgeChildEvents(parentId, childId);
+    } else if (last.phase === 'waiting_parent') {
+      this.app.subagents.acknowledgeChildEvents(parentId, childId, { kinds: ['question', 'blocker', 'update'] });
+    }
+    return this.formatWaitResult(last, false, false, parentId);
   }
 
   private formatSubagentMeta(last: SubagentWaitResponse): string {
@@ -1253,8 +1516,15 @@ export class QedMcpBridge {
     );
   }
 
-  private formatWaitResult(last: SubagentWaitResponse, nonBlocking: boolean, continueHint = false): McpToolResult {
+  private formatWaitResult(
+    last: SubagentWaitResponse,
+    nonBlocking: boolean,
+    continueHint = false,
+    parentId?: string,
+  ): McpToolResult {
     const meta = this.formatSubagentMeta(last);
+    const resolvedParent = parentId ?? this.app.subagents.parentOf(last.session_id);
+    const eventDriven = !!resolvedParent && this.app.subagents.isEventDrivenParent(resolvedParent);
 
     if (last.status === 'needs_input') {
       const { who, what, where } = this.describeNeedsInput(last);
@@ -1263,22 +1533,34 @@ export class QedMcpBridge {
           `Субагент ждёт подтверждения пользователя (${who} · ${meta}).`,
           `Что просит: ${what}.`,
           `Где подтвердить пользователю: ${where}.`,
-          `Сообщи пользователю коротко, кто и что ждёт подтверждения и где нажать; после его ответа продолжи ожидание через wait_agent с session_id="${last.session_id}".`,
+          eventDriven
+            ? `Сообщи пользователю коротко, кто и что ждёт подтверждения и где нажать, и освободи ход.`
+            : `Сообщи пользователю коротко, кто и что ждёт подтверждения и где нажать; после его ответа продолжи ожидание через wait_agent с session_id="${last.session_id}".`,
+        ].join('\n'),
+      );
+    }
+    if (last.phase === 'waiting_parent' && last.pending_question) {
+      return okTool(
+        [
+          `Субагент на паузе и ждёт ответа родителя (${last.pending_question.kind === 'blocker' ? 'блокер' : 'вопрос'} · ${meta}).`,
+          `Сообщение субагента: ${last.pending_question.message}`,
+          `Ответь ему через send_to_agent(session_id="${last.session_id}", message="...") или останови через stop_agent.`,
         ].join('\n'),
       );
     }
     if (last.status === 'running') {
-      const parent = this.app.subagents.parentOf(last.session_id);
-      const live = parent ? this.app.chat.liveAgentOf(parent, last.session_id) : undefined;
+      const live = resolvedParent ? this.app.chat.liveAgentOf(resolvedParent, last.session_id) : undefined;
       const progress = live ? `шагов: ${live.steps}${live.last ? `, последний шаг: ${live.last}` : ''}` : '';
       return okTool(
         [
           `Субагент ещё работает (${meta}${progress ? ` · ${progress}` : ''}).`,
-          continueHint
-            ? `Для продолжения ожидания вызови wait_agent с session_id="${last.session_id}" — окно одного вызова MCP подошло к пределу, субагент продолжает работу.`
-            : nonBlocking
-              ? `Для ожидания вызови wait_agent с session_id="${last.session_id}".`
-              : '',
+          eventDriven && !continueHint
+            ? `Не вызывай блокирующий wait_agent — освободи ход, и QED сам разбудит тебя скрытым уведомлением, когда субагент закончит работу.`
+            : continueHint
+              ? `Для продолжения ожидания вызови wait_agent с session_id="${last.session_id}" — окно одного вызова MCP подошло к пределу, субагент продолжает работу.`
+              : nonBlocking
+                ? `Для ожидания вызови wait_agent с session_id="${last.session_id}".`
+                : '',
         ]
           .filter(Boolean)
           .join('\n'),

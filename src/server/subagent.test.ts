@@ -1331,7 +1331,14 @@ describe('live inter-environment subagents (T-274, T-275)', () => {
         const args = launches.at(-1)!.args;
         expect(args[args.indexOf('--permission-mode') + 1]).toBe('default');
         expect(args).toContain('--strict-mcp-config');
-        expect(args).not.toContain('--mcp-config');
+        // T-391: read-only child attaches ONLY QED's local MCP bridge (under `--strict-mcp-config`) for upward-only `reply_to_parent`;
+        // all third-party MCPs and write/spawn QED tools stay blocked by `--strict-mcp-config`, PreToolUse, and `mcp/server.ts`.
+        const mcpIdx = args.indexOf('--mcp-config');
+        if (mcpIdx >= 0) {
+          const mcpCfg = JSON.parse(args[mcpIdx + 1]) as { mcpServers?: Record<string, { url?: string }> };
+          expect(Object.keys(mcpCfg.mcpServers ?? {})).toEqual(['qed']);
+          expect(mcpCfg.mcpServers?.qed?.url).toContain(`/mcp?session=${encodeURIComponent(id)}`);
+        }
         const cfg = JSON.parse(args[args.indexOf('--settings') + 1]);
         expect(cfg.skipDangerousModePermissionPrompt).toBeUndefined();
         expect(cfg.permissions.deny).toEqual(expect.arrayContaining(['Write', 'Edit', 'mcp__explicit__*']));

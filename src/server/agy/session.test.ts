@@ -1932,4 +1932,129 @@ describe('AgySession over the host and a fake agy acp', () => {
     expect(accepted).toBe(2);
     await until(() => t.prompts().length === 2);
   });
+
+  it('T-391: deliverSystemWake sends hidden <qed-context> without goOn/user row, honors ask/TUI/busy/limit guards, and piggybacks cleanly onto idle human send', async () => {
+    let asleep = false;
+    let wakeGateFn: (() => void) | null = null;
+    let idleCount = 0;
+    let wakeStartedCount = 0;
+
+    const t = await setup({}, { tuiMs: '60000' });
+    const appObj = (t.s as unknown as { app: { sleepHold: (id: string, cb: () => void) => { drop(): void } | null; onParentIdleForWake?: (id: string) => void; onSystemWakeStarted?: (id: string) => void } }).app;
+    appObj.sleepHold = (_id, cb) => {
+      if (!asleep) return null;
+      wakeGateFn = cb;
+      return { drop: () => { wakeGateFn = null; } };
+    };
+    appObj.onParentIdleForWake = () => { idleCount++; };
+    appObj.onSystemWakeStarted = () => { wakeStartedCount++; };
+
+    await t.s.begin({ cwd: t.dir }, {});
+    // Send one real human message first so replay proves the journal loaded real rows while hiding the system wake
+    await t.s.send('Привет', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 1);
+    t.info.last_ask = 'Тебе: проверить отчёт?';
+    const promptHooksBeforeWake = t.hooks.filter((h) => h.event === 'user-prompt-submit').length;
+
+    // 1) Hidden system wake delivers via <qed-context> without goOn, without fake user row, and preserves last_ask
+    const r1 = await t.s.deliverSystemWake('<qed-subagent-wake>итог субагента 1</qed-subagent-wake>');
+    expect(r1.status).toBe('delivered');
+    expect(wakeStartedCount).toBe(1);
+    expect(t.info.state).toBe('running');
+    expect(t.info.last_ask).toBe('Тебе: проверить отчёт?');
+    expect(t.hooks.filter((h) => h.event === 'user-prompt-submit')).toHaveLength(promptHooksBeforeWake);
+
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length === 2);
+    const stop1 = t.hooks.filter((h) => h.event === 'stop')[1];
+    // Must NOT set stop_hook_active (goesOn = false!)
+    expect(stop1?.payload.stop_hook_active).toBe(false);
+    expect(idleCount).toBeGreaterThanOrEqual(1);
+
+    // Zero fake user rows live in AgyChat (only the 1 real human message)!
+    await t.chat.readNow();
+    expect(t.chat.items().filter((i) => i.kind === 'user').map((i) => (i.kind === 'user' ? i.text : ''))).toEqual(['Привет']);
+
+    // Zero fake user rows after full journal replay from scratch!
+    const replayed = new AgyChat({
+      file: 'agy:replayed',
+      journal: t.spec.journal,
+      cwd: t.dir,
+      onOps: () => undefined,
+      files: () => [],
+    });
+    await replayed.start();
+    try {
+      await replayed.readNow();
+      expect(replayed.items().some((i) => i.kind === 'text')).toBe(true);
+      expect(replayed.items().filter((i) => i.kind === 'user').map((i) => (i.kind === 'user' ? i.text : ''))).toEqual(['Привет']);
+    } finally {
+      replayed.stop();
+    }
+
+    // 2) Guard: open legacy TUI defers with tui_open and NEVER closes the TUI
+    t.s.terminalAttached();
+    await until(() => t.host.tuiOpen && t.s.terminalOpen());
+    expect(await t.s.deliverSystemWake('<qed-subagent-wake>while-tui</qed-subagent-wake>')).toEqual({
+      status: 'deferred',
+      reason: 'tui_open',
+    });
+    expect(t.s.terminalOpen()).toBe(true);
+    // Returning from TUI notifies onParentIdleForWake
+    const idleBeforeReturn = idleCount;
+    t.s.terminalDetached();
+    await until(() => !t.s.terminalOpen() && idleCount > idleBeforeReturn);
+
+    // 3) Guard: open ask_question defers with open_ask and never absorbs the ask
+    const stopsBeforeAsk = t.hooks.filter((h) => h.event === 'stop').length;
+    await t.s.send('ask: color', []);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length > stopsBeforeAsk);
+    await t.chat.readNow();
+    expect(t.s.hasOpenAsk()).toBe(true);
+    expect(await t.s.deliverSystemWake('<qed-subagent-wake>while-ask</qed-subagent-wake>')).toEqual({
+      status: 'deferred',
+      reason: 'open_ask',
+    });
+    expect(t.s.hasOpenAsk()).toBe(true);
+    const openAskCard = t.chat.conversation().openAsk();
+    expect(openAskCard?.ask).toBeTruthy();
+    const stopsBeforeAns = t.hooks.filter((h) => h.event === 'stop').length;
+    await t.s.answer(openAskCard!.ask!, { 'Which color?': 'Blue' });
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length > stopsBeforeAns);
+    await t.chat.readNow();
+    expect(t.s.hasOpenAsk()).toBe(false);
+
+    // 4) Guard: limit sleep defers with limit_sleep and notifies onParentIdleForWake on wake without calling goOn
+    asleep = true;
+    const promptsBeforeSleep = t.prompts().length;
+    expect(await t.s.deliverSystemWake('<qed-subagent-wake>while-limit</qed-subagent-wake>')).toEqual({
+      status: 'deferred',
+      reason: 'limit_sleep',
+    });
+    const idleBeforeWake = idleCount;
+    asleep = false;
+    wakeGateFn?.();
+    await until(() => idleCount > idleBeforeWake);
+    // Limit wake notified idle coordinator instead of launching a goOn prompt
+    expect(t.prompts().length).toBe(promptsBeforeSleep);
+
+    // 5) Piggybacking onto simultaneous human send: includes <qed-subagent-wake> in <qed-context> without polluting visible user row
+    let piggyAccepted = false;
+    let piggySkipped = false;
+    const stopsBeforePiggy = t.hooks.filter((h) => h.event === 'stop').length;
+    await t.s.send('Разбери итог', [], {
+      systemWakeContext: '<qed-subagent-wake>piggy-agy-event</qed-subagent-wake>',
+      onAccepted: () => { piggyAccepted = true; },
+      onWakeSkipped: () => { piggySkipped = true; },
+    });
+    expect(piggyAccepted).toBe(true);
+    expect(piggySkipped).toBe(false);
+    await until(() => t.hooks.filter((h) => h.event === 'stop').length > stopsBeforePiggy);
+    const lastPrompt = t.prompts().at(-1)!;
+    expect(JSON.stringify(lastPrompt)).toContain('piggy-agy-event');
+    expect(JSON.stringify(lastPrompt)).toContain('Разбери итог');
+    await t.chat.readNow();
+    const userTexts = t.chat.items().filter((i) => i.kind === 'user').map((i) => (i.kind === 'user' ? i.text : ''));
+    expect(userTexts.at(-1)).toBe('Разбери итог');
+    expect(userTexts.join('\n')).not.toContain('piggy-agy-event');
+  });
 });

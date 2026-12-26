@@ -51,14 +51,28 @@ export interface AgentHost {
   hasRunningSubagents?(id: string): boolean;
   /** User submitted a message directly in the native terminal (outside board `sendChat`), T-390. */
   onTerminalUserInput?(id: string): void;
+  /** Parent session became idle and eligible to receive queued subagent mailbox wake events (T-391). */
+  onParentIdleForWake?(id: string): void;
+  /** Hidden system wake turn started on this session (T-391: never treat as human action). */
+  onSystemWakeStarted?(id: string): void;
 }
 
-/** Optional delivery callbacks for `AgentDriver.send` (T-390). */
+/** Result of attempting to deliver a hidden system wake into an idle driven session (T-391). */
+export type SystemWakeResult =
+  | { status: 'delivered'; turnId?: string; threadId?: string }
+  | { status: 'deferred'; reason: 'busy' | 'open_ask' | 'limit_sleep' | 'tui_open' | 'not_ready' | 'rewinding' }
+  | { status: 'failed'; error: string };
+
+/** Optional delivery callbacks for `AgentDriver.send` (T-390, T-391). */
 export interface DriverSendOptions {
   /** Called once the harness explicitly confirmed accepting the message (without waiting for turn end). */
   onAccepted?: () => void;
   /** Reject the promise if delivery was explicitly refused or failed instead of resolving silently. */
   strictDelivery?: boolean;
+  /** Hidden QED system wake payload piggybacked onto this human turn (bypasses prepareOutgoing and chat UI, T-391). */
+  systemWakeContext?: string;
+  /** Called if `systemWakeContext` could not be piggybacked (e.g. `turn/steer` or transient inject error) so the mailbox rolls it back without blocking human input. */
+  onWakeSkipped?: () => void;
 }
 
 /** What a conversation of a driven agent is started or gone on with (`AgentDriver.spawn`). */
@@ -135,6 +149,8 @@ export interface AgentDriver {
   waitReady?(id: string, timeoutMs?: number): Promise<void>;
   /** A message of the person (`images` — paths of saved pictures): a turn, or into the turn running. */
   send(id: string, text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void>;
+  /** Delivers a hidden system wake payload (subagent mailbox events) without creating a fake user message or triggering `stop_hook_active` (T-391). */
+  deliverSystemWake?(id: string, payload: string): Promise<SystemWakeResult>;
   /** Esc: the turn running stops. */
   interrupt(id: string): Promise<void>;
   /** The answer to its question `ask` from the chat; false — it waits for it no more. */

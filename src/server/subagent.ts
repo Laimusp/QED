@@ -12,6 +12,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { takeChildHook } from '../shared/subagent-hook.js';
 import {
   AGY_EFFORTS,
+  DEFAULT_SUBAGENT_WAKE_POLICY,
   SUBAGENT_DEPTH_MAX,
   SUBAGENT_PER_PARENT_MAX,
   SUBAGENT_PROMPT_MAX,
@@ -25,7 +26,9 @@ import {
   isModelValue,
   isProfileLevel,
   isSubagentAccessLevel,
+  isSubagentPhase,
   isSubagentProgram,
+  isSubagentWakePolicy,
   isThinkLevel,
   narrowSubagentAccess,
   profileAgent,
@@ -54,11 +57,16 @@ import {
   type SessionInfo,
   type SessionPermission,
   type SubagentAccessLevel,
+  type SubagentDeliveryMode,
+  type SubagentEventKind,
+  type SubagentParentMessageKind,
   type SubagentPermission,
+  type SubagentPhase,
   type SubagentProgram,
   type SubagentStartResponse,
   type SubagentStatus,
   type SubagentWaitResponse,
+  type SubagentWakePolicy,
   type ThinkLevel,
 } from '../shared/api.js';
 import { AGENT_LABEL, modelLabel, oneLine, profileLevelLabel, shorten } from '../shared/labels.js';
@@ -81,6 +89,15 @@ import type { ProfileEnv } from './sessionenv.js';
 import { launchAgentUnavailable, readSettings } from './settings.js';
 import { cwdIsWorktree, loadTask } from './state.js';
 import { SubagentStore, type PersistedSubagent } from './subagent-store.js';
+import {
+  MAILBOX_COALESCE_DEFAULT_MS,
+  MAILBOX_RETRY_BASE_MS,
+  MAILBOX_URGENT_COALESCE_MS,
+  SubagentMailbox,
+  formatMailboxWakeEnvelope,
+  type EnqueueMailboxEventInput,
+  type MarkChildDeliveredOptions,
+} from './subagent-mailbox.js';
 
 /** Default long-poll slice for `GET /api/sessions/subagent/:id/wait` (ms). */
 export const WAIT_SLICE_DEFAULT_MS = 25_000;
@@ -103,6 +120,12 @@ const DESC_MAX = 160;
 /** Max characters of a final answer projected into `ChatAgent.result`. */
 const AGENT_RESULT_MAX = 100_000;
 
+/** Default max consecutive transient wake delivery retries before marking events exhausted (P0-2). */
+export const MAX_WAKE_RETRIES = 8;
+/** Default retry delay (ms) for retrying failed mailbox disk writes (P0-3, P0-4). */
+const DISK_RETRY_MS = 1_000;
+const MAX_DISK_RETRIES = 12;
+
 /** Configurable timings for unit tests (`SubagentManager.setTimings`). */
 export interface SubagentTimings {
   startTimeoutMs: number;
@@ -111,6 +134,11 @@ export interface SubagentTimings {
   abortCancelGraceMs: number;
   promptReadyWaitMs: number;
   promptSettleMs: number;
+  wakeCoalesceMs: number;
+  urgentCoalesceMs: number;
+  wakeRetryBaseMs: number;
+  maxWakeRetries: number;
+  diskRetryMs: number;
 }
 
 /** Claude Code's `~/.claude.json` config path (honors `CLAUDE_CONFIG_DIR` and test isolation `QED_CLAUDE_HOME`). */
@@ -311,6 +339,13 @@ export { subagentClaudeSettings } from './sessions.js';
 export interface KeptSubagent {
   startedMs: number;
   status: SubagentStatus;
+  /** T-391: internal lifecycle phase (`waiting_children`, `waiting_parent`, `finalizing`, etc.) */
+  phase?: SubagentPhase;
+  wakePolicy?: SubagentWakePolicy;
+  waveId?: string;
+  turnGen?: number;
+  pendingQuestion?: { kind: 'question' | 'blocker'; message: string; at: string };
+  pendingFinalAnswer?: string;
   readOnly: boolean;
   /** T-393: three-level access mode (`full`, `read-only`, `sandbox`); absent on pre-T-393 metadata (fails closed to `sandbox` if `readOnly`). */
   accessLevel?: SubagentAccessLevel;
@@ -328,8 +363,15 @@ export function isKeptSubagent(value: unknown): value is KeptSubagent {
   if (!value || typeof value !== 'object') return false;
   const s = value as Partial<KeptSubagent>;
   const stop = s.pendingStop;
+  const pq = s.pendingQuestion;
   return Number.isFinite(s.startedMs) && typeof s.readOnly === 'boolean' && typeof s.startedSeen === 'boolean' &&
     (s.accessLevel === undefined || isSubagentAccessLevel(s.accessLevel)) &&
+    (s.phase === undefined || isSubagentPhase(s.phase)) &&
+    (s.wakePolicy === undefined || isSubagentWakePolicy(s.wakePolicy)) &&
+    (s.waveId === undefined || typeof s.waveId === 'string') &&
+    (s.turnGen === undefined || (Number.isSafeInteger(s.turnGen) && s.turnGen >= 1)) &&
+    (s.pendingFinalAnswer === undefined || typeof s.pendingFinalAnswer === 'string') &&
+    (pq === undefined || (!!pq && (pq.kind === 'question' || pq.kind === 'blocker') && typeof pq.message === 'string' && typeof pq.at === 'string')) &&
     !!s.status && ['running', 'needs_input', 'done', 'interrupted', 'failed', 'stopped'].includes(s.status) &&
     [s.pendingPrompt, s.pendingAgyAnswer, s.result, s.error, s.requestId].every((v) => v === undefined || typeof v === 'string') &&
     (s.toolUses === undefined || (Array.isArray(s.toolUses) && s.toolUses.every((v) => typeof v === 'string'))) &&
@@ -340,6 +382,50 @@ export interface SubagentSendResult {
   outcome: 'steered' | 'queued' | 'continued' | 'needs_input' | 'finished';
   wait: SubagentWaitResponse;
   note?: string;
+}
+
+export interface SubagentReadResult {
+  session_id: string;
+  agent: SubagentProgram;
+  status: SubagentStatus;
+  phase: SubagentPhase;
+  model?: string;
+  description?: string;
+  steps?: number;
+  last?: string;
+  duration_ms?: number;
+  usage?: ChatUsage;
+  error?: string;
+  pending_question?: { kind: 'question' | 'blocker'; message: string; at: string };
+  files?: ChatFile[];
+  total_chars: number;
+  offset: number;
+  returned_chars: number;
+  has_more: boolean;
+  text: string;
+}
+
+export interface SubagentStopResult {
+  session_id: string;
+  agent: SubagentProgram;
+  status: SubagentStatus;
+  already_finished: boolean;
+  reason: string;
+}
+
+export interface SubagentReplyResult {
+  event_id: string;
+  seq: number;
+  parent_session: string;
+  kind: SubagentParentMessageKind;
+  wait_reply: boolean;
+}
+
+export interface ClaimedUserTurnWake {
+  eventIds: string[];
+  envelope: string;
+  confirm(): void;
+  rollback(): void;
 }
 
 type DeferredChildTurnEnd =
@@ -370,8 +456,27 @@ interface SubagentRun {
   endedIso?: string;
   endedMs?: number;
   status: SubagentStatus;
-  /** T-349: status before entering `needs_input`, restored if a terminal window closes while idle */
+  /** T-391: internal assignment lifecycle phase separating model turn end from assignment completion. */
+  phase: SubagentPhase;
+  /** T-391: event wake policy (`barrier` default for detached starts, `each`, or `manual`). */
+  wakePolicy: SubagentWakePolicy;
+  /** T-391: parent wave identifier grouping barrier children launched within the same parent turn. */
+  waveId?: string;
+  /** T-391: monotonically incremented per turn of this child for idempotent mailbox event keys. */
+  turnGen: number;
+  /** T-391: upward question/blocker registered via `reply_to_parent`; when `waitReply` is true, turn end enters `waiting_parent`. */
+  pendingQuestion?: { kind: 'question' | 'blocker'; message: string; at: string; waitReply: boolean };
+  /** T-391: answer held while an intermediate child (`depth >= 1`) waits on its own descendants (`waiting_children`). */
+  pendingFinalAnswer?: string;
+  /** T-391 (P1-8): true when an event-driven intermediate child must run a synthesis turn after its own children finish. */
+  needsChildSynthesis?: boolean;
+  /** T-391 (P0-2): non-empty when wake delivery to this intermediate child exhausted all retries. */
+  wakeExhaustedError?: string;
+  /** T-391: true when the parent itself explicitly called `stop_agent` (suppress redundant self-wake). */
+  stoppedByParent?: boolean;
+  /** T-349: status and phase before entering `needs_input`, restored if a terminal window closes while idle */
   statusBeforeInput?: SubagentStatus;
+  phaseBeforeInput?: SubagentPhase;
   /** T-349: redacted permission waiting for owner confirmation while `status === 'needs_input'` */
   permission?: SubagentPermission;
   /** T-349: short redacted reason when `status === 'needs_input'` without a structured permission */
@@ -625,6 +730,30 @@ export class SubagentManager {
   private readonly launching = new Map<string, Promise<{ status: number; body: SubagentStartResponse }>>();
   private readonly opening = new Set<Promise<void>>();
   private readonly store: SubagentStore;
+  readonly mailbox: SubagentMailbox;
+  private readonly parentWaves = new Map<string, { id: string; seq: number; sealed: boolean }>();
+  private readonly wakeTimers = new Map<string, { timer: NodeJS.Timeout; urgent: boolean }>();
+  private readonly deliveringParents = new Set<string>();
+  private readonly wakeRetryAttempts = new Map<string, number>();
+  /** T-391 (P0-3): mailbox enqueues whose disk write failed and are scheduled for retry while `run.phase === 'finalizing'`. */
+  private readonly pendingEnqueues = new Map<
+    string,
+    { input: EnqueueMailboxEventInput; runId: string; finalStatus: SubagentStatus; attempts: number }
+  >();
+  /** T-391 (P0-4): post-driver `markDelivered`/`requeue` disk writes scheduled for retry without re-invoking the parent LLM. */
+  private readonly pendingDiskOps = new Map<
+    string,
+    Array<{
+      op: 'delivered' | 'requeue';
+      eventIds: string[];
+      meta?: { turnId?: string; threadId?: string };
+      lastError?: string;
+      attempts: number;
+    }>
+  >();
+  /** T-391 (P0-4): event IDs already accepted by the parent driver while disk `markDelivered` is retrying. */
+  private readonly deliveredInMemory = new Map<string, Set<string>>();
+  private readonly diskRetryTimers = new Map<string, NodeJS.Timeout>();
   private closing: 'restart' | 'stop' | undefined;
 
   get restarting(): boolean {
@@ -666,13 +795,505 @@ export class SubagentManager {
     abortCancelGraceMs: ABORT_CANCEL_GRACE_MS,
     promptReadyWaitMs: PROMPT_READY_WAIT_MS,
     promptSettleMs: PROMPT_SETTLE_MS,
+    wakeCoalesceMs: MAILBOX_COALESCE_DEFAULT_MS,
+    urgentCoalesceMs: MAILBOX_URGENT_COALESCE_MS,
+    wakeRetryBaseMs: MAILBOX_RETRY_BASE_MS,
+    maxWakeRetries: MAX_WAKE_RETRIES,
+    diskRetryMs: DISK_RETRY_MS,
   };
   private promptReadyOverridden = false;
 
   constructor(private readonly app: App) {
     this.store = new SubagentStore(app.settingsFile, (l) => app.log(l));
+    this.mailbox = new SubagentMailbox(app.settingsFile, { log: (l) => app.log(l) });
     this.onOpsBound = (session: string) => this.onChildChatOps(session);
     this.app.chat.on('ops', this.onOpsBound);
+  }
+
+  /**
+   * True when `parentId` uses non-blocking event-driven subagent delivery (T-391):
+   * enabled for Antigravity and Codex unless `subagent_delivery === 'wait'` in board settings.
+   * Claude Code remains on the compatible interruptible `wait_agent` flow from T-390.
+   */
+  isEventDrivenParent(parentId: string): boolean {
+    const owner = this.app.sessions.resolve(parentId);
+    const info = this.app.sessions.get(owner);
+    if (!info) return false;
+    const engine = agentOf(info);
+    if (engine !== 'antigravity' && engine !== 'codex') return false;
+    if (readSettings(this.app.settingsFile).subagent_delivery === 'wait') return false;
+    const driver = this.app.agents.of(info);
+    return !!driver?.deliverSystemWake && driver.has(owner);
+  }
+
+  /** True when `parentId` has any pending failed-disk enqueue or requeue obligation (P0-3, P0-4). */
+  private hasPendingEnqueueFor(owner: string): boolean {
+    for (const item of this.pendingEnqueues.values()) {
+      if (item.input.parentId === owner) return true;
+    }
+    return false;
+  }
+
+  private hasPendingRequeueFor(owner: string): boolean {
+    const ops = this.pendingDiskOps.get(owner);
+    return !!ops?.some((o) => o.op === 'requeue');
+  }
+
+  private noteDeliveredInMemory(owner: string, eventIds: readonly string[]): void {
+    let set = this.deliveredInMemory.get(owner);
+    if (!set) {
+      set = new Set();
+      this.deliveredInMemory.set(owner, set);
+    }
+    for (const id of eventIds) set.add(id);
+  }
+
+  private dropDeliveredInMemory(owner: string, eventIds: readonly string[]): void {
+    const set = this.deliveredInMemory.get(owner);
+    if (!set) return;
+    for (const id of eventIds) set.delete(id);
+    if (!set.size) this.deliveredInMemory.delete(owner);
+  }
+
+  private recordDiskOp(
+    owner: string,
+    op: 'delivered' | 'requeue',
+    eventIds: readonly string[],
+    opts?: { meta?: { turnId?: string; threadId?: string }; lastError?: string },
+  ): void {
+    if (!eventIds.length) return;
+    if (op === 'delivered') this.noteDeliveredInMemory(owner, eventIds);
+    const list = this.pendingDiskOps.get(owner) ?? [];
+    list.push({ op, eventIds: [...eventIds], ...(opts?.meta ? { meta: opts.meta } : {}), ...(opts?.lastError ? { lastError: opts.lastError } : {}), attempts: 0 });
+    this.pendingDiskOps.set(owner, list);
+    this.scheduleDiskRetry(owner);
+  }
+
+  private scheduleDiskRetry(owner: string): void {
+    if (this.closing === 'stop' || this.diskRetryTimers.has(owner)) return;
+    const timer = setTimeout(() => {
+      this.diskRetryTimers.delete(owner);
+      this.flushDiskRetries(owner);
+    }, Math.max(10, this.timings.diskRetryMs));
+    timer.unref?.();
+    this.diskRetryTimers.set(owner, timer);
+  }
+
+  private flushDiskRetries(owner: string): void {
+    if (this.closing === 'stop') return;
+    let moreNeeded = false;
+    let shouldWake = false;
+
+    // 1. Retry pending post-driver `markDelivered` / `requeue` disk writes (P0-4).
+    const ops = this.pendingDiskOps.get(owner);
+    if (ops?.length) {
+      const remaining: typeof ops = [];
+      for (const item of ops) {
+        try {
+          if (item.op === 'delivered') {
+            this.mailbox.markDelivered(owner, item.eventIds, item.meta);
+            this.dropDeliveredInMemory(owner, item.eventIds);
+          } else {
+            this.mailbox.requeue(owner, item.eventIds, item.lastError);
+            shouldWake = true;
+          }
+        } catch {
+          item.attempts++;
+          if (item.attempts < MAX_DISK_RETRIES) {
+            remaining.push(item);
+            moreNeeded = true;
+          } else if (item.op === 'delivered') {
+            this.app.log(`почтовый ящик субагентов ${owner}: не удалось подтвердить доставку на диске после ${MAX_DISK_RETRIES} попыток`);
+          } else {
+            this.app.log(`почтовый ящик субагентов ${owner}: не удалось вернуть событие в очередь после ${MAX_DISK_RETRIES} попыток`);
+          }
+        }
+      }
+      if (remaining.length) this.pendingDiskOps.set(owner, remaining);
+      else this.pendingDiskOps.delete(owner);
+    }
+
+    // 2. Retry pending child completion enqueues whose initial disk write failed (P0-3).
+    for (const [key, item] of [...this.pendingEnqueues]) {
+      if (item.input.parentId !== owner) continue;
+      try {
+        this.mailbox.enqueue(item.input);
+        this.pendingEnqueues.delete(key);
+        const run = this.runs.get(item.runId);
+        if (run && run.phase === 'finalizing') {
+          run.phase = item.finalStatus;
+          this.syncParent(run, { persist: true });
+        }
+        shouldWake = true;
+      } catch {
+        item.attempts++;
+        if (item.attempts < MAX_DISK_RETRIES) {
+          moreNeeded = true;
+        } else {
+          this.pendingEnqueues.delete(key);
+          const run = this.runs.get(item.runId);
+          if (run && run.phase === 'finalizing') {
+            run.phase = item.finalStatus;
+            this.syncParent(run, { persist: true });
+          }
+          this.app.log(`почтовый ящик субагентов ${owner}: событие ${key} не записано на диск после ${MAX_DISK_RETRIES} попыток (отчёт доступен через read_agent)`);
+        }
+      }
+    }
+
+    this.app.syncParentSubagentState(owner);
+    if (shouldWake && !this.closing) this.scheduleWake(owner);
+    if (moreNeeded) this.scheduleDiskRetry(owner);
+  }
+
+  /** True when `parentId` has undelivered wake-eligible mailbox events, pending disk obligations, or an in-flight wake delivery (T-391). */
+  hasPendingWake(parentId: string): boolean {
+    const owner = this.app.sessions.resolve(parentId);
+    if (!this.isEventDrivenParent(owner)) return false;
+    return (
+      this.deliveringParents.has(owner) ||
+      this.hasPendingEnqueueFor(owner) ||
+      this.hasPendingRequeueFor(owner) ||
+      this.mailbox.hasPendingWake(owner, this.deliveredInMemory.get(owner))
+    );
+  }
+
+  /** Applies live switching of `subagent_delivery` (`events <-> wait`) across active parent sessions (T-391, P1-22). */
+  onDeliveryModeChanged(mode: SubagentDeliveryMode): void {
+    const parents = new Set<string>();
+    for (const r of this.runs.values()) parents.add(r.parent);
+    for (const s of this.app.sessions.list()) {
+      if (s.exit_code === undefined) parents.add(s.session_id);
+    }
+    for (const pid of parents) {
+      if (mode === 'wait') {
+        this.cancelWakeTimer(pid);
+        this.app.syncParentSubagentState(pid);
+        const parentRun = this.runs.get(pid);
+        if (parentRun?.phase === 'waiting_children' && this.activeCount(pid) === 0 && !this.deliveringParents.has(pid)) {
+          const ans = parentRun.pendingFinalAnswer ?? '';
+          delete parentRun.pendingFinalAnswer;
+          delete parentRun.needsChildSynthesis;
+          this.finishRun(parentRun, 'done', ans);
+        }
+      } else {
+        if (this.isEventDrivenParent(pid)) {
+          try {
+            this.mailbox.clearExhausted(pid);
+          } catch {
+            /* logged */
+          }
+          this.wakeRetryAttempts.delete(pid);
+          this.app.syncParentSubagentState(pid);
+          if (this.hasPendingWake(pid)) this.scheduleWake(pid);
+        }
+      }
+    }
+  }
+
+  /** Called when an agent's limit sleep gate wakes (reset / manual wake / setting off) to resume queued wakes (T-391, P1-14). */
+  onAgentLimitWoke(agent: 'codex' | 'antigravity'): void {
+    if (this.closing) return;
+    for (const s of this.app.sessions.list()) {
+      if (s.exit_code !== undefined || agentOf(s) !== agent) continue;
+      if (!this.isEventDrivenParent(s.session_id)) continue;
+      try {
+        this.mailbox.clearExhausted(s.session_id);
+      } catch {
+        /* logged */
+      }
+      this.wakeRetryAttempts.delete(s.session_id);
+      if (this.hasPendingWake(s.session_id)) {
+        this.app.syncParentSubagentState(s.session_id);
+        this.scheduleWake(s.session_id);
+      }
+    }
+  }
+
+  /** Seals the parent's current barrier wave when a new human turn or wake turn begins (idempotent, T-391, P1-6). */
+  onParentHumanTurnStarted(parentId: string): void {
+    const owner = this.app.sessions.resolve(parentId);
+    this.markParentTurnBoundary(owner);
+    this.wakeRetryAttempts.delete(owner);
+    try {
+      this.mailbox.clearExhausted(owner);
+    } catch {
+      /* logged */
+    }
+  }
+
+  /** Called when a parent driver becomes idle, clears an open ask, exits limit sleep/TUI, or reconnects after restart (T-391). */
+  onParentIdleForWake(parentId: string): void {
+    if (this.closing) return;
+    const owner = this.app.sessions.resolve(parentId);
+    const parentRun = this.runs.get(owner);
+    if (
+      parentRun &&
+      parentRun.phase === 'waiting_children' &&
+      this.activeCount(owner) === 0 &&
+      !this.hasPendingWake(owner) &&
+      !this.deliveringParents.has(owner)
+    ) {
+      if (parentRun.wakeExhaustedError) {
+        const err = parentRun.wakeExhaustedError;
+        delete parentRun.wakeExhaustedError;
+        delete parentRun.pendingFinalAnswer;
+        delete parentRun.needsChildSynthesis;
+        this.finishRun(parentRun, 'failed', '', err);
+        return;
+      }
+      if (!this.isEventDrivenParent(owner) || !parentRun.needsChildSynthesis) {
+        const ans = parentRun.pendingFinalAnswer ?? '';
+        delete parentRun.pendingFinalAnswer;
+        delete parentRun.needsChildSynthesis;
+        this.finishRun(parentRun, 'done', ans);
+        return;
+      }
+    }
+    if (this.isEventDrivenParent(owner) && this.hasPendingWake(owner)) {
+      this.scheduleWake(owner);
+    }
+  }
+
+  /**
+   * Claims ready `queued` wake events to piggyback onto a simultaneous human message (priority always goes to the human, T-391).
+   * Returns null if no wake events are currently ready for `parentId`.
+   */
+  claimWakeForUserTurn(parentId: string): ClaimedUserTurnWake | null {
+    if (this.closing) return null;
+    const owner = this.app.sessions.resolve(parentId);
+    if (!this.isEventDrivenParent(owner) || this.deliveringParents.has(owner)) return null;
+    const activeWaves = this.activeBarrierWavesOf(owner);
+    let claimed;
+    try {
+      claimed = this.mailbox.claimForUserTurn(owner, activeWaves, this.runningCount(owner));
+    } catch {
+      return null;
+    }
+    if (!claimed) return null;
+    this.cancelWakeTimer(owner);
+    const eventIds = claimed.events.map((e) => e.id);
+    let settled = false;
+    return {
+      eventIds,
+      envelope: claimed.envelope,
+      confirm: () => {
+        if (settled) return;
+        settled = true;
+        this.wakeRetryAttempts.delete(owner);
+        try {
+          this.mailbox.markDelivered(owner, eventIds);
+        } catch {
+          // Driver already accepted this human+wake turn: retry confirming on disk without re-sending to LLM (P0-4).
+          this.recordDiskOp(owner, 'delivered', eventIds);
+        }
+        this.markParentTurnBoundary(owner);
+        this.app.syncParentSubagentState(owner);
+        if (this.hasPendingWake(owner)) this.scheduleWake(owner);
+      },
+      rollback: () => {
+        if (settled) return;
+        settled = true;
+        try {
+          this.mailbox.requeue(owner, eventIds);
+        } catch {
+          this.recordDiskOp(owner, 'requeue', eventIds);
+        }
+        this.app.syncParentSubagentState(owner);
+        this.scheduleWake(owner);
+      },
+    };
+  }
+
+  /** Latest known `turnGen` of `childId` (for scoped event acknowledgment, P1-2). */
+  turnGenOf(childId: string): number | undefined {
+    const sid = this.app.sessions.resolve(childId);
+    return this.runs.get(sid)?.turnGen ?? this.store.getChild(sid)?.turn_gen;
+  }
+
+  /** Marks matching undelivered mailbox events for `childId` as delivered when explicitly consumed by `wait_agent`/`read_agent` (T-391, P1-1, P1-2). */
+  acknowledgeChildEvents(parentId: string, childId: string, opts: MarkChildDeliveredOptions = {}): void {
+    const owner = this.app.sessions.resolve(parentId);
+    const sid = this.app.sessions.resolve(childId);
+    const scoped: MarkChildDeliveredOptions =
+      opts.turnGen !== undefined ? opts : { ...opts, ...(this.turnGenOf(sid) !== undefined ? { turnGen: this.turnGenOf(sid) } : {}) };
+    try {
+      const count = this.mailbox.markChildDelivered(owner, sid, scoped);
+      if (count > 0) this.app.syncParentSubagentState(owner);
+    } catch {
+      /* logged by mailbox */
+    }
+  }
+
+  /** MCP `read_agent`: returns paginated full report (including >100k persisted reports, P1-19), status/phase, pending question and verified files (T-391). */
+  readChild(parentId: string, childId: string, opts: { offset?: number; maxChars?: number } = {}): SubagentReadResult {
+    const owner = this.app.sessions.resolve(parentId);
+    const sid = this.app.sessions.resolve(childId);
+    const wait = this.statusOrPersisted(sid, owner);
+    const run = this.runs.get(sid);
+    const rec = run ? null : this.store.getChild(sid);
+    const phase: SubagentPhase = run ? run.phase : wait.phase ?? wait.status;
+    let full = run ? run.result : wait.result || '';
+    if (!run && rec?.full_result_chars && rec.full_result_chars > full.length) {
+      const persistedFull = this.store.readFullReport(sid);
+      if (persistedFull !== null) full = persistedFull;
+    }
+    if (!full && run && this.app.pty.isLive(sid)) {
+      full = latestTextSince(this.app.chat.items(sid), run.turnItemFloor);
+    }
+    const maxChars = Math.min(Math.max(500, Math.floor(opts.maxChars ?? 32_000)), 120_000);
+    const offset = Math.min(Math.max(0, Math.floor(opts.offset ?? 0)), full.length);
+    const slice = full.slice(offset, offset + maxChars);
+    // Reading a settled or `waiting_parent` child acknowledges its matching queued mailbox events (all policies, preventing redundant wakes, P1-1).
+    const turnGen = run?.turnGen ?? rec?.turn_gen;
+    if (!isActiveSubagentStatus(wait.status)) {
+      this.acknowledgeChildEvents(owner, sid, { ...(turnGen ? { turnGen } : {}) });
+    } else if (phase === 'waiting_parent') {
+      this.acknowledgeChildEvents(owner, sid, {
+        kinds: ['question', 'blocker', 'update'],
+        ...(turnGen ? { turnGen } : {}),
+      });
+    }
+    return {
+      session_id: wait.session_id,
+      agent: wait.agent,
+      status: wait.status,
+      phase,
+      ...(wait.model ? { model: wait.model } : {}),
+      ...(wait.description ? { description: wait.description } : {}),
+      ...(wait.steps !== undefined ? { steps: wait.steps } : {}),
+      ...(wait.last ? { last: wait.last } : {}),
+      ...(wait.duration_ms !== undefined ? { duration_ms: wait.duration_ms } : {}),
+      ...(wait.usage ? { usage: wait.usage } : {}),
+      ...(wait.error ? { error: wait.error } : {}),
+      ...(wait.pending_question ? { pending_question: wait.pending_question } : {}),
+      ...(wait.files?.length ? { files: wait.files } : {}),
+      total_chars: full.length,
+      offset,
+      returned_chars: slice.length,
+      has_more: offset + slice.length < full.length,
+      text: slice,
+    };
+  }
+
+  /** MCP `stop_agent`: parent explicitly stops an active child subagent, advancing any barrier waiting on it (T-391, P1-7). */
+  stopChild(parentId: string, childId: string, reason?: string): SubagentStopResult {
+    this.checkOpen();
+    const owner = this.app.sessions.resolve(parentId);
+    const sid = this.app.sessions.resolve(childId);
+    const childOwner = this.parentOf(sid);
+    if (!childOwner) throw new HttpError(404, { error: 'субагент не найден — возможно, уже закрыт' });
+    if (childOwner !== owner) throw new HttpError(409, { error: 'этот субагент принадлежит другой родительской сессии' });
+    const run = this.runs.get(sid);
+    const info = this.app.sessions.get(sid);
+    const currentWait = run ? this.waitPayload(run) : this.statusOrPersisted(sid, owner);
+    const agent = run?.agent ?? (info ? subagentProgramOf(info) : currentWait.agent);
+    const why = reason?.trim() || 'остановлен родителем через stop_agent';
+    const alreadyFinished = !run || (!isActiveSubagentStatus(run.status) && run.phase !== 'waiting_parent' && run.phase !== 'waiting_children');
+    if (alreadyFinished) {
+      // P1-7: preserve unread results and actual terminal status when the child already finished before `stop_agent`.
+      return {
+        session_id: sid,
+        agent,
+        status: currentWait.status,
+        already_finished: true,
+        reason: why,
+      };
+    }
+    run.stoppedByParent = true;
+    try {
+      this.cancel(sid, why);
+    } catch (e) {
+      if (!(e instanceof HttpError && e.status === 404)) throw e;
+    }
+    this.acknowledgeChildEvents(owner, sid, { turnGen: run.turnGen, includeDelivering: false });
+    this.app.syncParentSubagentState(owner);
+    // If stopping this child unblocked a barrier wave of sibling completions, schedule delivery now.
+    this.scheduleWake(owner);
+    return {
+      session_id: sid,
+      agent,
+      status: 'stopped',
+      already_finished: false,
+      reason: why,
+    };
+  }
+
+  /**
+   * MCP `reply_to_parent` (child-only upward channel, T-391):
+   * strictly bound on the server to `childId`'s direct parent (`parent_session`).
+   * `question` / `blocker` (or `waitReply: true`) urgently wakes the parent over barriers;
+   * when `waitReply` is true, the child enters `waiting_parent` (0 tokens) when its turn ends.
+   */
+  replyToParent(
+    childId: string,
+    params: { kind: SubagentParentMessageKind; message: string; waitReply?: boolean; toolUseId?: string },
+  ): SubagentReplyResult {
+    this.checkOpen();
+    const sid = this.app.sessions.resolve(childId);
+    const run = this.runs.get(sid);
+    const info = this.app.sessions.get(sid);
+    const parentId = run?.parent ?? info?.parent_session;
+    if (!parentId) {
+      throw new HttpError(409, { error: 'инструмент reply_to_parent доступен только дочерним субагентам' });
+    }
+    const text = params.message.trim();
+    if (!text) throw new HttpError(400, { error: 'сообщение родителю пустое → передай текст в поле message' });
+    if (text.length > SUBAGENT_PROMPT_MAX) throw new HttpError(400, { error: `сообщение родителю длиннее ${SUBAGENT_PROMPT_MAX} символов` });
+    const waitReply = params.waitReply !== undefined ? params.waitReply : params.kind === 'question' || params.kind === 'blocker';
+    // P1-4: normalize `update` + `waitReply: true` to `question` so mailbox kind and `pendingQuestion` semantics always match.
+    const effectiveKind: SubagentParentMessageKind = params.kind === 'update' && waitReply ? 'question' : params.kind;
+    const urgent = effectiveKind === 'question' || effectiveKind === 'blocker' || waitReply;
+    const at = nowIso();
+    const idempotencyKey = params.toolUseId?.trim()
+      ? `${sid}:reply:${params.toolUseId.trim()}`
+      : `${sid}:reply:${randomUUID()}`;
+    const { event } = this.mailbox.enqueue({
+      idempotencyKey,
+      parentId,
+      childId: sid,
+      waveId: run?.waveId,
+      turnGen: run?.turnGen,
+      kind: effectiveKind,
+      childDesc: run?.description || info?.subagent_desc || 'Субагент',
+      childAgent: run?.agent ?? (info ? subagentProgramOf(info) : 'claude'),
+      childModel: run?.modelLabel,
+      fullText: text,
+      steps: run?.steps,
+      waitReply,
+      wakePolicy: run?.wakePolicy ?? DEFAULT_SUBAGENT_WAKE_POLICY,
+      urgent,
+    });
+    if (run) {
+      if (waitReply || effectiveKind === 'question' || effectiveKind === 'blocker') {
+        run.pendingQuestion = {
+          kind: effectiveKind === 'blocker' ? 'blocker' : 'question',
+          message: text,
+          at,
+          waitReply,
+        };
+        run.last = shorten(oneLine(`${effectiveKind === 'blocker' ? 'блокер' : 'вопрос родителю'}: ${text}`), 120);
+      } else {
+        run.last = shorten(oneLine(text), 120);
+      }
+      this.syncParent(run, { persist: true });
+      if (urgent) {
+        for (const w of [...run.waiters]) w();
+      }
+    } else {
+      this.app.syncParentSubagentState(parentId);
+    }
+    if (urgent) {
+      this.wakeRetryAttempts.delete(parentId);
+      this.scheduleWake(parentId);
+    }
+    return {
+      event_id: event.id,
+      seq: event.seq,
+      parent_session: parentId,
+      kind: effectiveKind,
+      wait_reply: waitReply,
+    };
   }
 
   /** Overrides watchdog/settle timings (tests). */
@@ -899,6 +1520,9 @@ export class SubagentManager {
       ...(typeof rec.agent.steps === 'number' ? { steps: rec.agent.steps } : {}),
       ...(rec.agent.last ? { last: rec.agent.last } : {}),
       ...(status === 'done' && rec.read_only !== true && rec.agent.files?.length ? { files: rec.agent.files } : {}),
+      ...(rec.phase ? { phase: status === 'stopped' && (rec.phase === 'running' || rec.phase === 'waiting_children' || rec.phase === 'waiting_parent' || rec.phase === 'finalizing') ? 'stopped' : rec.phase } : {}),
+      ...(rec.wake_policy ? { wake_policy: rec.wake_policy } : {}),
+      ...(rec.pending_question && rec.phase === 'waiting_parent' ? { pending_question: rec.pending_question } : {}),
     };
   }
 
@@ -993,7 +1617,7 @@ export class SubagentManager {
       clearTimeout(run.abortCancelTimer);
       run.abortCancelTimer = undefined;
     }
-    if (this.restarting || this.branch(run).status !== 'running') return this.waitPayload(run);
+    if (this.restarting || this.branch(run).status !== 'running' || run.phase === 'waiting_parent') return this.waitPayload(run);
     const slice = Number.isFinite(timeoutMs) ? Math.min(Math.max(100, Math.floor(timeoutMs)), WAIT_SLICE_MAX_MS) : WAIT_SLICE_DEFAULT_MS;
     return new Promise<SubagentWaitResponse>((resolve) => {
       let settled = false;
@@ -1017,7 +1641,10 @@ export class SubagentManager {
     if (!r) return;
     return {
       startedMs: r.startedMs,
-      status: r.status, readOnly: r.readOnly, accessLevel: r.accessLevel, startedSeen: r.startedSeen,
+      status: r.status, phase: r.phase, wakePolicy: r.wakePolicy, waveId: r.waveId, turnGen: r.turnGen,
+      ...(r.pendingQuestion ? { pendingQuestion: { kind: r.pendingQuestion.kind, message: r.pendingQuestion.message, at: r.pendingQuestion.at } } : {}),
+      ...(r.pendingFinalAnswer !== undefined ? { pendingFinalAnswer: r.pendingFinalAnswer } : {}),
+      readOnly: r.readOnly, accessLevel: r.accessLevel, startedSeen: r.startedSeen,
       requestId: r.requestId, toolUses: [...r.toolUses],
       pendingPrompt: r.pendingPrompt, pendingStop: r.pendingStop, pendingAgyAnswer: r.pendingAgyAnswer,
       result: r.result, error: r.error,
@@ -1039,10 +1666,62 @@ export class SubagentManager {
 
   /** Register the entire tree before projecting any parent state or waking a pending Stop. */
   adoptAll(children: SessionInfo[], kept: Map<string, KeptSubagent>): void {
+    const recoveredParents = new Set(this.mailbox.recoverAll());
     const restored = children.map((info) => this.restoreRun(info, kept.get(info.session_id)));
+    // Restore active barrier waves so parents restarted mid-turn keep sibling grouping intact (P1-6).
+    for (const run of restored) {
+      if (!run || !run.waveId || run.wakePolicy !== 'barrier' || !isActiveSubagentStatus(run.status)) continue;
+      const m = /^w-(\d+)-/.exec(run.waveId);
+      const seq = m ? Number(m[1]) : 1;
+      const prev = this.parentWaves.get(run.parent);
+      if (!prev || seq >= prev.seq) {
+        this.parentWaves.set(run.parent, { id: run.waveId, seq, sealed: !this.isParentBusy(run.parent) });
+      }
+    }
+    // Reconcile children that finished during the restart gap (between `beginShutdown(true)` and `adoptAll`, P0-6).
+    for (const run of restored) {
+      if (!run) continue;
+      const state = kept.get(run.id);
+      if (
+        !isActiveSubagentStatus(run.status) &&
+        state &&
+        (isActiveSubagentStatus(state.status) || state.phase === 'finalizing') &&
+        this.isEventDrivenParent(run.parent)
+      ) {
+        const kind: SubagentEventKind =
+          run.status === 'done' ? 'completed' : run.status === 'interrupted' ? 'interrupted' : 'failed';
+        const key = `${run.id}:t${run.turnGen}:${kind}`;
+        if (!this.mailbox.hasEventForKey(run.parent, key)) {
+          try {
+            this.mailbox.enqueue({
+              idempotencyKey: key,
+              parentId: run.parent,
+              childId: run.id,
+              waveId: run.waveId,
+              turnGen: run.turnGen,
+              kind,
+              childDesc: run.description,
+              childAgent: run.agent,
+              childModel: run.modelLabel,
+              fullText: run.result,
+              files: run.files?.map((f) => ({ name: f.name, path: f.path })),
+              durationMs: run.endedMs ? Math.max(0, run.endedMs - run.startedMs) : undefined,
+              steps: run.steps,
+              error: run.error,
+              wakePolicy: run.wakePolicy,
+              urgent: false,
+            });
+            recoveredParents.add(run.parent);
+          } catch {
+            /* logged by mailbox */
+          }
+        }
+      }
+    }
     for (const run of restored) if (run) this.syncParent(run, { persist: true });
     for (const run of restored) {
       if (!run || !isActiveSubagentStatus(run.status)) continue;
+      if (run.phase === 'waiting_parent' || run.phase === 'waiting_children') continue;
       const state = kept.get(run.id);
       if (run.agent === 'claude') {
         this.recoverClaudeHook(run.id);
@@ -1059,6 +1738,11 @@ export class SubagentManager {
         this.onAgyTurnEnded(run.id, { status: 'completed', answer: state.pendingAgyAnswer });
       }
     }
+    // Re-sync and schedule pending mailbox wakes that survived the server restart (T-391)
+    for (const pid of recoveredParents) {
+      this.app.syncParentSubagentState(pid);
+      this.scheduleWake(pid);
+    }
   }
 
   adopt(info: SessionInfo): void {
@@ -1071,6 +1755,7 @@ export class SubagentManager {
     const rec = this.store.getChild(info.session_id);
     const saved = rec?.parent === info.parent_session ? rec : undefined;
     const agent = subagentProgramOf(info);
+    const keptPhase = kept?.phase ?? saved?.phase;
     const previous = kept?.status ?? (saved && storedStatus(saved));
     const exited = info.exit_code !== undefined;
     let status: SubagentStatus;
@@ -1078,6 +1763,7 @@ export class SubagentManager {
     else if (exited) status = info.state === 'crashed' ? 'failed' : 'stopped';
     else if (info.state === 'needs_input' || kept?.status === 'needs_input') status = 'needs_input';
     else if (info.state === 'crashed' || info.state === 'limit') status = 'failed';
+    else if (keptPhase === 'waiting_children' || keptPhase === 'waiting_parent') status = 'running';
     else if (info.state === 'waiting' && !kept?.pendingStop && kept?.pendingAgyAnswer === undefined && !kept?.pendingPrompt) status = 'done';
     else status = 'running';
     const active = isActiveSubagentStatus(status);
@@ -1103,6 +1789,11 @@ export class SubagentManager {
       needsInput && !perm
         ? redactPermissionText(info.last_ask || saved?.agent.needs_input_reason || 'требуется подтверждение в чате или терминале субагента')
         : undefined;
+    const restoredPhase: SubagentPhase =
+      status === 'running' && (keptPhase === 'waiting_parent' || keptPhase === 'waiting_children' || keptPhase === 'finalizing')
+        ? keptPhase
+        : status;
+    const restoredPendingQ = kept?.pendingQuestion ?? saved?.pending_question;
     const run: SubagentRun = {
       id: info.session_id,
       parent: info.parent_session,
@@ -1120,6 +1811,14 @@ export class SubagentManager {
       startedMs: kept?.startedMs ?? (Date.parse(saved?.agent.started || info.started) || Date.now()),
       ...(active ? {} : { endedIso: ended, endedMs: Date.parse(ended) || Date.now() }),
       status,
+      phase: restoredPhase,
+      wakePolicy: kept?.wakePolicy ?? saved?.wake_policy ?? (saved?.agent.background ? DEFAULT_SUBAGENT_WAKE_POLICY : 'manual'),
+      ...(kept?.waveId ?? saved?.wave_id ? { waveId: kept?.waveId ?? saved?.wave_id } : {}),
+      turnGen: kept?.turnGen ?? saved?.turn_gen ?? 1,
+      ...(restoredPendingQ && restoredPhase === 'waiting_parent'
+        ? { pendingQuestion: { ...restoredPendingQ, waitReply: true } }
+        : {}),
+      ...(kept?.pendingFinalAnswer !== undefined ? { pendingFinalAnswer: kept.pendingFinalAnswer } : {}),
       ...(needsInput ? { statusBeforeInput: 'running' as const } : {}),
       ...(perm ? { permission: perm } : {}),
       ...(reason ? { needsInputReason: reason } : {}),
@@ -1229,18 +1928,25 @@ export class SubagentManager {
       delete run.pendingPrompt;
       delete run.pendingStop;
       delete run.deferredTurnEnd;
-      if (run.status !== 'running') {
+      delete run.pendingQuestion;
+      delete run.pendingFinalAnswer;
+      if (run.status !== 'running' || run.phase !== 'running') {
+        const wasEnded = run.status !== 'running';
         run.status = 'running';
+        run.phase = 'running';
+        run.turnGen++;
         delete run.statusBeforeInput;
         delete run.permission;
         delete run.needsInputReason;
-        run.startedMs = Date.now();
-        delete run.endedIso;
-        delete run.endedMs;
-        delete run.error;
-        run.turnItemFloor = this.app.chat.items(run.id).length;
-        run.result = '';
-        delete run.files;
+        if (wasEnded) {
+          run.startedMs = Date.now();
+          delete run.endedIso;
+          delete run.endedMs;
+          delete run.error;
+          run.turnItemFloor = this.app.chat.items(run.id).length;
+          run.result = '';
+          delete run.files;
+        }
         this.syncParent(run, { persist: true });
       }
       return;
@@ -1287,7 +1993,7 @@ export class SubagentManager {
       return;
     }
     const answer = outcome.answer.trim() || latestTextSince(this.app.chat.items(id), run.turnItemFloor);
-    this.finishRun(run, 'done', answer);
+    this.completeChildTurn(run, answer);
   }
 
   /** Antigravity main turn ended (`AgySession.turnEnded` / `finishSelfTurn`). */
@@ -1308,22 +2014,22 @@ export class SubagentManager {
     }
     // ACP supplies the answer for this turn. Chat history can include an earlier turn or a pre-tool message.
     const answer = outcome.answer.trim();
-    if (!answer) {
+    if (!answer && !run.pendingQuestion?.waitReply) {
       this.finishRun(run, 'failed', '', 'Antigravity не вернул ответ → повтори запрос.');
       return;
     }
-    if (this.app.attachments.hasGrants(id)) {
+    if (this.app.attachments.hasGrants(id) && !run.pendingQuestion?.waitReply) {
       const seq = ++run.stopSeq;
       run.pendingAgyAnswer = answer;
       void this.app.chat
         .readNow(id)
         .catch(() => undefined)
         .finally(() => {
-          if (run.stopSeq === seq && run.status === 'running') this.finishRun(run, 'done', answer);
+          if (run.stopSeq === seq && run.status === 'running') this.completeChildTurn(run, answer);
         });
       return;
     }
-    this.finishRun(run, 'done', answer);
+    this.completeChildTurn(run, answer);
   }
 
   /** User interrupted a child session with Esc (`App.escStopped`, `App.onChatInterrupted`, `App.permissionAsks`). */
@@ -1363,8 +2069,12 @@ export class SubagentManager {
             info.last_ask || (waitingAsk ? 'субагент ждёт ответ на вопрос' : 'требуется подтверждение в чате или терминале субагента'),
           );
       if (run.status !== 'needs_input' || !sameSubagentPermission(run.permission, nextPerm) || run.needsInputReason !== nextReason) {
-        if (run.status !== 'needs_input') run.statusBeforeInput = run.status;
+        if (run.status !== 'needs_input') {
+          run.statusBeforeInput = run.status;
+          run.phaseBeforeInput = run.phase;
+        }
         run.status = 'needs_input';
+        run.phase = 'needs_input';
         if (nextPerm) run.permission = nextPerm;
         else delete run.permission;
         if (nextReason) run.needsInputReason = nextReason;
@@ -1377,31 +2087,45 @@ export class SubagentManager {
       }
     } else if (info.state === 'running' || info.state === 'background') {
       if (run.status === 'needs_input') {
-        // Resumed mid-turn after confirmation/denial: preserve startedMs and turnItemFloor
+        // Resumed mid-turn after confirmation/denial: preserve startedMs, turnItemFloor, and prior specialized phase
         run.status = 'running';
+        run.phase = run.phaseBeforeInput && run.phaseBeforeInput !== 'needs_input' ? run.phaseBeforeInput : 'running';
         delete run.statusBeforeInput;
+        delete run.phaseBeforeInput;
         delete run.permission;
         delete run.needsInputReason;
         dirty = true;
-      } else if (info.state === 'running' && run.status !== 'running') {
+      } else if (info.state === 'running' && (run.status !== 'running' || run.phase === 'waiting_parent' || run.phase === 'waiting_children')) {
+        const wasEnded = run.status !== 'running';
         run.status = 'running';
-        run.result = '';
-        delete run.files;
+        run.phase = 'running';
+        run.turnGen++;
+        delete run.pendingQuestion;
+        delete run.pendingFinalAnswer;
+        delete run.needsChildSynthesis;
+        delete run.wakeExhaustedError;
         delete run.statusBeforeInput;
+        delete run.phaseBeforeInput;
         delete run.permission;
         delete run.needsInputReason;
-        run.startedMs = Date.now();
-        delete run.endedIso;
-        delete run.endedMs;
-        delete run.error;
-        run.turnItemFloor = this.app.chat.items(run.id).length;
+        if (wasEnded) {
+          run.result = '';
+          delete run.files;
+          run.startedMs = Date.now();
+          delete run.endedIso;
+          delete run.endedMs;
+          delete run.error;
+          run.turnItemFloor = this.app.chat.items(run.id).length;
+        }
         dirty = true;
       }
     } else if (info.state === 'waiting' && run.status === 'needs_input' && openAsks.length === 0) {
-      // Permission/prompt cleared without returning to `running`: restore prior status (never stay stuck in needs_input)
+      // Permission/prompt cleared without returning to `running`: restore prior status & phase (never stay stuck in needs_input)
       const prev = run.statusBeforeInput && run.statusBeforeInput !== 'needs_input' ? run.statusBeforeInput : 'running';
       run.status = prev;
+      run.phase = run.phaseBeforeInput && run.phaseBeforeInput !== 'needs_input' ? run.phaseBeforeInput : prev;
       delete run.statusBeforeInput;
+      delete run.phaseBeforeInput;
       delete run.permission;
       delete run.needsInputReason;
       dirty = true;
@@ -1435,22 +2159,51 @@ export class SubagentManager {
 
   /** Child or parent session was removed (`App.killSession`). */
   onSessionRemoved(id: string): void {
+    this.cancelWakeTimer(id);
+    const diskTimer = this.diskRetryTimers.get(id);
+    if (diskTimer) {
+      clearTimeout(diskTimer);
+      this.diskRetryTimers.delete(id);
+    }
+    this.pendingDiskOps.delete(id);
+    this.deliveredInMemory.delete(id);
+    for (const [k, v] of [...this.pendingEnqueues]) {
+      if (v.input.parentId === id || v.runId === id) this.pendingEnqueues.delete(k);
+    }
+    this.parentWaves.delete(id);
+    this.wakeRetryAttempts.delete(id);
     const run = this.runs.get(id);
     if (run) {
       this.clearRunTimers(run);
       if (isActiveSubagentStatus(run.status)) this.finishRun(run, 'stopped', '', 'субагент закрыт');
       this.runs.delete(id);
     }
+    let removedChild = false;
     for (const [cid, r] of [...this.runs]) {
       if (r.parent !== id) continue;
+      removedChild = true;
       this.clearRunTimers(r);
+      r.stoppedByParent = true;
       if (isActiveSubagentStatus(r.status)) this.finishRun(r, 'stopped', '', 'родительская сессия закрыта');
       this.runs.delete(cid);
+    }
+    if (!this.closing) {
+      this.mailbox.clearParent(id);
+      if (removedChild) this.app.syncParentSubagentState(id);
     }
   }
 
   dispose(): void {
     this.app.chat.off('ops', this.onOpsBound);
+    for (const entry of this.wakeTimers.values()) clearTimeout(entry.timer);
+    this.wakeTimers.clear();
+    for (const t of this.diskRetryTimers.values()) clearTimeout(t);
+    this.diskRetryTimers.clear();
+    this.pendingDiskOps.clear();
+    this.pendingEnqueues.clear();
+    this.deliveredInMemory.clear();
+    this.deliveringParents.clear();
+    this.wakeRetryAttempts.clear();
     for (const run of this.runs.values()) {
       this.clearRunTimers(run);
       run.stopSeq++;
@@ -1495,6 +2248,10 @@ export class SubagentManager {
     if (mode !== undefined && !(AGENT_MODES as readonly string[]).includes(mode)) {
       throw new HttpError(400, { error: `режим разрешений «${mode}» не знаю → один из: ${AGENT_MODES.join(', ')}` });
     }
+    const wakeRaw = typeof raw.wake_policy === 'string' && raw.wake_policy.trim() ? raw.wake_policy.trim() : undefined;
+    if (wakeRaw !== undefined && !isSubagentWakePolicy(wakeRaw)) {
+      throw new HttpError(400, { error: `политику пробуждения «${wakeRaw}» не знаю → укажи barrier, each или manual` });
+    }
     const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
     return {
       parent_session: parent,
@@ -1510,6 +2267,7 @@ export class SubagentManager {
       mode,
       cwd: str(raw.cwd),
       detach: raw.detach === true,
+      wake_policy: wakeRaw,
       role: str(raw.role),
       tool_use_id: str(raw.tool_use_id),
     };
@@ -1674,6 +2432,7 @@ export class SubagentManager {
             ? 'sandbox'
             : 'full';
       const accessLevel = narrowSubagentAccess(savedAccess, subagentAccessFromMode(req.mode));
+      const wakePolicy: SubagentWakePolicy = req.wake_policy ?? (req.detach ? DEFAULT_SUBAGENT_WAKE_POLICY : 'manual');
       run = {
         id,
         parent: info.parent_session!,
@@ -1688,6 +2447,10 @@ export class SubagentManager {
         startedIso: info.started,
         startedMs: Date.now(),
         status: 'running',
+        phase: 'running',
+        wakePolicy,
+        ...(wakePolicy === 'barrier' ? { waveId: this.currentWaveId(info.parent_session!) } : {}),
+        turnGen: (saved?.turn_gen ?? 0) + 1,
         result: '',
         steps: 0,
         turnItemFloor: this.app.chat.items(id).length,
@@ -1704,6 +2467,9 @@ export class SubagentManager {
       delete run.pendingAgyAnswer;
       delete run.pendingStop;
       delete run.deferredTurnEnd;
+      delete run.pendingQuestion;
+      delete run.pendingFinalAnswer;
+      delete run.stoppedByParent;
       run.pendingSteers = 0;
       run.queuedSteers.length = 0;
       if (req.desc) {
@@ -1715,7 +2481,12 @@ export class SubagentManager {
         run.toolUses.add(req.tool_use_id);
       }
       run.background = req.detach === true;
+      run.wakePolicy = req.wake_policy ?? (req.detach ? run.wakePolicy || DEFAULT_SUBAGENT_WAKE_POLICY : 'manual');
+      if (run.wakePolicy === 'barrier') run.waveId = this.currentWaveId(run.parent);
+      else delete run.waveId;
+      run.turnGen++;
       run.status = 'running';
+      run.phase = 'running';
       delete run.statusBeforeInput;
       delete run.permission;
       delete run.needsInputReason;
@@ -2308,8 +3079,14 @@ export class SubagentManager {
     const fullAccess = fullNow && prevFull && req.mode !== 'default';
     const sandbox = readOnly ? 'read-only' : undefined;
     // A second cold resume can race model lookup and profile preparation. Do not replace a reader's gate.
-    const existingStatus = this.runs.get(info.session_id)?.status;
-    if ((existingStatus && isActiveSubagentStatus(existingStatus)) || this.app.pty.isLive(info.session_id)) {
+    // A child already parked in `waiting_parent` / `waiting_children` whose process exited is safely resumable.
+    const existingRun = this.runs.get(info.session_id);
+    const existingActiveStarting =
+      !!existingRun &&
+      isActiveSubagentStatus(existingRun.status) &&
+      existingRun.phase !== 'waiting_parent' &&
+      existingRun.phase !== 'waiting_children';
+    if (existingActiveStarting || this.app.pty.isLive(info.session_id)) {
       throw new HttpError(409, { error: 'Субагент Antigravity уже запускается → дождись ответа и продолжи разговор' });
     }
     const run = this.createRun(
@@ -2404,21 +3181,31 @@ export class SubagentManager {
       return { outcome: 'needs_input', wait: run0 ? this.waitPayload(run0) : this.statusOrPersisted(sid, ownerParent) };
     }
 
-    // 1. Live running child: deliver straight into the running turn without `continueLive` or resume
-    if (run0 && run0.status === 'running' && this.app.pty.isLive(sid)) {
+    // 1. Live running child (model turn actively in flight): deliver straight into the running turn without `continueLive` or resume.
+    // Note: children paused in `waiting_parent` or `waiting_children` have finished their model turn (0 tokens) and continue via `continueLive` below.
+    if (run0 && run0.status === 'running' && run0.phase === 'running' && this.app.pty.isLive(sid)) {
       if (run0.agent === 'claude' && (!run0.startedSeen || run0.pendingPrompt !== undefined || run0.delivering)) {
         run0.queuedSteers.push(text);
         run0.pendingSteers++;
+        delete run0.pendingQuestion;
         if (run0.startedSeen && run0.pendingPrompt === undefined && !run0.delivering) {
           void this.drainQueuedSteers(run0);
         }
         return { outcome: 'queued', wait: this.waitPayload(run0) };
       }
-      await this.steerRunningChild(run0, text);
+      // P1-3: clear `pendingQuestion` only after delivery is confirmed; restore on error so child still enters `waiting_parent`.
+      const prevQuestion = run0.pendingQuestion;
+      try {
+        await this.steerRunningChild(run0, text);
+        if (run0.pendingQuestion === prevQuestion) delete run0.pendingQuestion;
+      } catch (e) {
+        if (!run0.pendingQuestion && prevQuestion) run0.pendingQuestion = prevQuestion;
+        throw e;
+      }
       return { outcome: 'steered', wait: this.waitPayload(run0) };
     }
 
-    // 2. Finished / idle-asleep child: wait if currently entering idle sleep, then continue or report `finished`
+    // 2. Finished / waiting_parent / waiting_children / idle-asleep child: wait if currently entering idle sleep, then continue or report `finished`
     if (this.app.idleSleep.isSleeping(sid)) await this.app.idleSleep.waitExit(sid);
     this.checkOpen();
     const curInfo = this.app.sessions.get(sid);
@@ -2426,8 +3213,15 @@ export class SubagentManager {
     if (needsInputNow(curRun, curInfo)) {
       return { outcome: 'needs_input', wait: curRun ? this.waitPayload(curRun) : this.statusOrPersisted(sid, ownerParent) };
     }
-    if (curRun && curRun.status === 'running' && this.app.pty.isLive(sid)) {
-      await this.steerRunningChild(curRun, text);
+    if (curRun && curRun.status === 'running' && curRun.phase === 'running' && this.app.pty.isLive(sid)) {
+      const prevQuestion = curRun.pendingQuestion;
+      try {
+        await this.steerRunningChild(curRun, text);
+        if (curRun.pendingQuestion === prevQuestion) delete curRun.pendingQuestion;
+      } catch (e) {
+        if (!curRun.pendingQuestion && prevQuestion) curRun.pendingQuestion = prevQuestion;
+        throw e;
+      }
       return { outcome: 'steered', wait: this.waitPayload(curRun) };
     }
 
@@ -2437,6 +3231,7 @@ export class SubagentManager {
       prompt: text,
       resume: sid,
       detach: true,
+      wake_policy: curRun?.wakePolicy,
       ...(accessLevel !== 'full' ? { mode: accessLevel } : {}),
     };
 
@@ -2564,6 +3359,7 @@ export class SubagentManager {
       ...(prevRun?.toolUse ? [prevRun.toolUse] : prevRec?.agent.tool_use ? [prevRec.agent.tool_use] : []),
       ...(req?.tool_use_id ? [req.tool_use_id] : []),
     ]);
+    const wakePolicy: SubagentWakePolicy = req?.wake_policy ?? (background ? DEFAULT_SUBAGENT_WAKE_POLICY : 'manual');
     const run: SubagentRun = {
       id: info.session_id,
       parent: info.parent_session!,
@@ -2581,6 +3377,10 @@ export class SubagentManager {
       startedIso: info.started,
       startedMs: Date.now(),
       status: 'running',
+      phase: 'running',
+      wakePolicy,
+      ...(wakePolicy === 'barrier' ? { waveId: this.currentWaveId(info.parent_session!) } : {}),
+      turnGen: (prevRun?.turnGen ?? prevRec?.turn_gen ?? 0) + 1,
       result: '',
       steps: 0,
       turnItemFloor: 0,
@@ -2598,9 +3398,10 @@ export class SubagentManager {
   }
 
   /** The stored outcome belongs to one turn. Its projection also accounts for work below it:
-   * a nested confirmation wakes each ancestor, without granting access to the descendant's wait or files. */
+   * a nested confirmation wakes each ancestor, without granting access to the descendant's wait or files.
+   * Also tracks live descendants even if an intermediate branch was interrupted/failed (P1-9). */
   private branch(run: SubagentRun, depth = 1): SubagentRun {
-    if (depth >= SUBAGENT_DEPTH_MAX || (run.status !== 'running' && run.status !== 'done')) return run;
+    if (depth >= SUBAGENT_DEPTH_MAX) return run;
     let running = false;
     for (const child of this.runs.values()) {
       if (child.parent !== run.id) continue;
@@ -2611,11 +3412,16 @@ export class SubagentManager {
           needsInputReason: 'вложенный субагент ждёт ответа в своём чате',
         };
       }
-      if (nested.status === 'running') running = true;
+      if (nested.status === 'running' && nested.phase !== 'waiting_parent') running = true;
     }
-    return running && run.status === 'done'
-      ? { ...run, status: 'running', endedIso: undefined, endedMs: undefined, result: '' }
-      : run;
+    if (!running) return run;
+    if (run.status === 'done') {
+      return { ...run, status: 'running', phase: 'waiting_children', endedIso: undefined, endedMs: undefined, result: '' };
+    }
+    if (run.status !== 'running' && run.status !== 'needs_input') {
+      return { ...run, status: 'running', phase: 'waiting_children' };
+    }
+    return run;
   }
 
   /** Project a detached descendant into the intermediate chat without changing its driver's own turn state. */
@@ -2624,18 +3430,30 @@ export class SubagentManager {
     const run = this.runs.get(info.session_id);
     if (!run) return info;
     const view = this.branch(run);
-    if (view === run) return info;
-    return view.status === 'needs_input'
-      ? { ...info, state: 'needs_input', last_ask: view.needsInputReason }
-      : { ...info, state: 'background', background_kinds: ['subagent'] };
+    if (view === run && run.phase !== 'waiting_children') return info;
+    if (view.status === 'needs_input') return { ...info, state: 'needs_input', last_ask: view.needsInputReason };
+    if (view.phase === 'waiting_parent') return info;
+    return { ...info, state: 'background', background_kinds: ['subagent'] };
   }
 
-  /** Count each direct branch once, even when several descendants are active. */
+  /** Count each direct branch actively working (excluding `waiting_parent` once its escalation is delivered so the parent can ask the user). */
   runningCount(parentId: string): number {
     const owner = this.app.sessions.resolve(parentId);
     let n = 0;
     for (const r of this.runs.values()) {
-      if (r.parent === owner && this.branch(r).status === 'running') n++;
+      if (r.parent !== owner) continue;
+      const v = this.branch(r);
+      if (v.status === 'running' && v.phase !== 'waiting_parent') n++;
+    }
+    return n;
+  }
+
+  /** Direct children currently paused in `waiting_parent` awaiting an answer from their parent or user (T-391). */
+  waitingParentCount(parentId: string): number {
+    const owner = this.app.sessions.resolve(parentId);
+    let n = 0;
+    for (const r of this.runs.values()) {
+      if (r.parent === owner && r.status === 'running' && r.phase === 'waiting_parent') n++;
     }
     return n;
   }
@@ -2650,9 +3468,9 @@ export class SubagentManager {
     return n;
   }
 
-  /** Active direct children (both `running` and `needs_input`). */
+  /** Active direct children (`running`, `waiting_children`, `waiting_parent`, `finalizing`, and `needs_input`). */
   activeCount(parentId: string): number {
-    return this.runningCount(parentId) + this.needsInputCount(parentId);
+    return this.runningCount(parentId) + this.waitingParentCount(parentId) + this.needsInputCount(parentId);
   }
 
   /** Keeps idle live child processes bounded per parent: stops the oldest finished child PTY once > `SUBAGENT_PER_PARENT_MAX` idle children stay alive. */
@@ -2776,7 +3594,274 @@ export class SubagentManager {
       if (run.stopSeq !== seq || !isActiveSubagentStatus(run.status)) return;
       if (!answer) answer = latestTextSince(this.app.chat.items(run.id), run.turnItemFloor);
     }
+    this.completeChildTurn(run, answer);
+  }
+
+  /**
+   * Separates model turn completion from subagent assignment completion (T-391):
+   * - If the child called `reply_to_parent(..., wait_reply: true)`, pause in `waiting_parent` (0 tokens) instead of `done`.
+   * - If an intermediate child (`depth >= 1`) still has active descendants or undelivered mailbox wakes, hold in `waiting_children`
+   *   so its parent still sees it as `running` until descendants finish and the child runs its final synthesis turn.
+   * - Otherwise enter `finalizing` and complete the assignment via `finishRun`.
+   */
+  private completeChildTurn(run: SubagentRun, answer: string): void {
+    if (!isActiveSubagentStatus(run.status) || this.runs.get(run.id) !== run) return;
+    if (run.pendingQuestion?.waitReply) {
+      delete run.pendingAgyAnswer;
+      delete run.pendingStop;
+      run.phase = 'waiting_parent';
+      run.status = 'running';
+      run.last = shorten(oneLine(`ждёт ответа родителя: ${run.pendingQuestion.message}`), 120);
+      this.syncParent(run, { persist: true });
+      for (const w of [...run.waiters]) w();
+      this.scheduleWake(run.parent);
+      return;
+    }
+    if (this.activeCount(run.id) > 0 || this.hasPendingWake(run.id) || this.deliveringParents.has(run.id)) {
+      delete run.pendingAgyAnswer;
+      delete run.pendingStop;
+      run.phase = 'waiting_children';
+      run.status = 'running';
+      run.pendingFinalAnswer = answer;
+      run.needsChildSynthesis = this.isEventDrivenParent(run.id) && this.hasNonManualChildrenOrWakes(run.id);
+      run.last = 'ждёт вложенных субагентов';
+      this.syncParent(run, { persist: true });
+      this.onParentIdleForWake(run.id);
+      return;
+    }
+    run.phase = 'finalizing';
     this.finishRun(run, 'done', answer);
+  }
+
+  private hasNonManualChildrenOrWakes(parentId: string): boolean {
+    if (this.hasPendingWake(parentId)) return true;
+    for (const r of this.runs.values()) {
+      if (r.parent === parentId && isActiveSubagentStatus(r.status) && r.wakePolicy !== 'manual') return true;
+    }
+    return false;
+  }
+
+  private currentWaveId(parentId: string): string {
+    const owner = this.app.sessions.resolve(parentId);
+    const existing = this.parentWaves.get(owner);
+    if (existing && !existing.sealed) {
+      return existing.id;
+    }
+    const nextSeq = (existing?.seq ?? 0) + 1;
+    const id = `w-${nextSeq}-${randomUUID().slice(0, 8)}`;
+    this.parentWaves.set(owner, { id, seq: nextSeq, sealed: false });
+    return id;
+  }
+
+  /** Idempotently seals the previous turn's barrier wave so a subsequent turn allocates a fresh wave lazily (P1-6). */
+  private markParentTurnBoundary(parentId: string): void {
+    const owner = this.app.sessions.resolve(parentId);
+    const existing = this.parentWaves.get(owner);
+    if (existing && !existing.sealed) {
+      existing.sealed = true;
+    }
+  }
+
+  private activeBarrierWavesOf(parentId: string): Set<string> {
+    const owner = this.app.sessions.resolve(parentId);
+    const waves = new Set<string>();
+    for (const r of this.runs.values()) {
+      if (r.parent !== owner || r.wakePolicy !== 'barrier' || !r.waveId) continue;
+      const view = this.branch(r);
+      if (view.status === 'needs_input') {
+        waves.add(r.waveId);
+        continue;
+      }
+      if (view.status === 'running' && view.phase !== 'waiting_parent') {
+        waves.add(r.waveId);
+      }
+    }
+    return waves;
+  }
+
+  private isParentBusy(parentId: string): boolean {
+    const owner = this.app.sessions.resolve(parentId);
+    const info = this.app.sessions.get(owner);
+    if (!info) return false;
+    const driver = this.app.agents.of(info);
+    if (driver?.busy(owner)) return true;
+    return info.state === 'running' || info.state === 'starting';
+  }
+
+  private cancelWakeTimer(parentId: string): void {
+    const owner = this.app.sessions.resolve(parentId);
+    const existing = this.wakeTimers.get(owner);
+    if (!existing) return;
+    clearTimeout(existing.timer);
+    this.wakeTimers.delete(owner);
+  }
+
+  private scheduleWake(parentId: string, opts: { retryDelayMs?: number } = {}): void {
+    if (this.closing) return;
+    const owner = this.app.sessions.resolve(parentId);
+    if (!this.isEventDrivenParent(owner)) return;
+    if (this.deliveringParents.has(owner)) return;
+    const activeWaves = this.activeBarrierWavesOf(owner);
+    const { events, hasUrgent, hasEach } = this.mailbox.readyToDeliver(owner, activeWaves);
+    if (!events.length) {
+      this.cancelWakeTimer(owner);
+      return;
+    }
+    // Wait for a safe turn boundary while the parent is actively executing its current turn (e.g. launching siblings in the same wave).
+    if (this.isParentBusy(owner)) {
+      this.cancelWakeTimer(owner);
+      return;
+    }
+    const fast = hasUrgent || hasEach;
+    const existing = this.wakeTimers.get(owner);
+    if (existing) {
+      if (opts.retryDelayMs === undefined && (existing.urgent || !fast)) return;
+      clearTimeout(existing.timer);
+      this.wakeTimers.delete(owner);
+    }
+    const delayMs =
+      opts.retryDelayMs !== undefined
+        ? opts.retryDelayMs
+        : fast
+          ? this.timings.urgentCoalesceMs
+          : this.timings.wakeCoalesceMs;
+    const timer = setTimeout(() => {
+      this.wakeTimers.delete(owner);
+      void this.flushParentWake(owner);
+    }, Math.max(0, delayMs));
+    timer.unref?.();
+    this.wakeTimers.set(owner, { timer, urgent: fast });
+  }
+
+  private async flushParentWake(parentId: string): Promise<void> {
+    if (this.closing) return;
+    const owner = this.app.sessions.resolve(parentId);
+    if (!this.isEventDrivenParent(owner) || this.deliveringParents.has(owner)) return;
+    if (this.isParentBusy(owner)) return;
+    const activeWaves = this.activeBarrierWavesOf(owner);
+    const { events } = this.mailbox.readyToDeliver(owner, activeWaves);
+    if (!events.length) {
+      this.app.syncParentSubagentState(owner);
+      return;
+    }
+    let claimed;
+    try {
+      claimed = this.mailbox.markDelivering(
+        owner,
+        events.map((e) => e.id),
+      );
+    } catch {
+      this.scheduleRetryWake(owner);
+      return;
+    }
+    if (!claimed.length) return;
+    const claimedIds = claimed.map((e) => e.id);
+    this.deliveringParents.add(owner);
+    let needRetry = false;
+    let failureError = '';
+    try {
+      const envelope = formatMailboxWakeEnvelope(claimed, this.runningCount(owner));
+      const res = await this.app.deliverSystemWake(owner, envelope);
+      if (res.status === 'delivered') {
+        this.wakeRetryAttempts.delete(owner);
+        const meta = res.turnId || res.threadId ? { turnId: res.turnId, threadId: res.threadId } : undefined;
+        try {
+          this.mailbox.markDelivered(owner, claimedIds, meta);
+        } catch {
+          // P0-4: driver already started the wake turn — retry confirming on disk without triggering a duplicate LLM wake.
+          this.recordDiskOp(owner, 'delivered', claimedIds, { meta });
+        }
+        this.markParentTurnBoundary(owner);
+        const parentRun = this.runs.get(owner);
+        if (parentRun && parentRun.phase === 'waiting_children') {
+          parentRun.phase = 'running';
+          delete parentRun.pendingFinalAnswer;
+          delete parentRun.needsChildSynthesis;
+          delete parentRun.wakeExhaustedError;
+          this.syncParent(parentRun, { persist: true });
+        }
+        this.app.syncParentSubagentState(owner);
+      } else if (res.status === 'deferred') {
+        try {
+          this.mailbox.requeue(owner, claimedIds);
+        } catch {
+          this.recordDiskOp(owner, 'requeue', claimedIds);
+        }
+        this.app.syncParentSubagentState(owner);
+        if (res.reason === 'not_ready' || res.reason === 'rewinding') {
+          needRetry = true;
+        }
+      } else {
+        failureError = res.error;
+        try {
+          this.mailbox.requeue(owner, claimedIds, res.error);
+        } catch {
+          this.recordDiskOp(owner, 'requeue', claimedIds, { lastError: res.error });
+        }
+        this.app.log(`пробуждение родителя ${owner}: доставка событий не удалась — ${res.error}`);
+        this.app.syncParentSubagentState(owner);
+        if (this.app.pty.isLive(owner)) needRetry = true;
+      }
+    } catch (e) {
+      failureError = (e as Error).message || 'ошибка доставки событий';
+      try {
+        this.mailbox.requeue(owner, claimedIds, failureError);
+      } catch {
+        this.recordDiskOp(owner, 'requeue', claimedIds, { lastError: failureError });
+      }
+      this.app.log(`пробуждение родителя ${owner}: ошибка доставки событий — ${failureError}`);
+      this.app.syncParentSubagentState(owner);
+      if (this.app.pty.isLive(owner)) needRetry = true;
+    } finally {
+      // P0-2: ALWAYS release `deliveringParents` BEFORE scheduling a retry or checking for newer events!
+      this.deliveringParents.delete(owner);
+    }
+
+    if (this.closing) return;
+    if (needRetry) {
+      const attempt = (this.wakeRetryAttempts.get(owner) ?? 0) + 1;
+      if (attempt > this.timings.maxWakeRetries) {
+        this.wakeRetryAttempts.delete(owner);
+        const errText = failureError || 'превышен лимит попыток доставки итогов субагента';
+        try {
+          this.mailbox.markExhausted(owner, claimedIds, errText);
+        } catch {
+          /* logged by mailbox */
+        }
+        this.app.log(`пробуждение родителя ${owner}: исчерпаны попытки (${this.timings.maxWakeRetries}) — ${errText} (отчёт доступен через read_agent)`);
+        const ownerInfo = this.app.sessions.get(owner);
+        if (ownerInfo && !ownerInfo.parent_session) {
+          this.app.toast('error', `Не удалось разбудить чат с итогом субагента: ${shorten(oneLine(errText), 120)}`);
+        }
+        const parentRun = this.runs.get(owner);
+        if (parentRun && parentRun.phase === 'waiting_children') {
+          parentRun.wakeExhaustedError = `не удалось доставить итог вложенного субагента: ${errText}`;
+          this.onParentIdleForWake(owner);
+        }
+        this.app.syncParentSubagentState(owner);
+      } else {
+        this.wakeRetryAttempts.set(owner, attempt);
+        const delayMs = Math.min(this.timings.wakeRetryBaseMs * 2 ** Math.min(attempt - 1, 4), 15_000);
+        this.scheduleWake(owner, { retryDelayMs: delayMs });
+      }
+      return;
+    }
+    if (this.hasPendingWake(owner) && !this.isParentBusy(owner)) {
+      const stillReady = this.mailbox.readyToDeliver(owner, this.activeBarrierWavesOf(owner)).events;
+      if (stillReady.some((e) => !claimedIds.includes(e.id))) {
+        this.scheduleWake(owner);
+      }
+    }
+  }
+
+  private scheduleRetryWake(parentId: string): void {
+    if (this.closing) return;
+    const owner = this.app.sessions.resolve(parentId);
+    const attempt = (this.wakeRetryAttempts.get(owner) ?? 0) + 1;
+    if (attempt > this.timings.maxWakeRetries) return;
+    this.wakeRetryAttempts.set(owner, attempt);
+    const delayMs = Math.min(this.timings.wakeRetryBaseMs * 2 ** Math.min(attempt - 1, 4), 15_000);
+    this.scheduleWake(owner, { retryDelayMs: delayMs });
   }
 
   private finishRun(run: SubagentRun, status: SubagentStatus, result: string, error?: string): void {
@@ -2786,13 +3871,19 @@ export class SubagentManager {
     delete run.pendingStop;
     delete run.pendingAgyAnswer;
     delete run.statusBeforeInput;
+    delete run.phaseBeforeInput;
     delete run.permission;
     delete run.needsInputReason;
     delete run.deferredTurnEnd;
+    delete run.pendingQuestion;
+    delete run.pendingFinalAnswer;
+    delete run.needsChildSynthesis;
+    delete run.wakeExhaustedError;
     run.pendingSteers = 0;
     run.queuedSteers.length = 0;
     run.stopSeq++;
     run.status = status;
+    run.phase = 'finalizing';
     run.endedMs = Date.now();
     run.endedIso = new Date(run.endedMs).toISOString();
     run.result = result;
@@ -2815,8 +3906,57 @@ export class SubagentManager {
       run.role.logged = true;
       this.logRole(run.role, null, run.parent, run, status as RoleCallStatus, run.endedMs - run.startedMs, result || error || '');
     }
+
+    // P0-6: keep registering completions during graceful restart (`closing === 'restart'`); suppress only on explicit `stop_agent` or full shutdown (`stop`).
+    const suppressMailbox = run.stoppedByParent === true || this.closing === 'stop';
+    let enqueueFailed = false;
+    if (!suppressMailbox && this.isEventDrivenParent(run.parent)) {
+      const kind: SubagentEventKind = status === 'done' ? 'completed' : status === 'interrupted' ? 'interrupted' : 'failed';
+      const input: EnqueueMailboxEventInput = {
+        idempotencyKey: `${run.id}:t${run.turnGen}:${kind}`,
+        parentId: run.parent,
+        childId: run.id,
+        waveId: run.waveId,
+        turnGen: run.turnGen,
+        kind,
+        childDesc: run.description,
+        childAgent: run.agent,
+        childModel: run.modelLabel,
+        fullText: result,
+        files: run.files?.map((f) => ({ name: f.name, path: f.path })),
+        durationMs: Math.max(0, run.endedMs - run.startedMs),
+        steps: run.steps,
+        error,
+        wakePolicy: run.wakePolicy,
+        urgent: false,
+      };
+      try {
+        // P1-2: do NOT pre-mark delivered merely because `run.waiters.size > 0`; the waiter acknowledges once it actually builds/sends the response.
+        this.mailbox.enqueue(input);
+      } catch {
+        // P0-3: keep `run.phase = 'finalizing'` and retry disk enqueue while holding parent in `background`.
+        enqueueFailed = true;
+        this.pendingEnqueues.set(input.idempotencyKey, { input, runId: run.id, finalStatus: status, attempts: 0 });
+        this.scheduleDiskRetry(run.parent);
+      }
+      const parentRun = this.runs.get(run.parent);
+      if (parentRun && parentRun.phase === 'waiting_children' && run.wakePolicy !== 'manual') {
+        parentRun.needsChildSynthesis = true;
+      }
+    }
+    if (!enqueueFailed) {
+      run.phase = status;
+    }
+
     this.syncParent(run, { persist: true });
     if (this.branch(run).status !== 'running') for (const w of [...run.waiters]) w();
+    if (!suppressMailbox && !this.closing) {
+      this.wakeRetryAttempts.delete(run.parent);
+      if (!enqueueFailed) this.scheduleWake(run.parent);
+      // If the parent is itself an intermediate subagent in `waiting_children` with no remaining children/wakes (e.g. `manual`), unblock it.
+      const parentRun = this.runs.get(run.parent);
+      if (parentRun?.phase === 'waiting_children') this.onParentIdleForWake(run.parent);
+    }
   }
 
   private onChildChatOps(sessionId: string): void {
@@ -2870,10 +4010,21 @@ export class SubagentManager {
     const agent = chatAgent ?? this.buildChatAgent(run);
     if (s?.codex_thread) run.persistedCodexThread = s.codex_thread;
     if (s?.agy_session) run.persistedAgySession = s.agy_session;
+    if (run.result.length > AGENT_RESULT_MAX) {
+      this.store.saveFullReport(run.id, run.result);
+    }
     const rec: PersistedSubagent = {
       parent: run.parent,
       request_id: run.requestId,
       status: run.status,
+      phase: run.phase,
+      wake_policy: run.wakePolicy,
+      ...(run.waveId ? { wave_id: run.waveId } : {}),
+      turn_gen: run.turnGen,
+      ...(run.result.length > AGENT_RESULT_MAX ? { full_result_chars: run.result.length } : {}),
+      ...(run.pendingQuestion && run.phase === 'waiting_parent'
+        ? { pending_question: { kind: run.pendingQuestion.kind, message: run.pendingQuestion.message, at: run.pendingQuestion.at } }
+        : {}),
       agent,
       ...(run.toolUses.size ? { tool_uses: [...run.toolUses] } : {}),
       cwd,
@@ -2953,6 +4104,11 @@ export class SubagentManager {
       ...(run.status === 'needs_input' && run.permission ? { permission: run.permission } : {}),
       ...(run.status === 'needs_input' && run.needsInputReason ? { needs_input_reason: run.needsInputReason } : {}),
       ...(run.status === 'done' && !run.readOnly && run.files?.length ? { files: run.files } : {}),
+      phase: run.phase,
+      wake_policy: run.wakePolicy,
+      ...(run.phase === 'waiting_parent' && run.pendingQuestion
+        ? { pending_question: { kind: run.pendingQuestion.kind, message: run.pendingQuestion.message, at: run.pendingQuestion.at } }
+        : {}),
     };
   }
 }

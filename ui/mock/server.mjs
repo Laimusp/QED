@@ -237,6 +237,7 @@ const boardSettings = {
   loose_chat_agent: null,
   agent_permissions: 'safe',
   board_subagents: true,
+  subagent_delivery: 'events',
   protect_home_root: true,
   projects_dir: null,
   artifacts_dir: null,

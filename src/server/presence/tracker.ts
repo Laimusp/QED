@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DiscordIconStatus, DiscordRpcStatus, HookEvent, PresenceClientKind, SessionState, WorkPresenceMode, WorkPresenceSnapshot } from '../../shared/api.js';
 import { BACKGROUND_SERVER, BACKGROUND_WAKEUP, BACKGROUND_WATCH } from '../../shared/labels.js';
+import { isSystemWakePayload } from '../../shared/schema.js';
 import { writeFileAtomic } from '../../shared/store.js';
 import type { GameDetectionResult, OsSample } from './win32.js';
 
@@ -177,6 +178,7 @@ export function hasNonCronAwaitedWork(kinds?: readonly string[] | null): boolean
 
 /** Detects autonomous/system prompt envelopes (`<task-notification>`, `<SYSTEM_MESSAGE>`, `scheduled_task_fire`, etc.). */
 export function isSystemPromptPayload(payload: Record<string, unknown>): boolean {
+  if (isSystemWakePayload(payload)) return true;
   const source = typeof payload.source === 'string' ? payload.source.toLowerCase() : '';
   const trigger = typeof payload.trigger === 'string' ? payload.trigger.toLowerCase() : '';
   if (source === 'scheduled_task_fire' || trigger === 'scheduled_task_fire' || source === 'cron' || trigger === 'cron') return true;

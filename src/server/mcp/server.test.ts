@@ -144,7 +144,9 @@ describe('built-in HTTP MCP bridge (/mcp, T-307)', () => {
       expect(child.status, child.text).toBe(201);
       const sid = child.body.session_id;
       const list = await mcpPost(base, sid, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
-      expect(list.json).toMatchObject({ result: { tools: [] } });
+      // T-391: read-only / sandbox child sees ONLY the safe upward `reply_to_parent` tool (no spawn/write/attach tools)
+      const toolNames = ((list.json as { result?: { tools?: Array<{ name: string }> } })?.result?.tools ?? []).map((t) => t.name);
+      expect(toolNames).toEqual(['reply_to_parent']);
       const invoke = await mcpPost(base, sid, {
         jsonrpc: '2.0', id: 2, method: 'tools/call',
         params: { name: 'start_agent', arguments: { agent: 'claude', prompt: 'пиши', mode: 'default' } },

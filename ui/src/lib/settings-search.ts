@@ -561,6 +561,15 @@ export function buildSettingsSearchIndex(ctx: SettingsSearchContext): SettingsSe
         syn: 'приоритет живые чаты делегирование субагенты',
       });
     }
+    if (s?.subagent_delivery !== undefined) {
+      push({
+        key: 'subagentDelivery',
+        themeId: 'roles',
+        label: 'Не блокировать чат при ожидании субагентов',
+        hint: 'Antigravity и Codex отвечают сразу, итоги субагентов приходят скрытым событием',
+        syn: 'доставка субагентов события пробуждение ожидание wait_agent codex antigravity',
+      });
+    }
     for (const r of ctx.roles?.roles ?? []) {
       push({
         key: `role:${r.id}`,

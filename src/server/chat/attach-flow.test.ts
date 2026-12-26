@@ -550,7 +550,7 @@ describe('explicit TXT attachment end-to-end across engines, subagents and devic
     // Foreign parent CANNOT download child's file
     expect((await fetch(`${base}${chatFileUrl(parentB, childTxt)}`)).status).toBe(404);
 
-    // 2. Read-only child (`mode: 'plan'`) has NO MCP tools and cannot attach files
+    // 2. Read-only child (`mode: 'plan'`) exposes ONLY read-only `reply_to_parent` (T-391) and cannot attach files or spawn children
     const roStart = await api<{ session_id: string }>(base, 'POST', ROUTES.subagents, {
       parent_session: parentA,
       agent: 'claude',
@@ -562,7 +562,8 @@ describe('explicit TXT attachment end-to-end across engines, subagents and devic
     expect(roStart.status, roStart.text).toBe(201);
     const roId = roStart.body.session_id;
     const roList = await mcpCall(base, roId, 'tools/list');
-    expect(roList.json.result).toEqual({ tools: [] });
+    const roTools = ((roList.json.result as { tools?: Array<{ name: string }> })?.tools ?? []).map((t) => t.name);
+    expect(roTools).toEqual(['reply_to_parent']);
     const roCall = await mcpCall(base, roId, 'tools/call', { name: 'attach_file', arguments: { files: [childTxt] } });
     expect((roCall.json.result as { isError?: boolean }).isError).toBe(true);
     await api(base, 'DELETE', `${ROUTES.subagents}/${roId}`);

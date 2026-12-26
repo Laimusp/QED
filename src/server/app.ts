@@ -122,6 +122,7 @@ import {
   awaitedWork,
   findSection,
   hasSessionCrons,
+  inputOriginOf,
   isTaskKind,
   isTaskNotification,
   nowIso,
@@ -251,7 +252,7 @@ import { AgyDriver, agyProfileText } from './agy/driver.js';
 import { clearProfileCache, dropSubagentProfile, pruneServerProfiles, pruneSubagentProfiles } from './agy/profile.js';
 import type { AgyTurnOutcome } from './agy/session.js';
 import { runQedHook } from './agent/hooks.js';
-import { AgentRegistry, type AgentHost, type DriverSendOptions } from './agent/driver.js';
+import { AgentRegistry, type AgentHost, type DriverSendOptions, type SystemWakeResult } from './agent/driver.js';
 import { writeProviderCatalog } from './codex/catalog.js';
 import { hostEnv, threadParams } from './codex/launch.js';
 import { allowedCodexSandbox, isCodexSandbox, reconcileAdoptedSandbox, type CodexSandbox } from './codex/policy.js';
@@ -1469,14 +1470,15 @@ export class App extends EventEmitter {
   }
 
   /**
-   * Overlays running QED child subagents onto a parent session's `waiting`/`background` state (T-337):
-   * keeps the parent in `background` («ждёт субагентов») while any direct QED child subagent is running
-   * (unless the parent is actively `running` or holds an open interactive ask), and restores its own state once done.
+   * Overlays running QED child subagents and pending event-driven mailbox wakes onto a parent session's `waiting`/`background` state (T-337, T-391):
+   * keeps the parent in `background` («ждёт субагентов») while any direct QED child subagent is running OR a wake batch
+   * is queued/delivering (eliminates false «ждёт тебя» pushes and early second-opinion starts in the gap before wake),
+   * and restores its own state once done.
    */
   private applySubagentOverlay(info: SessionInfo): boolean {
     const id = info.session_id;
     if (info.parent_session) return false;
-    const running = !this.stopping && this.subagents.runningCount(id) > 0;
+    const running = !this.stopping && (this.subagents.runningCount(id) > 0 || this.subagents.hasPendingWake(id));
     const childNeeds = !this.stopping && this.subagents.needsInputCount(id) > 0;
     const interactive = this.hasOpenInteractiveAsk(info);
     if (running && !childNeeds && !interactive && (info.state === 'waiting' || info.state === 'background')) {
@@ -4379,9 +4381,44 @@ export class App extends EventEmitter {
         await this.agentSleeps.get(agent)?.limits.hit?.();
       },
       quotaOf: (model) => this.agentSleeps.get(agent)?.limits.quotaOf?.(model) ?? null,
-      hasRunningSubagents: (id) => this.subagents.activeCount(id) > 0,
-      onTerminalUserInput: (id) => this.mcp.confirmUserInput(id),
+      hasRunningSubagents: (id) => this.subagents.activeCount(id) > 0 || this.subagents.hasPendingWake(id),
+      onTerminalUserInput: (id) => {
+        this.mcp.confirmUserInput(id);
+        this.subagents.onParentHumanTurnStarted(id);
+      },
+      onParentIdleForWake: (id) => this.subagents.onParentIdleForWake(id),
+      onSystemWakeStarted: (id) => this.onSystemWakeStarted(id),
     };
+  }
+
+  /** Delivers a hidden subagent mailbox wake to a driven parent session, strictly bypassing `prepareOutgoing` and `MessageOriginals` (T-391). */
+  async deliverSystemWake(id: string, payload: string): Promise<SystemWakeResult> {
+    if (this.stopping) return { status: 'deferred', reason: 'not_ready' };
+    const owner = this.sessions.resolve(id);
+    const info = this.sessions.get(owner);
+    if (!info || !this.pty.isLive(owner) || this.pendingChatCloses.get(owner)?.exiting) {
+      return { status: 'deferred', reason: 'not_ready' };
+    }
+    const driver = this.agents.of(info);
+    if (!driver?.deliverSystemWake || !driver.has(owner)) {
+      return { status: 'deferred', reason: 'not_ready' };
+    }
+    if (this.restarting(owner) || this.starting.has(owner) || this.waking.has(owner)) {
+      return { status: 'deferred', reason: 'not_ready' };
+    }
+    if (this.chat.asks.ofSession(owner).length > 0 || this.chatWaits.has(owner) || this.permWaits.has(owner)) {
+      return { status: 'deferred', reason: 'open_ask' };
+    }
+    return driver.deliverSystemWake(owner, payload);
+  }
+
+  /** Marks a hidden system wake turn so work presence never treats it as human input (T-391). */
+  private onSystemWakeStarted(id: string): void {
+    const owner = this.sessions.resolve(id);
+    const info = this.sessions.get(owner);
+    if (!info || info.parent_session) return;
+    this.presence.markSystemInput(owner);
+    this.noteActivity(owner);
   }
 
   /** Profile instructions for a driven agent session when `info.profile` matches its agent (T-283). */
@@ -4650,7 +4687,10 @@ export class App extends EventEmitter {
       live: host.live,
       markIdle: host.markIdle,
       runHook: host.runHook,
+      port: host.port,
       onTerminalUserInput: host.onTerminalUserInput,
+      onParentIdleForWake: host.onParentIdleForWake,
+      onSystemWakeStarted: host.onSystemWakeStarted,
       policyCeiling: (info) => {
         const readOnly = !!info.parent_session && this.subagents.isReadOnly(info.session_id);
         return allowedCodexSandbox(readSettings(this.settingsFile), readOnly);
@@ -4934,6 +4974,9 @@ export class App extends EventEmitter {
         this.presence.onAutoWakeFromLimit();
       }
     }
+    if (!sleep && prev) {
+      this.subagents.onAgentLimitWoke(agent);
+    }
   }
 
   // ---------- automatic idle sleep & wake (T-312) -----------------------------------------------
@@ -5003,6 +5046,7 @@ export class App extends EventEmitter {
     if (info.state !== 'waiting' && info.state !== 'limit') return info.state;
     if (info.asleep) return 'limit-sleep';
     if (this.sessions.childrenOf(id).some((c) => this.pty.isLive(c.session_id))) return 'qed-subagent';
+    if (this.subagents.activeCount(id) > 0 || this.subagents.hasPendingWake(id)) return 'qed-subagent';
     if (this.agentRows.running(id) > 0) return 'claude-subagent';
     if (this.sessionCrons.has(id)) return 'session-cron';
     const driver = this.agents.of(info);
@@ -5421,11 +5465,33 @@ export class App extends EventEmitter {
           }
           const out = await this.prepareOutgoing(owner, this.sessions.get(owner), req.text);
           if (paths.length) this.chat.noteSentImages(owner, out.text, paths);
+          const claimedWake = this.subagents.claimWakeForUserTurn(owner);
+          let accepted = false;
+          let wakeSkipped = false;
           try {
-            await d0.send(owner, out.text, paths, inputTicket ? { onAccepted: () => inputTicket.confirm() } : undefined);
+            await d0.send(owner, out.text, paths, {
+              ...(claimedWake
+                ? {
+                    systemWakeContext: claimedWake.envelope,
+                    onWakeSkipped: () => {
+                      wakeSkipped = true;
+                      claimedWake.rollback();
+                    },
+                  }
+                : {}),
+              onAccepted: () => {
+                accepted = true;
+                if (!wakeSkipped) claimedWake?.confirm();
+                inputTicket?.confirm();
+                this.subagents.onParentHumanTurnStarted(owner);
+              },
+            });
           } catch (e) {
+            if (!accepted && !wakeSkipped) claimedWake?.rollback();
             await out.rollback();
             throw e;
+          } finally {
+            if (!accepted && !wakeSkipped) claimedWake?.rollback();
           }
         } finally {
           inputTicket?.cancel();
@@ -5479,12 +5545,37 @@ export class App extends EventEmitter {
         }
         dropCancel();
         if (paths.length) this.chat.noteSentImages(owner, out.text, paths);
+        const claimedWake = this.subagents.claimWakeForUserTurn(owner);
+        let accepted = false;
+        let wakeSkipped = false;
         const delivery = d
-          .send(owner, out.text, paths, inputTicket ? { onAccepted: () => inputTicket.confirm() } : undefined)
-          .catch(async (e: unknown) => {
-            await out.rollback();
-            throw e;
-          });
+          .send(owner, out.text, paths, {
+            ...(claimedWake
+              ? {
+                  systemWakeContext: claimedWake.envelope,
+                  onWakeSkipped: () => {
+                    wakeSkipped = true;
+                    claimedWake.rollback();
+                  },
+                }
+              : {}),
+            onAccepted: () => {
+              accepted = true;
+              if (!wakeSkipped) claimedWake?.confirm();
+              inputTicket?.confirm();
+              this.subagents.onParentHumanTurnStarted(owner);
+            },
+          })
+          .then(
+            () => {
+              if (!accepted && !wakeSkipped) claimedWake?.rollback();
+            },
+            async (e: unknown) => {
+              if (!accepted && !wakeSkipped) claimedWake?.rollback();
+              await out.rollback();
+              throw e;
+            },
+          );
         delivery.catch(() => undefined);
         return delivery;
       });
@@ -6403,6 +6494,7 @@ export class App extends EventEmitter {
     }
     const info = this.sessions.applyHook(ingest, root);
     if (!info) return null;
+    const hookOrigin = inputOriginOf(ingest.payload);
     // a turn or a conversation begins: an interruption the journal brings later but from before it is history
     if (ingest.event === 'user-prompt-submit' || ingest.event === 'session-start') {
       // Claude Code took the conversation it was to go on with
@@ -6417,7 +6509,7 @@ export class App extends EventEmitter {
         // a message the chat sent reached Claude Code: on Enter, a message put in its queue too
         if (ingest.event === 'user-prompt-submit') {
           const matched = this.input.delivered(info.session_id, typeof ingest.payload.prompt === 'string' ? ingest.payload.prompt : undefined);
-          if (!matched && !driven && !isTaskNotification(ingest.payload)) {
+          if (!matched && !driven && hookOrigin === 'human') {
             this.mcp.confirmUserInput(info.session_id);
           }
         }
@@ -6467,7 +6559,7 @@ export class App extends EventEmitter {
     }
     if (this.pendingChatCloses.has(info.session_id)) {
       const cancelByHook =
-        (ingest.event === 'user-prompt-submit' && !isTaskNotification(ingest.payload)) ||
+        (ingest.event === 'user-prompt-submit' && hookOrigin === 'human') ||
         ingest.event === 'stop-failure' ||
         (ingest.event === 'stop' && info.state === 'running') ||
         (ingest.event === 'session-start' && (ingest.payload.source === 'clear' || ingest.payload.source === 'resume')) ||
@@ -6480,17 +6572,21 @@ export class App extends EventEmitter {
     if (!info.parent_session) {
       if (info.task && ingest.event === 'user-prompt-submit') {
         this.stoppedClosingTurns.delete(info.session_id);
-        this.withChat('запрос закрытия с перезапуском', () => this.serverRestart?.heard(info.session_id, ingest.payload.prompt));
+        if (hookOrigin === 'human') {
+          this.withChat('запрос закрытия с перезапуском', () => this.serverRestart?.heard(info.session_id, ingest.payload.prompt));
+        }
         // a closed task whose release is going or failed, or whose branch waits for its session (a conflict, failed checks):
         // this turn may be the one that merges and releases it — then it ends too
         const t = this.sessionTask(info);
         const of = this.sessions.rootOf(info.session_id);
         const held = t?.status === 'done' && (t.merge !== 'none' || (of && this.closeRequested(of, t.id)) || this.releaseHolds(of, t.id));
-        const taskNotif = isTaskNotification(ingest.payload);
+        const taskNotif = hookOrigin === 'task_notification';
         // the closing that ran in the background reported back: this turn reads its result — a closing turn as well (T-162)
         const backFromClosing = this.closingInBackground.has(info.session_id) && taskNotif;
-        if (!taskNotif) this.closingInBackground.delete(info.session_id);
-        this.turnStartStatus.set(info.session_id, held || backFromClosing ? RELEASE_TURN : (t?.status ?? ''));
+        if (hookOrigin === 'human') this.closingInBackground.delete(info.session_id);
+        if (hookOrigin !== 'system_wake') {
+          this.turnStartStatus.set(info.session_id, held || backFromClosing ? RELEASE_TURN : (t?.status ?? ''));
+        }
       }
       if (ingest.event === 'stop') {
         if (closingRunsIn(ingest.payload)) this.closingInBackground.add(info.session_id);
@@ -6519,17 +6615,20 @@ export class App extends EventEmitter {
       payload: ingest.payload,
       repoRoot: this.sessions.rootOf(info.session_id) ?? null,
       hasSessionCrons: this.sessionCrons.has(info.session_id) || hasSessionCrons(ingest.payload),
-      isTaskNotification: isTaskNotification(ingest.payload),
+      isTaskNotification: hookOrigin === 'task_notification',
     });
     if (info.parent_session) {
       this.subagents.onHook(info, ingest.event, ingest.payload);
       return info;
     }
+    if (ingest.event === 'user-prompt-submit' && hookOrigin === 'human') {
+      this.subagents.onParentHumanTurnStarted(info.session_id);
+    }
     if (!info.task) {
       if (ingest.event === 'user-prompt-submit') {
         const rawWords = typeof ingest.payload.prompt === 'string' ? ingest.payload.prompt.trim() : '';
         const words = rawWords ? this.originals.resolveRawText(info.session_id, rawWords).trim() : '';
-        if (words && !words.startsWith('/') && !isTaskNotification(ingest.payload)) void this.nameChat(info, words);
+        if (words && !words.startsWith('/') && hookOrigin === 'human') void this.nameChat(info, words);
         this.refreshChatTitle(info, CHAT_TITLE_RECHECK_MS);
       }
       else if (ingest.event === 'stop' || ingest.event === 'session-start' || ingest.event === 'session-end') this.refreshChatTitle(info);
@@ -6564,6 +6663,7 @@ export class App extends EventEmitter {
     const ready = () => {
       if (this.stopping || turn !== this.stoppedClosingTurns.get(id)
         || !this.pty.isLive(id) || this.sessions.get(id) !== info || !['waiting', 'background', 'limit'].includes(info.state)
+        || this.hasRunningSubagents(id)
         || this.agents.of(info)?.busy(id) || this.input.busy(id)) return false;
       const main = loadTask(root, task, []);
       return main?.status === 'done' && main.merge === 'none' && !this.closeRequested(root, task) && !this.releaseHolds(root, task);
@@ -6631,11 +6731,12 @@ export class App extends EventEmitter {
     return { ok: true, session_id: sid, scheduled: true };
   }
 
-  /** True while `sid` has live QED child subagents or native Claude/Codex subagents still working or awaiting input. */
+  /** True while `sid` has live QED child subagents, pending mailbox wakes, or native Claude/Codex subagents still working or awaiting input. */
   private hasRunningSubagents(sid: string): boolean {
     // A finished child keeps its terminal for explicit continuation. Only untracked live sessions
     // need the conservative fallback, otherwise close_chat would refuse forever after a successful wait.
     return this.subagents.activeCount(sid) > 0 ||
+      this.subagents.hasPendingWake(sid) ||
       this.sessions.childrenOf(sid).some((s) => !this.subagents.hasRun(s.session_id) && isLiveState(s.state)) ||
       this.agentRows.running(sid) > 0 || this.codex.runningAgentCount(sid) > 0;
   }

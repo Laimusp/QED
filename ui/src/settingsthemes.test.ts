@@ -499,6 +499,39 @@ describe('the themes of the app (T-102 → T-188 → T-385)', () => {
     resetAccess();
     setState({ settings: { settings: { agent_permissions: 'safe' } } as unknown as SettingsResponse });
     expect(html({ themes: rolesOnly, current: 'roles' })).not.toContain('Субагенты через доску QED');
+    expect(html({ themes: rolesOnly, current: 'roles' })).not.toContain('Не блокировать чат при ожидании субагентов');
+
+    // T-391: subagent_delivery switch renders on/off cleanly and hides on old server
+    setState({
+      settings: {
+        settings: {
+          agent_permissions: 'safe',
+          board_subagents: true,
+          subagent_delivery: 'events',
+          blocked_mcps: [],
+          time_zone: null,
+          agy_bridge_family: null,
+        },
+      } as unknown as SettingsResponse,
+    });
+    expect(html({ themes: rolesOnly, current: 'roles' })).toMatch(
+      /role="switch" aria-checked="true" aria-label="Не блокировать чат при ожидании субагентов" data-state="on"/,
+    );
+    setState({
+      settings: {
+        settings: {
+          agent_permissions: 'safe',
+          board_subagents: true,
+          subagent_delivery: 'wait',
+          blocked_mcps: [],
+          time_zone: null,
+          agy_bridge_family: null,
+        },
+      } as unknown as SettingsResponse,
+    });
+    expect(html({ themes: rolesOnly, current: 'roles' })).toMatch(
+      /role="switch" aria-checked="false" aria-label="Не блокировать чат при ожидании субагентов" data-state="off"/,
+    );
   });
 
   it('T-376 / T-385: «Права и папки» renders «Защита корня домашней папки», «Папка проектов» and «Папка отчётов и черновиков» with auto-detected paths', () => {

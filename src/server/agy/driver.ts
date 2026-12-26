@@ -12,7 +12,7 @@ import { agySubagentData } from '../../shared/agypaths.js';
 import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
 import type { SessionFile } from '../../shared/schema.js';
 import { readProfiles } from '../../shared/settings.js';
-import type { AgentDriver, AgentHost, DrivenLaunch, DrivenRewind, DriverSendOptions } from '../agent/driver.js';
+import type { AgentDriver, AgentHost, DrivenLaunch, DrivenRewind, DriverSendOptions, SystemWakeResult } from '../agent/driver.js';
 import { styleInstructions } from '../agent/launch.js';
 import { HttpError, type App } from '../app.js';
 import { ChatRefusal } from '../chat/asks.js';
@@ -104,6 +104,7 @@ export class AgyDriver implements AgentDriver {
           mcpServers: agyMcpServersFor(info, host.port(), restricted),
           disabledSkills: s.disabled_skills,
           boardSubagents: s.board_subagents !== false,
+          eventDriven: s.subagent_delivery !== 'wait',
         });
       },
     };
@@ -256,6 +257,7 @@ export class AgyDriver implements AgentDriver {
       mcpServers: agyMcpServersFor(info, app.port, readOnly),
       disabledSkills: chosen.disabled_skills,
       boardSubagents: chosen.board_subagents !== false,
+      eventDriven: chosen.subagent_delivery !== 'wait',
     });
     const opening = this.sessions.start(id, params, {
       conversation: opts.conversation,
@@ -343,6 +345,12 @@ export class AgyDriver implements AgentDriver {
 
   send(id: string, text: string, images: readonly string[], opts?: DriverSendOptions): Promise<void> {
     return this.live(id).send(text, images, opts);
+  }
+
+  deliverSystemWake(id: string, payload: string): Promise<SystemWakeResult> {
+    const s = this.sessions.get(id);
+    if (!s) return Promise.resolve({ status: 'deferred', reason: 'not_ready' });
+    return s.deliverSystemWake(payload);
   }
 
   interrupt(id: string): Promise<void> {

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { END_REASON_KILLED, END_REASON_SHUTDOWN, isAgyEffort, isAnswerStyle, isCodexEffort, isIdleAsleep, type HookIngest, type SessionInfo } from '../shared/api.js';
 import { apiErrorText, shorten } from '../shared/labels.js';
-import { LIMITS, SESSION_STATES, awaitedWork, isTaskNotification, nowIso, stopAsk, stopFailureState, stopState, type DecisionRecord, type SessionFile, type SessionState, type Task } from '../shared/schema.js';
+import { LIMITS, SESSION_STATES, awaitedWork, inputOriginOf, nowIso, stopAsk, stopFailureState, stopState, type DecisionRecord, type SessionFile, type SessionState, type Task } from '../shared/schema.js';
 import { QED_DIR, findRepoRoot, parseRecordFile, parseRecordText, parseTaskFile, parseTaskText, recordsDir, tasksDir, worktreesDir } from '../shared/store.js';
 import { isLiveState } from './graph.js';
 import { isCompaction } from './hooks.js';
@@ -712,7 +712,7 @@ function conversationReplaced(ingest: HookIngest, payload: Record<string, unknow
  */
 function applyAsk(info: SessionInfo, ingest: HookIngest, payload: Record<string, unknown>): void {
   let ask: string | undefined;
-  if ((ingest.event === 'user-prompt-submit' && !isTaskNotification(payload)) || conversationReplaced(ingest, payload)) ask = '';
+  if ((ingest.event === 'user-prompt-submit' && inputOriginOf(payload) === 'human') || conversationReplaced(ingest, payload)) ask = '';
   else if (typeof ingest.last_ask === 'string') ask = ingest.last_ask;
   else if (ingest.event === 'stop' && typeof payload.last_assistant_message === 'string') ask = stopAsk(payload) ?? '';
   if (ask === undefined) return;

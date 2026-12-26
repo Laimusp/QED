@@ -78,6 +78,14 @@ const AGY_READ_TOOLS = new Set([
   'read_terminal',
 ]);
 
+/** Strictly upward-only QED MCP child tool names permitted even in restricted (`read-only` / `sandbox`) child subagents (T-391). */
+const QED_CHILD_REPLY_TOOLS = new Set([
+  'mcp_qed_reply_to_parent',
+  'mcp__qed__reply_to_parent',
+  'mcp_qed_message_parent',
+  'mcp__qed__message_parent',
+]);
+
 const READONLY_COMMANDS = new Set([
   // PowerShell read-only cmdlets & aliases
   'get-content',
@@ -1416,6 +1424,7 @@ export function isReadOnlyAgyTool(
   if (event.hookEventName !== undefined && event.hookEventName !== 'PreToolUse') return false;
   const call = asObj(event.toolCall);
   if (typeof call.name !== 'string') return false;
+  if (QED_CHILD_REPLY_TOOLS.has(call.name.trim().toLowerCase())) return true;
   const args = asObj(call.args);
   if (AGY_READ_TOOLS.has(call.name)) {
     return level === 'read-only' ? agyToolPathsSafeExternal(args, cwd) : agyToolPathsInScope(args, cwd);
@@ -1458,6 +1467,7 @@ export function isReadOnlyAgyPermission(params: unknown, opts: ReadOnlyAgyPermis
   const kind = typeof tc.kind === 'string' ? tc.kind.trim().toLowerCase() : '';
 
   if (!name || AGY_DENIED_TOOLS.has(name)) return false;
+  if (QED_CHILD_REPLY_TOOLS.has(name)) return true;
   if (kind === 'edit' || kind === 'write' || kind === 'delete') return false;
 
   const args = asObj(tc.args);
@@ -1553,6 +1563,7 @@ export function isReadOnlyClaudeTool(
   const level: RestrictedSubagentAccess = opts.accessLevel ?? 'sandbox';
   const b = asObj(body);
   const name = typeof b.tool_name === 'string' ? b.tool_name.trim().toLowerCase() : '';
+  if (QED_CHILD_REPLY_TOOLS.has(name)) return { allow: true };
   if (name.startsWith('mcp__')) return { allow: false, reason: 'В режиме чтения инструменты MCP недоступны.' };
   if (CLAUDE_PLAN_DENY_SET.has(name)) {
     return {
@@ -1683,7 +1694,7 @@ export function canAutoAllowReadOnlyClaudePermission(
     if (name === 'glob' && pat && isSensitiveReadPath(pat)) return false;
     return true;
   }
-  if (name === 'toolsearch') return true;
+  if (name === 'toolsearch' || QED_CHILD_REPLY_TOOLS.has(name)) return true;
   if (level === 'read-only' && (name === 'webfetch' || name === 'websearch')) return true;
   if (CLAUDE_SHELL_TOOL_SET.has(name)) {
     const cmd = typeof input.command === 'string' ? input.command : '';
