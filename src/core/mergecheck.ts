@@ -19,6 +19,7 @@ import { envValue, findInPath } from '../shared/exe.js';
 import { git, unlinkWorktreeLinks } from '../shared/git.js';
 import { oneLine, shorten } from '../shared/labels.js';
 import type { MergeConfig } from '../shared/schema.js';
+import { removeTempPathSync } from '../shared/temp.js';
 
 export interface MergeTree {
   /** the result's tree; with conflicts its files carry conflict markers */
@@ -255,11 +256,7 @@ function dropCopy(mainRoot: string, dir: string): boolean {
     if (unlinkWorktreeLinks(dir).length) return false;
     if (git(['worktree', 'remove', '--force', dir], mainRoot).code !== 0) {
       needPrune = true;
-      try {
-        fs.rmSync(dir, { recursive: true, force: true });
-      } catch {
-        /* held by a process: the next check tries again */
-      }
+      removeTempPathSync(dir);
     }
   } else {
     needPrune = hasStaleWorktree(mainRoot, dir);
@@ -291,7 +288,7 @@ export function runMergeChecks(mainRoot: string, candidate: MergeRange | string,
   const add = git(['worktree', 'add', '--detach', '--force', dir, commit], mainRoot);
   if (add.code !== 0) return fail(`копия для проверки не создана: ${shorten(oneLine(add.stderr || add.stdout), 140)}`);
   try {
-    fs.rmSync(home, { recursive: true, force: true });
+    if (!removeTempPathSync(home)) return fail(`временная папка QED_HOME прошлой проверки не удалена: ${home} — её держит другой процесс`);
     fs.mkdirSync(home, { recursive: true });
     prepare?.(dir);
     for (const l of cfg.link) {
@@ -330,10 +327,6 @@ export function runMergeChecks(mainRoot: string, candidate: MergeRange | string,
     return fail(`проверка не запустилась: ${shorten(oneLine((e as Error).message), 140)}`);
   } finally {
     dropCopy(mainRoot, dir);
-    try {
-      fs.rmSync(home, { recursive: true, force: true });
-    } catch {
-      /* held by a process: the next check cleans it up */
-    }
+    removeTempPathSync(home);
   }
 }

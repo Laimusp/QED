@@ -10,7 +10,7 @@ const TITLE = 'Markdown-файл на сущность с YAML frontmatter вм�
 const WHY = 'Markdown-файл на сущность с YAML frontmatter: человек читает, git мержит построчно, параллельные worktree пишут разные файлы.';
 
 function homes(): NodeJS.ProcessEnv {
-  return { QED_HOME: tmpDir('qed-home-'), QED_CLAUDE_HOME: tmpDir('claude-home-') };
+  return { QED_HOME: tmpDir('qed-home-'), QED_CLAUDE_HOME: tmpDir('qed-claude-home-') };
 }
 
 describe('promote', () => {

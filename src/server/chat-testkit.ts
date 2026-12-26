@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
+import { makeTempDir } from '../../test/helpers/temp.js';
 import {
   CHAT_SESSION_HEADER,
   chatHooks,
@@ -290,7 +291,7 @@ export async function waitFor(ok: () => boolean, ms: number, what: string): Prom
 }
 
 export function makeRepo(prefix: string): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const root = makeTempDir(prefix);
   return copyCachedRepo(
     'server-chat-fixture',
     (dir) => {

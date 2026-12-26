@@ -8,6 +8,7 @@ import { done } from './done.js';
 import { acceptShared, start } from './fsm.js';
 import { mergeTaskBranch, ownedPaths } from './merge.js';
 import { addTask, isolateHome, makeRepo, putRecord, read, runCli, writeFile } from './testkit.js';
+import { trackTemp } from '../../test/helpers/temp.js';
 import { addWorktree, busyScenario, lines, SLOW } from './done-testkit.js';
 
 let restore: () => void;
@@ -99,7 +100,7 @@ describe('the main checkout is not ours to break: busy states and foreign work (
     const main = makeRepo();
     addTask(main, 'Задача в чужой копии');
     commit(main, 'card');
-    const other = `${main}-feature`;
+    const other = trackTemp(`${main}-feature`);
     worktreeAdd(main, other, 'feature');
     start(other, 'T-001');
     writeFile(other, 'src/a.ts', 'a\n');

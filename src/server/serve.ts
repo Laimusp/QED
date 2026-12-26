@@ -111,6 +111,16 @@ export interface StartOptions {
   restart?: { logFile?: string; start?: (args: RestartArgs, failed: (e: Error) => void) => void };
   /** compares the build of QED on disk with the code this server runs (T-193; `qed serve` — on, tests — off) */
   buildCheck?: boolean;
+  /** cleans orphaned QED test temp folders/files older than 24h on startup and daily (T-392; `qed serve` — on, tests — off) */
+  tempClean?: boolean;
+  tempCleanDir?: string;
+  tempCleanStateFile?: string;
+  tempCleanIntervalMs?: number;
+  tempCleanMaxAgeMs?: number;
+  tempCleanStartupDelayMs?: number;
+  tempCleanPollMs?: number;
+  tempCleanPauseMs?: number;
+  tempCleanNow?: () => number;
   /** the model providers (T-134); tests pass one with a key store in a temp folder */
   providers?: ProvidersService;
   /** the models Codex offers (T-229); tests pass one with a fake read (T-231) */
@@ -176,6 +186,14 @@ export async function startServer(o: StartOptions): Promise<RunningServer> {
     presenceIpc: o.presenceIpc,
     presenceDetectable: o.presenceDetectable,
     presenceAppIcon: o.presenceAppIcon,
+    tempCleanDir: o.tempCleanDir,
+    tempCleanStateFile: o.tempCleanStateFile,
+    tempCleanIntervalMs: o.tempCleanIntervalMs,
+    tempCleanMaxAgeMs: o.tempCleanMaxAgeMs,
+    tempCleanStartupDelayMs: o.tempCleanStartupDelayMs,
+    tempCleanPollMs: o.tempCleanPollMs,
+    tempCleanPauseMs: o.tempCleanPauseMs,
+    tempCleanNow: o.tempCleanNow,
   });
   const staticDir = o.staticDir === undefined ? defaultStaticDir() : o.staticDir;
   const server = http.createServer(createRequestHandler(app, { staticDir, log }));
@@ -227,6 +245,7 @@ export async function startServer(o: StartOptions): Promise<RunningServer> {
   if (o.overlaps) app.overlaps.start();
   if (o.updates) app.update.start();
   if (o.buildCheck) app.build.start();
+  if (o.tempClean) app.tempClean.start();
   const url = `http://${host === '::1' ? '[::1]' : host}:${port}`;
 
   const remote = o.remote || null;
@@ -442,7 +461,7 @@ export async function runServe(o: ServeCliOptions): Promise<void> {
   try {
     srv = await startServer({
       root, port, log: say, onShutdown, remote: new RemoteService({ log: say, access }), limitSleep: true, chatNotes: true, idleSleep: true, presence: true,
-      deferredStarts: true, overlaps: true, updates: true, buildCheck: true, dev: o.dev === true,
+      deferredStarts: true, overlaps: true, updates: true, buildCheck: true, tempClean: true, dev: o.dev === true,
       ...(port !== 0 ? { restart: { logFile: o.log ? path.resolve(o.log) : undefined } } : {}), ...(pty ? { pty } : {}),
     });
   } catch (e) {

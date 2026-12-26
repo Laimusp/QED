@@ -7,14 +7,15 @@ import { ensureLayout, newTask, readTask, writeTask } from '../shared/store.js';
 import { App } from './app.js';
 import { usableRecent } from './repos.js';
 import type { Runner } from './runner.js';
+import { makeTempDir, rmTemp } from '../../test/helpers/temp.js';
 
 const dirs: string[] = [];
 afterAll(() => {
-  for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  for (const d of dirs) rmTemp(d);
 });
 
 function tmp(prefix: string): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const d = makeTempDir(prefix);
   dirs.push(d);
   return d;
 }

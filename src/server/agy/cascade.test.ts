@@ -837,7 +837,8 @@ describe('agy server run', () => {
       update(3, { ...question, status: 'CORTEX_STEP_STATUS_WAITING' });
       await check(() => expect(chat.conversation().openAsk()?.ask).toBe('agy-ask:q'));
       expect(s.hasOpenAsk()).toBe(true);
-      expect(info.agy_effort).toBe('high');
+      // `chat` polls the journal on disk while `info.agy_effort` updates on live WS delivery to `s`.
+      await check(() => expect(info.agy_effort).toBe('high'));
       expect(s.toTerminal('agy-ask:q')).toBe(true);
       s.close();
       info.state = 'starting';

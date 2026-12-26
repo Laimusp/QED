@@ -1,4 +1,5 @@
 import { sampleLoginUrl } from '../../../test/helpers/urls.js';
+import { rmTemp, trackTemp } from '../../../test/helpers/temp.js';
 import fs from 'node:fs';
 import net from 'node:net';
 import tls from 'node:tls';
@@ -28,7 +29,7 @@ function fakeSocket() {
 }
 
 beforeEach(() => {
-  home = fs.mkdtempSync(path.join(process.cwd(), 'qed-test-proxy-'));
+  home = trackTemp(fs.mkdtempSync(path.join(process.cwd(), 'qed-test-proxy-')));
   file = path.join(home, 'settings.json');
   event = 'connect';
   vi.spyOn(net, 'connect').mockImplementation(() => fakeSocket() as unknown as net.Socket);
@@ -39,7 +40,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   sockets.length = 0;
-  fs.rmSync(home, { recursive: true, force: true });
+  rmTemp(home);
 });
 
 const child = (agent: 'claude' | 'codex', base: NodeJS.ProcessEnv, network?: string | AgentNetwork) =>

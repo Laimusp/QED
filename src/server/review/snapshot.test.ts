@@ -4,10 +4,11 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { gitOk } from '../../shared/git.js';
 import { projectSignature, reviewBase, snapshotDiff, snapshotDir, snapshotStat, sweepSnapshots, takeSnapshot, snapshotsDir } from './snapshot.js';
 import { gitView, makeProject, write } from './testkit.js';
+import { rmTemp } from '../../../test/helpers/temp.js';
 
 const made: string[] = [];
 afterAll(() => {
-  for (const d of made) fs.rmSync(d, { recursive: true, force: true });
+  for (const d of made) rmTemp(d);
 });
 
 describe('the snapshot of the task', () => {

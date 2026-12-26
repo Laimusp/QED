@@ -10,6 +10,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeEach } from 'vitest';
+import { removeTempPathSync } from '../../src/shared/temp.js';
+import { recordLeftoverForTeardown } from '../helpers/temp.js';
 
 const CLEANUP_KEY = '__qedTestHomeDirs';
 const g = globalThis as Record<string, unknown>;
@@ -19,17 +21,15 @@ if (!tracked) {
   g[CLEANUP_KEY] = tracked;
   process.once('exit', () => {
     for (const d of tracked!) {
-      try {
-        fs.rmSync(d, { recursive: true, force: true });
-      } catch {
-        /* best effort on worker exit */
-      }
+      if (!removeTempPathSync(d, { retries: 3, retryDelayMs: 15 })) recordLeftoverForTeardown(d);
     }
   });
 }
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-test-home-'));
 tracked.add(root);
+// Register upfront so even completely skipped test files (where afterAll never runs) get swept at global teardown.
+recordLeftoverForTeardown(root);
 
 const binDir = path.join(root, 'bin');
 const defaults: Record<string, string> = {
@@ -54,10 +54,6 @@ beforeEach(() => {
 });
 
 afterAll(() => {
-  try {
-    fs.rmSync(root, { recursive: true, force: true });
-    tracked!.delete(root);
-  } catch {
-    /* Windows file lock: process exit listener retries */
-  }
+  if (removeTempPathSync(root)) tracked!.delete(root);
+  else recordLeftoverForTeardown(root);
 });

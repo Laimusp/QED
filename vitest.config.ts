@@ -22,6 +22,7 @@ export default defineConfig({
     // `qed serve` in a test starts no terminal holder (T-173) and never asks GitHub for a newer release (T-184)
     // and no test takes the Claude Code session or the board's terminal it runs in (T-225)
     // and every run has the merge check's language, a session's and the board's alike (T-238)
-    setupFiles: ['test/setup/home.ts', 'test/setup/ports.ts', 'test/setup/ptyhost.ts', 'test/setup/update.ts', 'test/setup/session.ts', 'test/setup/locale.ts'],
+    // and every test cleans up its temp folders/files safely including read-only .git/objects on Windows (T-392)
+    setupFiles: ['test/setup/home.ts', 'test/setup/temp.ts', 'test/setup/ports.ts', 'test/setup/ptyhost.ts', 'test/setup/update.ts', 'test/setup/session.ts', 'test/setup/locale.ts'],
   },
 });

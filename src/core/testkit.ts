@@ -9,9 +9,11 @@ import { buildProgram } from '../cli.js';
 import { commit, initTestRepo } from '../shared/git.js';
 import { ensureGitignore, ensureLayout, newTask, recordPath, writeFileAtomic } from '../shared/store.js';
 import { copyCachedRepo } from '../../test/helpers/repo.js';
+import { makeTempDir, trackTemp } from '../../test/helpers/temp.js';
+import { mergeCheckDir } from './mergecheck.js';
 
 export function tmpDir(prefix = 'qed-core-'): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return makeTempDir(prefix);
 }
 
 export interface RepoOptions {
@@ -26,17 +28,19 @@ export function makeRepo(o: RepoOptions = {}): string {
   const useGit = o.git !== false;
   const useCommit = useGit && o.commit !== false;
   const key = `core-repo:${useGit ? 'g' : 'n'}:${useCommit ? 'c' : 'u'}`;
-  return copyCachedRepo(
+  const dir = copyCachedRepo(
     key,
-    (dir) => {
-      if (useGit) initTestRepo(dir);
-      ensureLayout(dir);
-      ensureGitignore(dir);
-      fs.writeFileSync(path.join(dir, '.qed', 'INDEX.md'), '# QED — записи решений\n', 'utf8');
-      if (useCommit) commit(dir, 'init qed');
+    (d) => {
+      if (useGit) initTestRepo(d);
+      ensureLayout(d);
+      ensureGitignore(d);
+      fs.writeFileSync(path.join(d, '.qed', 'INDEX.md'), '# QED — записи решений\n', 'utf8');
+      if (useCommit) commit(d, 'init qed');
     },
     tmpDir(),
   );
+  trackTemp(mergeCheckDir(dir));
+  return dir;
 }
 
 export function addTask(root: string, title: string, extra: { depends_on?: string[]; tags?: string[]; parent?: string | null } = {}) {

@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { ChatOp } from '../../shared/api.js';
+import { makeTempDir } from '../../../test/helpers/temp.js';
 
 export const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const CHAT_FIXTURES = path.resolve(HERE, '../../../fixtures/chat');
@@ -28,7 +29,7 @@ export function signatureOf(kind: string): string {
 }
 
 export function tmpDir(prefix = 'qed-chat-'): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return makeTempDir(prefix);
 }
 
 /** Copies a fixture journal (and its agents' folder, if any) into `dir` as `<id>.jsonl`. */

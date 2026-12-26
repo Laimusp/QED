@@ -7,9 +7,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { copyCachedRepo } from '../../../test/helpers/repo.js';
+import { makeTempDir } from '../../../test/helpers/temp.js';
 
 export function tmp(prefix = 'qed-update-'): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return makeTempDir(prefix);
 }
 
 export function sh(cwd: string, ...args: string[]): string {

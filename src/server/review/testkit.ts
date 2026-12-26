@@ -10,6 +10,8 @@ import { commit, gitOk, initTestRepo } from '../../shared/git.js';
 import type { BuildsOn } from '../../shared/schema.js';
 import { ensureGitignore, ensureLayout, newTask, readTask, worktreePath, writeTask } from '../../shared/store.js';
 import { copyCachedRepo } from '../../../test/helpers/repo.js';
+import { makeTempDir, trackTemp } from '../../../test/helpers/temp.js';
+import { snapshotsDir } from './snapshot.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const FAKE_CODEX = path.join(here, 'fixtures', 'fake-review-codex.mjs');
@@ -17,7 +19,7 @@ export const FAKE_AGY = path.join(here, 'fixtures', 'fake-review-agy.mjs');
 export const FAKE_CLAUDE = path.join(here, 'fixtures', 'fake-review-claude.mjs');
 
 export function tmp(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return makeTempDir(prefix);
 }
 
 export function write(root: string, rel: string, text: string): string {
@@ -41,6 +43,7 @@ export interface Project {
  */
 export function makeProject(o: { worktree?: boolean; kind?: 'analysis'; prefix?: string; builds_on?: BuildsOn[]; status?: 'doing' | 'backlog' } = {}): Project {
   const root = tmp(o.prefix ?? 'qed-review-');
+  trackTemp(snapshotsDir(root));
   const status = o.status ?? 'doing';
   if (!o.worktree && !o.kind && !o.builds_on && status === 'doing') {
     copyCachedRepo(
@@ -116,6 +119,7 @@ export function makeProject(o: { worktree?: boolean; kind?: 'analysis'; prefix?:
  */
 export function makeHandProject(): Project {
   const root = tmp('qed-review-hand-');
+  trackTemp(snapshotsDir(root));
   copyCachedRepo(
     'review-hand-base',
     (dir) => {

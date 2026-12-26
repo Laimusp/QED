@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { killProcesses, type ProcessMark } from '../shared/kill.js';
+import { removeTempPathSync } from '../shared/temp.js';
 import { EXE_NAME, LAUNCHER_SOURCE, buildLauncherExe, findCsc, runCompile } from './launcher.js';
 import { pathOf, program } from '../../test/helpers/programs.js';
 
@@ -341,7 +342,7 @@ describe.skipIf(!canRun)('QED.exe --tunnel: the channel to the VPS (real csc.exe
       const c = runCompile(csc, ['/nologo', '/utf8output', '/codepage:65001', '/target:exe', `/out:${fakeSsh}`, 'FakeSsh.cs'], work);
       expect(c.status, `${c.stdout}\n${c.stderr}`).toBe(0);
     } finally {
-      fs.rmSync(work, { recursive: true, force: true });
+      removeTempPathSync(work);
     }
   }, 120_000);
 
@@ -351,8 +352,8 @@ describe.skipIf(!canRun)('QED.exe --tunnel: the channel to the VPS (real csc.exe
 
   afterAll(async () => {
     await killEverything();
-    for (const home of homes.splice(0)) fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-    if (dir) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    for (const home of homes.splice(0)) removeTempPathSync(home, { retries: 10, retryDelayMs: 50 });
+    if (dir) removeTempPathSync(dir, { retries: 10, retryDelayMs: 50 });
   });
 
   it('comes up: ssh -F <ssh_config> -N -n -o LogLevel=VERBOSE qed-tunnel, connecting → up, «поднят»; a second one steps aside', async () => {

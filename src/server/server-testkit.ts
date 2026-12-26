@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
+import { makeTempDir } from '../../test/helpers/temp.js';
 import type {
   AppState,
   TrustResponse,
@@ -416,7 +417,7 @@ export const strip = (s: string) => s.replace(/\x1b\][^\x07]*\x07/g, '').replace
 /** The fixture repo with one commit, in `parallel.mode: shared`: sessions in these tests are about the pty and the
  *  hooks, not the folder — the worktree tests switch the mode themselves (`setMode`). */
 export function makeRepo(prefix: string): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const root = makeTempDir(prefix);
   return copyCachedRepo(
     'server-shared-fixture',
     (dir) => {

@@ -82,12 +82,14 @@ import {
   worktreeRemove,
 } from './git.js';
 
+import { makeTempDir } from '../../test/helpers/temp.js';
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES = path.resolve(here, '../../fixtures');
 const FIX_REPO = path.join(FIXTURES, 'repo');
 
 function tmpDir(prefix = 'qed-test-'): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return makeTempDir(prefix);
 }
 
 describe('labels', () => {

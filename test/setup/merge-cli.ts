@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { mergeCheckDir } from '../../src/core/mergecheck.js';
 import { worktreeList } from '../../src/shared/git.js';
+import { removeTempPathSync } from '../../src/shared/temp.js';
+import { LEFTOVERS_FILENAME, isAllowedTeardownTempPath } from '../helpers/temp.js';
 
 /**
  * Global Vitest setup:
@@ -15,10 +17,22 @@ export default function setup(): () => void {
   const tplDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-tpl-run-'));
   process.env.QED_TEST_TPL_DIR = tplDir;
   const teardown = () => {
+    const manifest = path.join(tplDir, LEFTOVERS_FILENAME);
+    const failed: string[] = [];
     try {
-      fs.rmSync(tplDir, { recursive: true, force: true });
+      if (fs.existsSync(manifest)) {
+        const paths = new Set(fs.readFileSync(manifest, 'utf8').split(/\r?\n/).filter(Boolean));
+        for (const p of paths) {
+          if (!isAllowedTeardownTempPath(p)) continue;
+          if (!removeTempPathSync(p)) failed.push(p);
+        }
+      }
     } catch {
-      /* best effort after workers exit */
+      /* best effort cleanup of worker leftovers */
+    }
+    if (!removeTempPathSync(tplDir)) failed.push(tplDir);
+    if (failed.length) {
+      console.warn(`[qed-test-cleanup] не удалось удалить временных путей после прогона: ${failed.length} (${failed.slice(0, 3).join(', ')})`);
     }
   };
   try {

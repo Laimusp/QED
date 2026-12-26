@@ -10,6 +10,7 @@ import type { DecisionRecord } from '../shared/schema.js';
 import { commit, git, gitOk, initTestRepo, isDirty, worktreeAdd } from '../shared/git.js';
 import { ensureGitignore, ensureLayout, writeRecord } from '../shared/store.js';
 import { copyCachedRepo } from '../../test/helpers/repo.js';
+import { makeTempDir } from '../../test/helpers/temp.js';
 
 export const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const FIXTURES = path.resolve(HERE, '../../fixtures');
@@ -18,7 +19,7 @@ export const SID = '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
 export const SID2 = '2b3c4d5e-6f70-4a8b-9c0d-1e2f3a4b5c6e';
 
 export function tmpDir(prefix = 'qed-ctx-'): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return makeTempDir(prefix);
 }
 
 /** fixtures/hooks/<name>.json with fields patched (cwd is always patched by callers). */

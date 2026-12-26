@@ -4,7 +4,9 @@ import { ValidationFailure } from '../cli.js';
 import { commit, gitOk, worktreeAdd } from '../shared/git.js';
 import { taskPath } from '../shared/store.js';
 import { copyCachedRepo } from '../../test/helpers/repo.js';
+import { rmTemp, trackTemp } from '../../test/helpers/temp.js';
 import { start } from './fsm.js';
+import { mergeCheckDir } from './mergecheck.js';
 import { addTask, makeRepo, putRecord, tmpDir, writeFile } from './testkit.js';
 
 export const lines = (fn: () => unknown): string[] => {
@@ -49,7 +51,7 @@ export function worktreeScenario() {
       try {
         fs.cpSync(seed, dir, { recursive: true });
       } finally {
-        fs.rmSync(seed, { recursive: true, force: true });
+        rmTemp(seed);
       }
       writeFile(dir, 'c.txt', 'base\n');
       addTask(dir, 'Задача в worktree');
@@ -57,6 +59,7 @@ export function worktreeScenario() {
     },
     tmpDir(),
   );
+  trackTemp(mergeCheckDir(main));
   const wt = path.join(main, '.qed', 'wt', 'T-001');
   worktreeAdd(main, wt, 'qed/T-001');
   start(wt, 'T-001');
@@ -88,7 +91,7 @@ export function busyScenario() {
       try {
         fs.cpSync(seed, dir, { recursive: true });
       } finally {
-        fs.rmSync(seed, { recursive: true, force: true });
+        rmTemp(seed);
       }
       writeFile(dir, 'x.txt', 'base\n');
       addTask(dir, 'Задача в worktree');
@@ -102,6 +105,7 @@ export function busyScenario() {
     },
     tmpDir(),
   );
+  trackTemp(mergeCheckDir(main));
   const wt = addWorktree(main, 'T-001');
   writeFile(wt, 'src/a.ts', 'a\n');
   putRecord(wt, { id: 'D-2026-10-21-T001', task: 'T-001' });

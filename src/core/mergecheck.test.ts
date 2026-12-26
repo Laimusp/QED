@@ -13,16 +13,17 @@ import { commit, initTestRepo } from '../shared/git.js';
 import { CHECK_LOCALE, checkEnv, gitBash, mergeCheckDir, runMergeChecks } from './mergecheck.js';
 import { TEST_LOCALE } from '../../test/setup/locale.js';
 import { findBash, gitForWindows, pathOf, testBash } from '../../test/helpers/programs.js';
+import { makeTempDir, rmTemp } from '../../test/helpers/temp.js';
 
 const WIN = process.platform === 'win32';
 const same = (a: string | null, b: string | null) => (WIN ? a?.toLowerCase() === b?.toLowerCase() : a === b);
 
 const made: string[] = [];
 afterEach(() => {
-  for (const d of made.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+  for (const d of made.splice(0)) rmTemp(d);
 });
 function tmp(prefix: string): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const d = makeTempDir(prefix);
   made.push(d);
   return d;
 }

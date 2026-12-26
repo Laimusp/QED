@@ -211,6 +211,7 @@ import { readProviders } from './providers/store.js';
 import { LimitsService } from './limits.js';
 import { BuildWatch } from './build.js';
 import { DeferredStarts } from './deferred.js';
+import { TempCleanService } from './tempclean.js';
 import { DONE_TIMEOUT_MS, MERGE_CALLS_FILE, MERGE_RETRY_MS, MergeQueue, editorAt, type ReleaseFrom } from './mergequeue.js';
 import { ModelsService } from './models.js';
 import { CommandsService } from './slash.js';
@@ -377,6 +378,15 @@ export interface AppOptions {
   presenceIpc?: DiscordIpcClient;
   presenceDetectable?: DiscordDetectableCache;
   presenceAppIcon?: DiscordAppIconResolver;
+  /** background cleanup of orphaned QED temp folders/files test overrides (T-392) */
+  tempCleanDir?: string;
+  tempCleanStateFile?: string;
+  tempCleanIntervalMs?: number;
+  tempCleanMaxAgeMs?: number;
+  tempCleanStartupDelayMs?: number;
+  tempCleanPollMs?: number;
+  tempCleanPauseMs?: number;
+  tempCleanNow?: () => number;
 }
 
 export interface App {
@@ -746,6 +756,8 @@ export class App extends EventEmitter {
   readonly overlaps: OverlapWatch;
   /** the build of QED on disk against the code this server runs (T-193): started by `qed serve`, tests leave it off */
   readonly build: BuildWatch;
+  /** background cleanup of orphaned QED test temp folders/files older than 24h (T-392): `qed serve` starts it, tests leave it off */
+  readonly tempClean: TempCleanService;
   /**
    * `last_ask` the chat gave a session while a question or the plan waits in it (`onChatAsks`): the session is
    * «ждёт тебя» then — Claude Code shows no window, so no Notification says it
@@ -1168,6 +1180,18 @@ export class App extends EventEmitter {
       appIcon: opts.presenceAppIcon,
     });
     this.build = new BuildWatch({ log: this.log, changed: () => this.scheduleState() });
+    this.tempClean = new TempCleanService({
+      settingsFile: this.settingsFile,
+      tmpDir: opts.tempCleanDir,
+      stateFile: opts.tempCleanStateFile,
+      intervalMs: opts.tempCleanIntervalMs,
+      maxAgeMs: opts.tempCleanMaxAgeMs,
+      startupDelayMs: opts.tempCleanStartupDelayMs,
+      pollMs: opts.tempCleanPollMs,
+      pauseMs: opts.tempCleanPauseMs,
+      now: opts.tempCleanNow,
+      log: this.log,
+    });
     // T-239: the branches of the tasks in work compared every few minutes; a conflict found — a toast, the sessions hear it from the files
     this.overlaps = new OverlapWatch({
       runner: this.runner,
@@ -6948,6 +6972,8 @@ export class App extends EventEmitter {
    */
   async shutdown(opts: { keep?: boolean } = {}): Promise<void> {
     this.stopping = true;
+    // Signal background temp cleanup immediately so any active pacing sleep or dir handle exits in parallel with shutdown.
+    this.tempClean.stop();
     clearInterval(this.sessionTimer);
     for (const id of this.openingWithoutPid.keys()) this.releaseOpening(id);
     const keep = opts.keep === true && this.pty.keepsSessions === true;
@@ -6967,6 +6993,7 @@ export class App extends EventEmitter {
     this.overlaps.stop();
     for (const id of [...this.claudeReadyWaits.keys()]) this.failClaudeReady(id, new ChatRefusal(409, SEND_NOT_LIVE));
     this.build.stop();
+    await this.tempClean.waitIdle(500);
     for (const gate of this.sleepGates()) gate.stop();
     this.update.stop();
     this.chatNotes.stop();

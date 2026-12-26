@@ -9,6 +9,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { initTestRepo } from '../../src/shared/git.js';
+import { removeTempPathSync } from '../../src/shared/temp.js';
+import { _sharedTplDir, recordLeftoverForTeardown, untrackTemp } from './temp.js';
+
+const INITIAL_SHARED_TPL_DIR = _sharedTplDir() ?? process.env.QED_TEST_TPL_DIR;
 
 const CACHE_KEY = '__qedRepoTemplates';
 const OWNED_KEY = '__qedRepoTemplatesOwned';
@@ -23,11 +27,7 @@ if (!cache) {
   g[OWNED_KEY] = owned;
   process.once('exit', () => {
     for (const dir of owned!) {
-      try {
-        fs.rmSync(dir, { recursive: true, force: true });
-      } catch {
-        /* best effort on worker exit */
-      }
+      if (!removeTempPathSync(dir, { retries: 3, retryDelayMs: 15 })) recordLeftoverForTeardown(dir);
     }
   });
 }
@@ -36,7 +36,7 @@ function getTemplate(key: string, build: (dir: string) => void): string {
   const hit = cache!.get(key);
   if (hit && fs.existsSync(hit)) return hit;
 
-  const sharedRoot = process.env.QED_TEST_TPL_DIR;
+  const sharedRoot = process.env.QED_TEST_TPL_DIR || INITIAL_SHARED_TPL_DIR;
   if (sharedRoot && fs.existsSync(sharedRoot)) {
     const id = createHash('sha1').update(key).digest('hex').slice(0, 16);
     const shared = path.join(sharedRoot, id);
@@ -48,7 +48,7 @@ function getTemplate(key: string, build: (dir: string) => void): string {
     try {
       build(staging);
     } catch (e) {
-      fs.rmSync(staging, { recursive: true, force: true });
+      removeTempPathSync(staging);
       throw e;
     }
     try {
@@ -58,11 +58,7 @@ function getTemplate(key: string, build: (dir: string) => void): string {
     } catch {
       // Another worker won the race (EEXIST/EPERM/ENOTEMPTY on Windows): use the published template if present.
       if (fs.existsSync(shared)) {
-        try {
-          fs.rmSync(staging, { recursive: true, force: true });
-        } catch {
-          /* cleaned up by globalSetup teardown */
-        }
+        removeTempPathSync(staging);
         cache!.set(key, shared);
         return shared;
       }
@@ -73,10 +69,11 @@ function getTemplate(key: string, build: (dir: string) => void): string {
   }
 
   const tpl = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-tpl-'));
+  untrackTemp(tpl);
   try {
     build(tpl);
   } catch (e) {
-    fs.rmSync(tpl, { recursive: true, force: true });
+    removeTempPathSync(tpl);
     throw e;
   }
   cache!.set(key, tpl);

@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { commit, worktreeAdd } from '../shared/git.js';
 import { copyCachedRepo } from '../../test/helpers/repo.js';
+import { rmTemp, trackTemp } from '../../test/helpers/temp.js';
 import { start } from './fsm.js';
+import { mergeCheckDir } from './mergecheck.js';
 import { setRelease } from './release.js';
 import { addTask, makeRepo, putRecord, tmpDir, writeFile } from './testkit.js';
 
@@ -22,14 +24,14 @@ else { console.log('::step установка'); console.log('::note перез�
 
 /** main checkout with the release script and `release.mode` ignored by git (the test flips it) */
 export function repoWithScript(): string {
-  return copyCachedRepo(
+  const repo = copyCachedRepo(
     'release-with-script',
     (dir) => {
       const seed = makeRepo();
       try {
         fs.cpSync(seed, dir, { recursive: true });
       } finally {
-        fs.rmSync(seed, { recursive: true, force: true });
+        rmTemp(seed);
       }
       writeFile(dir, 'scripts/release.mjs', SCRIPT);
       fs.appendFileSync(path.join(dir, '.gitignore'), 'release.mode\nrelease.seen\n');
@@ -37,6 +39,8 @@ export function repoWithScript(): string {
     },
     tmpDir(),
   );
+  trackTemp(mergeCheckDir(repo));
+  return repo;
 }
 
 export function setScript(root: string, extra: { timeoutSec?: number } = {}) {
