@@ -17,7 +17,7 @@ import { IcArchive, IcChevronLeft, IcChevronRight, IcClose, IcDatabase, IcDownlo
 import { isDevice, useAccess } from '../../remote/access';
 import { useChatEnv } from './env';
 import { FILE_ACTION_HINT, fileAction, fileFormat, fileSizeWords, nameParts, opensInProgram, shouldBlobDownload, type FileAction, type FileFormat } from './fileview';
-import { withPageZoom } from './viewer/pagezoom';
+import { preparePageHtml } from './viewer/pagezoom';
 import ImageStage from './viewer/ImageStage';
 import { StageGuard, type StageProps } from './viewer/stage';
 import { ViewerContext, typingTarget, useNoPageZoom, type ViewerApi, type ZoomControls } from './viewer/useZoom';
@@ -460,15 +460,24 @@ function PageStage({ file, url, onFail }: { file: ChatFile; url: string; onFail:
       });
     return () => ctl.abort();
   }, [url]);
-  if (html === null)
+  const srcDoc = useMemo(() => (html === null ? null : preparePageHtml(html)), [html]);
+  if (srcDoc === null)
     return (
       <div className="fv-wait">
         <IcSpinner size={16} className="spin" />
         Загружаю страницу…
       </div>
     );
-  // T-309: the page zooms itself (a pinch, Ctrl + the wheel over it), never the whole board around it
-  return <iframe className="fv-page" title={file.name} sandbox="allow-scripts allow-forms allow-popups allow-modals" referrerPolicy="no-referrer" srcDoc={withPageZoom(html)} />;
+  // T-309/T-394: zoom, about:srcdoc base + history-safe anchors, external popups escape sandbox while the frame stays opaque
+  return (
+    <iframe
+      className="fv-page"
+      title={file.name}
+      sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals"
+      referrerPolicy="no-referrer"
+      srcDoc={srcDoc}
+    />
+  );
 }
 
 /** «Не открылось» with why (the stage's words; none — the file is gone or the browser does not show its kind), «В программе» on the PC, «Скачать». */

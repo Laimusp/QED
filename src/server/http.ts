@@ -2278,7 +2278,7 @@ async function sendChatFile(req: http.IncomingMessage, res: http.ServerResponse,
   res.setHeader('Last-Modified', st.mtime.toUTCString());
   // a sent file of no kind (T-221) is only saved: shown inline the browser would guess at its bytes
   res.setHeader('Content-Disposition', contentDisposition(f.name, download || type.kind === 'file'));
-  if (needsSandbox(f.path)) res.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-forms allow-popups allow-modals; frame-ancestors 'none'");
+  if (needsSandbox(f.path)) res.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals; frame-ancestors 'none'");
   const range = askedRange(typeof req.headers.range === 'string' ? req.headers.range : undefined, st.size);
   if (range === 'unsatisfiable') {
     res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });

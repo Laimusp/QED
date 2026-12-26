@@ -1011,6 +1011,9 @@ describe('the device listener', () => {
       expect(opened.status).toBe(200);
       expect(opened.text).toBe('<!DOCTYPE html><h1>Отчёт</h1>');
       expect(opened.headers['content-security-policy']).toMatch(/^sandbox allow-scripts/);
+      expect(opened.headers['content-security-policy']).toContain('allow-popups-to-escape-sandbox');
+      expect(opened.headers['content-security-policy']).toContain("frame-ancestors 'none'");
+      expect(opened.headers['content-security-policy']).not.toMatch(/allow-same-origin/);
       expect(opened.headers['cache-control']).toBe('private, no-store');
       expect((await dreq(r.port, 'HEAD', fileUrl)).status).toBe(200);
 

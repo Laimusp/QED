@@ -31,7 +31,7 @@ description: Наглядные интерактивные HTML-макеты, а
 
 ## Общие правила для всех HTML-макетов и отчётов
 - **Один автономный HTML-файл.** Никаких внешних CDN, шрифтов, картинок, скриптов и стилей по сети — всё внутри одного файла (`<style>`, `<script>`, встроенный `<svg>`). Файл обязан одинаково открываться прямо в окне чата QED, в отдельной вкладке и локально после скачивания на любом устройстве.
-- **Совместимость с песочницей QED.** Доска открывает HTML прямо поверх чата (и в новой вкладке) с песочницей `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-modals` (непрозрачный origin `null`). Поэтому запрещены `localStorage`, `sessionStorage`, `document.cookie`, `fetch`, `history.pushState` и любые внешние запросы. Не использовать regex lookbehind (совместимость с Safari 16 на iPhone).
+- **Совместимость с песочницей QED.** Доска открывает HTML прямо поверх чата (и в новой вкладке) с песочницей `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals` (непрозрачный origin `null`). Поэтому запрещены `localStorage`, `sessionStorage`, `document.cookie`, `fetch`, `history.pushState` и любые внешние запросы. Не использовать regex lookbehind (совместимость с Safari 16 на iPhone).
 - **Спокойная тёмная палитра в стиле QED (тёплый графит, высокий контраст):**
   - фон `#161513`, панели `#1b1917`, карточки `#22201e`, поднятые кнопки `#2c2a26`;
   - текст `#ebe9e6`, вторичный `#aba69f`, подписи `#85817a`;

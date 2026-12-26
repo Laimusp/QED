@@ -286,8 +286,15 @@ describe('the chat of a session over HTTP and WebSocket', () => {
     expect(down.headers.get('content-disposition')).toMatch(/^attachment; /);
     expect(down.headers.get('content-type')).toBe('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     const html = await fetch(url(page));
-    expect(html.headers.get('content-security-policy')).toMatch(/^sandbox allow-scripts/);
-    expect(html.headers.get('content-security-policy')).not.toMatch(/allow-same-origin/);
+    const htmlCsp = html.headers.get('content-security-policy');
+    expect(htmlCsp).toMatch(/^sandbox allow-scripts/);
+    expect(htmlCsp).toContain('allow-popups-to-escape-sandbox');
+    expect(htmlCsp).toContain("frame-ancestors 'none'");
+    expect(htmlCsp).not.toMatch(/allow-same-origin/);
+    // board routes keep strict framing denial
+    const stateRes = await fetch(`${base}/api/state`);
+    expect(stateRes.headers.get('x-frame-options')).toBe('DENY');
+    expect(stateRes.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
 
     // a file on the disk no text names, a path not given, an unknown session
     expect((await api<ErrorResponse>(base, 'GET', `/api/sessions/${id}/file?path=${encodeURIComponent(secret)}`)).body).toEqual({ error: 'этого файла в чате нет' });

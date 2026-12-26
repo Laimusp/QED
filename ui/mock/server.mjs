@@ -4659,7 +4659,7 @@ const server = http.createServer(async (req, res) => {
       const end = r && r[2] ? Math.min(Number(r[2]), size - 1) : size - 1;
       const name = encodeURIComponent(f.name);
       const head = { 'Content-Type': MOCK_FILE_TYPE[path.extname(f.path)] ?? 'application/octet-stream', 'Accept-Ranges': 'bytes', 'Content-Length': String(end - start + 1), 'Content-Disposition': `${url.searchParams.get('download') === '1' || f.kind === 'file' ? 'attachment' : 'inline'}; filename*=UTF-8''${name}` };
-      if (f.kind === 'page') head['Content-Security-Policy'] = "sandbox allow-scripts allow-forms allow-popups allow-modals; frame-ancestors 'none'";
+      if (f.kind === 'page') head['Content-Security-Policy'] = "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals; frame-ancestors 'none'";
       if (r && start >= size) return (res.writeHead(416, { 'Content-Range': `bytes */${size}` }), res.end());
       res.writeHead(r ? 206 : 200, r ? { ...head, 'Content-Range': `bytes ${start}-${end}/${size}` } : head);
       if (m === 'HEAD') return res.end();
