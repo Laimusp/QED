@@ -5,7 +5,7 @@
  * a missing, broken or hand-edited file never stops them: a value this server does not know reads as «not chosen»,
  * keys it does not know are kept on write.
  */
-import { AGENT_KINDS, AGY_EFFORTS, ANSWER_STYLES, CODEX_EFFORTS, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, EFFORT_LEVELS, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LAUNCH_AGENT_SETTINGS, LIMIT_SLEEP_AT, LIMIT_WINDOWS_PER_AGENT_MAX, LONG_PASTE_MODES, LONG_PASTE_THRESHOLD_MAX, LONG_PASTE_THRESHOLD_MIN, PROFILE_ID_RE, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isCoreSkill, isEffortLevel, isLaunchAgentSetting, isLongPasteMode, isModelValue, isOptionalSkill, isSubagentDeliveryMode, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, type AgentKind, type AgyEffort, type AgyModel, type BoardSettings, type CodexModel, type EffortLevel, type HelperId, type LimitsWindowMap, type ModelOption, type OptionalSkillName, type QedConfig, type SettingsResponse, type SettingsUpdate } from '../shared/api.js';
+import { AGENT_KINDS, AGY_EFFORTS, ANSWER_STYLES, CODEX_EFFORTS, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, EFFORT_LEVELS, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LAUNCH_AGENT_SETTINGS, LIMIT_SLEEP_AT, LIMIT_WINDOWS_PER_AGENT_MAX, LONG_PASTE_MODES, LONG_PASTE_THRESHOLD_MAX, LONG_PASTE_THRESHOLD_MIN, PROFILE_ID_RE, SUBAGENT_MAX_PER_PARENT_MAX, SUBAGENT_MAX_PER_PARENT_MIN, SUBAGENT_PER_PARENT_MAX, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isCoreSkill, isEffortLevel, isLaunchAgentSetting, isLongPasteMode, isModelValue, isOptionalSkill, isSubagentDeliveryMode, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, type AgentKind, type AgyEffort, type AgyModel, type BoardSettings, type CodexModel, type EffortLevel, type HelperId, type LimitsWindowMap, type ModelOption, type OptionalSkillName, type QedConfig, type SettingsResponse, type SettingsUpdate } from '../shared/api.js';
 import { AGENT_LABEL, AGY_EFFORT_LABEL, ANSWER_STYLE_LABEL, CODEX_EFFORT_LABEL, EFFORT_LABEL, LAUNCH_AGENT_LABEL, LONG_PASTE_MODE_LABEL, idleSleepDuration } from '../shared/labels.js';
 import { agyChoiceProblem, agySplitChoice } from './agy/models.js';
 import { linkAi } from '../shared/schema.js';
@@ -76,6 +76,15 @@ export function parseSettingsUpdate(
     } else if (k === 'subagent_delivery') {
       if (!isSubagentDeliveryMode(v)) return `режим доставки субагентов ${JSON.stringify(v)} — нужно events или wait`;
       out.subagent_delivery = v;
+    } else if (k === 'subagent_max_per_parent') {
+      if (
+        typeof v !== 'number' ||
+        !Number.isInteger(v) ||
+        v < SUBAGENT_MAX_PER_PARENT_MIN ||
+        v > SUBAGENT_MAX_PER_PARENT_MAX
+      )
+        return `лимит субагентов на чат ${JSON.stringify(v)} — нужно целое число от ${SUBAGENT_MAX_PER_PARENT_MIN} до ${SUBAGENT_MAX_PER_PARENT_MAX}`;
+      out.subagent_max_per_parent = v;
     } else if (k === 'protect_home_root') {
       if (typeof v !== 'boolean') return `защита корня домашней папки ${JSON.stringify(v)} — нужно true или false`;
       out.protect_home_root = v;
@@ -344,6 +353,8 @@ export function settingsLog(update: SettingsUpdate, s: BoardSettings, nameOf: (i
     out.push(
       `доставка ответов субагентов (Antigravity и Codex): ${s.subagent_delivery === 'wait' ? 'ожидание через wait_agent' : 'события без блокировки хода'}`,
     );
+  if ('subagent_max_per_parent' in update)
+    out.push(`лимит одновременных субагентов на чат: ${s.subagent_max_per_parent ?? SUBAGENT_PER_PARENT_MAX}`);
   if ('protect_home_root' in update)
     out.push(`защита корня домашней папки: ${s.protect_home_root !== false ? 'включена — запись в корень ~ и системные папки блокируется' : 'выключена'}`);
   if ('projects_dir' in update)

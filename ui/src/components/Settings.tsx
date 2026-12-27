@@ -31,6 +31,8 @@ import {
   LONG_PASTE_MODES,
   LONG_PASTE_THRESHOLD_MAX,
   LONG_PASTE_THRESHOLD_MIN,
+  SUBAGENT_MAX_PER_PARENT_MAX,
+  SUBAGENT_MAX_PER_PARENT_MIN,
   isAgentKind,
   isAgyEffort,
   isCodexEffort,
@@ -177,6 +179,7 @@ import {
   setLongPasteFile,
   setLongPasteMode,
   setLongPasteThreshold,
+  setSubagentMaxPerParent,
 } from '../settings';
 import { liveToClose, stopQuestion, stopServer } from '../shutdown';
 import { PHONE_QUERY } from '../lib/mobile';
@@ -1717,9 +1720,72 @@ function AgyBridgeFamilyRow() {
 
 function useBoardSubagentsShown(): boolean {
   const can = useCanSettings();
-  const has = useStore((s) => s.settings?.settings.board_subagents !== undefined || s.settings?.settings.subagent_delivery !== undefined);
+  const has = useStore(
+    (s) =>
+      s.settings?.settings.board_subagents !== undefined ||
+      s.settings?.settings.subagent_delivery !== undefined ||
+      s.settings?.settings.subagent_max_per_parent !== undefined,
+  );
   return can && has;
 }
+
+function SubagentMaxPerParentRow() {
+  const saved = useStore((s) => s.settings?.settings.subagent_max_per_parent);
+  const settingsError = useStore((s) => s.settingsError);
+  const refused = saveError(useStore((s) => s.settingsSaveError), ['subagent_max_per_parent']);
+  const [draft, setDraft] = useState<string | null>(null);
+  if (typeof saved !== 'number') return null;
+  const shown = draft ?? String(saved);
+  const parsed = /^\d+$/.test(shown.trim()) ? Number(shown.trim()) : NaN;
+  const invalid =
+    draft !== null &&
+    (!Number.isInteger(parsed) || parsed < SUBAGENT_MAX_PER_PARENT_MIN || parsed > SUBAGENT_MAX_PER_PARENT_MAX);
+  const rangeErr = invalid
+    ? `Укажи целое число от ${SUBAGENT_MAX_PER_PARENT_MIN} до ${SUBAGENT_MAX_PER_PARENT_MAX}`
+    : null;
+  const error = rangeErr ?? settingsError ?? refused;
+  const canSave = !settingsError && draft !== null && !invalid && parsed !== saved;
+  return (
+    <SettingRow
+      label="Лимит субагентов на чат"
+      rowKey="subagentMaxPerParent"
+      hint={error ? <span className="set-err">{error}</span> : 'Одновременно работающих субагентов у одной сессии'}
+    >
+      <form
+        className="set-num"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!canSave) return;
+          setSubagentMaxPerParent(parsed);
+          setDraft(null);
+        }}
+      >
+        <input
+          type="number"
+          inputMode="numeric"
+          min={SUBAGENT_MAX_PER_PARENT_MIN}
+          max={SUBAGENT_MAX_PER_PARENT_MAX}
+          step={1}
+          aria-label="Лимит субагентов на чат"
+          className="input"
+          disabled={Boolean(settingsError)}
+          value={shown}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && draft !== null) {
+              e.stopPropagation();
+              setDraft(null);
+            }
+          }}
+        />
+        <button className="btn" type="submit" disabled={!canSave}>
+          Сохранить
+        </button>
+      </form>
+    </SettingRow>
+  );
+}
+
 function BoardSubagentsRow() {
   return (
     <>
@@ -1737,6 +1803,7 @@ function BoardSubagentsRow() {
         hint="Antigravity и Codex отвечают сразу, итоги субагентов приходят скрытым событием"
         rowToggle
       />
+      <SubagentMaxPerParentRow />
     </>
   );
 }

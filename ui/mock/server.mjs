@@ -242,6 +242,7 @@ const boardSettings = {
   agent_permissions: 'safe',
   board_subagents: true,
   subagent_delivery: 'events',
+  subagent_max_per_parent: 6,
   protect_home_root: true,
   projects_dir: null,
   artifacts_dir: null,
@@ -4389,6 +4390,8 @@ const server = http.createServer(async (req, res) => {
             if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 10080) return json(res, 400, { error: `настройки: время простоя ${JSON.stringify(v)} — нужно целое число минут от 1 до 10080` });
           } else if (k === 'long_paste_threshold') {
             if (typeof v !== 'number' || !Number.isInteger(v) || v < 100 || v > 50000) return json(res, 400, { error: `настройки: порог длинной вставки ${JSON.stringify(v)} — нужно целое число символов от 100 до 50000` });
+          } else if (k === 'subagent_max_per_parent') {
+            if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 50) return json(res, 400, { error: `настройки: лимит субагентов на чат ${JSON.stringify(v)} — нужно целое число от 1 до 50` });
           } else if (k === 'long_paste_mode') {
             if (v !== 'file' && v !== 'inline') return json(res, 400, { error: `настройки: режим длинной вставки ${JSON.stringify(v)} — нужен file или inline` });
           } else if (k === 'chat_agent') {
@@ -4408,7 +4411,7 @@ const server = http.createServer(async (req, res) => {
           } else return json(res, 400, { error: `настройки: неизвестная настройка ${k}` });
         }
         if (LATENCY_MS) await new Promise((r) => setTimeout(r, LATENCY_MS));
-        for (const k of ['chat_effort', 'link_model', 'link_effort', 'link_profile', 'chat_model', 'chat_profile', 'limit_sleep', 'idle_sleep', 'idle_sleep_minutes', 'chat_loose', 'claude_notify', 'long_paste_file', 'long_paste_threshold', 'long_paste_mode', 'chat_agent', 'codex_model', 'codex_effort', 'limits_dynamic', 'limits_agent', 'limits_hidden_agents', 'limits_hidden_windows', 'limits_header_windows']) if (k in body) boardSettings[k] = body[k];
+        for (const k of ['chat_effort', 'link_model', 'link_effort', 'link_profile', 'chat_model', 'chat_profile', 'limit_sleep', 'idle_sleep', 'idle_sleep_minutes', 'chat_loose', 'claude_notify', 'long_paste_file', 'long_paste_threshold', 'long_paste_mode', 'subagent_max_per_parent', 'chat_agent', 'codex_model', 'codex_effort', 'limits_dynamic', 'limits_agent', 'limits_hidden_agents', 'limits_hidden_windows', 'limits_header_windows']) if (k in body) boardSettings[k] = body[k];
         // T-211: a model clears the profile of its pair and back, as the real server does
         for (const [m, pr] of [['link_model', 'link_profile'], ['chat_model', 'chat_profile']]) {
           if (body[m] != null && !(pr in body)) boardSettings[pr] = null;

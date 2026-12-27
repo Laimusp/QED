@@ -306,6 +306,16 @@ export function setIdleSleep(on: boolean): void {
   choose({ idle_sleep: on });
 }
 
+/** «Лимит субагентов на чат» (T-409): maximum concurrent active subagents per parent session; applies live. */
+export function setSubagentMaxPerParent(limit: number): void {
+  choose({ subagent_max_per_parent: limit });
+}
+
+/** A server from before T-409: its settings have no `subagent_max_per_parent` field. */
+export function noSubagentMaxPerParent(s: SettingsResponse): boolean {
+  return typeof s.settings.subagent_max_per_parent !== 'number';
+}
+
 /** Idle duration before a free session goes to sleep, minutes (T-312); applies at once. */
 export function setIdleSleepMinutes(minutes: number): void {
   choose({ idle_sleep_minutes: minutes });
@@ -539,6 +549,7 @@ function whatFailed(u: SettingsUpdate): string {
   if ('agent_permissions' in u || 'blocked_mcps' in u) return 'Ограничения агентов не сохранены';
   if ('board_subagents' in u) return 'Приоритет субагентов доски не сохранён';
   if ('subagent_delivery' in u) return 'Режим ожидания субагентов не сохранён';
+  if ('subagent_max_per_parent' in u) return 'Лимит субагентов на чат не сохранён';
   if ('disabled_skills' in u) return 'Настройки встроенных навыков не сохранены';
   if ('git_skip_hooks' in u || 'git_trust_directories' in u) return 'Настройки git не сохранены';
   if ('updates_enabled' in u || 'update_source' in u) return 'Настройки обновлений не сохранены';

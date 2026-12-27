@@ -532,6 +532,64 @@ describe('the themes of the app (T-102 → T-188 → T-385)', () => {
     expect(html({ themes: rolesOnly, current: 'roles' })).toMatch(
       /role="switch" aria-checked="false" aria-label="Не блокировать чат при ожидании субагентов" data-state="off"/,
     );
+    expect(html({ themes: rolesOnly, current: 'roles' })).not.toContain('Лимит субагентов на чат');
+
+    // T-409: subagent_max_per_parent renders numeric input with current value on PC and permitted device, hides on unpermitted device and old server
+    setState({
+      settings: {
+        settings: {
+          agent_permissions: 'safe',
+          board_subagents: true,
+          subagent_delivery: 'events',
+          subagent_max_per_parent: 10,
+          blocked_mcps: [],
+          time_zone: null,
+          agy_bridge_family: null,
+        },
+      } as unknown as SettingsResponse,
+    });
+    const limitHtml = html({ themes: rolesOnly, current: 'roles' });
+    expect(limitHtml).toContain('Лимит субагентов на чат');
+    expect(limitHtml).toMatch(/aria-label="Лимит субагентов на чат"[^>]*value="10"/);
+
+    // Paired device WITHOUT settings permission hides it
+    resetAccess({
+      phase: 'board',
+      me: {
+        where: 'device',
+        remote_url: 'https://board.example.org',
+        device: {
+          id: 'phone',
+          name: 'Телефон',
+          added: '',
+          last_seen: null,
+          online: true,
+          push: false,
+          permissions: { board: true, files: false, commands: false, settings: false },
+        },
+      },
+    });
+    expect(html({ themes: rolesOnly, current: 'roles' })).not.toContain('Лимит субагентов на чат');
+
+    // Paired device WITH settings permission sees it
+    resetAccess({
+      phase: 'board',
+      me: {
+        where: 'device',
+        remote_url: 'https://board.example.org',
+        device: {
+          id: 'mac',
+          name: 'MacBook',
+          added: '',
+          last_seen: null,
+          online: true,
+          push: false,
+          permissions: { board: true, files: false, commands: false, settings: true },
+        },
+      },
+    });
+    expect(html({ themes: rolesOnly, current: 'roles' })).toContain('Лимит субагентов на чат');
+    resetAccess();
   });
 
   it('T-376 / T-385: «Права и папки» renders «Защита корня домашней папки», «Папка проектов» and «Папка отчётов и черновиков» with auto-detected paths', () => {

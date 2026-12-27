@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_AGENT, DEFAULT_ANSWER_STYLE, DEFAULT_LONG_PASTE_FILE, DEFAULT_LONG_PASTE_MODE, DEFAULT_LONG_PASTE_THRESHOLD, DEFAULT_PROFILE_SEND_MODE, DEFAULT_SUBAGENT_DELIVERY, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, IDLE_SLEEP_MINUTES_DEFAULT, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LIMIT_WINDOWS_PER_AGENT_MAX, LONG_PASTE_THRESHOLD_MAX, LONG_PASTE_THRESHOLD_MIN, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isEffortLevel, isLongPasteMode, isModelValue, isOptionalSkill, isProfileLevel, isProfilePromptMode, isProfileSendMode, isSubagentDeliveryMode, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, PROFILE_ID_RE, PROFILE_NAME_MAX, PROFILES_MAX, providerModelProfileId, type AgentKind, type AgentRole, type AgyEffort, type BoardSettings, type CodexEffort, type EffortLevel, type LimitsWindowMap, type ModelProfile } from './api.js';
+import { DEFAULT_AGENT, DEFAULT_ANSWER_STYLE, DEFAULT_LONG_PASTE_FILE, DEFAULT_LONG_PASTE_MODE, DEFAULT_LONG_PASTE_THRESHOLD, DEFAULT_PROFILE_SEND_MODE, DEFAULT_SUBAGENT_DELIVERY, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, IDLE_SLEEP_MINUTES_DEFAULT, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LIMIT_WINDOWS_PER_AGENT_MAX, LONG_PASTE_THRESHOLD_MAX, LONG_PASTE_THRESHOLD_MIN, SUBAGENT_MAX_PER_PARENT_MAX, SUBAGENT_MAX_PER_PARENT_MIN, SUBAGENT_PER_PARENT_MAX, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isEffortLevel, isLongPasteMode, isModelValue, isOptionalSkill, isProfileLevel, isProfilePromptMode, isProfileSendMode, isSubagentDeliveryMode, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, PROFILE_ID_RE, PROFILE_NAME_MAX, PROFILES_MAX, providerModelProfileId, type AgentKind, type AgentRole, type AgyEffort, type BoardSettings, type CodexEffort, type EffortLevel, type LimitsWindowMap, type ModelProfile } from './api.js';
 import { rolesFromRaw } from './roles.js';
 import { validStorageDirInput } from './homeguard.js';
 import { setStartAtTimeZoneReader, validTimeZone } from './startat.js';
@@ -57,6 +57,12 @@ function longPasteThresholdOf(v: unknown): number {
   return typeof v === 'number' && Number.isInteger(v) && v >= LONG_PASTE_THRESHOLD_MIN && v <= LONG_PASTE_THRESHOLD_MAX
     ? v
     : DEFAULT_LONG_PASTE_THRESHOLD;
+}
+
+function subagentMaxPerParentOf(v: unknown): number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= SUBAGENT_MAX_PER_PARENT_MIN && v <= SUBAGENT_MAX_PER_PARENT_MAX
+    ? v
+    : SUBAGENT_PER_PARENT_MAX;
 }
 
 function stringListOf(v: unknown, normalize: (item: unknown) => string | null): string[] {
@@ -139,6 +145,8 @@ export function settingsFromRaw(raw: Record<string, unknown>): BoardSettings {
     board_subagents: raw.board_subagents !== false,
     // events unless switched to wait (T-391): non-blocking subagent delivery for Antigravity and Codex
     subagent_delivery: isSubagentDeliveryMode(raw.subagent_delivery) ? raw.subagent_delivery : DEFAULT_SUBAGENT_DELIVERY,
+    // default 6 (T-409): maximum concurrent active child subagents per parent session
+    subagent_max_per_parent: subagentMaxPerParentOf(raw.subagent_max_per_parent),
     // on unless switched off (T-376): protect home root (~) and OS system folders from stray writes across all 3 engines
     protect_home_root: raw.protect_home_root !== false,
     projects_dir: validStorageDirInput(raw.projects_dir) ? raw.projects_dir.trim() : null,

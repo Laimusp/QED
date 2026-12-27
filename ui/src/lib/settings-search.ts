@@ -593,6 +593,15 @@ export function buildSettingsSearchIndex(ctx: SettingsSearchContext): SettingsSe
         syn: 'доставка субагентов события пробуждение ожидание wait_agent codex antigravity',
       });
     }
+    if (s?.subagent_max_per_parent !== undefined) {
+      push({
+        key: 'subagentMaxPerParent',
+        themeId: 'roles',
+        label: 'Лимит субагентов на чат',
+        hint: 'Одновременно работающих субагентов у одной сессии',
+        syn: 'лимит субагентов одновременно максимум параллельно ограничение число количество чат сессия',
+      });
+    }
     for (const r of ctx.roles?.roles ?? []) {
       push({
         key: `role:${r.id}`,

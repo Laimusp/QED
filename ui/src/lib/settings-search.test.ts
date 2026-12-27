@@ -74,6 +74,7 @@ const BASE_SETTINGS: BoardSettings = {
   agent_permissions: 'safe',
   board_subagents: true,
   subagent_delivery: 'events',
+  subagent_max_per_parent: 6,
   protect_home_root: true,
   projects_dir: null,
   artifacts_dir: null,
@@ -337,5 +338,29 @@ describe('settings live search (T-385)', () => {
       key: 'longPasteThreshold',
       parentKey: 'longPasteFile',
     });
+  });
+
+  it('T-409: indexes subagent concurrency limit under «Роли и субагенты» and omits it on older servers', () => {
+    const index = buildSettingsSearchIndex(makeCtx());
+    expect(searchSettings(index, 'лимит субагентов')[0]).toMatchObject({
+      key: 'subagentMaxPerParent',
+      themeId: 'roles',
+    });
+    expect(searchSettings(index, 'одновременно субагентов')[0]).toMatchObject({
+      key: 'subagentMaxPerParent',
+      themeId: 'roles',
+    });
+
+    const { subagent_max_per_parent: _m, ...oldSettings } = BASE_SETTINGS;
+    const oldIndex = buildSettingsSearchIndex(
+      makeCtx({
+        settings: {
+          settings: oldSettings,
+          inherited_effort: 'high',
+          link_inherited: { model: 'opus', effort: 'medium' },
+        },
+      }),
+    );
+    expect(oldIndex.some((h) => h.key === 'subagentMaxPerParent')).toBe(false);
   });
 });

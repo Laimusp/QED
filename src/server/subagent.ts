@@ -15,6 +15,8 @@ import {
   CODEX_EFFORTS,
   DEFAULT_SUBAGENT_WAKE_POLICY,
   SUBAGENT_DEPTH_MAX,
+  SUBAGENT_MAX_PER_PARENT_MAX,
+  SUBAGENT_MAX_PER_PARENT_MIN,
   SUBAGENT_PER_PARENT_MAX,
   SUBAGENT_PROMPT_MAX,
   SUBAGENT_READONLY_WARNING,
@@ -74,6 +76,7 @@ import {
   formatEffortCodesWithLabels,
   modelLabel,
   oneLine,
+  plural,
   profileLevelLabel,
   shorten,
   unknownEffortError,
@@ -1024,6 +1027,8 @@ export class SubagentManager {
   private checkOpen(): void {
     if (this.closing) throw new HttpError(503, { error: 'Сервер QED выключается. Новый запуск не принят.' });
   }
+  /** In-flight concurrency slot reservations per parent session to prevent parallel start/resume races (T-409). */
+  private readonly pendingSlots = new Map<string, Set<symbol>>();
   /** T-293: the role a request was called by — its run takes it when it is made (`createRun`, `continueLive`) */
   private readonly roleCalls = new WeakMap<CreateSubagentRequest, RoleCallInfo>();
   private readonly onOpsBound: (session: string) => void;
@@ -1295,6 +1300,14 @@ export class SubagentManager {
     const p = this.app.sessions.get(owner);
     if (!p) return true;
     return !isLiveState(p.state) || p.exit_code !== undefined;
+  }
+
+  /** Applies live changes to `subagent_max_per_parent`: trims excess finished unprotected idle children without killing active ones (T-409). */
+  onMaxPerParentChanged(): void {
+    const limit = this.maxPerParent();
+    const parents = new Set<string>();
+    for (const r of this.runs.values()) parents.add(r.parent);
+    for (const pid of parents) this.trimIdleChildren(pid, limit);
   }
 
   /** Applies live switching of `subagent_delivery` (`events <-> wait`) across active parent sessions (T-391, P1-22). */
@@ -1761,18 +1774,35 @@ export class SubagentManager {
             }
             throw new HttpError(409, { error: `Этот субагент ${AGENT_LABEL[existingAgent]} запущен в режиме «только чтение» → для жёсткой песочницы запусти нового без --resume` });
           }
-          return this.continueLive(existing, existingAgent, req, desc);
+          if (this.isChildActive(existing.session_id)) {
+            return this.continueLive(existing, existingAgent, req, desc);
+          }
+          const slot = this.reserveSlot(parentInfo.session_id);
+          try {
+            this.trimIdleChildren(parentInfo.session_id, slot.limit, existing.session_id);
+            return await this.continueLive(existing, existingAgent, req, desc, slot.release);
+          } finally {
+            slot.release();
+          }
         }
-        return this.spawnChild(parentInfo, depth, existingAgent, req, desc, existing);
+        const slot = this.reserveSlot(parentInfo.session_id);
+        try {
+          this.trimIdleChildren(parentInfo.session_id, slot.limit, existing.session_id);
+          return await this.spawnChild(parentInfo, depth, existingAgent, req, desc, existing, slot.release);
+        } finally {
+          slot.release();
+        }
       }
     }
 
-    // T-302: count only actively running children against the concurrency cap (finished `waiting` children do not block new calls)
-    if (this.activeCount(parentInfo.session_id) >= SUBAGENT_PER_PARENT_MAX) {
-      throw new HttpError(409, { error: `у этой сессии уже работает ${SUBAGENT_PER_PARENT_MAX} субагентов → дождись окончания одного из них` });
+    // T-302 / T-409: count only actively running children against the live concurrency cap from settings (finished `waiting` children do not block new calls)
+    const slot = this.reserveSlot(parentInfo.session_id);
+    try {
+      this.trimIdleChildren(parentInfo.session_id, slot.limit);
+      return await this.spawnChild(parentInfo, depth, agent, req, desc, null, slot.release);
+    } finally {
+      slot.release();
     }
-    this.trimIdleChildren(parentInfo.session_id);
-    return this.spawnChild(parentInfo, depth, agent, req, desc, null);
   }
 
   /** `GET /api/sessions/subagent/:id`: current status and result without blocking. */
@@ -3023,6 +3053,7 @@ export class SubagentManager {
     agent: SubagentProgram,
     req: CreateSubagentRequest,
     desc: string,
+    onClaimed?: () => void,
   ): Promise<{ status: number; body: SubagentStartResponse }> {
     const id = info.session_id;
     const existingRun = this.runs.get(id);
@@ -3321,6 +3352,7 @@ export class SubagentManager {
       // a turn gone on with by plain `--resume` is no call of a role; one by `--role` gets its own line
       delete run.role;
     }
+    onClaimed?.();
     run.requestId = req.request_id;
     const roleCall = this.roleCalls.get(req);
     if (roleCall) {
@@ -3449,6 +3481,7 @@ export class SubagentManager {
     req: CreateSubagentRequest,
     desc: string,
     prev: SessionInfo | null,
+    onClaimed?: () => void,
   ): Promise<{ status: number; body: SubagentStartResponse }> {
     let cwd = parentInfo.cwd;
     if (req.cwd) {
@@ -3482,12 +3515,12 @@ export class SubagentManager {
     const who = `субагент «${shorten(desc, 40)}»`;
 
     if (agent === 'codex') {
-      return this.spawnCodexChild(root, parentInfo, info, req, desc, prev, who);
+      return this.spawnCodexChild(root, parentInfo, info, req, desc, prev, who, onClaimed);
     }
     if (agent === 'antigravity') {
-      return this.spawnAgyChild(root, parentInfo, info, req, desc, prev, who);
+      return this.spawnAgyChild(root, parentInfo, info, req, desc, prev, who, onClaimed);
     }
-    return this.spawnClaudeChild(root, parentInfo, info, req, desc, prev, !!prev || !!req.resume, who);
+    return this.spawnClaudeChild(root, parentInfo, info, req, desc, prev, !!prev || !!req.resume, who, onClaimed);
   }
 
   private async spawnClaudeChild(
@@ -3499,6 +3532,7 @@ export class SubagentManager {
     prev: SessionInfo | null,
     resuming: boolean,
     who: string,
+    onClaimed?: () => void,
   ): Promise<{ status: number; body: SubagentStartResponse }> {
     const settingsFile = this.app.settingsFile;
     const target = await this.resolveClaudeTarget(info.session_id, parentInfo, prev, req);
@@ -3530,7 +3564,7 @@ export class SubagentManager {
       throw new HttpError(409, { error: 'родительская сессия уже закрыта' });
     }
 
-    const run = this.createRun(info, 'claude', desc, target.modelLabelText, target.choiceName, target.instructions, req.detach === true, accessLevel, fullAccess, req);
+    const run = this.createRun(info, 'claude', desc, target.modelLabelText, target.choiceName, target.instructions, req.detach === true, accessLevel, fullAccess, req, onClaimed);
     run.noPrompt = target.noPrompt;
     run.claudeModel = target.modelArg;
     run.claudeProvider = target.providerId;
@@ -3567,6 +3601,7 @@ export class SubagentManager {
     desc: string,
     prev: SessionInfo | null,
     who: string,
+    onClaimed?: () => void,
   ): Promise<{ status: number; body: SubagentStartResponse }> {
     const driver = this.app.agents.get('codex');
     if (!driver) throw new HttpError(409, { error: 'Codex не подключён в этой версии QED' });
@@ -3668,7 +3703,7 @@ export class SubagentManager {
     if (this.isParentGone(parentInfo.session_id)) {
       throw new HttpError(409, { error: 'родительская сессия уже закрыта' });
     }
-    const run = this.createRun(info, 'codex', desc, modelLabelText || info.codex_model || 'Codex', modelLabelText || undefined, instructions, req.detach === true, accessLevel, fullAccess, req);
+    const run = this.createRun(info, 'codex', desc, modelLabelText || info.codex_model || 'Codex', modelLabelText || undefined, instructions, req.detach === true, accessLevel, fullAccess, req, onClaimed);
     try {
       const spawned = await driver.spawn(
         this.app,
@@ -3719,6 +3754,7 @@ export class SubagentManager {
     desc: string,
     prev: SessionInfo | null,
     who: string,
+    onClaimed?: () => void,
   ): Promise<{ status: number; body: SubagentStartResponse }> {
     const driver = this.app.agents.get('antigravity');
     if (!driver) throw new HttpError(409, { error: 'Antigravity не подключён в этой версии QED' });
@@ -3870,6 +3906,7 @@ export class SubagentManager {
       accessLevel,
       fullAccess,
       req,
+      onClaimed,
     );
     try {
       const spawned = await driver.spawn(
@@ -4012,7 +4049,17 @@ export class SubagentManager {
 
     if (curInfo && this.app.pty.isLive(sid)) {
       const desc = curInfo.subagent_desc || curRun?.description || defaultDesc(text);
-      await this.continueLive(curInfo, subagentProgramOf(curInfo), resumeReq, desc);
+      if (this.isChildActive(sid)) {
+        await this.continueLive(curInfo, subagentProgramOf(curInfo), resumeReq, desc);
+      } else {
+        const slot = this.reserveSlot(ownerParent);
+        try {
+          this.trimIdleChildren(ownerParent, slot.limit, sid);
+          await this.continueLive(curInfo, subagentProgramOf(curInfo), resumeReq, desc, slot.release);
+        } finally {
+          slot.release();
+        }
+      }
       return { outcome: 'continued', wait: this.waitPayload(this.runs.get(sid)!) };
     }
 
@@ -4022,13 +4069,15 @@ export class SubagentManager {
       const wait = curRun ? this.waitPayload(curRun) : this.statusOrPersisted(sid, ownerParent);
       return { outcome: 'finished', wait };
     }
-    if (this.activeCount(ownerParent) >= SUBAGENT_PER_PARENT_MAX) {
-      throw new HttpError(409, { error: `у этой сессии уже работает ${SUBAGENT_PER_PARENT_MAX} субагентов → дождись окончания одного из них` });
+    const slot = this.reserveSlot(ownerParent);
+    try {
+      this.trimIdleChildren(ownerParent, slot.limit, sid);
+      const depth = Math.min(SUBAGENT_DEPTH_MAX, existing.subagent_depth ?? (parentInfo.subagent_depth ?? 0) + 1);
+      const desc = existing.subagent_desc || curRun?.description || defaultDesc(text);
+      await this.spawnChild(parentInfo, depth, subagentProgramOf(existing), resumeReq, desc, existing, slot.release);
+    } finally {
+      slot.release();
     }
-    this.trimIdleChildren(ownerParent);
-    const depth = Math.min(SUBAGENT_DEPTH_MAX, existing.subagent_depth ?? (parentInfo.subagent_depth ?? 0) + 1);
-    const desc = existing.subagent_desc || curRun?.description || defaultDesc(text);
-    await this.spawnChild(parentInfo, depth, subagentProgramOf(existing), resumeReq, desc, existing);
     return { outcome: 'continued', wait: this.waitPayload(this.runs.get(sid)!) };
   }
 
@@ -4122,6 +4171,7 @@ export class SubagentManager {
     accessLevel: SubagentAccessLevel,
     fullAccess: boolean,
     req?: CreateSubagentRequest,
+    onClaimed?: () => void,
   ): SubagentRun {
     this.checkOpen();
     const role = req ? this.roleCalls.get(req) : undefined;
@@ -4174,6 +4224,7 @@ export class SubagentManager {
       queuedSteers: [],
     };
     this.runs.set(info.session_id, run);
+    onClaimed?.();
     return run;
   }
 
@@ -4253,18 +4304,65 @@ export class SubagentManager {
     return this.runningCount(parentId) + this.waitingParentCount(parentId) + this.needsInputCount(parentId);
   }
 
-  /** Keeps idle live child processes bounded per parent: gracefully sleeps the oldest unprotected finished child once > `SUBAGENT_PER_PARENT_MAX` idle children stay alive (T-408). */
-  private trimIdleChildren(parentId: string): void {
+  /** Live concurrency cap per parent read dynamically from board settings (T-409). */
+  private maxPerParent(): number {
+    const v = readSettings(this.app.settingsFile).subagent_max_per_parent;
+    return typeof v === 'number' && Number.isInteger(v) && v >= SUBAGENT_MAX_PER_PARENT_MIN && v <= SUBAGENT_MAX_PER_PARENT_MAX
+      ? v
+      : SUBAGENT_PER_PARENT_MAX;
+  }
+
+  /** True when child `sid` is already counted in its parent's `activeCount`. */
+  private isChildActive(sid: string): boolean {
+    const run = this.runs.get(this.app.sessions.resolve(sid));
+    if (!run) return false;
+    const v = this.branch(run);
+    return v.status === 'running' || v.status === 'needs_input';
+  }
+
+  private pendingSlotCount(parentId: string): number {
+    return this.pendingSlots.get(this.app.sessions.resolve(parentId))?.size ?? 0;
+  }
+
+  /** Reserves one active concurrency slot under `parentId` against the current settings cap, rejecting with 409 when full (T-409). */
+  private reserveSlot(parentId: string): { limit: number; release: () => void } {
+    const owner = this.app.sessions.resolve(parentId);
+    const limit = this.maxPerParent();
+    const active = this.activeCount(owner) + this.pendingSlotCount(owner);
+    if (active >= limit) {
+      throw new HttpError(409, { error: subagentLimitError(active, limit) });
+    }
+    const token = Symbol('subagent-slot');
+    let set = this.pendingSlots.get(owner);
+    if (!set) {
+      set = new Set();
+      this.pendingSlots.set(owner, set);
+    }
+    set.add(token);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      const cur = this.pendingSlots.get(owner);
+      if (!cur) return;
+      cur.delete(token);
+      if (cur.size === 0) this.pendingSlots.delete(owner);
+    };
+    return { limit, release };
+  }
+
+  /** Keeps idle live child processes bounded per parent: gracefully sleeps the oldest unprotected finished child once > `limit` idle children stay alive (T-408, T-409). */
+  private trimIdleChildren(parentId: string, limit = this.maxPerParent(), excludeId?: string): void {
     const idle: SubagentRun[] = [];
     for (const r of this.runs.values()) {
-      if (r.parent !== parentId || !this.app.pty.isLive(r.id)) continue;
+      if (r.parent !== parentId || r.id === excludeId || !this.app.pty.isLive(r.id) || this.app.idleSleep.isSleeping(r.id)) continue;
       const info = this.app.sessions.get(r.id);
       if (!info || this.app.idleProtectReason(info) !== null) continue;
       idle.push(r);
     }
-    if (idle.length <= SUBAGENT_PER_PARENT_MAX) return;
+    if (idle.length <= limit) return;
     idle.sort((a, b) => (a.endedMs ?? a.startedMs) - (b.endedMs ?? b.startedMs));
-    while (idle.length > SUBAGENT_PER_PARENT_MAX) {
+    while (idle.length > limit) {
       const oldest = idle.shift()!;
       this.app.sleepSubagentNow(oldest.id);
     }
@@ -4904,4 +5002,14 @@ export class SubagentManager {
         : {}),
     };
   }
+}
+
+function subagentLimitError(active: number, limit: number): string {
+  const word = plural(active, ['субагент', 'субагента', 'субагентов']);
+  if (active > limit) {
+    return `у этой сессии уже работает ${active} ${word} при лимите ${limit} → дождись окончания лишних`;
+  }
+  return limit === 1
+    ? 'у этой сессии уже работает 1 субагент → дождись его окончания'
+    : `у этой сессии уже работает ${limit} ${word} → дождись окончания одного из них`;
 }

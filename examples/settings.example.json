@@ -3,6 +3,7 @@
   "agent_permissions": "safe",
   "board_subagents": true,
   "subagent_delivery": "events",
+  "subagent_max_per_parent": 6,
   "protect_home_root": true,
   "projects_dir": null,
   "artifacts_dir": null,

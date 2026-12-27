@@ -26,6 +26,7 @@ import {
   type PushPayload,
   type ServerMessage,
   type SessionInfo,
+  type SettingsResponse,
   type SubagentStartResponse,
   type SubagentWaitResponse,
 } from '../shared/api.js';
@@ -1935,6 +1936,148 @@ describe('live inter-environment subagents (T-274, T-275)', () => {
       agySpy.mockRestore();
       availSpy.mockRestore();
       fs.rmSync(extDir, { recursive: true, force: true });
+      fs.rmSync(srv.app.settingsFile, { force: true });
+      if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
+    }
+  }, 30_000);
+
+  it('T-409: subagent_max_per_parent applies live across start, resume, send and trimIdleChildren without killing active children', async () => {
+    const parentId = await openParent();
+    const ws = await connect(`${base.replace('http', 'ws')}/ws`);
+    const finishChild = async (cid: string, msg = 'выполнил шаг') => {
+      await api(base, 'POST', ROUTES.hook, {
+        event: 'stop',
+        session_id: cid,
+        qed_session: cid,
+        task: null,
+        cwd: root,
+        state: 'waiting',
+        payload: { last_assistant_message: msg, qed_subagent: true },
+      });
+    };
+    const waitUntil = async (pred: () => boolean, ms = 4000) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline && !pred()) await new Promise((r) => setTimeout(r, 30));
+    };
+    try {
+      // 1) PATCH /api/settings validates bounds and broadcasts live settings update
+      const badZero = await api<ErrorResponse>(base, 'PATCH', ROUTES.settings, { subagent_max_per_parent: 0 });
+      expect(badZero.status).toBe(400);
+      const badHuge = await api<ErrorResponse>(base, 'PATCH', ROUTES.settings, { subagent_max_per_parent: 51 });
+      expect(badHuge.status).toBe(400);
+
+      const wsMsgPromise = ws.waitFor(isType('settings'));
+      const setLow = await api<SettingsResponse>(base, 'PATCH', ROUTES.settings, { subagent_max_per_parent: 2 });
+      expect(setLow.status, setLow.text).toBe(200);
+      expect(setLow.body.settings.subagent_max_per_parent).toBe(2);
+      const wsMsg = await wsMsgPromise;
+      expect(wsMsg.settings.settings.subagent_max_per_parent).toBe(2);
+
+      // 2) Lowered limit (2) applies immediately to already open parent without restart
+      const ids: string[] = [];
+      for (let i = 0; i < 2; i++) {
+        const r = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, detach: true, prompt: `шаг ${i}` });
+        expect(r.status, r.text).toBe(201);
+        ids.push(r.body.session_id);
+      }
+      const blockedAt2 = await api<ErrorResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, detach: true, prompt: 'третий' });
+      expect(blockedAt2.status).toBe(409);
+      expect(blockedAt2.body.error).toContain('2');
+
+      // 3) Raising limit to 8 applies live to the same open parent — 8 concurrent children allowed, 9th blocked with 8
+      const setHigh = await api<SettingsResponse>(base, 'PATCH', ROUTES.settings, { subagent_max_per_parent: 8 });
+      expect(setHigh.status, setHigh.text).toBe(200);
+      for (let i = ids.length; i < 8; i++) {
+        const r = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, detach: true, prompt: `шаг ${i}` });
+        expect(r.status, r.text).toBe(201);
+        ids.push(r.body.session_id);
+      }
+      const blockedAt8 = await api<ErrorResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, detach: true, prompt: 'девятый' });
+      expect(blockedAt8.status).toBe(409);
+      expect(blockedAt8.body.error).toContain('8');
+
+      // Depth limit (SUBAGENT_DEPTH_MAX = 2) stays unchanged even when per-parent concurrency limit is raised
+      const gc = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, { parent_session: ids[0], detach: true, prompt: 'внук' });
+      expect(gc.status, gc.text).toBe(201);
+      const ggc = await api<ErrorResponse>(base, 'POST', ROUTES.subagents, { parent_session: gc.body.session_id, detach: true, prompt: 'правнук' });
+      expect(ggc.status).toBe(409);
+      expect(ggc.body.error).toContain(String(SUBAGENT_DEPTH_MAX));
+      await api(base, 'DELETE', `${ROUTES.sessions}/${gc.body.session_id}`);
+
+      // 4) Finish 4 children (ids[0..3]) with distinct timestamps — ids[4..7] stay actively running; then lower limit to 2
+      for (let i = 0; i < 4; i++) {
+        await finishChild(ids[i], `итог ${i}`);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(srv.app.subagents.activeCount(parentId)).toBe(4);
+      for (let i = 0; i < 4; i++) expect(srv.app.pty.isLive(ids[i])).toBe(true);
+
+      const lowered = await api<SettingsResponse>(base, 'PATCH', ROUTES.settings, { subagent_max_per_parent: 2 });
+      expect(lowered.status, lowered.text).toBe(200);
+
+      // Active children (ids[4..7]) MUST NOT be killed or put to sleep when limit is lowered
+      for (let i = 4; i < 8; i++) {
+        expect(srv.app.pty.isLive(ids[i])).toBe(true);
+        expect(srv.app.idleSleep.isSleeping(ids[i])).toBe(false);
+      }
+      expect(srv.app.subagents.activeCount(parentId)).toBe(4);
+
+      // Excess finished unprotected idle children (ids[0], ids[1]) enter idle sleep immediately while newest 2 (ids[2], ids[3]) stay live
+      expect(srv.app.idleSleep.isSleeping(ids[0]) || !srv.app.pty.isLive(ids[0])).toBe(true);
+      expect(srv.app.idleSleep.isSleeping(ids[1]) || !srv.app.pty.isLive(ids[1])).toBe(true);
+      expect(srv.app.idleSleep.isSleeping(ids[2])).toBe(false);
+      expect(srv.app.idleSleep.isSleeping(ids[3])).toBe(false);
+      await Promise.all([srv.app.idleSleep.waitExit(ids[0]), srv.app.idleSleep.waitExit(ids[1])]);
+      await waitUntil(() => !srv.app.pty.isLive(ids[0]) && !srv.app.pty.isLive(ids[1]));
+      expect(srv.app.pty.isLive(ids[0])).toBe(false);
+      expect(srv.app.pty.isLive(ids[1])).toBe(false);
+      expect(srv.app.pty.isLive(ids[2])).toBe(true);
+      expect(srv.app.pty.isLive(ids[3])).toBe(true);
+
+      // New spawn AND resuming a finished live or asleep child are blocked with 409 showing both active count and live limit
+      const spawnWhileOver = await api<ErrorResponse>(base, 'POST', ROUTES.subagents, { parent_session: parentId, detach: true, prompt: 'сверх' });
+      expect(spawnWhileOver.status).toBe(409);
+      expect(spawnWhileOver.body.error).toContain('4');
+      expect(spawnWhileOver.body.error).toContain('2');
+
+      const resumeLiveWhileOver = await api<ErrorResponse>(base, 'POST', ROUTES.subagents, {
+        parent_session: parentId,
+        resume: ids[2],
+        detach: true,
+        prompt: 'продолжи живого',
+      });
+      expect(resumeLiveWhileOver.status).toBe(409);
+      expect(resumeLiveWhileOver.body.error).toContain('2');
+
+      const sendLiveErr = await srv.app.subagents.sendToChild(parentId, ids[2], 'уточни живого').catch((e) => e);
+      expect(sendLiveErr?.status).toBe(409);
+      expect(String(sendLiveErr?.body?.error)).toContain('2');
+
+      const sendAsleepErr = await srv.app.subagents.sendToChild(parentId, ids[0], 'разбуди спящего').catch((e) => e);
+      expect(sendAsleepErr?.status).toBe(409);
+      expect(String(sendAsleepErr?.body?.error)).toContain('2');
+
+      // 5) Once active children drop below limit (finish ids[4..6], leaving only ids[7] active = 1 < 2),
+      // resuming a live finished child succeeds and trims extra idle children without sleeping the resumed child itself
+      for (let i = 4; i < 7; i++) await finishChild(ids[i], `итог ${i}`);
+      expect(srv.app.subagents.activeCount(parentId)).toBe(1);
+      const resumed = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, {
+        parent_session: parentId,
+        resume: ids[2],
+        detach: true,
+        prompt: 'продолжи после освобождения слота',
+      });
+      expect(resumed.status, resumed.text).toBe(200);
+      expect(srv.app.pty.isLive(ids[2])).toBe(true);
+      expect(srv.app.subagents.activeCount(parentId)).toBe(2);
+
+      // Finish ids[7] so 1 slot is free again, then waking asleep ids[0] via sendToChild succeeds
+      await finishChild(ids[7], 'итог 7');
+      const woken = await srv.app.subagents.sendToChild(parentId, ids[0], 'продолжи после сна');
+      expect(woken.outcome).toBe('continued');
+      expect(srv.app.subagents.activeCount(parentId)).toBe(2);
+    } finally {
+      ws.close();
       fs.rmSync(srv.app.settingsFile, { force: true });
       if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
     }

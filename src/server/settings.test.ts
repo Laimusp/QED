@@ -11,7 +11,7 @@ import { chatEffortEnv, chatModelEnv, inheritedEffort, parseSettingsUpdate, read
 import { parseAgyModelList } from './agy/models.js';
 import { networkFile, networkFromRaw } from './voice/network.js';
 
-const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], board_subagents: true, subagent_delivery: 'events' as const, protect_home_root: true, projects_dir: null, artifacts_dir: null, git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, long_paste_file: true, long_paste_threshold: 1024, long_paste_mode: 'file' as const, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
+const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], board_subagents: true, subagent_delivery: 'events' as const, subagent_max_per_parent: 6, protect_home_root: true, projects_dir: null, artifacts_dir: null, git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, long_paste_file: true, long_paste_threshold: 1024, long_paste_mode: 'file' as const, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
 
 describe('board settings file (~/.qed/settings.json)', () => {
   let dir: string;
@@ -812,6 +812,47 @@ describe('what the server says and logs', () => {
       const on = writeSettings({ long_paste_file: true, long_paste_mode: 'file' }, file);
       expect(settingsLog({ long_paste_file: true, long_paste_mode: 'file' }, on)).toEqual([
         'длинная вставка файлом: включена — от 4096 симв., отправка «Файлом»',
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('T-409: subagent_max_per_parent defaults to 6, validates integer bounds 1..50, persists and logs', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-subagent-limit-settings-'));
+    const file = path.join(dir, 'settings.json');
+    try {
+      expect(readSettings(file).subagent_max_per_parent).toBe(6);
+
+      // Malformed / out-of-range hand-edited values fall back to default 6
+      for (const broken of [0, -2, 51, 6.5, '10', null, true]) {
+        fs.writeFileSync(file, JSON.stringify({ subagent_max_per_parent: broken }));
+        expect(readSettings(file).subagent_max_per_parent, JSON.stringify(broken)).toBe(6);
+      }
+
+      // Valid integer bounds pass validation
+      expect(parseSettingsUpdate({ subagent_max_per_parent: 1 })).toEqual({ subagent_max_per_parent: 1 });
+      expect(parseSettingsUpdate({ subagent_max_per_parent: 10 })).toEqual({ subagent_max_per_parent: 10 });
+      expect(parseSettingsUpdate({ subagent_max_per_parent: 50 })).toEqual({ subagent_max_per_parent: 50 });
+
+      // Invalid values rejected as a string error
+      for (const bad of [
+        { subagent_max_per_parent: 0 },
+        { subagent_max_per_parent: -1 },
+        { subagent_max_per_parent: 51 },
+        { subagent_max_per_parent: 3.5 },
+        { subagent_max_per_parent: '10' },
+        { subagent_max_per_parent: null },
+        { subagent_max_per_parent: true },
+      ]) {
+        expect(parseSettingsUpdate(bad), JSON.stringify(bad)).toBeTypeOf('string');
+      }
+
+      const saved = writeSettings({ subagent_max_per_parent: 10 }, file);
+      expect(saved).toEqual({ ...NONE, subagent_max_per_parent: 10 });
+      expect(readSettings(file)).toEqual(saved);
+      expect(settingsLog({ subagent_max_per_parent: 10 }, saved)).toEqual([
+        'лимит одновременных субагентов на чат: 10',
       ]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

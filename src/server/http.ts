@@ -1092,6 +1092,8 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     if ('idle_sleep' in update || 'idle_sleep_minutes' in update) app.idleSleep.poke();
     // event-driven vs blocking subagent delivery applies live across active parents (T-391)
     if ('subagent_delivery' in update) app.subagents.onDeliveryModeChanged(settings.subagent_delivery ?? 'events');
+    // concurrency cap per parent applies live across all open sessions without killing active children (T-409)
+    if ('subagent_max_per_parent' in update) app.subagents.onMaxPerParentChanged();
     // the drafts too (T-148): every board learns it at once; off — the server forgets the drafts it holds
     if ('draft_sync' in update) app.setDraftSync(settings.draft_sync);
     if ('updates_enabled' in update || 'update_source' in update) app.update.settingsChanged();

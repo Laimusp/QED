@@ -1208,6 +1208,8 @@ export interface BoardSettings extends Record<LaunchAgentSetting, AgentKind | nu
   board_subagents?: boolean;
   /** T-391: how subagent results are delivered to Antigravity and Codex parents ('events' = non-blocking event wake, default; 'wait' = legacy blocking wait_agent). Claude Code stays on compatible wait_agent. */
   subagent_delivery?: SubagentDeliveryMode;
+  /** T-409: maximum concurrent active child subagents per parent session (`SUBAGENT_MAX_PER_PARENT_MIN`…`SUBAGENT_MAX_PER_PARENT_MAX`, default `SUBAGENT_PER_PARENT_MAX` = 6); applies live without restart */
+  subagent_max_per_parent?: number;
   /** T-376: block writing non-dot files/new 1st-level folders in home root (~) and OS system folders across all 3 engines; on by default */
   protect_home_root?: boolean;
   /** T-376: root folder for new projects; null — auto-detected from projects.json/recent.json or standard candidates */
@@ -3805,8 +3807,11 @@ export const isSubagentProgram = (v: unknown): v is SubagentProgram =>
 
 /** Maximum nesting depth of live child subagents (parent → child = 1, child → grandchild = 2). */
 export const SUBAGENT_DEPTH_MAX = 2;
-/** Maximum concurrent live child subagents per parent session. */
+/** Default maximum concurrent live child subagents per parent session (T-274, T-409). */
 export const SUBAGENT_PER_PARENT_MAX = 6;
+/** Valid bounds of `BoardSettings.subagent_max_per_parent` (T-409). */
+export const SUBAGENT_MAX_PER_PARENT_MIN = 1;
+export const SUBAGENT_MAX_PER_PARENT_MAX = 50;
 
 export type SubagentStatus = 'running' | 'needs_input' | 'done' | 'interrupted' | 'failed' | 'stopped';
 

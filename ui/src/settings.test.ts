@@ -38,6 +38,7 @@ import {
   noIdleSleep,
   noLimitsVisibility,
   noLongPaste,
+  noSubagentMaxPerParent,
   oldServer,
   resetLimitsVisibility,
   resetSettingsSync,
@@ -63,6 +64,7 @@ import {
   setLongPasteFile,
   setLongPasteMode,
   setLongPasteThreshold,
+  setSubagentMaxPerParent,
   toggleBuiltinSkill,
   toggleLimitsAgent,
   toggleLimitsHeaderWindow,
@@ -855,5 +857,31 @@ describe('T-211: the model of linking and of the sessions — the chat menu’s 
     expect(htmlOff).toContain('Длинная вставка файлом');
     expect(htmlOff).not.toContain('Порог длины');
     expect(htmlOff).not.toContain('Отправлять агенту');
+  });
+
+  it('T-409: setSubagentMaxPerParent patches setting, detects old server and surfaces dedicated failure toast', async () => {
+    const full = resp(null, 'max', { board_subagents: true, subagent_delivery: 'events', subagent_max_per_parent: 6 });
+    get.mockResolvedValueOnce(full);
+    await loadSettings();
+
+    const { subagent_max_per_parent: _m, ...older } = full.settings;
+    expect(noSubagentMaxPerParent(full)).toBe(false);
+    expect(noSubagentMaxPerParent({ ...full, settings: older as BoardSettings })).toBe(true);
+
+    patch.mockImplementation(async (u: SettingsUpdate) => {
+      const cur = getState().settings ?? full;
+      return { ...cur, settings: { ...cur.settings, ...u } };
+    });
+
+    setSubagentMaxPerParent(10);
+    expect(patch).toHaveBeenLastCalledWith({ subagent_max_per_parent: 10 });
+    await tick();
+    expect(getState().settings?.settings.subagent_max_per_parent).toBe(10);
+
+    patch.mockRejectedValueOnce(new ApiError(400, 'лимит вне диапазона'));
+    setSubagentMaxPerParent(99);
+    await tick();
+    expect(getState().settings?.settings.subagent_max_per_parent).toBe(10);
+    expect(getState().toasts.at(-1)?.message).toBe('Лимит субагентов на чат не сохранён: лимит вне диапазона');
   });
 });
