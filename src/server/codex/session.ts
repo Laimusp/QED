@@ -1238,6 +1238,11 @@ export class CodexSession {
     this.threadLoaded = false;
   }
 
+  /** Live Codex conversation thread id, if opened (`SessionInfo.codex_thread`). */
+  get threadId(): string | null {
+    return this.thread;
+  }
+
   isWorking(): boolean {
     return this.active !== null;
   }

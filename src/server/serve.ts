@@ -90,8 +90,9 @@ export interface StartOptions {
   chatNotes?: boolean;
   /** automatically puts free idle sessions to sleep after timeout (T-312; `qed serve` — on, tests — off) */
   idleSleep?: boolean;
-  /** overrides for IdleSleepService timing/clock in tests (T-312) */
+  /** overrides for IdleSleepService timing/clock in tests (T-312, T-408) */
   idleSweepMs?: number;
+  idleSubagentMs?: number;
   idleExitGraceMs?: number;
   idleNow?: () => number;
   claudeWakeReadyMs?: number;
@@ -183,6 +184,7 @@ export async function startServer(o: StartOptions): Promise<RunningServer> {
     moveSettleMs: o.moveSettleMs,
     mergeRetryMs: o.mergeRetryMs,
     idleSweepMs: o.idleSweepMs,
+    idleSubagentMs: o.idleSubagentMs,
     idleExitGraceMs: o.idleExitGraceMs,
     idleNow: o.idleNow,
     claudeWakeReadyMs: o.claudeWakeReadyMs,
@@ -452,8 +454,10 @@ export async function runServe(o: ServeCliOptions): Promise<void> {
   const resumed = port !== 0 && !explicit ? restartProject(file) : null;
   const root = resumed && (resumed.root === null || isProject(resumed.root)) ? resumed.root : normalRoot;
   const journal = tryOpenLog(o.log, true);
+  // QED.exe captures startup stderr into a regular file; once `server.log` is open, avoid duplicating normal log lines there (T-408).
+  const quietStderr = !!journal && process.env.QED_QUIET_STDERR === '1';
   const say = (l: string) => {
-    console.error(l);
+    if (!quietStderr) console.error(l);
     journal?.write(l);
   };
   // POST /api/shutdown may come before the wait below starts (while the project loads): kept until then
@@ -463,11 +467,18 @@ export async function runServe(o: ServeCliOptions): Promise<void> {
     if (stopNow) stopNow(keep);
     else stopAsked = { keep };
   };
-  // the terminal holder (T-173): Claude Code runs in it and outlives a restart of this server; a server on a port of its
-  // own choosing (0) is never restarted onto the same one; env QED_PTY_HOST=off — terminals in this process, as before
-  const pty = port !== 0 && process.env.QED_PTY_HOST !== 'off' ? await connectPtyHost({ port, log: say, logFile: o.log ? path.join(path.dirname(path.resolve(o.log)), 'pty-host.log') : undefined }) : null;
   let srv: RunningServer;
   try {
+    // the terminal holder (T-173): Claude Code runs in it and outlives a restart of this server; a server on a port of its
+    // own choosing (0) is never restarted onto the same one; env QED_PTY_HOST=off — terminals in this process, as before
+    const pty =
+      port !== 0 && process.env.QED_PTY_HOST !== 'off'
+        ? await connectPtyHost({
+            port,
+            log: say,
+            logFile: o.log ? path.join(path.dirname(path.resolve(o.log)), 'pty-host.log') : undefined,
+          })
+        : null;
     srv = await startServer({
       root, port, log: say, onShutdown, remote: new RemoteService({ log: say, access }), limitSleep: true, chatNotes: true, idleSleep: true, presence: true,
       deferredStarts: true, overlaps: true, updates: true, buildCheck: true, tempClean: true, stats: true, dev: o.dev === true,

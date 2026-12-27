@@ -6,7 +6,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgyEffort, ChatAgent, CodexEffort, SubagentAccessLevel, SubagentPhase, SubagentStatus, SubagentWakePolicy } from '../shared/api.js';
+import type { AgyEffort, ChatAgent, CodexEffort, ProfileLevel, SubagentAccessLevel, SubagentPhase, SubagentStatus, SubagentWakePolicy } from '../shared/api.js';
 import { writeFileAtomic } from '../shared/store.js';
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -41,6 +41,10 @@ export interface PersistedSubagent {
   agy_model?: string;
   agy_effort?: AgyEffort;
   agy_provider?: string;
+  /** T-408: explicit Claude model / effort / no_prompt preserved across idle sleep and restart. */
+  claude_model?: string;
+  claude_effort?: ProfileLevel;
+  no_prompt?: boolean;
   subagent_depth?: number;
   choice_name?: string;
   instructions?: boolean;

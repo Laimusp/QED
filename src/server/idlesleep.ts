@@ -11,6 +11,8 @@ import type { BoardSettings, SessionInfo } from '../shared/api.js';
 
 /** How often the server checks live sessions for idle timeout. */
 export const IDLE_SWEEP_MS = 60_000;
+/** Short idle timeout for finished child subagents so fast follow-ups stay warm without leaking processes (T-408). */
+export const SUBAGENT_IDLE_SLEEP_MINUTES = 10;
 /** How long to wait for Claude Code `/exit` to terminate before falling back to `pty.kill`. */
 export const IDLE_EXIT_GRACE_MS = 8_000;
 /** Shorter wait when the user sends a message while a session is already exiting to idle sleep. */
@@ -20,10 +22,16 @@ export type IdleSleepMode = 'graceful' | 'kill' | 'skip';
 
 export interface IdleSleepHost {
   settings(): Pick<BoardSettings, 'idle_sleep' | 'idle_sleep_minutes'>;
-  /** All live board-owned non-subagent sessions across all projects. */
+  /** All live board-owned sessions (including finished child subagents) across all projects. */
   candidates(): SessionInfo[];
-  /** Non-null reason why `info` must not be idle-slept right now (active work, subagent, cron, etc.). */
+  /** Non-null reason why `info` must not be idle-slept right now (active work, active subagent, pending wake, cron, etc.). */
   protectReason(info: SessionInfo): string | null;
+  /**
+   * Optional per-session idle timeout override (ms). Return `null` to skip when disabled, `0` to clean up
+   * immediately (e.g. orphaned finished subagents), or a positive duration (e.g. shorter window for finished subagents).
+   * When omitted, uses `settings().idle_sleep` and `settings().idle_sleep_minutes`.
+   */
+  timeoutMs?(info: SessionInfo, cfg: Pick<BoardSettings, 'idle_sleep' | 'idle_sleep_minutes'>): number | null;
   /**
    * Marks `endAs(id, END_REASON_IDLE)`, logs the sleep event, and initiates shutdown.
    * `'graceful'` — `/exit` was sent (schedule fallback kill); `'kill'` — killed now; `'skip'` — could not stop.
@@ -161,8 +169,8 @@ export class IdleSleepService {
   /** Checks all candidates once and puts eligible idle sessions to sleep. Returns IDs put to sleep. */
   tick(): string[] {
     const cfg = this.host.settings();
-    if (!cfg.idle_sleep) return [];
-    const timeoutMs = Math.max(1, cfg.idle_sleep_minutes) * 60_000;
+    const defaultTimeoutMs = cfg.idle_sleep ? Math.max(1, cfg.idle_sleep_minutes) * 60_000 : null;
+    if (defaultTimeoutMs === null && !this.host.timeoutMs) return [];
     const now = this.now();
     const slept: string[] = [];
     const seen = new Set<string>();
@@ -172,8 +180,11 @@ export class IdleSleepService {
       seen.add(id);
       if (this.sleeping.has(id)) continue;
 
+      const limitMs = this.host.timeoutMs ? this.host.timeoutMs(info, cfg) : defaultTimeoutMs;
+      if (limitMs === null) continue;
+
       if (this.host.protectReason(info) !== null) {
-        // Active work, subagents, schedules/crons, limit sleep or TUI: keep idle clock at 0 until truly free.
+        // Active work, active subagents, pending wakes, schedules/crons, limit sleep or TUI: keep idle clock at 0 until truly free.
         this.lastActive.set(id, now);
         continue;
       }
@@ -184,39 +195,10 @@ export class IdleSleepService {
         this.lastActive.set(id, since);
       }
       const elapsed = now - since;
-      if (elapsed < timeoutMs) continue;
+      if (elapsed < limitMs) continue;
 
-      const idleMinutes = Math.max(1, Math.round(elapsed / 60_000));
-      const mode = this.host.sleep(info, idleMinutes);
-      if (mode === 'skip') continue;
-
-      slept.push(id);
-      // Synchronous kill in a fake PTY may have already triggered `onExit(id)` inside `sleep()`
-      if (!this.host.isLive(id)) {
-        this.lastActive.delete(id);
-        continue;
-      }
-
-      let resolve!: () => void;
-      const done = new Promise<void>((r) => {
-        resolve = r;
-      });
-      const entry: PendingSleep = { timer: null, killed: mode === 'kill', done, resolve };
-      if (mode === 'graceful') {
-        entry.timer = setTimeout(() => {
-          if (this.sleeping.get(id) !== entry || entry.killed) return;
-          entry.timer = null;
-          if (!this.host.isLive(id)) {
-            this.finishPending(id);
-            return;
-          }
-          entry.killed = true;
-          this.host.log(`сон при простое: сессия ${id} не вышла по /exit за ${Math.round(this.exitGraceMs / 1000)} с — останавливаю процесс принудительно`);
-          this.host.forceKill(id);
-        }, this.exitGraceMs);
-        entry.timer.unref?.();
-      }
-      this.sleeping.set(id, entry);
+      const idleMinutes = limitMs === 0 ? Math.max(0, Math.round(elapsed / 60_000)) : Math.max(1, Math.round(elapsed / 60_000));
+      if (this.initiateSleep(info, idleMinutes) !== 'skip') slept.push(id);
     }
 
     // Prune stale timestamps for sessions that disappeared without onExit
@@ -224,6 +206,45 @@ export class IdleSleepService {
       if (!seen.has(id) && !this.sleeping.has(id)) this.lastActive.delete(id);
     }
     return slept;
+  }
+
+  /** Immediately puts `info` to idle sleep (used for parent cascade sleep and per-parent idle child trimming, T-408). */
+  sleepNow(info: SessionInfo, idleMinutes = 0): boolean {
+    if (this.sleeping.has(info.session_id)) return false;
+    return this.initiateSleep(info, idleMinutes) !== 'skip';
+  }
+
+  private initiateSleep(info: SessionInfo, idleMinutes: number): IdleSleepMode {
+    const id = info.session_id;
+    const mode = this.host.sleep(info, idleMinutes);
+    if (mode === 'skip') return 'skip';
+    // Synchronous kill in a fake PTY may have already triggered `onExit(id)` inside `sleep()`
+    if (!this.host.isLive(id)) {
+      this.lastActive.delete(id);
+      return mode;
+    }
+
+    let resolve!: () => void;
+    const done = new Promise<void>((r) => {
+      resolve = r;
+    });
+    const entry: PendingSleep = { timer: null, killed: mode === 'kill', done, resolve };
+    if (mode === 'graceful') {
+      entry.timer = setTimeout(() => {
+        if (this.sleeping.get(id) !== entry || entry.killed) return;
+        entry.timer = null;
+        if (!this.host.isLive(id)) {
+          this.finishPending(id);
+          return;
+        }
+        entry.killed = true;
+        this.host.log(`сон при простое: сессия ${id} не вышла по /exit за ${Math.round(this.exitGraceMs / 1000)} с — останавливаю процесс принудительно`);
+        this.host.forceKill(id);
+      }, this.exitGraceMs);
+      entry.timer.unref?.();
+    }
+    this.sleeping.set(id, entry);
+    return mode;
   }
 
   private finishPending(id: string): void {

@@ -823,6 +823,19 @@ export class SubagentMailbox {
     );
   }
 
+  /** True if `parentId` has any non-exhausted undelivered wake-eligible event from `childId` (T-408). */
+  hasPendingWakeForChild(parentId: string, childId: string, excludeIds?: ReadonlySet<string>): boolean {
+    const st = this.loadParent(parentId, false);
+    return st.events.some(
+      (e) =>
+        e.childId === childId &&
+        e.state !== 'delivered' &&
+        !e.exhausted &&
+        !excludeIds?.has(e.id) &&
+        isWakeEligibleEvent(e),
+    );
+  }
+
   /** True if `parentId` has any event currently in `delivering` state. */
   hasDelivering(parentId: string, excludeIds?: ReadonlySet<string>): boolean {
     const st = this.loadParent(parentId, false);

@@ -12,13 +12,16 @@
  * - Start: a QED server already answers on the port (GET /api/health) → watch it; a QED of an older version (no
  *   /api/health, /api/state answers) → open the board and exit 0; nothing listens → start the server hidden and wait for
  *   /api/health; another program → say so and exit 1.
- * - The server runs with CreateNoWindow and no redirected stdio: a pipe to this process would kill it (EPIPE) when this
- *   process dies; the server writes its own journal (`serve --log`). No job object either: the server outlives QED.exe.
+ * - The server runs with CreateNoWindow and no pipe to this process (stdin/stdout → NUL, stderr → a regular file
+ *   <QED_HOME>\server-stderr-<port>.log with share flags, truncated on each start; QED_QUIET_STDERR=1 suppresses normal
+ *   log duplication once `serve --log` opens server.log): no EPIPE when QED.exe dies, yet early startup crashes are
+ *   captured in the journal. No job object either: the server outlives QED.exe.
  * - The board window: the Start-menu shortcut of the board installed as an app (its --app-id), else chrome.exe --app=,
  *   else a tab — the order of src/server/window.ts.
  * - The server stops through POST /api/shutdown (it closes the Claude sessions itself), 20 s without an exit → taskkill.
- *   It exits with 0 by itself (the board's button, `qed stop`) → QED.exe exits too; any other exit → a restart, at most 3
- *   in 10 min.
+ *   It exits with 0 by itself (the board's button, `qed stop`) → QED.exe exits too; any other exit → auto-restart with
+ *   increasing backoff (2, 5, 10 s; env QED_RESTART_DELAYS in ms for tests), including retries when a restart fails on
+ *   startup, at most 3 attempts in 10 min.
  * - Windows sign-out / shutdown: a hidden top-level window (message-only windows get no broadcasts) says yes to
  *   WM_QUERYENDSESSION — another program may still cancel the sign-out, so the sessions stay — and on WM_ENDSESSION, when
  *   the sign-out is certain, asks the server to stop and holds until it exits (≤ 4.5 s);
@@ -45,10 +48,13 @@
  * notifications become journal lines, a question is answered «нет»); QED_RUN_VALUE — the name of the Run value (default
  * «QED», tests); QED_SSH — the channel's ssh.exe (tests: that file or none); QED_TUNNEL_DELAYS — the pauses between the
  * channel's attempts, seconds («1,1,2», tests); QED_TUNNEL_TIMERS — timer intervals in ms
- * («upAfterAuth,configCheck,parentCheck,trayCheck», tests).
+ * («upAfterAuth,configCheck,parentCheck,trayCheck», tests); QED_RESTART_DELAYS — pauses before crash-recovery server
+ * restarts, ms («150,300,600», tests).
  */
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
@@ -178,6 +184,8 @@ namespace QedLauncher
         readonly ToolStripMenuItem closeItem;
         readonly ToolStripMenuItem tunnelItem;
         readonly System.Windows.Forms.Timer tunnelTimer;
+        readonly System.Windows.Forms.Timer restartTimer;
+        readonly int[] restartDelays = RestartPolicy.DelaysMs;
         readonly List<DateTime> crashes = new List<DateTime>();
         readonly List<DateTime> tunnelStarts = new List<DateTime>();
         /// <summary>the channel's problems a balloon has told of already</summary>
@@ -190,6 +198,11 @@ namespace QedLauncher
         /// <summary>open the board window once the server answers</summary>
         bool openPending;
         bool confirming;
+        /// <summary>waiting for backoff timer before auto-restarting after a crash or failed restart (T-408)</summary>
+        bool restartPending;
+        /// <summary>the current start attempt is a crash-recovery auto-restart (eligible for bounded backoff retries)</summary>
+        bool startIsAutoRestart;
+        int startAttempt;
         /// <summary>the terminal holder of the server, as its last answer named it (T-173); 0 — none known</summary>
         int ptyHost;
         /// <summary>ms since the epoch: a moment ptyHost surely was the holder (its own word, T-198); 0 — unknown</summary>
@@ -267,6 +280,9 @@ namespace QedLauncher
                 Found found = Server.Probe(port, out h);
                 Ui(delegate { OnProbed(found, h); });
             });
+
+            restartTimer = new System.Windows.Forms.Timer();
+            restartTimer.Tick += delegate { OnRestartTimer(); };
 
             tunnelTimer = new System.Windows.Forms.Timer();
             tunnelTimer.Interval = TunnelTimers.TrayCheckMs;
@@ -390,9 +406,22 @@ namespace QedLauncher
             p.EnableRaisingEvents = true;
         }
 
+        void CancelRestartTimer()
+        {
+            if (restartTimer != null) restartTimer.Stop();
+            restartPending = false;
+        }
+
         void StartServer(string why)
         {
+            StartServer(why, false);
+        }
+
+        void StartServer(string why, bool autoRestart)
+        {
             if (server != null || exiting) return;
+            CancelRestartTimer();
+            startIsAutoRestart = autoRestart;
             string node, root, missing;
             string[] cli;
             if (!Launch.Resolve(out node, out cli, out root, out missing))
@@ -410,38 +439,42 @@ namespace QedLauncher
                 return;
             }
             long offset = Journal.Length();
-            Process p = new Process();
-            p.StartInfo = new ProcessStartInfo(node, Launch.ServeArguments(cli, port));
-            p.StartInfo.UseShellExecute = false;
-            p.StartInfo.CreateNoWindow = true;
-            p.StartInfo.WorkingDirectory = root;
-            Watch(p);
-            Journal.Write("запускаю сервер (" + why + "): " + Launch.Quote(node) + " " + p.StartInfo.Arguments + " · папка " + root);
-            try
+            string args = Launch.ServeArguments(cli, port);
+            string stderrFile = Journal.StderrFile(port);
+            Journal.Write("запускаю сервер (" + why + "): " + Launch.Quote(node) + " " + args + " · папка " + root);
+            int immediateCode;
+            string startError;
+            Process p = Native.StartHiddenWithStderr(node, args, root, stderrFile, out immediateCode, out startError);
+            if (startError != null)
             {
-                p.Start();
-            }
-            catch (Exception e)
-            {
-                p.Dispose();
-                StartFailed("node не запустился (" + e.Message + ")");
+                string reason = "node не запустился (" + startError + ")";
+                Journal.Write("сервер не запустился: " + reason);
+                if (autoRestart && !sessionEnding) ScheduleCrashRestart("повторный запуск сервера не удался", reason);
+                else StartFailed(reason);
                 return;
             }
+            if (p == null)
+            {
+                // exited before Process.GetProcessById could open a second handle: handle as startup crash
+                HandleStartDied(immediateCode, offset, stderrFile, autoRestart);
+                return;
+            }
+            Watch(p);
             server = p;
             SetState(ServerState.Starting);
             icon.Visible = true;
-            Background(delegate { WaitForHealth(p, offset); });
+            Background(delegate { WaitForHealth(p, offset, stderrFile); });
         }
 
         /// <summary>Background: polls /api/health until the started server answers, dies or 30 s pass.</summary>
-        void WaitForHealth(Process p, long offset)
+        void WaitForHealth(Process p, long offset, string stderrFile)
         {
             Stopwatch clock = Stopwatch.StartNew();
             while (clock.ElapsedMilliseconds < StartWaitMs)
             {
                 if (p.HasExited)
                 {
-                    Ui(delegate { OnStartDied(p, offset); });
+                    Ui(delegate { OnStartDied(p, offset, stderrFile); });
                     return;
                 }
                 Health h = Server.GetHealth(port, 1000);
@@ -464,6 +497,7 @@ namespace QedLauncher
         void OnServerUp(Process p, Health h)
         {
             if (p != server || state != ServerState.Starting) return;
+            startIsAutoRestart = false;
             Journal.Write("сервер отвечает: процесс " + h.Pid + ", порт " + port);
             ptyHost = h.PtyHost;
             ptyHostAt = h.PtyHostAt;
@@ -484,13 +518,17 @@ namespace QedLauncher
         void OnOtherServerUp(Process p, Health h)
         {
             if (p != server || state != ServerState.Starting) return;
+            startIsAutoRestart = false;
             server = null;
+            try { p.Dispose(); }
+            catch (Exception) { }
             Adopt(h, "порт " + port + " занял другой сервер QED");
         }
 
         void OnStartSlow(Process p)
         {
             if (p != server || state != ServerState.Starting) return;
+            startIsAutoRestart = false;
             Journal.Write("сервер не ответил за " + StartWaitMs / 1000 + " с");
             SetState(ServerState.Running);
             if (p.HasExited)
@@ -506,24 +544,45 @@ namespace QedLauncher
             }
         }
 
-        void OnStartDied(Process p, long offset)
+        void OnStartDied(Process p, long offset, string stderrFile)
         {
             if (p != server || state != ServerState.Starting) return;
             int code = ExitCodeOf(p);
+            bool autoRestart = startIsAutoRestart;
             server = null;
+            try { p.Dispose(); }
+            catch (Exception) { }
+            HandleStartDied(code, offset, stderrFile, autoRestart);
+        }
+
+        void HandleStartDied(int code, long offset, string stderrFile, bool autoRestart)
+        {
             Background(delegate
             {
                 // `serve` steps aside with code 0 when a QED server answers on the port meanwhile: look again
                 Health h;
                 Found found = Server.Probe(port, out h);
-                string line = Journal.LastServerLine(offset);
+                string logLine = Journal.LastServerLine(offset);
+                string errLine = Journal.LastStderrLine(stderrFile);
+                string detail = logLine != null ? Strip(logLine, "не запустился: ") : errLine;
                 Ui(delegate
                 {
-                    if (found == Found.Qed) Adopt(h, "порт " + port + " занял другой сервер QED");
+                    if (found == Found.Qed)
+                    {
+                        startIsAutoRestart = false;
+                        Adopt(h, "порт " + port + " занял другой сервер QED");
+                        return;
+                    }
+                    string codeText = "код " + CodeText(code);
+                    string loggedReason = detail != null ? codeText + " — " + detail : codeText + ", причина не записана";
+                    Journal.Write("сервер не запустился: " + loggedReason);
+                    if (autoRestart && !sessionEnding)
+                    {
+                        ScheduleCrashRestart("повторный запуск сервера не удался", loggedReason);
+                    }
                     else
                     {
-                        Journal.Write("сервер не запустился: код " + CodeText(code));
-                        StartFailed(line != null ? Strip(line, "не запустился: ") : "сервер вышел с кодом " + CodeText(code) + " и не записал причину");
+                        StartFailed(detail != null ? detail : "сервер вышел с кодом " + CodeText(code) + " и не записал причину");
                     }
                 });
             });
@@ -531,6 +590,8 @@ namespace QedLauncher
 
         void StartFailed(string reason)
         {
+            CancelRestartTimer();
+            startIsAutoRestart = false;
             openPending = false;
             SetState(ServerState.Down);
             icon.Visible = true;
@@ -546,6 +607,8 @@ namespace QedLauncher
             Journal.Write("сервер вышел: код " + CodeText(code));
             if (state == ServerState.Stopping) return; // StopServer waits for this exit and goes on
             server = null;
+            try { p.Dispose(); }
+            catch (Exception) { }
             if (sessionEnding)
             {
                 SetState(ServerState.Down);
@@ -561,18 +624,47 @@ namespace QedLauncher
 
         void Crashed(int code)
         {
+            ScheduleCrashRestart("сервер упал", "код " + CodeText(code));
+        }
+
+        /// <summary>
+        /// Schedules a crash-recovery restart with increasing backoff within CrashLimit / CrashWindow (T-408).
+        /// Counts both runtime crashes and failed startup retries against the same 10-minute budget.
+        /// </summary>
+        void ScheduleCrashRestart(string trigger, string reason)
+        {
+            CancelRestartTimer();
             DateTime now = DateTime.UtcNow;
             crashes.Add(now);
             crashes.RemoveAll(delegate (DateTime t) { return now - t > CrashWindow; });
             SetState(ServerState.Down);
             if (crashes.Count > CrashLimit)
             {
-                Journal.Write("сервер упал в " + crashes.Count + "-й раз за 10 мин → больше не перезапускаю");
+                startIsAutoRestart = false;
+                openPending = false;
+                string tail = string.IsNullOrEmpty(reason) ? "" : " (" + reason + ")";
+                Journal.Write("сервер упал в " + crashes.Count + "-й раз за 10 мин" + tail + " → больше не перезапускаю");
                 Balloon("Сервер QED не поднимается → открой журнал", ToolTipIcon.Error, true);
                 return;
             }
-            Balloon("Сервер QED упал (код " + CodeText(code) + ") — перезапускаю", ToolTipIcon.Warning, true);
-            StartServer("после падения");
+            int attempt = crashes.Count;
+            int delayMs = RestartPolicy.DelayForAttempt(restartDelays, attempt);
+            string delayText = RestartPolicy.FormatDelay(delayMs);
+            string detail = string.IsNullOrEmpty(reason) ? "" : " (" + reason + ")";
+            Journal.Write(trigger + detail + " → перезапуск через " + delayText + " (попытка " + attempt + " из " + CrashLimit + ")");
+            if (attempt == 1) Balloon("Сервер QED упал" + detail + " — перезапускаю через " + delayText, ToolTipIcon.Warning, true);
+            restartPending = true;
+            startAttempt = attempt;
+            restartTimer.Interval = Math.Max(50, delayMs);
+            restartTimer.Start();
+            RefreshMenu();
+        }
+
+        void OnRestartTimer()
+        {
+            CancelRestartTimer();
+            if (exiting || sessionEnding || server != null) return;
+            StartServer("после падения, попытка " + startAttempt + " из " + CrashLimit, true);
         }
 
         // ---------- menu ------------------------------------------------------------------------------------
@@ -595,7 +687,7 @@ namespace QedLauncher
             string text = "QED";
             if (state == ServerState.Probing || state == ServerState.Starting) text = "QED: сервер запускается";
             else if (state == ServerState.Stopping) text = "QED: сервер выключается";
-            else if (down) text = "QED: сервер не запущен";
+            else if (down) text = restartPending ? "QED: сервер перезапускается" : "QED: сервер не запущен";
             tunnelItem.Visible = tunnelConfigured;
             if (tunnelConfigured) tunnelItem.Text = "Канал до VPS: " + TunnelWords();
             icon.Text = Remote.Cut(text + TunnelSuffix(), MaxTipChars);
@@ -613,6 +705,7 @@ namespace QedLauncher
             openPending = true; // opened once the server answers
             if (state == ServerState.Down)
             {
+                CancelRestartTimer();
                 crashes.Clear();
                 StartServer("открыть доску");
             }
@@ -631,6 +724,7 @@ namespace QedLauncher
         {
             if (state == ServerState.Down)
             {
+                CancelRestartTimer();
                 crashes.Clear();
                 StartServer("из меню");
                 return;
@@ -772,6 +866,7 @@ namespace QedLauncher
             Journal.Write("закрываюсь, код выхода " + code);
             exiting = true;
             exitCode = code;
+            CancelRestartTimer();
             if (tunnelTimer != null) tunnelTimer.Stop(); // the channel closes itself: it watches this process (--parent)
             icon.Visible = false;
             icon.Dispose();
@@ -879,6 +974,7 @@ namespace QedLauncher
         {
             if (sessionEnding || exiting) return;
             sessionEnding = true;
+            CancelRestartTimer();
             if (server == null) return;
             Native.ShutdownBlockReasonCreate(hwnd, "QED закрывает сессии");
             Journal.Write("Windows собирается выйти: сессии закрою, когда выход начнётся");
@@ -896,6 +992,7 @@ namespace QedLauncher
                 return;
             }
             sessionEnding = true; // a forced sign-out sends no question first
+            CancelRestartTimer();
             Process p = server;
             if (p != null)
             {
@@ -2591,6 +2688,57 @@ namespace QedLauncher
         }
     }
 
+    /// <summary>
+    /// Backoff pauses before crash-recovery server restarts, ms (T-408): env QED_RESTART_DELAYS «150,300,600»
+    /// (tests, each 50..300000 ms), else production defaults (2000, 5000, 10000).
+    /// </summary>
+    public static class RestartPolicy
+    {
+        static readonly int[] DefaultDelaysMs = { 2000, 5000, 10000 };
+        public static readonly int[] DelaysMs;
+
+        public static int[] ParseDelays(string env)
+        {
+            if (!string.IsNullOrEmpty(env))
+            {
+                string[] parts = env.Split(',');
+                List<int> parsed = new List<int>();
+                bool ok = true;
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    int ms;
+                    if (!int.TryParse(parts[i].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out ms) || ms < 50 || ms > 300000)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    parsed.Add(ms);
+                }
+                if (ok && parsed.Count > 0) return parsed.ToArray();
+            }
+            return (int[])DefaultDelaysMs.Clone();
+        }
+
+        public static int DelayForAttempt(int[] delays, int attempt)
+        {
+            int[] list = delays != null && delays.Length > 0 ? delays : DefaultDelaysMs;
+            int idx = attempt <= 1 ? 0 : Math.Min(attempt - 1, list.Length - 1);
+            return list[idx];
+        }
+
+        public static string FormatDelay(int ms)
+        {
+            if (ms < 1000) return ms.ToString(CultureInfo.InvariantCulture) + " мс";
+            if (ms % 1000 == 0) return (ms / 1000).ToString(CultureInfo.InvariantCulture) + " с";
+            return string.Format(CultureInfo.InvariantCulture, "{0:0.#} с", ms / 1000.0);
+        }
+
+        static RestartPolicy()
+        {
+            DelaysMs = ParseDelays(Environment.GetEnvironmentVariable("QED_RESTART_DELAYS"));
+        }
+    }
+
     // ---------- how to start the server ------------------------------------------------------------------------
 
     static class Launch
@@ -2792,6 +2940,78 @@ namespace QedLauncher
             return null;
         }
 
+        /// <summary>Per-port startup stderr capture file in QED_HOME (truncated on each launch, T-408).</summary>
+        public static string StderrFile(int port)
+        {
+            return Path.Combine(Home(), "server-stderr-" + port.ToString(CultureInfo.InvariantCulture) + ".log");
+        }
+
+        /// <summary>Reads the captured startup stderr file and extracts the meaningful failure line; null — empty/unreadable.</summary>
+        public static string LastStderrLine(string file)
+        {
+            if (string.IsNullOrEmpty(file)) return null;
+            try
+            {
+                if (!File.Exists(file)) return null;
+                using (FileStream fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (fs.Length == 0) return null;
+                    long start = fs.Length > 65536 ? fs.Length - 65536 : 0;
+                    fs.Seek(start, SeekOrigin.Begin);
+                    byte[] buf = new byte[fs.Length - start];
+                    int read = 0;
+                    while (read < buf.Length)
+                    {
+                        int n = fs.Read(buf, read, buf.Length - read);
+                        if (n <= 0) break;
+                        read += n;
+                    }
+                    return ExtractStderrReason(Encoding.UTF8.GetString(buf, 0, read));
+                }
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>Picks the most informative error line from Node/V8 stderr, skipping stack frames and footer noise (T-408).</summary>
+        public static string ExtractStderrReason(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            string[] rawLines = text.Replace("\r", "").Split('\n');
+            List<string> nonEmpty = new List<string>();
+            for (int i = 0; i < rawLines.Length; i++)
+            {
+                string s = rawLines[i].Trim();
+                if (s.Length > 0) nonEmpty.Add(s);
+            }
+            if (nonEmpty.Count == 0) return null;
+            // Prefer V8 FATAL ERROR lines (e.g. OOM) before stack/native backtrace frames
+            for (int i = nonEmpty.Count - 1; i >= 0; i--)
+            {
+                if (nonEmpty[i].IndexOf("FATAL ERROR:", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return Remote.Cut(nonEmpty[i], 240);
+                }
+            }
+            // Otherwise pick the last meaningful non-stack, non-footer line
+            for (int i = nonEmpty.Count - 1; i >= 0; i--)
+            {
+                string line = nonEmpty[i];
+                if (IsStderrNoise(line)) continue;
+                return Remote.Cut(line, 240);
+            }
+            return Remote.Cut(nonEmpty[nonEmpty.Count - 1], 240);
+        }
+
+        static bool IsStderrNoise(string line)
+        {
+            if (line.StartsWith("at ", StringComparison.Ordinal)) return true;
+            if (line.StartsWith("Node.js v", StringComparison.Ordinal)) return true;
+            if (line.StartsWith("(Use `node --", StringComparison.Ordinal)) return true;
+            if (Regex.IsMatch(line, @"^\d+:\s+0x[0-9a-fA-F]+")) return true; // V8 native backtrace frame
+            if (Regex.IsMatch(line, @"^[\^~\-]+$")) return true;
+            return false;
+        }
+
         public static string Describe(Exception e)
         {
             if (e == null) return "неизвестная ошибка";
@@ -2897,6 +3117,221 @@ namespace QedLauncher
 
         [DllImport("kernel32.dll")]
         static extern bool CloseHandle(IntPtr hObject);
+
+        const uint GENERIC_READ = 0x80000000;
+        const uint GENERIC_WRITE = 0x40000000;
+        const uint FILE_SHARE_READ = 0x00000001;
+        const uint FILE_SHARE_WRITE = 0x00000002;
+        const uint FILE_SHARE_DELETE = 0x00000004;
+        const uint CREATE_ALWAYS = 2;
+        const uint OPEN_EXISTING = 3;
+        const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
+        const int STARTF_USESTDHANDLES = 0x00000100;
+        const uint CREATE_NO_WINDOW = 0x08000000;
+        const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+        static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SECURITY_ATTRIBUTES
+        {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            public int bInheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct STARTUPINFO
+        {
+            public int cb;
+            public string lpReserved;
+            public string lpDesktop;
+            public string lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public int dwProcessId;
+            public int dwThreadId;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateFile(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            ref SECURITY_ATTRIBUTES lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool CreateProcess(
+            string lpApplicationName,
+            StringBuilder lpCommandLine,
+            IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes,
+            bool bInheritHandles,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            string lpCurrentDirectory,
+            ref STARTUPINFO lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+        static bool ValidHandle(IntPtr h)
+        {
+            return h != IntPtr.Zero && h != INVALID_HANDLE_VALUE;
+        }
+
+        static byte[] BuildUnicodeEnv(string extraKey, string extraValue)
+        {
+            SortedDictionary<string, string> map = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
+            {
+                string k = entry.Key as string;
+                string v = entry.Value as string;
+                if (!string.IsNullOrEmpty(k) && v != null) map[k] = v;
+            }
+            map[extraKey] = extraValue;
+            StringBuilder sb = new StringBuilder();
+            foreach (KeyValuePair<string, string> kv in map)
+            {
+                sb.Append(kv.Key).Append('=').Append(kv.Value).Append('\0');
+            }
+            sb.Append('\0');
+            return Encoding.Unicode.GetBytes(sb.ToString());
+        }
+
+        /// <summary>
+        /// Starts `exe` hidden without a pipe to QED.exe (no EPIPE if QED.exe exits), redirecting stdin/stdout to NUL
+        /// and stderr to a shared regular file so early startup crashes (OOM, exit 2 before server.log) are captured (T-408).
+        /// Returns null with `error == null` when the process exited before a second Process handle could be opened
+        /// (`immediateExitCode` then holds its exit code).
+        /// </summary>
+        public static Process StartHiddenWithStderr(string exe, string args, string cwd, string stderrFile, out int immediateExitCode, out string error)
+        {
+            immediateExitCode = int.MinValue;
+            error = null;
+            IntPtr hIn = INVALID_HANDLE_VALUE;
+            IntPtr hOut = INVALID_HANDLE_VALUE;
+            IntPtr hErr = INVALID_HANDLE_VALUE;
+            PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
+            GCHandle envPin = new GCHandle();
+            bool envPinned = false;
+            try
+            {
+                SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES();
+                sa.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+                sa.bInheritHandle = 1;
+
+                hIn = CreateFile("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ref sa, OPEN_EXISTING, 0, IntPtr.Zero);
+                hOut = CreateFile("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, ref sa, OPEN_EXISTING, 0, IntPtr.Zero);
+                try
+                {
+                    string dir = Path.GetDirectoryName(stderrFile);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    hErr = CreateFile(
+                        stderrFile,
+                        GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        ref sa,
+                        CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL,
+                        IntPtr.Zero);
+                }
+                catch (Exception) { hErr = INVALID_HANDLE_VALUE; }
+                if (!ValidHandle(hErr))
+                {
+                    hErr = CreateFile("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, ref sa, OPEN_EXISTING, 0, IntPtr.Zero);
+                }
+
+                STARTUPINFO si = new STARTUPINFO();
+                si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+                if (ValidHandle(hIn) && ValidHandle(hOut) && ValidHandle(hErr))
+                {
+                    si.dwFlags = STARTF_USESTDHANDLES;
+                    si.hStdInput = hIn;
+                    si.hStdOutput = hOut;
+                    si.hStdError = hErr;
+                }
+
+                byte[] envBytes = BuildUnicodeEnv("QED_QUIET_STDERR", "1");
+                envPin = GCHandle.Alloc(envBytes, GCHandleType.Pinned);
+                envPinned = true;
+
+                StringBuilder cmd = new StringBuilder(Launch.Quote(exe) + " " + args);
+                bool ok = CreateProcess(
+                    exe,
+                    cmd,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    si.dwFlags == STARTF_USESTDHANDLES,
+                    CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                    envPin.AddrOfPinnedObject(),
+                    cwd,
+                    ref si,
+                    out pi);
+                if (!ok)
+                {
+                    int winErr = Marshal.GetLastWin32Error();
+                    error = new Win32Exception(winErr).Message;
+                    return null;
+                }
+                if (ValidHandle(pi.hThread))
+                {
+                    CloseHandle(pi.hThread);
+                    pi.hThread = IntPtr.Zero;
+                }
+                try
+                {
+                    Process p = Process.GetProcessById(pi.dwProcessId);
+                    GC.KeepAlive(p.Handle);
+                    return p;
+                }
+                catch (Exception)
+                {
+                    uint code;
+                    if (ValidHandle(pi.hProcess) && GetExitCodeProcess(pi.hProcess, out code))
+                    {
+                        immediateExitCode = unchecked((int)code);
+                    }
+                    return null;
+                }
+            }
+            catch (Exception e)
+            {
+                error = e.Message;
+                return null;
+            }
+            finally
+            {
+                if (envPinned) envPin.Free();
+                if (ValidHandle(hIn)) CloseHandle(hIn);
+                if (ValidHandle(hOut)) CloseHandle(hOut);
+                if (ValidHandle(hErr)) CloseHandle(hErr);
+                if (ValidHandle(pi.hThread)) CloseHandle(pi.hThread);
+                if (ValidHandle(pi.hProcess)) CloseHandle(pi.hProcess);
+            }
+        }
 
         const int JobObjectExtendedLimitInformation = 9;
         const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;

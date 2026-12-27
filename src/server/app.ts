@@ -240,7 +240,7 @@ import type { PushNotice } from './remote/notifier.js';
 import { ReviewService } from './review-service.js';
 import { KeyedOrder, Mutex, cliRunner, outputLines, parseJsonOut, type Runner } from './runner.js';
 import { MOVE_SETTLE_MS, alreadyOpen, goMove, moveChat, openSession, relaunchSession, scrubEnv, switchProfile, switchStyle, wakeIdleSession, type OpenedSession } from './sessions.js';
-import { IdleSleepService } from './idlesleep.js';
+import { IdleSleepService, SUBAGENT_IDLE_SLEEP_MINUTES } from './idlesleep.js';
 import { PresenceService } from './presence/service.js';
 import type { DiscordAppIconResolver } from './presence/appicon.js';
 import type { DiscordDetectableCache } from './presence/detectable.js';
@@ -374,8 +374,9 @@ export interface AppOptions {
   dev?: boolean;
   /** the update of QED itself (T-184, update/service.ts); tests inject one with a fake GitHub and a temp folder */
   update?: UpdateService;
-  /** idle sleep test overrides (T-312): sweep interval, `/exit` fallback grace, clock, Claude wake readiness cap */
+  /** idle sleep test overrides (T-312, T-408): sweep interval, subagent timeout, `/exit` fallback grace, clock, Claude wake readiness cap */
   idleSweepMs?: number;
+  idleSubagentMs?: number;
   idleExitGraceMs?: number;
   idleNow?: () => number;
   claudeWakeReadyMs?: number;
@@ -762,8 +763,9 @@ export class App extends EventEmitter {
   readonly merges: MergeQueue;
   /** the starts of deferred tasks at their time (T-202): `serve` starts it — an App of a test starts no task by itself */
   readonly deferred: DeferredStarts;
-  /** automatic idle sleep of free board sessions (T-312): `serve` starts it, tests drive `tick()` directly */
+  /** automatic idle sleep of free board sessions and finished subagents (T-312, T-408): `serve` starts it, tests drive `tick()` directly */
   readonly idleSleep: IdleSleepService;
+  private readonly idleSubagentMs?: number;
   /** smart work presence tracker & optional Discord Rich Presence (T-316): off by default, never depends on IdleSleepService */
   readonly presence: PresenceService;
   /** T-239: the pass over the branches of the tasks in work (`qed overlaps`) */
@@ -875,6 +877,7 @@ export class App extends EventEmitter {
     this.moveSettleMs = opts.moveSettleMs ?? MOVE_SETTLE_MS;
     this.endedPtyReleaseMs = opts.endedPtyReleaseMs ?? ENDED_PTY_RELEASE_MS;
     this.claudeWakeReadyMs = opts.claudeWakeReadyMs ?? 15_000;
+    this.idleSubagentMs = opts.idleSubagentMs;
     const runner = opts.runner ?? cliRunner();
     this.runner = {
       run: async (args, options) => {
@@ -1172,11 +1175,26 @@ export class App extends EventEmitter {
       candidates: () =>
         this.sessions
           .liveEverywhere()
-          .filter((s) => !s.parent_session && this.sessions.isOwned(s.session_id) && this.pty.isLive(s.session_id)),
+          .filter((s) => this.sessions.isOwned(s.session_id) && this.pty.isLive(s.session_id))
+          .sort((a, b) => (b.subagent_depth ?? (b.parent_session ? 1 : 0)) - (a.subagent_depth ?? (a.parent_session ? 1 : 0))),
       protectReason: (info) => this.idleProtectReason(info),
+      timeoutMs: (info, cfg) => {
+        if (info.parent_session) {
+          const pState = this.subagentParentState(info.session_id);
+          if (pState === 'dead' || pState === 'asleep') return 0;
+          if (!cfg.idle_sleep) return null;
+          const mainMs = Math.max(1, cfg.idle_sleep_minutes) * 60_000;
+          const subMs = this.idleSubagentMs ?? SUBAGENT_IDLE_SLEEP_MINUTES * 60_000;
+          return Math.min(subMs, mainMs);
+        }
+        if (!cfg.idle_sleep) return null;
+        return Math.max(1, cfg.idle_sleep_minutes) * 60_000;
+      },
       sleep: (info, idleMinutes) => this.sleepIdleSession(info, idleMinutes),
       forceKill: (id) => {
-        this.agents.of(this.sessions.get(id))?.prepareClose?.(id);
+        const info = this.sessions.get(id);
+        if (info?.parent_session) this.subagents.prepareIdleSleep(id);
+        this.agents.of(info)?.prepareClose?.(id);
         this.pty.kill(id);
       },
       isLive: (id) => this.pty.isLive(id),
@@ -3918,7 +3936,7 @@ export class App extends EventEmitter {
     }
     // Drop orphan branches before adopting any of their descendants, regardless of holder order.
     for (const s of this.sessions.liveEverywhere()) {
-      if (s.parent_session && (!this.sessions.get(s.parent_session) || !this.pty.isLive(s.parent_session))) {
+      if (s.parent_session && (this.subagentParentState(s.session_id) !== 'live' || !this.pty.isLive(s.parent_session))) {
         try {
           this.killSession(s.session_id);
         } catch {
@@ -3942,12 +3960,69 @@ export class App extends EventEmitter {
   }
 
   /** Direct and nested child subagent ids of `id`, deepest first (T-274). */
-  private descendantIds(id: string): string[] {
+  private descendantIds(id: string, seen = new Set<string>([id])): string[] {
     const out: string[] = [];
     for (const child of this.sessions.childrenOf(id)) {
-      out.push(...this.descendantIds(child.session_id), child.session_id);
+      if (seen.has(child.session_id)) continue;
+      seen.add(child.session_id);
+      out.push(...this.descendantIds(child.session_id, seen), child.session_id);
     }
     return out;
+  }
+
+  /**
+   * Classifies the ancestor chain of a child subagent (T-408):
+   * `'live'` — every ancestor is live; `'asleep'` — an ancestor is idle-asleep (can wake later);
+   * `'dead'` — an ancestor is missing, crashed, or permanently ended (orphaned branch).
+   */
+  subagentParentState(childId: string): 'live' | 'asleep' | 'dead' {
+    let cur = this.sessions.get(childId)?.parent_session;
+    const seen = new Set<string>([this.sessions.resolve(childId)]);
+    let sawAsleep = false;
+    while (cur) {
+      const owner = this.sessions.resolve(cur);
+      if (seen.has(owner)) return 'dead';
+      seen.add(owner);
+      const p = this.sessions.get(owner);
+      if (!p) return 'dead';
+      if (isIdleAsleep(p)) {
+        sawAsleep = true;
+      } else if (!isLiveState(p.state) || p.exit_code !== undefined) {
+        return 'dead';
+      }
+      cur = p.parent_session;
+    }
+    return sawAsleep ? 'asleep' : 'live';
+  }
+
+  private hasProtectedLiveDescendant(id: string): boolean {
+    for (const cid of this.descendantIds(id)) {
+      if (!this.pty.isLive(cid)) continue;
+      const child = this.sessions.get(cid);
+      if (!child) continue;
+      if (this.idleProtectReason(child) !== null) return true;
+    }
+    return false;
+  }
+
+  /** Gracefully sleeps any remaining unprotected finished live descendants of `parentId`, deepest first (T-408). */
+  private sleepFinishedDescendants(parentId: string): void {
+    for (const cid of this.descendantIds(parentId)) {
+      if (!this.pty.isLive(cid) || this.idleSleep.isSleeping(cid)) continue;
+      const child = this.sessions.get(cid);
+      if (!child || !child.parent_session) continue;
+      if (this.idleProtectReason(child) !== null) continue;
+      this.idleSleep.sleepNow(child);
+    }
+  }
+
+  /** Immediately puts a single finished unprotected subagent to idle sleep (used by `trimIdleChildren`, T-408). */
+  sleepSubagentNow(id: string): boolean {
+    const owner = this.sessions.resolve(id);
+    if (!this.pty.isLive(owner) || this.idleSleep.isSleeping(owner)) return false;
+    const info = this.sessions.get(owner);
+    if (!info?.parent_session || this.idleProtectReason(info) !== null) return false;
+    return this.idleSleep.sleepNow(info);
   }
 
   /** Cascade-closes all child subagents of `parentId` (T-274). */
@@ -4122,8 +4197,13 @@ export class App extends EventEmitter {
     this.withChat('выход процесса', () => this.chat.ended(id));
     const killed = this.pty.wasKilled(id);
     const info = this.sessions.markExit(id, code, { killed });
-    // Close all child subagents whenever a parent session exits (T-274)
-    this.killChildren(id);
+    // Close all child subagents whenever a parent session exits, except on idle sleep where finished
+    // descendants are slept preserving resume metadata and Antigravity subagent profiles (T-274, T-408).
+    if (info?.end_reason === END_REASON_IDLE) {
+      this.sleepFinishedDescendants(id);
+    } else {
+      this.killChildren(id);
+    }
     if (!info) {
       this.releasePtyNow(id);
       this.idleSleep.onExit(id);
@@ -5108,21 +5188,62 @@ export class App extends EventEmitter {
   }
 
   /**
-   * Non-null reason why `info` must NOT be put to idle sleep right now (T-312): active turn, background work,
-   * running subagents (QED or native), active schedule/cron (including Antigravity standing daemon crons and Claude
-   * Code `session_crons`), limit sleep, held question/permission, pending review, close, release, restart or move.
+   * Non-null reason why `info` must NOT be put to idle sleep right now (T-312, T-408): active turn, background work,
+   * active subagents (QED or native), pending subagent wakes, active schedule/cron (including Antigravity standing
+   * daemon crons and Claude Code `session_crons`), limit sleep, held question/permission, pending review, close,
+   * release, restart or move. Finished idle child subagents are eligible for short-timeout sleep and do not block
+   * their parent's idle sleep.
    */
   idleProtectReason(info: SessionInfo): string | null {
     const id = info.session_id;
     if (this.stopping || !this.sessions.isOwned(id) || !this.pty.isLive(id)) return 'not-live';
-    if (info.parent_session) return 'subagent';
-    if (info.state !== 'waiting' && info.state !== 'limit') return info.state;
     if (info.asleep) return 'limit-sleep';
-    if (this.sessions.childrenOf(id).some((c) => this.pty.isLive(c.session_id))) return 'qed-subagent';
+    const driver = this.agents.of(info);
+    if (info.parent_session) {
+      const parentDead = this.subagentParentState(id) === 'dead';
+      const subReason = this.subagents.idleProtectReason(id, { parentDead });
+      if (subReason) return subReason;
+      const runIdle = this.subagents.idleRunInfo(id);
+      const failedOrStopped = runIdle !== null && (runIdle.status === 'failed' || runIdle.status === 'stopped');
+      if (info.state !== 'waiting' && info.state !== 'limit') {
+        if (!(failedOrStopped && info.state === 'starting' && !this.input.busy(id) && !driver?.busy(id))) return info.state;
+      }
+      if (this.sessions.childrenOf(id).some((c) => !this.subagents.hasRun(c.session_id) && this.pty.isLive(c.session_id))) {
+        return 'qed-subagent';
+      }
+      if (this.agentRows.running(id) > 0) return 'claude-subagent';
+      if (this.sessionCrons.has(id)) return 'session-cron';
+      if (driver?.holdsIdle?.(id)) {
+        if (!(failedOrStopped && !driver.busy(id) && !driver.hasOpenAsk?.(id))) return 'agent-active';
+      }
+      if (this.input.busy(id)) return 'input-busy';
+      if (
+        this.chat.asks.ofSession(id).length > 0 ||
+        this.chatWaits.has(id) ||
+        this.permWaits.has(id) ||
+        driver?.hasOpenAsk?.(id)
+      ) {
+        return 'held-ask';
+      }
+      if (
+        this.restarting(id) ||
+        this.starting.has(id) ||
+        this.waking.has(id) ||
+        this.pendingClosedExits.has(id) ||
+        this.pendingChatCloses.has(id) ||
+        this.closingInBackground.has(id) ||
+        this.stoppedClosingTurns.has(id)
+      ) {
+        return 'transition';
+      }
+      if (info.move) return 'moving';
+      return null;
+    }
+    if (info.state !== 'waiting' && info.state !== 'limit') return info.state;
     if (this.subagents.activeCount(id) > 0 || this.subagents.hasPendingWake(id)) return 'qed-subagent';
+    if (this.hasProtectedLiveDescendant(id)) return 'qed-subagent';
     if (this.agentRows.running(id) > 0) return 'claude-subagent';
     if (this.sessionCrons.has(id)) return 'session-cron';
-    const driver = this.agents.of(info);
     if (driver?.holdsIdle?.(id)) return 'agent-active';
     if (this.input.busy(id)) return 'input-busy';
     if (this.chat.asks.ofSession(id).length > 0 || this.chatWaits.has(id) || this.permWaits.has(id)) return 'held-ask';
@@ -5145,14 +5266,58 @@ export class App extends EventEmitter {
     return null;
   }
 
-  /** Gracefully stops a free idle session while keeping its tab on the board (`END_REASON_IDLE`). */
+  /** Gracefully stops a free idle session or finished child subagent while preserving resume metadata (`END_REASON_IDLE`). */
   private sleepIdleSession(info: SessionInfo, idleMinutes: number): 'graceful' | 'kill' | 'skip' {
     const id = info.session_id;
+    const agent = agentOf(info);
+    const driver = this.agents.of(info);
+    if (info.parent_session) {
+      this.sleepFinishedDescendants(id);
+      this.subagents.prepareIdleSleep(id);
+      const parentState = this.subagentParentState(id);
+      const who = `субагент «${shorten(info.subagent_desc || id, 40)}»`;
+      if (parentState === 'dead' && !this.sessions.get(this.sessions.resolve(info.parent_session))) {
+        this.log(`сон при простое: осиротевший ${who} (${AGENT_LABEL[agent]}) — родитель закрыт, процесс остановлен`);
+        this.killSession(id);
+        return 'kill';
+      }
+      if (!this.sessions.endAs(id, END_REASON_IDLE)) return 'skip';
+      const why =
+        parentState === 'dead'
+          ? 'родитель не активен'
+          : parentState === 'asleep'
+            ? 'родитель спит'
+            : idleMinutes > 0
+              ? `без активности ${idleSleepDuration(idleMinutes)}`
+              : 'лимит живых субагентов';
+      if (driver) {
+        driver.prepareClose?.(id);
+        if (!this.pty.kill(id)) {
+          this.sessions.keepRunning(id);
+          return 'skip';
+        }
+        this.log(`сон при простое: ${who} (${AGENT_LABEL[agent]}) — ${why}, процесс остановлен`);
+        return 'kill';
+      }
+      const runIdle = this.subagents.idleRunInfo(id);
+      if (runIdle && !runIdle.startedSeen && (runIdle.status === 'failed' || runIdle.status === 'stopped')) {
+        if (!this.pty.kill(id)) {
+          this.sessions.keepRunning(id);
+          return 'skip';
+        }
+        this.log(`сон при простое: ${who} (${AGENT_LABEL[agent]}) — ${why}, процесс остановлен`);
+        return 'kill';
+      }
+      if (!this.pty.write(id, '/exit\r')) {
+        this.sessions.keepRunning(id);
+        return 'skip';
+      }
+      this.log(`сон при простое: ${who} (${AGENT_LABEL[agent]}) — ${why}, процесс остановлен`);
+      return 'graceful';
+    }
     if (!this.sessions.endAs(id, END_REASON_IDLE)) return 'skip';
     const root = this.sessions.rootOf(id) ?? '';
     const who = this.sessionWho(info, root);
-    const agent = agentOf(info);
-    const driver = this.agents.of(info);
     if (driver) {
       driver.prepareClose?.(id);
       if (!this.pty.kill(id)) {
@@ -5160,6 +5325,7 @@ export class App extends EventEmitter {
         return 'skip';
       }
       this.log(`сон при простое: ${who} (${AGENT_LABEL[agent]}) — без активности ${idleSleepDuration(idleMinutes)}, процесс остановлен`);
+      this.sleepFinishedDescendants(id);
       return 'kill';
     }
     if (!this.pty.write(id, '/exit\r')) {
@@ -5167,6 +5333,7 @@ export class App extends EventEmitter {
       return 'skip';
     }
     this.log(`сон при простое: ${who} (${AGENT_LABEL[agent]}) — без активности ${idleSleepDuration(idleMinutes)}, процесс остановлен`);
+    this.sleepFinishedDescendants(id);
     return 'graceful';
   }
 

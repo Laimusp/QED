@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { removeTempPathSync } from '../shared/temp.js';
 import { PACKAGE_ROOT } from '../shared/self.js';
 import { LAUNCHER_ICON } from './install.js';
 import {
@@ -406,6 +409,268 @@ describe('launcher: the real csc.exe', () => {
         expect(fs.readdirSync(out).sort()).toEqual([EXE_NAME, STAMP_NAME]);
       } finally {
         fs.rmSync(out, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+
+  it.skipIf(process.platform !== 'win32' || CSC.skip || !fs.existsSync(LAUNCHER_SOURCE))(
+    'T-408: QED.exe retries after server crash with increasing backoff on startup failures, logs stderr/log reasons, and stops after CrashLimit',
+    async () => {
+      const realCsc = pathOf(CSC);
+      const out = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-crash-retry-'));
+      const fakeServerPath = path.join(out, 'fake-server.mjs');
+      const probeSrc = path.join(out, 'RestartProbe.cs');
+      const probeExe = path.join(out, 'RestartProbe.exe');
+      const spawned: ChildProcess[] = [];
+
+      const freePort = () =>
+        new Promise<number>((resolve, reject) => {
+          const s = net.createServer();
+          s.once('error', reject);
+          s.listen(0, '127.0.0.1', () => {
+            const p = (s.address() as net.AddressInfo).port;
+            s.close(() => resolve(p));
+          });
+        });
+
+      const waitUntil = async (fn: () => boolean | Promise<boolean>, ms = 25_000, label = 'condition') => {
+        const deadline = Date.now() + ms;
+        while (Date.now() < deadline) {
+          if (await fn()) return;
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        throw new Error(`timeout waiting for ${label}`);
+      };
+
+      const killProc = (p: ChildProcess) => {
+        if (p.exitCode !== null || p.signalCode !== null || !p.pid) return;
+        spawnSync('taskkill', ['/T', '/F', '/PID', String(p.pid)], { windowsHide: true, encoding: 'utf8', timeout: 15_000 });
+      };
+
+      // Fake server controlled per-launch via `<QED_HOME>/fake-server.plan`:
+      //   up-crash   -> serve /api/health, exit(1) right after first /api/health check
+      //   err2:<msg> -> print <msg> to stderr (NOT server.log) and exit(2)
+      //   log2:<msg> -> append `не запустился: <msg>` to server.log and exit(2)
+      //   up-stay    -> serve /api/health and exit(0) on POST /api/shutdown
+      fs.writeFileSync(
+        fakeServerPath,
+        `import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+const home = process.env.QED_HOME;
+const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
+const logArgIdx = process.argv.indexOf('--log');
+const logFile = logArgIdx >= 0 ? process.argv[logArgIdx + 1] : path.join(home, 'server.log');
+fs.appendFileSync(path.join(home, 'launches.log'), Date.now() + '\\n');
+const planFile = path.join(home, 'fake-server.plan');
+let step = 'up-stay';
+try {
+  const lines = fs.readFileSync(planFile, 'utf8').split(/\\r?\\n/).filter(Boolean);
+  if (lines.length) {
+    step = lines[0];
+    fs.writeFileSync(planFile, lines.slice(1).join('\\n') + (lines.length > 1 ? '\\n' : ''));
+  }
+} catch {}
+if (step.startsWith('err2:')) {
+  console.error(step.slice(5));
+  console.error('    at fakeStartup (file:///app/boot.js:12:3)');
+  console.error('Node.js v24.0.0');
+  process.exit(2);
+}
+if (step.startsWith('log2:')) {
+  const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  fs.appendFileSync(logFile, stamp + ' не запустился: ' + step.slice(5) + '\\n');
+  process.exit(2);
+}
+let healthHits = 0;
+const srv = http.createServer((req, res) => {
+  if (req.url === '/api/health') {
+    healthHits++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ app: 'qed', version: '0.0.0-retry', pid: process.pid, live: 0, waiting: 0 }));
+    if (step === 'up-crash' && healthHits === 1) {
+      setTimeout(() => process.exit(1), 120);
+    }
+    return;
+  }
+  if (req.url === '/api/shutdown' && req.method === 'POST') {
+    res.writeHead(202, { 'content-type': 'application/json' });
+    res.end('{}');
+    setTimeout(() => { srv.close(); process.exit(0); }, 40);
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+srv.listen(port, '127.0.0.1');
+`,
+      );
+
+      // Tiny reflection probe verifying RestartPolicy & Journal.ExtractStderrReason directly
+      fs.writeFileSync(
+        probeSrc,
+        `using System;
+using System.IO;
+using System.Reflection;
+static class RestartProbe
+{
+    static int Main(string[] args)
+    {
+        Assembly asm = Assembly.LoadFrom(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "QED.exe"));
+        if (args[0] == "delays")
+        {
+            Type t = asm.GetType("QedLauncher.RestartPolicy", true);
+            string input = args[1] == "__NULL__" ? null : args[1];
+            int[] d = (int[])t.GetMethod("ParseDelays", BindingFlags.Public | BindingFlags.Static).Invoke(null, new object[] { input });
+            Console.WriteLine(string.Join(",", d));
+            return 0;
+        }
+        if (args[0] == "stderr")
+        {
+            Type j = asm.GetType("QedLauncher.Journal", true);
+            string input = File.ReadAllText(args[1]);
+            string res = (string)j.GetMethod("ExtractStderrReason", BindingFlags.Public | BindingFlags.Static).Invoke(null, new object[] { input });
+            Console.WriteLine(res ?? "__NULL__");
+            return 0;
+        }
+        return 2;
+    }
+}
+`,
+      );
+
+      try {
+        const built = buildLauncherExe({
+          dir: out,
+          values: { node: process.execPath, cli: [fakeServerPath], root: out, version: '0.0.0-retry' },
+          csc: realCsc,
+          icon: null,
+          compile: runCompile,
+          dryRun: false,
+          when: '20261227-130000',
+        });
+        expect(built.action).toBe('built');
+        const exe = path.join(out, EXE_NAME);
+
+        // 1. Unit-check RestartPolicy.ParseDelays & Journal.ExtractStderrReason via reflection
+        const probeBuild = runCompile(realCsc, ['/nologo', '/utf8output', '/codepage:65001', `/out:${probeExe}`, probeSrc], out);
+        expect(probeBuild.status, `${probeBuild.stdout}\n${probeBuild.stderr}`).toBe(0);
+        const runProbe = (a: string[]) => spawnSync(probeExe, a, { cwd: out, windowsHide: true, encoding: 'utf8' });
+        expect(runProbe(['delays', '__NULL__']).stdout.trim()).toBe('2000,5000,10000');
+        expect(runProbe(['delays', '150,300,600']).stdout.trim()).toBe('150,300,600');
+        expect(runProbe(['delays', 'bad,10']).stdout.trim()).toBe('2000,5000,10000');
+
+        const errSample = path.join(out, 'sample-oom.txt');
+        fs.writeFileSync(errSample, 'FATAL ERROR: Reached heap limit Allocation failed\n 1: 0x00007ff7abcd node::DumpBacktrace\n');
+        expect(runProbe(['stderr', errSample]).stdout.trim()).toBe('FATAL ERROR: Reached heap limit Allocation failed');
+        const errSample2 = path.join(out, 'sample-node.txt');
+        fs.writeFileSync(errSample2, 'Error: EADDRINUSE: address already in use\n    at Server.setupListenHandle (node:net:1:1)\nNode.js v24.0.0\n');
+        expect(runProbe(['stderr', errSample2]).stdout.trim()).toBe('Error: EADDRINUSE: address already in use');
+
+        // 2. E2E Recovery: crash -> attempt 1 fails with stderr only -> backoff -> attempt 2 fails with server.log -> backoff -> attempt 3 recovers!
+        const home1 = path.join(out, 'home-recover');
+        fs.mkdirSync(home1, { recursive: true });
+        fs.writeFileSync(
+          path.join(home1, 'fake-server.plan'),
+          ['up-crash', 'err2:FATAL ERROR: Reached heap limit Allocation failed', 'log2:временный сбой порта', 'up-stay'].join('\n') + '\n',
+        );
+        const port1 = await freePort();
+        const tray1 = spawn(exe, ['--autostart', '--port', String(port1)], {
+          env: {
+            ...process.env,
+            QED_HOME: home1,
+            QED_OPEN_DRY: '1',
+            QED_RUN_VALUE: 'qed-test-retry-1',
+            QED_RESTART_DELAYS: '150,350,700',
+          },
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        spawned.push(tray1);
+        const exited1 = new Promise<number | null>((resolve) => tray1.on('exit', (code) => resolve(code)));
+
+        const readLog = (h: string) => {
+          try {
+            return fs.readFileSync(path.join(h, 'server.log'), 'utf8');
+          } catch {
+            return '';
+          }
+        };
+        const readLaunches = (h: string) => {
+          try {
+            return fs.readFileSync(path.join(h, 'launches.log'), 'utf8').trim().split(/\r?\n/).filter(Boolean).map(Number);
+          } catch {
+            return [];
+          }
+        };
+
+        // Wait until attempt 3 recovers AND QED.exe confirms `/api/health` (2nd «сервер отвечает:» line) before shutdown
+        await waitUntil(async () => {
+          if (readLaunches(home1).length < 4) return false;
+          const upCount = (readLog(home1).match(/сервер отвечает:/g) ?? []).length;
+          if (upCount < 2) return false;
+          try {
+            const res = await fetch(`http://127.0.0.1:${port1}/api/health`);
+            return res.status === 200;
+          } catch {
+            return false;
+          }
+        }, 25_000, 'QED.exe auto-restart recovery');
+
+        const launches1 = readLaunches(home1);
+        expect(launches1).toHaveLength(4);
+        // Increasing backoff pauses between failed startup attempts (attempt 2 waits >= 350 ms, attempt 3 waits >= 700 ms)
+        expect(launches1[2] - launches1[1]).toBeGreaterThanOrEqual(250);
+        expect(launches1[3] - launches1[2]).toBeGreaterThanOrEqual(550);
+
+        const log1 = readLog(home1);
+        expect(log1).toContain('попытка 1 из 3');
+        expect(log1).toContain('FATAL ERROR: Reached heap limit Allocation failed');
+        expect(log1).toContain('попытка 2 из 3');
+        expect(log1).toContain('временный сбой порта');
+        expect(log1).toContain('попытка 3 из 3');
+        expect(log1).toContain('сервер отвечает:');
+
+        // Clean shutdown via POST /api/shutdown -> QED.exe exits 0 cleanly
+        const sd = await fetch(`http://127.0.0.1:${port1}/api/shutdown`, { method: 'POST' });
+        expect(sd.status).toBe(202);
+        expect(await exited1).toBe(0);
+
+        // 3. E2E Exhaustion: crash + 3 consecutive failed startup attempts -> stops retrying after CrashLimit (3)
+        const home2 = path.join(out, 'home-limit');
+        fs.mkdirSync(home2, { recursive: true });
+        fs.writeFileSync(
+          path.join(home2, 'fake-server.plan'),
+          ['up-crash', 'err2:Error: simulated OOM 1', 'err2:Error: simulated OOM 2', 'err2:Error: simulated OOM 3', 'up-stay'].join('\n') + '\n',
+        );
+        const port2 = await freePort();
+        const tray2 = spawn(exe, ['--autostart', '--port', String(port2)], {
+          env: {
+            ...process.env,
+            QED_HOME: home2,
+            QED_OPEN_DRY: '1',
+            QED_RUN_VALUE: 'qed-test-retry-2',
+            QED_RESTART_DELAYS: '100,150,200',
+          },
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        spawned.push(tray2);
+
+        await waitUntil(() => readLog(home2).includes('больше не перезапускаю'), 25_000, 'CrashLimit stop');
+        await new Promise((r) => setTimeout(r, 400));
+        // Exactly 1 initial launch + 3 auto-restart attempts = 4 total launches (never launches the 5th 'up-stay')
+        expect(readLaunches(home2)).toHaveLength(4);
+        const log2 = readLog(home2);
+        expect(log2).toContain('Error: simulated OOM 1');
+        expect(log2).toContain('Error: simulated OOM 2');
+        expect(log2).toContain('Error: simulated OOM 3');
+        expect(log2).toContain('больше не перезапускаю');
+        killProc(tray2);
+      } finally {
+        for (const p of spawned) killProc(p);
+        removeTempPathSync(out);
       }
     },
     90_000,

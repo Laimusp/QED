@@ -325,16 +325,15 @@ export class AgyDriver implements AgentDriver {
 
   busy(id: string): boolean {
     const s = this.sessions.get(id);
-    return !!s && (s.isWorking() || s.hasPendingInput() || s.isRewinding());
+    return !!s && (!!s.isWorking?.() || !!s.hasPendingInput?.() || !!s.isRewinding?.());
   }
 
   holdsIdle(id: string): boolean {
-    const s = this.sessions.get(id);
-    return !!s && s.holdsIdle();
+    return !!this.sessions.get(id)?.holdsIdle?.();
   }
 
   hasOpenAsk(id: string): boolean {
-    return !!this.sessions.get(id)?.hasOpenAsk();
+    return !!this.sessions.get(id)?.hasOpenAsk?.();
   }
 
   private live(id: string) {
@@ -420,7 +419,7 @@ export class AgyDriver implements AgentDriver {
   }
 
   prepareClose(id: string): void {
-    this.sessions.get(id)?.close();
+    this.sessions.get(id)?.close?.();
   }
 
   ended(id: string): void {

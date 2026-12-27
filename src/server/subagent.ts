@@ -1197,6 +1197,106 @@ export class SubagentManager {
     );
   }
 
+  /** True when `childId` has an undelivered wake-eligible event waiting in `parentId`'s mailbox or retry queue (T-408). */
+  hasUndeliveredEventFromChild(parentId: string, childId: string): boolean {
+    const owner = this.app.sessions.resolve(parentId);
+    const sid = this.app.sessions.resolve(childId);
+    if (!this.isEventDrivenParent(owner)) return false;
+    for (const item of this.pendingEnqueues.values()) {
+      if (item.input.parentId === owner && item.input.childId === sid) return true;
+    }
+    return this.mailbox.hasPendingWakeForChild(owner, sid, this.deliveredInMemory.get(owner));
+  }
+
+  /**
+   * Non-null reason why child subagent `id` must NOT be idle-slept right now (T-408):
+   * protects active turns, `needs_input`, `waiting_children`, `waiting_parent`, `finalizing`, pending steers/stops/prompts,
+   * live long-poll waiters, active descendants, pending wakes from grandchildren, and undelivered wakes to a live parent.
+   */
+  idleProtectReason(id: string, opts: { parentDead?: boolean } = {}): string | null {
+    const sid = this.app.sessions.resolve(id);
+    const run = this.runs.get(sid);
+    if (!run) {
+      // Untracked live child: protect conservatively while parent is live (matches `hasRunningSubagents`), allow orphan cleanup if dead.
+      return opts.parentDead ? null : 'subagent';
+    }
+    if (
+      run.phase === 'waiting_children' ||
+      run.phase === 'waiting_parent' ||
+      run.phase === 'finalizing'
+    ) {
+      return `subagent-${run.phase}`;
+    }
+    if (isActiveSubagentStatus(run.status)) return 'subagent-active';
+    if (run.phase === 'running' || run.phase === 'needs_input') {
+      return `subagent-${run.phase}`;
+    }
+    if (
+      run.pendingSteers > 0 ||
+      run.queuedSteers.length > 0 ||
+      run.delivering ||
+      run.pendingPrompt !== undefined ||
+      run.pendingStop !== undefined ||
+      run.pendingAgyAnswer !== undefined ||
+      run.deferredTurnEnd !== undefined
+    ) {
+      return 'subagent-pending';
+    }
+    if (run.waiters.size > 0) return 'subagent-waiter';
+    const view = this.branch(run);
+    if (isActiveSubagentStatus(view.status)) return 'subagent-descendant';
+    if (this.activeCount(sid) > 0 || this.hasPendingWake(sid) || this.deliveringParents.has(sid)) {
+      return 'subagent-children';
+    }
+    if (!opts.parentDead && this.hasUndeliveredEventFromChild(run.parent, sid)) {
+      return 'subagent-pending-wake';
+    }
+    return null;
+  }
+
+  /** Minimal run state for `App.idleProtectReason` / `sleepIdleSession` (T-408). */
+  idleRunInfo(id: string): { status: SubagentStatus; startedSeen: boolean } | null {
+    const run = this.runs.get(this.app.sessions.resolve(id));
+    return run ? { status: run.status, startedSeen: run.startedSeen } : null;
+  }
+
+  /**
+   * Synchronizes and persists resume metadata (`codex_thread`, `agy_session`, `transcript`, model/effort/no_prompt,
+   * result and files) right before stopping a finished subagent process for idle sleep (T-408).
+   */
+  prepareIdleSleep(id: string): void {
+    const sid = this.app.sessions.resolve(id);
+    const info = this.app.sessions.get(sid);
+    const run = this.runs.get(sid);
+    const saved = this.store.getChild(sid);
+    if (info) {
+      const agent = subagentProgramOf(info);
+      if (agent === 'codex') {
+        const thread = info.codex_thread || this.app.codex.get(sid)?.threadId || run?.persistedCodexThread || saved?.codex_thread;
+        if (thread) {
+          info.codex_thread = thread;
+          if (run) run.persistedCodexThread = thread;
+        }
+      } else if (agent === 'antigravity') {
+        const agyDriver = this.app.agents.get('antigravity') as AgyDriver | undefined;
+        const agySid = info.agy_session || agyDriver?.sessions.get(sid)?.sessionId || run?.persistedAgySession || saved?.agy_session;
+        if (agySid) {
+          info.agy_session = agySid;
+          if (run) run.persistedAgySession = agySid;
+        }
+      }
+    }
+    if (run) this.persistRun(run, info);
+  }
+
+  /** True when the parent session has exited, crashed, or been removed (prevents spawning orphans after async awaits). */
+  private isParentGone(parentId: string): boolean {
+    const owner = this.app.sessions.resolve(parentId);
+    const p = this.app.sessions.get(owner);
+    if (!p) return true;
+    return !isLiveState(p.state) || p.exit_code !== undefined;
+  }
+
   /** Applies live switching of `subagent_delivery` (`events <-> wait`) across active parent sessions (T-391, P1-22). */
   onDeliveryModeChanged(mode: SubagentDeliveryMode): void {
     const parents = new Set<string>();
@@ -1327,6 +1427,7 @@ export class SubagentManager {
           this.recordDiskOp(owner, 'delivered', eventIds);
         }
         this.markParentTurnBoundary(owner);
+        for (const cid of new Set(claimed.events.map((e) => e.childId))) this.app.noteActivity(cid);
         this.app.syncParentSubagentState(owner);
         if (this.hasPendingWake(owner)) this.scheduleWake(owner);
       },
@@ -1358,7 +1459,10 @@ export class SubagentManager {
       opts.turnGen !== undefined ? opts : { ...opts, ...(this.turnGenOf(sid) !== undefined ? { turnGen: this.turnGenOf(sid) } : {}) };
     try {
       const count = this.mailbox.markChildDelivered(owner, sid, scoped);
-      if (count > 0) this.app.syncParentSubagentState(owner);
+      if (count > 0) {
+        this.app.noteActivity(sid);
+        this.app.syncParentSubagentState(owner);
+      }
     } catch {
       /* logged by mailbox */
     }
@@ -1630,6 +1734,10 @@ export class SubagentManager {
   ): Promise<{ status: number; body: SubagentStartResponse }> {
     this.checkOpen();
     if (req.resume) {
+      if (this.app.idleSleep.isSleeping(req.resume)) {
+        await this.app.idleSleep.waitExit(req.resume);
+        this.checkOpen();
+      }
       const existing = this.app.sessions.get(req.resume) ?? this.historicalSession(req.resume);
       if (existing) {
         if (!existing.parent_session) {
@@ -2038,6 +2146,9 @@ export class SubagentManager {
       modelLabel: saved?.agent.model || this.modelLabelOf(info, agent),
       ...(saved?.choice_name ? { choiceName: saved.choice_name } : {}),
       instructions: saved?.instructions ?? false,
+      ...(saved?.no_prompt ? { noPrompt: true } : {}),
+      ...(saved?.claude_model ? { claudeModel: saved.claude_model } : {}),
+      ...(saved?.claude_effort ? { claudeEffort: saved.claude_effort } : {}),
       background: saved?.agent.background ?? false,
       readOnly,
       accessLevel,
@@ -2828,7 +2939,9 @@ export class SubagentManager {
       }
     }
 
-    const modelArg = choice?.model ?? profile?.model ?? (live && !req.model ? live.model : undefined);
+    const prevRun = !live && prev ? this.runs.get(sessionId) : undefined;
+    const prevRec = !live && prev ? this.store.getChild(sessionId) : null;
+    const modelArg = choice?.model ?? profile?.model ?? (live && !req.model ? live.model : !req.model && prev ? (prevRun?.claudeModel ?? prevRec?.claude_model) : undefined);
     const providerId = profile?.provider ?? null;
 
     if (req.effort) {
@@ -2870,13 +2983,22 @@ export class SubagentManager {
       }
     }
 
-    const effectiveEffort: ProfileLevel | null = req.effort ?? (choice ? (profile?.level ?? null) : (live ? live.effort ?? profile?.level ?? null : profile?.level ?? null));
+    const effectiveEffort: ProfileLevel | null =
+      req.effort ??
+      (choice
+        ? (profile?.level ?? null)
+        : live
+          ? (live.effort ?? profile?.level ?? null)
+          : (prevRun?.claudeEffort ?? prevRec?.claude_effort ?? profile?.level ?? null));
     const extraEnv: Record<string, string> = {};
     if (!effectiveProfile && effectiveEffort && isEffortLevel(effectiveEffort)) {
       extraEnv.CLAUDE_CODE_EFFORT_LEVEL = effectiveEffort;
     }
 
-    const noPrompt = req.no_prompt === true || (!!live && !req.model && live.noPrompt);
+    const noPrompt =
+      req.no_prompt === true ||
+      (!!live && !req.model && live.noPrompt) ||
+      (!live && !req.model && !!prev && (prevRun?.noPrompt === true || prevRec?.no_prompt === true));
     const pFile = profile ? profileFile(profilesDir(settingsFile), profile.id) : '';
     const instructions = !!profile && !noPrompt && profileUsesBackgroundPrompt(profile) && fs.existsSync(pFile);
     const modelLabelText = choice?.name ?? (profile?.name || (modelArg ? modelLabel(modelArg, claudeModels ?? []) : 'Claude Code'));
@@ -3394,7 +3516,8 @@ export class SubagentManager {
     if (readOnly) extraEnv.QED_SUBAGENT_ACCESS = accessLevel;
     const permissionMode = childPermissionMode(fullNow, readOnly, req.mode);
     const settings = subagentClaudeSettings(this.app.port, readOnly, process.env, settingsFile, permissionMode === 'bypassPermissions', 'default', accessLevel);
-    const args: string[] = resuming ? [...claudeResumeArgs(info.session_id, settings), '--system-prompt-snapshot', 'off'] : ['--session-id', info.session_id, '--settings', settings];
+    const conv = resuming ? this.app.conversationOf(info.session_id) : info.session_id;
+    const args: string[] = resuming ? [...claudeResumeArgs(conv, settings), '--system-prompt-snapshot', 'off'] : ['--session-id', info.session_id, '--settings', settings];
     if (target.modelArg) args.push('--model', target.modelArg);
     const pFile = target.profile ? profileFile(profilesDir(settingsFile), target.profile.id) : '';
     if (target.instructions && pFile) args.push('--append-system-prompt-file', pFile);
@@ -3403,8 +3526,12 @@ export class SubagentManager {
     // T-302: never pass multi-line/long `req.prompt` via argv (Win32 CreateProcess / ConPTY hang); deliver via `sendChat` on `SessionStart`
     // A caller can supply a new working directory. Leave the owner's global trust list alone in safe mode.
     if (permissionMode === 'bypassPermissions') ensureClaudeTrust(info.cwd, process.env, (l) => this.app.log(l));
+    if (this.isParentGone(parentInfo.session_id)) {
+      throw new HttpError(409, { error: 'родительская сессия уже закрыта' });
+    }
 
     const run = this.createRun(info, 'claude', desc, target.modelLabelText, target.choiceName, target.instructions, req.detach === true, accessLevel, fullAccess, req);
+    run.noPrompt = target.noPrompt;
     run.claudeModel = target.modelArg;
     run.claudeProvider = target.providerId;
     run.claudeEffort = target.effort;
@@ -3537,6 +3664,10 @@ export class SubagentManager {
       : true;
     const fullAccess = fullNow && prevFull && req.mode !== 'default';
     const sandbox = readOnly ? 'read-only' : undefined;
+    const prevThread = prev?.codex_thread ?? this.runs.get(info.session_id)?.persistedCodexThread ?? prevRec?.codex_thread;
+    if (this.isParentGone(parentInfo.session_id)) {
+      throw new HttpError(409, { error: 'родительская сессия уже закрыта' });
+    }
     const run = this.createRun(info, 'codex', desc, modelLabelText || info.codex_model || 'Codex', modelLabelText || undefined, instructions, req.detach === true, accessLevel, fullAccess, req);
     try {
       const spawned = await driver.spawn(
@@ -3544,8 +3675,8 @@ export class SubagentManager {
         root,
         info,
         {
-          conversation: prev?.codex_thread,
-          gone: () => this.shuttingDown,
+          conversation: prevThread,
+          gone: () => this.shuttingDown || this.isParentGone(parentInfo.session_id),
           prompt: req.prompt,
           was: info,
           headless: true,
@@ -3555,7 +3686,10 @@ export class SubagentManager {
         },
         who,
       );
-      if (!spawned) this.checkOpen();
+      if (!spawned) {
+        this.checkOpen();
+        if (this.isParentGone(parentInfo.session_id)) throw new HttpError(409, { error: 'родительская сессия уже закрыта' });
+      }
     } catch (e) {
       this.finishRun(run, 'failed', '', (e as Error).message);
       throw e;
@@ -3721,6 +3855,10 @@ export class SubagentManager {
     if (existingActiveStarting || this.app.pty.isLive(info.session_id)) {
       throw new HttpError(409, { error: 'Субагент Antigravity уже запускается → дождись ответа и продолжи разговор' });
     }
+    const prevAgy = prev?.agy_session ?? existingRun?.persistedAgySession ?? prevRec?.agy_session;
+    if (this.isParentGone(parentInfo.session_id)) {
+      throw new HttpError(409, { error: 'родительская сессия уже закрыта' });
+    }
     const run = this.createRun(
       info,
       'antigravity',
@@ -3739,8 +3877,8 @@ export class SubagentManager {
         root,
         info,
         {
-          conversation: prev?.agy_session,
-          gone: () => this.shuttingDown,
+          conversation: prevAgy,
+          gone: () => this.shuttingDown || this.isParentGone(parentInfo.session_id),
           prompt: req.prompt,
           was: info,
           headless: true,
@@ -3750,7 +3888,10 @@ export class SubagentManager {
         },
         who,
       );
-      if (!spawned) this.checkOpen();
+      if (!spawned) {
+        this.checkOpen();
+        if (this.isParentGone(parentInfo.session_id)) throw new HttpError(409, { error: 'родительская сессия уже закрыта' });
+      }
     } catch (e) {
       this.finishRun(run, 'failed', '', (e as Error).message);
       throw e;
@@ -3858,12 +3999,14 @@ export class SubagentManager {
     }
 
     const accessLevel = this.accessLevelOf(sid);
+    const saved = this.store.getChild(sid);
     const resumeReq: CreateSubagentRequest = {
       parent_session: ownerParent,
       prompt: text,
       resume: sid,
       detach: true,
-      wake_policy: curRun?.wakePolicy,
+      wake_policy: curRun?.wakePolicy ?? saved?.wake_policy,
+      ...(curRun?.noPrompt || saved?.no_prompt ? { no_prompt: true } : {}),
       ...(accessLevel !== 'full' ? { mode: accessLevel } : {}),
     };
 
@@ -3891,11 +4034,11 @@ export class SubagentManager {
 
   private canResumeFinishedChild(sid: string, existing: SessionInfo, run: SubagentRun | undefined): boolean {
     if (!existing.cwd || !fs.existsSync(existing.cwd)) return false;
-    const agent = subagentProgramOf(existing);
-    if (agent === 'codex') return Boolean(existing.codex_thread || run?.persistedCodexThread);
-    if (agent === 'antigravity') return Boolean(existing.agy_session || run?.persistedAgySession);
-    if (isIdleAsleep(existing)) return true;
     const saved = this.store.getChild(sid);
+    const agent = subagentProgramOf(existing);
+    if (agent === 'codex') return Boolean(existing.codex_thread || run?.persistedCodexThread || saved?.codex_thread);
+    if (agent === 'antigravity') return Boolean(existing.agy_session || run?.persistedAgySession || saved?.agy_session);
+    if (isIdleAsleep(existing)) return true;
     if (run?.startedSeen || saved?.transcript) return true;
     const st = run?.status ?? (saved ? storedStatus(saved) : undefined);
     return st === 'done' || st === 'interrupted';
@@ -3992,6 +4135,9 @@ export class SubagentManager {
       ...(req?.tool_use_id ? [req.tool_use_id] : []),
     ]);
     const wakePolicy: SubagentWakePolicy = req?.wake_policy ?? (background ? DEFAULT_SUBAGENT_WAKE_POLICY : 'manual');
+    const persistedCodexThread = info.codex_thread ?? prevRun?.persistedCodexThread ?? prevRec?.codex_thread;
+    const persistedAgySession = info.agy_session ?? prevRun?.persistedAgySession ?? prevRec?.agy_session;
+    const carriedNoPrompt = req?.no_prompt === true || (!req?.model && (prevRun?.noPrompt === true || prevRec?.no_prompt === true));
     const run: SubagentRun = {
       id: info.session_id,
       parent: info.parent_session!,
@@ -4001,7 +4147,7 @@ export class SubagentManager {
       modelLabel: modelLabelText,
       choiceName,
       instructions,
-      ...(req?.no_prompt ? { noPrompt: true } : {}),
+      ...(carriedNoPrompt ? { noPrompt: true } : {}),
       background,
       readOnly: accessLevel !== 'full',
       accessLevel,
@@ -4015,12 +4161,14 @@ export class SubagentManager {
       turnGen: (prevRun?.turnGen ?? prevRec?.turn_gen ?? 0) + 1,
       result: '',
       steps: 0,
-      turnItemFloor: 0,
+      turnItemFloor: prevRun || prevRec ? this.app.chat.items(info.session_id).length : 0,
       waiters: new Set(),
       startedSeen: agent !== 'claude',
       stopSeq: 0,
       ...(carriedToolUse ? { toolUse: carriedToolUse } : {}),
       toolUses: carriedToolUses,
+      ...(persistedCodexThread ? { persistedCodexThread } : {}),
+      ...(persistedAgySession ? { persistedAgySession } : {}),
       ...(role ? { role } : {}),
       pendingSteers: 0,
       queuedSteers: [],
@@ -4105,17 +4253,20 @@ export class SubagentManager {
     return this.runningCount(parentId) + this.waitingParentCount(parentId) + this.needsInputCount(parentId);
   }
 
-  /** Keeps idle live child processes bounded per parent: stops the oldest finished child PTY once > `SUBAGENT_PER_PARENT_MAX` idle children stay alive. */
+  /** Keeps idle live child processes bounded per parent: gracefully sleeps the oldest unprotected finished child once > `SUBAGENT_PER_PARENT_MAX` idle children stay alive (T-408). */
   private trimIdleChildren(parentId: string): void {
     const idle: SubagentRun[] = [];
     for (const r of this.runs.values()) {
-      if (r.parent === parentId && !isActiveSubagentStatus(this.branch(r).status) && this.app.pty.isLive(r.id)) idle.push(r);
+      if (r.parent !== parentId || !this.app.pty.isLive(r.id)) continue;
+      const info = this.app.sessions.get(r.id);
+      if (!info || this.app.idleProtectReason(info) !== null) continue;
+      idle.push(r);
     }
     if (idle.length <= SUBAGENT_PER_PARENT_MAX) return;
     idle.sort((a, b) => (a.endedMs ?? a.startedMs) - (b.endedMs ?? b.startedMs));
     while (idle.length > SUBAGENT_PER_PARENT_MAX) {
       const oldest = idle.shift()!;
-      this.app.pty.kill(oldest.id);
+      this.app.sleepSubagentNow(oldest.id);
     }
   }
 
@@ -4404,6 +4555,7 @@ export class SubagentManager {
           this.recordDiskOp(owner, 'delivered', claimedIds, { meta });
         }
         this.markParentTurnBoundary(owner);
+        for (const cid of new Set(claimed.map((e) => e.childId))) this.app.noteActivity(cid);
         const parentRun = this.runs.get(owner);
         if (parentRun && parentRun.phase === 'waiting_children') {
           parentRun.phase = 'running';
@@ -4445,8 +4597,9 @@ export class SubagentManager {
       this.app.syncParentSubagentState(owner);
       if (this.app.pty.isLive(owner)) needRetry = true;
     } finally {
-      // P0-2: ALWAYS release `deliveringParents` BEFORE scheduling a retry or checking for newer events!
+      // P0-2: ALWAYS release `deliveringParents` BEFORE reconciling parent overlay or scheduling retries!
       this.deliveringParents.delete(owner);
+      this.app.syncParentSubagentState(owner);
     }
 
     if (this.closing) return;
@@ -4581,6 +4734,9 @@ export class SubagentManager {
     }
 
     this.syncParent(run, { persist: true });
+    // Start idle clocks cleanly from turn completion (not from start time) for both the finished child and its parent (T-408).
+    this.app.noteActivity(run.id);
+    this.app.noteActivity(run.parent);
     if (this.branch(run).status !== 'running') for (const w of [...run.waiters]) w();
     if (!suppressMailbox && !this.closing) {
       this.wakeRetryAttempts.delete(run.parent);
@@ -4640,8 +4796,10 @@ export class SubagentManager {
     const root = this.app.sessions.rootOf(run.id) ?? this.app.sessions.rootOf(run.parent) ?? undefined;
     const transcript = run.agent === 'claude' ? this.app.chat.transcriptOf(run.id) ?? undefined : undefined;
     const agent = chatAgent ?? this.buildChatAgent(run);
-    if (s?.codex_thread) run.persistedCodexThread = s.codex_thread;
-    if (s?.agy_session) run.persistedAgySession = s.agy_session;
+    const codexThread = s?.codex_thread ?? run.persistedCodexThread;
+    const agySession = s?.agy_session ?? run.persistedAgySession;
+    if (codexThread) run.persistedCodexThread = codexThread;
+    if (agySession) run.persistedAgySession = agySession;
     if (run.result.length > AGENT_RESULT_MAX) {
       this.store.saveFullReport(run.id, run.result);
     }
@@ -4662,8 +4820,8 @@ export class SubagentManager {
       cwd,
       ...(root ? { root } : {}),
       ...(transcript ? { transcript } : {}),
-      ...(s?.codex_thread ? { codex_thread: s.codex_thread } : {}),
-      ...(s?.agy_session ? { agy_session: s.agy_session } : {}),
+      ...(codexThread ? { codex_thread: codexThread } : {}),
+      ...(agySession ? { agy_session: agySession } : {}),
       ...(s?.profile ? { profile: s.profile } : {}),
       ...(s?.codex_model ? { codex_model: s.codex_model } : {}),
       ...(s?.codex_effort ? { codex_effort: s.codex_effort } : {}),
@@ -4671,6 +4829,9 @@ export class SubagentManager {
       ...(s?.agy_model ? { agy_model: s.agy_model } : {}),
       ...(s?.agy_effort ? { agy_effort: s.agy_effort } : {}),
       ...(s?.agy_provider ? { agy_provider: s.agy_provider } : {}),
+      ...(run.claudeModel ? { claude_model: run.claudeModel } : {}),
+      ...(run.claudeEffort ? { claude_effort: run.claudeEffort } : {}),
+      ...(run.noPrompt ? { no_prompt: true } : {}),
       ...(s?.subagent_depth ? { subagent_depth: s.subagent_depth } : {}),
       ...(run.choiceName ? { choice_name: run.choiceName } : {}),
       ...(run.instructions ? { instructions: true } : {}),
