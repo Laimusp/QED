@@ -164,7 +164,7 @@ export function compactEventSummary(raw: string | undefined, maxChars = MAILBOX_
 /** Whether an event kind can ever trigger an automatic LLM wake of the parent (human `needs_input` never wakes parent LLM). */
 export function isWakeEligibleEvent(ev: Pick<SubagentMailboxEvent, 'kind' | 'wakePolicy' | 'urgent'>): boolean {
   if (ev.kind === 'needs_input') return false;
-  if (ev.urgent || ev.kind === 'question' || ev.kind === 'blocker') return ev.wakePolicy !== 'manual';
+  if (ev.urgent || ev.kind === 'question' || ev.kind === 'blocker' || ev.kind === 'stall_warning') return ev.wakePolicy !== 'manual';
   if (ev.kind === 'update') return false;
   return ev.wakePolicy !== 'manual';
 }
@@ -218,7 +218,7 @@ function sanitizeEvent(raw: unknown, parentId: string): SubagentMailboxEvent | n
     ...(o.waitReply === true ? { waitReply: true } : {}),
     ...(needsInput ? { needsInput } : {}),
     wakePolicy,
-    urgent: o.urgent === true || o.kind === 'question' || o.kind === 'blocker',
+    urgent: o.urgent === true || o.kind === 'question' || o.kind === 'blocker' || o.kind === 'stall_warning',
     attempts: typeof o.attempts === 'number' && Number.isInteger(o.attempts) && o.attempts >= 0 ? o.attempts : 0,
     ...(o.exhausted === true ? { exhausted: true } : {}),
     ...(typeof o.lastError === 'string' && o.lastError ? { lastError: o.lastError } : {}),
@@ -287,7 +287,9 @@ export function formatMailboxWakeEnvelope(
               ? 'вопрос к родителю'
               : ev.kind === 'blocker'
                 ? 'блокер'
-                : ev.kind === 'update'
+                : ev.kind === 'stall_warning'
+                  ? 'предупреждение о зацикливании'
+                  : ev.kind === 'update'
                   ? extraUpdates > 0
                     ? `промежуточное обновление (+${extraUpdates} пред.)`
                     : 'промежуточное обновление'
@@ -320,7 +322,11 @@ export function formatMailboxWakeEnvelope(
       const list = shownFiles.map((f) => `${f.name} (${f.path})`).join(', ');
       lines.push(`  Прикреплённые файлы: ${list}${moreFiles > 0 ? ` и ещё ${moreFiles} — см. read_agent(session_id="${ev.childId}")` : ''}`);
     }
-    if (ev.kind === 'question' || ev.kind === 'blocker') {
+    if (ev.kind === 'stall_warning') {
+      lines.push(
+        `  Субагент продолжает работу (не остановлен автоматически): при необходимости направь его через send_to_agent(session_id="${ev.childId}", message="...") или останови через stop_agent(session_id="${ev.childId}").`,
+      );
+    } else if (ev.kind === 'question' || ev.kind === 'blocker') {
       lines.push(
         ev.waitReply
           ? `  Субагент поставлен на паузу в ожидании твоего ответа (0 токенов): ответь ему через send_to_agent(session_id="${ev.childId}", message="...") или останови через stop_agent.`
@@ -588,7 +594,7 @@ export class SubagentMailbox {
 
     const compact = compactEventSummary(input.fullText);
     const wakePolicy = input.wakePolicy ?? DEFAULT_SUBAGENT_WAKE_POLICY;
-    const urgent = input.urgent === true || input.kind === 'question' || input.kind === 'blocker';
+    const urgent = input.urgent === true || input.kind === 'question' || input.kind === 'blocker' || input.kind === 'stall_warning';
     const ev: SubagentMailboxEvent = {
       id: randomUUID(),
       idempotencyKey: input.idempotencyKey,

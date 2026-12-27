@@ -3845,11 +3845,23 @@ export type SubagentPhase = (typeof SUBAGENT_PHASES)[number];
 export const isSubagentPhase = (v: unknown): v is SubagentPhase =>
   typeof v === 'string' && (SUBAGENT_PHASES as readonly string[]).includes(v);
 
-/** T-391: event kinds persisted in the parent's subagent mailbox. */
-export const SUBAGENT_EVENT_KINDS = ['completed', 'failed', 'interrupted', 'needs_input', 'question', 'blocker', 'update'] as const;
+/** T-391, T-410: event kinds persisted in the parent's subagent mailbox. */
+export const SUBAGENT_EVENT_KINDS = ['completed', 'failed', 'interrupted', 'needs_input', 'question', 'blocker', 'update', 'stall_warning'] as const;
 export type SubagentEventKind = (typeof SUBAGENT_EVENT_KINDS)[number];
 export const isSubagentEventKind = (v: unknown): v is SubagentEventKind =>
   typeof v === 'string' && (SUBAGENT_EVENT_KINDS as readonly string[]).includes(v);
+
+/** T-410: soft loop / no-progress warning categories for long-running child subagents. */
+export const SUBAGENT_STALL_KINDS = ['repeated_error', 'consecutive_errors', 'repeated_call'] as const;
+export type SubagentStallKind = (typeof SUBAGENT_STALL_KINDS)[number];
+
+/** T-410: soft warning surfaced to parent when a child repeats errors or stops making progress (child stays running). */
+export interface SubagentStallWarning {
+  kind: SubagentStallKind;
+  count: number;
+  detail: string;
+  at: string;
+}
 
 /** T-391: message kinds a child subagent can send upward via `reply_to_parent`. */
 export const SUBAGENT_PARENT_MESSAGE_KINDS = ['update', 'question', 'blocker'] as const;
@@ -3980,6 +3992,8 @@ export interface SubagentWaitResponse {
   pending_question?: { kind: 'question' | 'blocker'; message: string; at: string };
   /** T-391: configured wake policy for this child */
   wake_policy?: SubagentWakePolicy;
+  /** T-410: soft loop / no-progress warning while the child keeps running */
+  stall_warning?: SubagentStallWarning;
 }
 
 /** The chat of a session as the server holds it now: what a board gets when it opens the chat (`chat-open`). */
@@ -4517,6 +4531,10 @@ export type QedMcpTool = (typeof QED_MCP_ALL_TOOLS)[number];
 export const qedMcpToolName = (tool: QedMcpTool): string => `mcp__${QED_MCP_SERVER_NAME}__${tool}`;
 /** Streamable HTTP MCP URL for a live QED session (`http://127.0.0.1:<port>/mcp?session=<id>`). */
 export const qedMcpUrl = (port: number, sessionId: string): string => `http://${DEFAULT_HOST}:${port}${ROUTES.mcp}?session=${encodeURIComponent(sessionId)}`;
+
+/** T-410: short launch rule preventing giant full-file / full-log dumps across Claude Code, Codex and Antigravity. */
+export const LARGE_OUTPUT_READ_RULE =
+  'Крупные файлы и выводы команд читай диапазонами строк или фильтрами и дочитывай по необходимости — не выводи весь файл или длинный лог целиком.';
 
 /** Explain how to launch a visible child without disabling third-party MCP servers (when `board_subagents` is off). */
 export const QED_SUBAGENT_RULE =

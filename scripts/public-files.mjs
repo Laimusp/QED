@@ -47,7 +47,7 @@ const textPaths = [
   /^fixtures\/repo\/\.qed\/(?:config\.yaml|tasks\/T-\d+\.md|decisions\/D-[\dT-]+\.md)$/,
   /^examples\/(?:README\.md|(?:[\w-]+\/)*[\w-]+\.example\.(?:json|ya?ml|mjs|ps1|sh))$/,
   /^output-styles\/[\w-]+\.md$/,
-  /^skills\/qed-[\w-]+\/(?:SKILL\.md|templates\/[\w-]+\.html)$/,
+  /^skills\/qed-[\w-]+\/(?:[\w-]+\.md|templates\/[\w-]+\.html)$/,
   /^docs\/readme\/(?:[\w-]+\.svg|src\/[\w-]+\.(?:mjs|py|html))$/,
   /^docs\/.+\.md$/,
   /^ui\/(?:src\/.+\.(?:tsx?|css)|design\/[\w-]+\.md|icon\/[\w-]+\.(?:svg|mjs))$/,

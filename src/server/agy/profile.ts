@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { QED_MCP_SERVER_NAME, isOptionalSkill, qedMcpUrl, type OptionalSkillName, type SubagentAccessLevel } from '../../shared/api.js';
+import { BUILTIN_SKILLS, QED_MCP_SERVER_NAME, isOptionalSkill, qedMcpUrl, type OptionalSkillName, type SubagentAccessLevel } from '../../shared/api.js';
 import { AGY_APP_DATA_DIR, agyMainConfig, agyMainData, agyMainGeminiDir, agyMainHome, agySubagentGeminiDir, agySubagentHome, agySubagentsDir } from '../../shared/agypaths.js';
 import { cmdSafeLine, PACKAGE_ROOT, shellToken } from '../../shared/self.js';
 import { writeFileAtomic } from '../../shared/store.js';
@@ -291,12 +291,22 @@ export function mainConfig(was: Record<string, unknown>, opts?: AccessOptions): 
   };
 }
 
+/** Main-chat-only built-in QED skills omitted from child subagent profiles so subagents do not load board workflows (T-410). */
+export const SUBAGENT_OMITTED_QED_SKILLS: readonly string[] = BUILTIN_SKILLS.filter((s) => s !== 'qed-agent');
+
 /** The frontmatter of a SKILL.md: its `name` and `description` lines as they are. */
 export function skillHead(text: string): { head: string; name: string } | null {
   const m = /^﻿?---\r?\n([\s\S]*?)\r?\n---[ \t]*\r?\n?/.exec(text);
   if (!m) return null;
   const name = /^name:\s*["']?([^"'\r\n]+?)["']?\s*$/m.exec(m[1])?.[1] ?? '';
   return { head: m[0].replace(/\r\n/g, '\n').replace(/^﻿/, ''), name };
+}
+
+/** The body of a SKILL.md without its YAML frontmatter (used for `FULL.md` so frontmatter is not duplicated, T-410). */
+export function skillBody(text: string): string {
+  const clean = text.replace(/^\uFEFF/, '');
+  const m = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(clean);
+  return m ? clean.slice(m[0].length).replace(/^(?:\r?\n)+/, '') : clean;
 }
 
 /**
@@ -364,19 +374,47 @@ function skillsIn(src: string): Map<string, string> {
   return out;
 }
 
-/** Copies one skill into the profile: its files as they are, SKILL.md as agy takes it (`skillFor`). */
+/** Copies one skill into the profile: its files as they are, SKILL.md as agy takes it (`skillFor`); prunes stale files. */
 function syncSkill(src: string, dst: string): void {
   const files = filesOf(src);
+  const keep = new Set<string>();
   for (const [rel, data] of files) {
     const to = path.join(dst, ...rel.split('/'));
+    keep.add(pathKey(to));
     if (rel === 'SKILL.md') {
       const full = path.join(dst, 'FULL.md');
       const text = data.toString('utf8');
-      if (Buffer.byteLength(text, 'utf8') > SKILL_MAX_BYTES) writeIfChanged(full, text);
-      else fs.rmSync(full, { force: true });
+      if (Buffer.byteLength(text, 'utf8') > SKILL_MAX_BYTES) {
+        writeIfChanged(full, skillBody(text));
+        keep.add(pathKey(full));
+      } else {
+        fs.rmSync(full, { force: true });
+      }
       writeIfChanged(to, skillFor(text, full));
     } else writeIfChanged(to, data);
   }
+  const prune = (dir: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        prune(full);
+        try {
+          if (!fs.readdirSync(full).length) fs.rmdirSync(full);
+        } catch {
+          /* ignore */
+        }
+      } else if (!keep.has(pathKey(full))) {
+        fs.rmSync(full, { force: true });
+      }
+    }
+  };
+  prune(dst);
 }
 
 /** QED's skills and the owner's in `config/skills`; disabled optional skills and skills gone from their source go (T-351). */
@@ -385,11 +423,12 @@ export function syncSkills(
   sources: readonly string[],
   log?: (line: string) => void,
   disabledSkills: readonly OptionalSkillName[] = [],
+  extraExcluded: readonly string[] = [],
 ): string[] {
   fs.mkdirSync(dstRoot, { recursive: true });
   const managedFile = path.join(dstRoot, MANAGED_FILE);
   const before = new Set(Array.isArray(readJson(managedFile).skills) ? (readJson(managedFile).skills as unknown[]).filter((x): x is string => typeof x === 'string') : []);
-  const disabled = new Set<string>(disabledSkills.filter(isOptionalSkill));
+  const disabled = new Set<string>([...disabledSkills.filter(isOptionalSkill), ...extraExcluded]);
   const now = new Map<string, string>();
   // QED's first: a skill of the owner's of the same name does not take its place
   for (const src of sources) {
@@ -416,6 +455,49 @@ export function syncSkills(
   const names = [...now.keys()].sort();
   writeIfChanged(managedFile, JSON.stringify({ skills: names }, null, 2));
   return names;
+}
+
+/**
+ * Immediately removes disabled optional QED skills from existing `agy-main` skill folders (`config/skills` and
+ * `config/subagent-skills`) without waiting for the next Antigravity launch (T-410).
+ */
+export function pruneDisabledAgySkills(
+  disabledSkills: readonly OptionalSkillName[],
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const disabled = [...new Set(disabledSkills.filter(isOptionalSkill))];
+  if (!disabled.length) return [];
+  const config = agyMainConfig(env);
+  const removed = new Set<string>();
+  for (const sub of ['skills', 'subagent-skills']) {
+    const dir = path.join(config, sub);
+    if (!fs.existsSync(dir)) continue;
+    for (const name of disabled) {
+      const target = path.join(dir, name);
+      if (!fs.existsSync(target)) continue;
+      try {
+        fs.rmSync(target, { recursive: true, force: true });
+        removed.add(name);
+      } catch {
+        /* cleaned on next profile prepare */
+      }
+    }
+    const managedFile = path.join(dir, MANAGED_FILE);
+    if (fs.existsSync(managedFile)) {
+      const prev = readJson(managedFile).skills;
+      if (Array.isArray(prev)) {
+        const next = prev.filter((x): x is string => typeof x === 'string' && !disabled.includes(x as OptionalSkillName));
+        if (next.length !== prev.length) {
+          try {
+            writeIfChanged(managedFile, JSON.stringify({ skills: next }, null, 2));
+          } catch {
+            /* best effort */
+          }
+        }
+      }
+    }
+  }
+  return [...removed].sort();
 }
 
 /** A short fingerprint of the profile's state (logs). */
@@ -550,7 +632,7 @@ function prepareProfileFiles(opts: AccessOptions & {
   owner: string;
   log?: (line: string) => void;
   cachedSkills?: string[];
-  skillsMode: { kind: 'sync'; sources: readonly string[] } | { kind: 'link'; target: string; fallbackSources: readonly string[] };
+  skillsMode: { kind: 'sync'; sources: readonly string[] } | { kind: 'link'; target: string; fallbackSources: readonly string[]; exclude?: readonly string[] };
 }): string[] {
   let skills: string[] = [];
   const step = (what: string, fn: () => void) => {
@@ -584,10 +666,21 @@ function prepareProfileFiles(opts: AccessOptions & {
     let linked = false;
     try {
       const st = fs.lstatSync(dstSkills);
-      if (st.isSymbolicLink()) linked = true;
-      else fs.rmSync(dstSkills, { recursive: true, force: true });
+      if (st.isSymbolicLink()) {
+        const curTarget = pathKey(fs.realpathSync(dstSkills));
+        const wantTarget = pathKey(fs.realpathSync(opts.skillsMode.target));
+        if (curTarget === wantTarget) linked = true;
+        else fs.unlinkSync(dstSkills);
+      } else {
+        fs.rmSync(dstSkills, { recursive: true, force: true });
+      }
     } catch {
-      /* not created yet */
+      /* not created yet or broken link */
+      try {
+        if (fs.lstatSync(dstSkills, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(dstSkills);
+      } catch {
+        /* ignore */
+      }
     }
     if (!linked) {
       try {
@@ -598,7 +691,7 @@ function prepareProfileFiles(opts: AccessOptions & {
       }
     }
     if (!linked) {
-      skills = syncSkills(dstSkills, opts.skillsMode.fallbackSources, opts.log, opts.disabledSkills);
+      skills = syncSkills(dstSkills, opts.skillsMode.fallbackSources, opts.log, opts.disabledSkills, opts.skillsMode.exclude);
     }
   });
   return skills;
@@ -760,7 +853,7 @@ export function prepareSubagentProfile(
 ): Promise<{ homeDir: string; geminiDir: string; dataDir: string; skills: string[] }> {
   const run = profileChain.then(() => {
     const env = o.env ?? process.env;
-    const main = prepareMainProfile(o);
+    prepareMainProfile(o);
     const homeDir = agySubagentHome(sessionId, env);
     const geminiDir = agySubagentGeminiDir(sessionId, env);
     const dataDir = path.join(geminiDir, AGY_APP_DATA_DIR);
@@ -772,6 +865,9 @@ export function prepareSubagentProfile(
     const hooks = path.join(configDir, 'hooks.json');
     writeIfChanged(hooks, readOnly ? readOnlyHooks() : writableAgyHooks(owner));
     const qedSkills = o.qedSkills ?? path.join(PACKAGE_ROOT, 'skills');
+    const subagentSkillsDir = path.join(agyMainConfig(env), 'subagent-skills');
+    const sources = [qedSkills, path.join(owner, 'config', 'skills')];
+    const subSkills = syncSkills(subagentSkillsDir, sources, o.log, o.disabledSkills, SUBAGENT_OMITTED_QED_SKILLS);
     const skills = prepareProfileFiles({
       data: dataDir,
       config: configDir,
@@ -785,11 +881,12 @@ export function prepareSubagentProfile(
       disabledSkills: o.disabledSkills,
       skillsMode: {
         kind: 'link',
-        target: path.join(agyMainConfig(env), 'skills'),
-        fallbackSources: [qedSkills, path.join(owner, 'config', 'skills')],
+        target: subagentSkillsDir,
+        fallbackSources: sources,
+        exclude: SUBAGENT_OMITTED_QED_SKILLS,
       },
     });
-    return { homeDir, geminiDir, dataDir, skills: skills.length ? skills : main.skills };
+    return { homeDir, geminiDir, dataDir, skills: skills.length ? skills : subSkills };
   });
   profileChain = run.catch(() => undefined);
   return run;

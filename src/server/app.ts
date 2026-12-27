@@ -258,12 +258,13 @@ import { cloudCodeUrl, geoProblem } from './agy/env.js';
 import { CodexSessions } from './codex/registry.js';
 import { CodexDriver, codexProfileText } from './codex/driver.js';
 import { AgyDriver, agyProfileText } from './agy/driver.js';
-import { clearProfileCache, dropSubagentProfile, pruneServerProfiles, pruneSubagentProfiles } from './agy/profile.js';
+import { clearProfileCache, dropSubagentProfile, pruneDisabledAgySkills, pruneServerProfiles, pruneSubagentProfiles } from './agy/profile.js';
 import type { AgyTurnOutcome } from './agy/session.js';
 import { runQedHook } from './agent/hooks.js';
 import { AgentRegistry, type AgentHost, type DriverSendOptions, type SystemWakeResult } from './agent/driver.js';
 import { writeProviderCatalog } from './codex/catalog.js';
 import { hostEnv, threadParams } from './codex/launch.js';
+import { isWindowsWithoutWsl, warmupWslCheck } from './codex/wsl.js';
 import { allowedCodexSandbox, isCodexSandbox, reconcileAdoptedSandbox, type CodexSandbox } from './codex/policy.js';
 import { codexSkillRoots, type CodexApp } from './codex/session.js';
 import { LimitSleepGate, sleepNoticeText, wakeNoticeText, type SleepHold, type SleepHost, type SleepLoad, type WakeReason } from './sleep.js';
@@ -1283,6 +1284,9 @@ export class App extends EventEmitter {
     this.pty.on('spawn-error', (id, message) => this.onPtySpawnError(id, message));
     this.sessionTimer = setInterval(() => this.checkSessions(), 20_000);
     this.sessionTimer.unref();
+    warmupWslCheck();
+    const initialSettings = readSettings(this.settingsFile);
+    if (initialSettings.disabled_skills?.length) this.syncBuiltinSkills(initialSettings);
   }
 
   // ---------- messaging ------------------------------------------------------------------------
@@ -1340,6 +1344,11 @@ export class App extends EventEmitter {
       } catch (e) {
         this.log(`встроенные навыки Codex не синхронизированы: ${(e as Error).message}`);
       }
+    }
+    try {
+      pruneDisabledAgySkills(disabled, { ...process.env, QED_HOME: path.dirname(this.settingsFile) });
+    } catch (e) {
+      this.log(`встроенные навыки Antigravity не синхронизированы: ${(e as Error).message}`);
     }
     const targetClaudeHome = this.claudeHome ?? (process.env.VITEST ? process.env.QED_CLAUDE_HOME : claudeHomeDir());
     if (targetClaudeHome) {
@@ -4872,6 +4881,8 @@ export class App extends EventEmitter {
           settings.board_subagents !== false,
           { dirs: this.storageDirs(settings), protectHomeRoot: settings.protect_home_root !== false },
           info.parent_session ? childAccess : undefined,
+          settings.subagent_delivery !== 'wait',
+          isWindowsWithoutWsl(),
         );
       },
       skillRoots: () => {

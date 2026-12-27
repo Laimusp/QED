@@ -964,13 +964,15 @@ export class CodexSession {
       throw new Error(SEND_NOT_LIVE);
     }
     this.rpc = rpc;
-    // QED's own skills (/qed-task, /qed-done…) from the package this server runs: the session's app-server sees them in any
-    // folder, the version always the server's (live 18.11: a task's worktree had none of the project's `.agents/skills`)
-    try {
-      const extraRoots = this.app.skillRoots ? this.app.skillRoots() : [qedSkillsDir()];
-      await rpc.request('skills/extraRoots/set', { extraRoots });
-    } catch (e) {
-      if (!this.closed) this.app.log(`сессия ${this.id}: навыки QED не переданы Codex: ${(e as Error).message}`);
+    // QED's own skills (/qed-task, /qed-done…) from the package this server runs: main sessions see them in any
+    // folder; child live subagents skip board workflow skills to keep their startup context lean (T-410).
+    if (!this.isSubagent()) {
+      try {
+        const extraRoots = this.app.skillRoots ? this.app.skillRoots() : [qedSkillsDir()];
+        await rpc.request('skills/extraRoots/set', { extraRoots });
+      } catch (e) {
+        if (!this.closed) this.app.log(`сессия ${this.id}: навыки QED не переданы Codex: ${(e as Error).message}`);
+      }
     }
     if (this.closed) return;
     rpc.on('notification', (m, p) => this.onNote(m, p));

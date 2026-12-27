@@ -19,6 +19,7 @@ import {
   BOARD_SUBAGENT_DEPTH_DENY_REASON,
   CHAT_SESSION_HEADER,
   CLAUDE_BOARD_SUBAGENT_DENY_REASON,
+  LARGE_OUTPUT_READ_RULE,
   QED_BOARD_SUBAGENT_RULE,
   QED_SUBAGENT_RULE,
   ROUTES,
@@ -539,10 +540,10 @@ describe('T-373: QED board subagent priority across Antigravity, Claude Code and
       expect(codexProfileText(null, false, { hadCustomDelivery: true, boardSubagents: true })).toBeNull();
       expect(codexProfileText(null, false, { hadCustomDelivery: true, boardSubagents: false })).toContain('ограничение на встроенных субагентов Codex снято');
 
-      // 4. `threadParams` depth-1 child gets QED_BOARD_SUBAGENT_RULE when ON; depth-2 and read-only omit it
-      expect(threadParams({ cwd: repo, answer_style: 'default', parent_session: 'p', subagent_depth: 1 }, undefined, 'workspace-write', undefined, undefined, undefined, undefined, false, true).developerInstructions).toBe(QED_BOARD_SUBAGENT_RULE);
-      expect(threadParams({ cwd: repo, answer_style: 'default', parent_session: 'p', subagent_depth: 2 }, undefined, 'workspace-write', undefined, undefined, undefined, undefined, false, true).developerInstructions).toBeUndefined();
-      expect(threadParams({ cwd: repo, answer_style: 'default', parent_session: 'p', subagent_depth: 1 }, undefined, 'read-only', undefined, undefined, undefined, undefined, false, true).developerInstructions).toBeUndefined();
+      // 4. `threadParams` depth-1 child gets QED_BOARD_SUBAGENT_RULE when ON; depth-2 and read-only omit it (keeping LARGE_OUTPUT_READ_RULE)
+      expect(threadParams({ cwd: repo, answer_style: 'default', parent_session: 'p', subagent_depth: 1 }, undefined, 'workspace-write', undefined, undefined, undefined, undefined, false, true).developerInstructions).toBe(`${QED_BOARD_SUBAGENT_RULE}\n\n${LARGE_OUTPUT_READ_RULE}`);
+      expect(threadParams({ cwd: repo, answer_style: 'default', parent_session: 'p', subagent_depth: 2 }, undefined, 'workspace-write', undefined, undefined, undefined, undefined, false, true).developerInstructions).toBe(LARGE_OUTPUT_READ_RULE);
+      expect(threadParams({ cwd: repo, answer_style: 'default', parent_session: 'p', subagent_depth: 1 }, undefined, 'read-only', undefined, undefined, undefined, undefined, false, true).developerInstructions).toBe(LARGE_OUTPUT_READ_RULE);
       expect(threadParams({ cwd: repo, answer_style: 'default', parent_session: 'p', subagent_depth: 1 }, undefined, 'workspace-write', undefined, undefined, undefined, undefined, true, true).developerInstructions).toContain(CODEX_PROFILE_SUBAGENT_RULE);
     } finally {
       startSpy.mockRestore();
@@ -679,14 +680,14 @@ describe('T-373: QED board subagent priority across Antigravity, Claude Code and
     expect(offCtx).toContain(QED_SUBAGENT_RULE);
     expect(offCtx).not.toContain(QED_BOARD_SUBAGENT_RULE);
 
-    // T-393: child SessionStart emits level-specific warning for read-only and sandbox, nothing for full
+    // T-393 / T-410: child SessionStart emits level-specific warning for read-only and sandbox + LARGE_OUTPUT_READ_RULE, and only LARGE_OUTPUT_READ_RULE for full
     const roChildRes = await runHook('session-start', JSON.stringify({ session_id: 's-child-ro', cwd: repo, source: 'startup' }), {
       QED_HOME: home,
       QED_SESSION: 's-child-ro',
       QED_SUBAGENT: '1',
       QED_SUBAGENT_ACCESS: 'read-only',
     });
-    expect(JSON.parse(roChildRes.stdout).hookSpecificOutput.additionalContext).toBe(SUBAGENT_READONLY_WARNING);
+    expect(JSON.parse(roChildRes.stdout).hookSpecificOutput.additionalContext).toBe(`${SUBAGENT_READONLY_WARNING}\n\n${LARGE_OUTPUT_READ_RULE}`);
 
     const sbChildRes = await runHook('session-start', JSON.stringify({ session_id: 's-child-sb', cwd: repo, source: 'startup' }), {
       QED_HOME: home,
@@ -694,13 +695,13 @@ describe('T-373: QED board subagent priority across Antigravity, Claude Code and
       QED_SUBAGENT: '1',
       QED_SUBAGENT_ACCESS: 'sandbox',
     });
-    expect(JSON.parse(sbChildRes.stdout).hookSpecificOutput.additionalContext).toBe(SUBAGENT_SANDBOX_RULE);
+    expect(JSON.parse(sbChildRes.stdout).hookSpecificOutput.additionalContext).toBe(`${SUBAGENT_SANDBOX_RULE}\n\n${LARGE_OUTPUT_READ_RULE}`);
 
     const fullChildRes = await runHook('session-start', JSON.stringify({ session_id: 's-child-full', cwd: repo, source: 'startup' }), {
       QED_HOME: home,
       QED_SESSION: 's-child-full',
       QED_SUBAGENT: '1',
     });
-    expect(fullChildRes.stdout).toBe('');
+    expect(JSON.parse(fullChildRes.stdout).hookSpecificOutput.additionalContext).toBe(LARGE_OUTPUT_READ_RULE);
   });
 });

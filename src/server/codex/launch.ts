@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { QED_MCP_ALL_TOOLS, QED_MCP_CHILD_TOOLS, QED_MCP_SERVER_NAME, SUBAGENT_DEPTH_MAX, SUBAGENT_READONLY_WARNING, SUBAGENT_SANDBOX_RULE, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
+import { LARGE_OUTPUT_READ_RULE, QED_MCP_ALL_TOOLS, QED_MCP_CHILD_TOOLS, QED_MCP_SERVER_NAME, SUBAGENT_DEPTH_MAX, SUBAGENT_READONLY_WARNING, SUBAGENT_SANDBOX_RULE, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
 import { storageRoutingRule, type ResolvedStorageDirs } from '../../shared/homeguard.js';
 import { selfCommand } from '../../shared/self.js';
 import { writeFileAtomic } from '../../shared/store.js';
@@ -232,6 +232,13 @@ export function hostEnv(
 export const CODEX_PROFILE_SUBAGENT_RULE =
   'QED: текущий профиль использует смену раскладки и/или отправку сообщений через файл. Не запускай встроенных субагентов Codex (`spawnAgent`) — для делегирования задач используй только живых субагентов QED через MCP `qed` (`call_agent`, `start_agent`, `wait_agent`) или команду `qed agent`, чтобы субагент унаследовал профиль и получил задание в нужном формате.';
 
+/**
+ * Injected into Codex `developerInstructions` on Windows when no WSL distribution is installed (T-410):
+ * avoids thousands of repeated `shell="bash"` / WSL spawn failures by routing commands straight to PowerShell.
+ */
+export const CODEX_WIN_NO_WSL_RULE =
+  'Windows без WSL: используй только PowerShell (pwsh/powershell); не передавай shell="bash" и не вызывай wsl/bash.';
+
 export interface CodexStorageInstructionOptions {
   dirs: Pick<ResolvedStorageDirs, 'home' | 'projectsDir' | 'reportsDir' | 'scratchDir'>;
   protectHomeRoot: boolean;
@@ -254,6 +261,7 @@ export function threadParams(
   storage?: CodexStorageInstructionOptions,
   accessLevel?: SubagentAccessLevel,
   eventDriven?: boolean,
+  windowsNoWsl = false,
 ): ThreadParams {
   // live child subagents return detailed technical answers to their parent rather than owner-facing answer styles
   const canSubagent = sandbox !== 'read-only' && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
@@ -272,6 +280,8 @@ export function threadParams(
         : undefined
       : qedSubagentRule(boardSubagents, ruleOpts),
     customDelivery && canSubagent ? CODEX_PROFILE_SUBAGENT_RULE : undefined,
+    windowsNoWsl ? CODEX_WIN_NO_WSL_RULE : undefined,
+    LARGE_OUTPUT_READ_RULE,
     storage && sandbox !== 'read-only' ? storageRoutingRule(storage.dirs, storage.protectHomeRoot) : undefined,
     info.parent_session ? undefined : stylePrompt(info.answer_style, home, disabledSkills),
     profilePrompt?.trim() ? `Дополнительные инструкции профиля (QED):\n${profilePrompt.trim()}` : undefined,

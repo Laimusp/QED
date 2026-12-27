@@ -1070,11 +1070,12 @@ describe('install: CLI registration', () => {
 });
 
 describe('skill files', () => {
-  it('every description fits the 1024 characters a skill may have', () => {
+  it('every description fits the compact ~250-char budget (and 1024-char platform cap)', () => {
     for (const name of SKILL_NAMES) {
       const m = /^description: (.*)$/m.exec(fs.readFileSync(path.join(SKILLS_SRC, name, 'SKILL.md'), 'utf8'));
       expect(m, name).not.toBeNull();
-      expect(m![1].length, name).toBeLessThanOrEqual(1024);
+      expect(m![1].length, name).toBeGreaterThan(40);
+      expect(m![1].length, name).toBeLessThanOrEqual(260);
     }
   });
 
@@ -1094,9 +1095,16 @@ describe('skill files', () => {
   });
 
   it('the lines about new tasks that Claude repeats from the skills are not a claim of closing (Stop handler)', () => {
-    const task = fs.readFileSync(path.join(SKILLS_SRC, 'qed-task', 'SKILL.md'), 'utf8');
-    const done = fs.readFileSync(path.join(SKILLS_SRC, 'qed-done', 'SKILL.md'), 'utf8');
-    const lineOf = (text: string, start: string) => text.split('\n').find((l) => l.trim().startsWith(start));
+    const readAllMd = (dir: string) =>
+      fs
+        .readdirSync(dir)
+        .filter((f) => f.endsWith('.md'))
+        .sort()
+        .map((f) => fs.readFileSync(path.join(dir, f), 'utf8'))
+        .join('\n\n');
+    const task = readAllMd(path.join(SKILLS_SRC, 'qed-task'));
+    const done = readAllMd(path.join(SKILLS_SRC, 'qed-done'));
+    const lineOf = (text: string, start: string) => text.split(/\r?\n/).find((l) => l.trim().startsWith(start));
     const lines = [
       ...['Вывод:', 'Хочу завести задачу', 'Зачем:', 'Тебе: заводим?', '**Сложность:**', 'Хочу запустить', 'Сам —', 'Тебе: запускаю'].map((start) => lineOf(task, start)),
       ...['Завёл задачи:', 'Задачи не заводил'].map((start) => lineOf(done, start)),
@@ -1106,9 +1114,63 @@ describe('skill files', () => {
       expect(claimsDone(line!), line).toBe(false);
     }
     // the questions about subagents and new tasks, and the lines said instead of them, in one section
-    const consent = /\n## Субагенты и новые задачи[^\n]*\n([\s\S]*?)\n## /.exec(task);
+    const taskCore = fs.readFileSync(path.join(SKILLS_SRC, 'qed-task', 'SKILL.md'), 'utf8');
+    const consent = /\n## Субагенты и новые задачи[^\n]*\n([\s\S]*?)\n## /.exec(taskCore);
     expect(consent).not.toBeNull();
     expect(claimsDone(consent![1])).toBe(false);
+  });
+
+  it('T-410: qed-task and qed-done split companion files install/uninstall cleanly, core SKILL.md fits <= 24 KiB, and compressed qed-sdvg.md keeps all modes & switches', () => {
+    expect(Buffer.byteLength(fs.readFileSync(path.join(SKILLS_SRC, 'qed-task', 'SKILL.md'), 'utf8'), 'utf8')).toBeLessThanOrEqual(24 * 1024);
+    expect(Buffer.byteLength(fs.readFileSync(path.join(SKILLS_SRC, 'qed-agent', 'SKILL.md'), 'utf8'), 'utf8')).toBeLessThanOrEqual(24 * 1024);
+    for (const rel of [
+      'qed-task/create.md',
+      'qed-task/analysis.md',
+      'qed-task/memory.md',
+      'qed-done/analysis.md',
+      'qed-done/examples.md',
+    ]) {
+      expect(fs.existsSync(path.join(SKILLS_SRC, rel)), rel).toBe(true);
+    }
+    // Core qed-done protocol retains mandatory validation and closing gates
+    const doneCore = fs.readFileSync(path.join(SKILLS_SRC, 'qed-done', 'SKILL.md'), 'utf8');
+    for (const required of ['qed validate D-… --run', 'qed done', 'qed release show', 'qed draft', '--resolved', '--dropped-ok']) {
+      expect(doneCore, required).toContain(required);
+    }
+    // Compressed SDVG style keeps budget, 4 modes, 4 switches, /qed-visual isolation and mandatory QED closing line
+    const sdvg = fs.readFileSync(path.join(PACKAGE_ROOT, STYLES_DIR, 'qed-sdvg.md'), 'utf8');
+    expect(sdvg.length).toBeLessThanOrEqual(4500);
+    for (const marker of [
+      '1. Итог или статус',
+      '2. Вопросы юзера',
+      '3. План, выбор или согласование',
+      '4. Старт задачи и работа',
+      'подробнее',
+      'короче',
+      '**режим понимания на один ответ**',
+      'технически',
+      '/qed-visual',
+      'Тебе: закрыть задачу — кнопка «Готово» на карточке или фраза «закрой задачу».',
+    ]) {
+      expect(sdvg, marker).toContain(marker);
+    }
+    expect(filterStyleForSkills(sdvg, ['qed-visual'])).not.toMatch(/qed-visual/i);
+
+    // Claude Code install copies all split files and uninstall removes them cleanly
+    const r1 = runInstall({ ...base() });
+    expect(r1.skills.find((s) => s.name === 'qed-task')?.action).toBe('copied');
+    expect(r1.skills.find((s) => s.name === 'qed-done')?.action).toBe('copied');
+    for (const f of ['SKILL.md', 'create.md', 'analysis.md', 'memory.md']) {
+      expect(fs.existsSync(path.join(home, 'skills', 'qed-task', f)), f).toBe(true);
+    }
+    for (const f of ['SKILL.md', 'analysis.md', 'examples.md']) {
+      expect(fs.existsSync(path.join(home, 'skills', 'qed-done', f)), f).toBe(true);
+    }
+    const r2 = runInstall({ ...base(), uninstall: true });
+    expect(r2.skills.find((s) => s.name === 'qed-task')?.action).toBe('removed');
+    expect(r2.skills.find((s) => s.name === 'qed-done')?.action).toBe('removed');
+    expect(fs.existsSync(path.join(home, 'skills', 'qed-task', 'create.md'))).toBe(false);
+    expect(fs.existsSync(path.join(home, 'skills', 'qed-done', 'examples.md'))).toBe(false);
   });
 
   it('T-288: qed-done skill signs resolved conflict sites with --resolved and its summary line does not trigger Stop', () => {

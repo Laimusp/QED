@@ -3,12 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseSettingsUpdate } from '../settings.js';
-import { QED_BOARD_SUBAGENT_RULE, QED_SUBAGENT_RULE } from '../../shared/api.js';
+import { LARGE_OUTPUT_READ_RULE, QED_BOARD_SUBAGENT_RULE, QED_SUBAGENT_RULE } from '../../shared/api.js';
+import { claimsDone } from '../../shared/schema.js';
 import { settingsFromRaw } from '../../shared/settings.js';
 import { codexCommands, CODEX_CHAT_COMMANDS } from './commands.js';
 import { hookPayload, parseHookOutput } from './hooks.js';
 import { readSpec, readThreadFile } from './host.js';
-import { CODEX_PROFILE_SUBAGENT_RULE, freePort, hostEnv, hostLaunch, styleInstructions, threadParams, TUI_ARGS, writeHostSpec } from './launch.js';
+import { CODEX_PROFILE_SUBAGENT_RULE, CODEX_WIN_NO_WSL_RULE, freePort, hostEnv, hostLaunch, styleInstructions, threadParams, TUI_ARGS, writeHostSpec } from './launch.js';
 import { parseCodexModels, readCodexModels } from './models.js';
 import { shimScript } from './bin.js';
 
@@ -180,13 +181,13 @@ describe('the style of answers as instructions of Codex', () => {
     expect(threadParams({ cwd: 'C:/r', codex_model: 'gpt-x', answer_style: 'default' }, home)).toEqual({
       cwd: 'C:/r',
       model: 'gpt-x',
-      developerInstructions: QED_BOARD_SUBAGENT_RULE,
+      developerInstructions: `${QED_BOARD_SUBAGENT_RULE}\n\n${LARGE_OUTPUT_READ_RULE}`,
       config: { project_doc_fallback_filenames: ['CLAUDE.md'] },
     });
     expect(threadParams({ cwd: 'C:/r', codex_model: 'gpt-x', answer_style: 'default' }, home, undefined, undefined, undefined, undefined, undefined, false, false)).toEqual({
       cwd: 'C:/r',
       model: 'gpt-x',
-      developerInstructions: QED_SUBAGENT_RULE,
+      developerInstructions: `${QED_SUBAGENT_RULE}\n\n${LARGE_OUTPUT_READ_RULE}`,
       config: { project_doc_fallback_filenames: ['CLAUDE.md'] },
     });
   });
@@ -195,13 +196,13 @@ describe('the style of answers as instructions of Codex', () => {
     fs.writeFileSync(path.join(home, 'output-styles', 'sut.md'), '---\nname: Sut\ndescription: x\n---\n# Стиль «Суть»\nПлотный ответ.\n');
     const adhd = threadParams({ cwd: 'C:/r', answer_style: 'adhd' }, home);
     expect(adhd.developerInstructions).toBe(
-      `${QED_BOARD_SUBAGENT_RULE}\n\nСтиль ответов человеку (QED — отменяет стили по умолчанию из CLAUDE.md/AGENTS.md и шаблон 6-строчного старта):\n# Стиль «СДВГ»\nКарточка до 3 строк.`,
+      `${QED_BOARD_SUBAGENT_RULE}\n\n${LARGE_OUTPUT_READ_RULE}\n\nСтиль ответов человеку (QED — отменяет стили по умолчанию из CLAUDE.md/AGENTS.md и шаблон 6-строчного старта):\n# Стиль «СДВГ»\nКарточка до 3 строк.`,
     );
     const sut = threadParams({ cwd: 'C:/r', answer_style: 'sut' }, home);
     expect(sut.developerInstructions).toBe(
-      `${QED_BOARD_SUBAGENT_RULE}\n\nСтиль ответов человеку (QED — отменяет стили по умолчанию из CLAUDE.md/AGENTS.md):\n# Стиль «Суть»\nПлотный ответ.`,
+      `${QED_BOARD_SUBAGENT_RULE}\n\n${LARGE_OUTPUT_READ_RULE}\n\nСтиль ответов человеку (QED — отменяет стили по умолчанию из CLAUDE.md/AGENTS.md):\n# Стиль «Суть»\nПлотный ответ.`,
     );
-    expect(threadParams({ cwd: 'C:/r', answer_style: 'default' }, home).developerInstructions).toBe(QED_BOARD_SUBAGENT_RULE);
+    expect(threadParams({ cwd: 'C:/r', answer_style: 'default' }, home).developerInstructions).toBe(`${QED_BOARD_SUBAGENT_RULE}\n\n${LARGE_OUTPUT_READ_RULE}`);
   });
 
   it('T-351: omits /qed-visual lines from SDVG instructions when qed-visual is disabled', () => {
@@ -224,7 +225,7 @@ describe('the style of answers as instructions of Codex', () => {
 
   it('T-367: includes CODEX_PROFILE_SUBAGENT_RULE only when profile uses custom delivery and subagents are allowed', () => {
     const plain = threadParams({ cwd: 'C:/r', answer_style: 'default' }, home, undefined, undefined, undefined, undefined, undefined, false, false);
-    expect(plain.developerInstructions).toBe(QED_SUBAGENT_RULE);
+    expect(plain.developerInstructions).toBe(`${QED_SUBAGENT_RULE}\n\n${LARGE_OUTPUT_READ_RULE}`);
     expect(plain.developerInstructions).not.toContain(CODEX_PROFILE_SUBAGENT_RULE);
 
     const customMain = threadParams({ cwd: 'C:/r', answer_style: 'default' }, home, undefined, undefined, undefined, undefined, undefined, true, false);
@@ -232,13 +233,31 @@ describe('the style of answers as instructions of Codex', () => {
     expect(customMain.developerInstructions).toContain(CODEX_PROFILE_SUBAGENT_RULE);
 
     const customChildDepth1 = threadParams({ cwd: 'C:/r', answer_style: 'default', parent_session: 'p1', subagent_depth: 1 }, home, 'workspace-write', undefined, undefined, undefined, undefined, true, false);
-    expect(customChildDepth1.developerInstructions).toBe(CODEX_PROFILE_SUBAGENT_RULE);
+    expect(customChildDepth1.developerInstructions).toBe(`${CODEX_PROFILE_SUBAGENT_RULE}\n\n${LARGE_OUTPUT_READ_RULE}`);
 
     const customReadOnly = threadParams({ cwd: 'C:/r', answer_style: 'default', parent_session: 'p1', subagent_depth: 1 }, home, 'read-only', undefined, undefined, undefined, undefined, true, false);
-    expect(customReadOnly.developerInstructions).toBeUndefined();
+    expect(customReadOnly.developerInstructions).toBe(LARGE_OUTPUT_READ_RULE);
 
     const customMaxDepth = threadParams({ cwd: 'C:/r', answer_style: 'default', parent_session: 'p1', subagent_depth: 2 }, home, 'workspace-write', undefined, undefined, undefined, undefined, true, false);
-    expect(customMaxDepth.developerInstructions).toBeUndefined();
+    expect(customMaxDepth.developerInstructions).toBe(LARGE_OUTPUT_READ_RULE);
+  });
+
+  it('T-410: injects CODEX_WIN_NO_WSL_RULE only when windowsNoWsl is true and keeps rules free of closing markers', () => {
+    expect(claimsDone(CODEX_WIN_NO_WSL_RULE)).toBe(false);
+    expect(claimsDone(LARGE_OUTPUT_READ_RULE)).toBe(false);
+    const withWsl = threadParams({ cwd: 'C:/r', answer_style: 'default' }, home, undefined, undefined, undefined, undefined, undefined, false, true, undefined, undefined, true, false);
+    expect(withWsl.developerInstructions).not.toContain(CODEX_WIN_NO_WSL_RULE);
+    expect(withWsl.developerInstructions).toContain(LARGE_OUTPUT_READ_RULE);
+
+    const withoutWsl = threadParams({ cwd: 'C:/r', answer_style: 'default' }, home, undefined, undefined, undefined, undefined, undefined, false, true, undefined, undefined, true, true);
+    expect(withoutWsl.developerInstructions).toContain(CODEX_WIN_NO_WSL_RULE);
+    expect(withoutWsl.developerInstructions).toContain(LARGE_OUTPUT_READ_RULE);
+
+    // Child subagents on Windows without WSL also receive the PowerShell/no-WSL rule
+    const roChildNoWsl = threadParams({ cwd: 'C:/r', answer_style: 'adhd', parent_session: 'p1', subagent_depth: 1 }, home, 'read-only', undefined, undefined, undefined, undefined, false, true, undefined, 'read-only', true, true);
+    expect(roChildNoWsl.developerInstructions).toContain(CODEX_WIN_NO_WSL_RULE);
+    expect(roChildNoWsl.developerInstructions).toContain(LARGE_OUTPUT_READ_RULE);
+    expect(roChildNoWsl.developerInstructions).not.toContain('СДВГ');
   });
 });
 

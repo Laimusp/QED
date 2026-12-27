@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { ChatItem, SessionInfo } from '../../shared/api.js';
 import type { HookEvent } from '../../shared/api.js';
-import { SUBAGENT_READONLY_WARNING, SUBAGENT_SANDBOX_RULE } from '../../shared/api.js';
+import { LARGE_OUTPUT_READ_RULE, SUBAGENT_READONLY_WARNING, SUBAGENT_SANDBOX_RULE } from '../../shared/api.js';
 import { formatCodexQuestionReply } from '../../shared/quick-reply.js';
 import type { HookOutput } from './hooks.js';
 import { LimitSleepGate } from '../sleep.js';
@@ -307,6 +307,33 @@ describe('turn input', () => {
       } finally {
         s.close();
         await srv.close();
+      }
+
+      // T-410: live child subagents skip skills/extraRoots/set so main-chat QED workflow skills do not inflate child context
+      const childSrv = new FakeAppServer();
+      await childSrv.ready();
+      const childSession = new CodexSession(
+        {
+          log: () => undefined,
+          version: 'test',
+          info: () => ({ session_id: 'sub-1', task: null, parent_session: 's1', subagent_depth: 1, state: 'starting', started: '', updated: '', cwd: 'C:/repo', cols: 80, rows: 24, worktree: false, agent: 'codex' }),
+          changed: () => undefined,
+          hookEnv: () => ({}),
+          live: () => true,
+          markIdle: () => undefined,
+          runHook: async () => ({ context: '', block: null }),
+          threadParams: (i) => ({ cwd: i.cwd }),
+          skillRoots: () => [stageDir],
+        },
+        'sub-1',
+        childSrv.port,
+      );
+      try {
+        await childSession.connect();
+        expect(childSrv.of('skills/extraRoots/set')).toEqual([]);
+      } finally {
+        childSession.close();
+        await childSrv.close();
       }
     } finally {
       fs.rmSync(stageDir, { recursive: true, force: true });
@@ -1473,7 +1500,8 @@ describe('Codex child subagent isolation, headless spec and turn callbacks (T-27
     expect(parentEnv.QED_SUBAGENT_DEPTH).toBeUndefined();
 
     const childParams = threadParams({ cwd: 'C:/repo', answer_style: 'adhd', parent_session: 'p1' }, undefined, 'read-only');
-    expect(childParams.developerInstructions).toBeUndefined();
+    expect(childParams.developerInstructions).toBe(LARGE_OUTPUT_READ_RULE);
+    expect(childParams.developerInstructions).not.toContain('СДВГ');
     expect(childParams.sandbox).toBe('read-only');
 
     // T-393: explicit accessLevel injects Level 2 Python warning or Level 3 sandbox rule

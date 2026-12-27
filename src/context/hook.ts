@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { HookEvent, HookIngest, LinkWaitResponse, OptionalSkillName, SessionOriginResponse } from '../shared/api.js';
-import { DEFAULT_AGENT, LINK_WAIT_MAX_SEC, MANAGED_END_REASONS, ROUTES, SKILL_DONE, SKILL_TASK, SUBAGENT_READONLY_WARNING, SUBAGENT_SANDBOX_RULE, agentOf, qedSubagentRule, type AgentKind } from '../shared/api.js';
+import { DEFAULT_AGENT, LARGE_OUTPUT_READ_RULE, LINK_WAIT_MAX_SEC, MANAGED_END_REASONS, ROUTES, SKILL_DONE, SKILL_TASK, SUBAGENT_READONLY_WARNING, SUBAGENT_SANDBOX_RULE, agentOf, qedSubagentRule, type AgentKind } from '../shared/api.js';
 import { answerOnPrompt, answerOnStop, readAnswer, writeAnswer, type AnswerFile } from '../shared/answer.js';
 import { saveChildHook } from '../shared/subagent-hook.js';
 import {
@@ -731,6 +731,7 @@ export function renderCard(t: Task, titleOf: TitleOf = noTitles, opts: RenderCar
     ASK_RULE,
     fileRule(opts.disabledSkills),
     storageRule(opts.storage),
+    LARGE_OUTPUT_READ_RULE,
   ];
   const head = [`# Карточка ${t.id}`, ...fields.map(([k, v]) => `${k}: ${fmt(v)}`), ...rules].join('\n');
   let body = bodyWithLinks(t, titleOf, opts.noteOf, opts.settled).trim();
@@ -866,6 +867,7 @@ export function sessionStartHint(
     ASK_RULE,
     fileRule(disabledSkills),
     storageRule(storage),
+    LARGE_OUTPUT_READ_RULE,
     ...(board ? [BOARD_CHAT_CLOSE_RULE] : []),
   ].join('\n');
 }
@@ -898,6 +900,7 @@ export function looseChatHint(
     ASK_RULE,
     fileRule(disabledSkills),
     storageRule(storage),
+    LARGE_OUTPUT_READ_RULE,
     ...(board ? [BOARD_CHAT_CLOSE_RULE] : []),
   ].join('\n');
 }
@@ -1707,9 +1710,10 @@ export async function runHook(eventName: string, stdinText: string, env: NodeJS.
       });
       if (event === 'session-start') {
         const access = env.QED_SUBAGENT_ACCESS?.trim();
-        const rule = access === 'read-only' ? SUBAGENT_READONLY_WARNING : access === 'sandbox' ? SUBAGENT_SANDBOX_RULE : '';
-        if (rule) {
-          out.stdout = JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: rule } }) + '\n';
+        const accessRule = access === 'read-only' ? SUBAGENT_READONLY_WARNING : access === 'sandbox' ? SUBAGENT_SANDBOX_RULE : '';
+        const rules = [accessRule, LARGE_OUTPUT_READ_RULE].filter(Boolean).join('\n\n');
+        if (rules) {
+          out.stdout = JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: rules } }) + '\n';
         }
       }
       return out;

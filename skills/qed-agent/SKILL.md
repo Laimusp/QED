@@ -1,6 +1,6 @@
 ---
 name: qed-agent
-description: Живые субагенты доски QED в своей или другой среде, на своей или другой модели, профиле или роли — встроенный MCP-мост `qed` (`start_agent`, `call_agent`, `wait_agent`, `send_to_agent`, `read_agent`, `stop_agent`, `reply_to_parent`, `list_agents`) и CLI `qed agent`. При включённом приоритете субагентов доски (по умолчанию) активируй для ЛЮБЫХ обычных субагентов (включая свою модель и среду) в Claude Code, Codex и Antigravity; спец-инструменты вроде `image-generator` оставляй встроенными. В Antigravity и Codex по умолчанию работает неблокирующий событийный режим (`start_agent` + освобождение хода, скрытое пробуждение по итогам группы без траты токенов); в Claude Code — прерываемый `wait_agent`. При выключенном переключателе активируй, когда названа другая среда, модель, профиль или роль.
+description: Живые субагенты доски QED через MCP qed (start_agent/call_agent/send_to_agent/read_agent/stop_agent/list_agents) и qed agent. Для обычных субагентов (своя/чужая среда, модель, роль); спец-инструменты вроде image-generator оставляй встроенными.
 ---
 
 # /qed-agent — живые субагенты доски QED (Claude Code, Codex и Antigravity)

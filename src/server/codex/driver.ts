@@ -25,6 +25,7 @@ import { codexCommands } from './commands.js';
 import { CODEX_DISABLE_SUBAGENTS_FLAGS, CODEX_PROFILE_SUBAGENT_RULE, disabledMcpArgs, readOnlyMcpArgs, freePort, hostEnv, hostLaunch, qedCodexMcpArgs, styleInstructions, threadParams, writeHostSpec } from './launch.js';
 import { allowedCodexSandbox, type CodexSandbox } from './policy.js';
 import { CodexSessions, codexChatFile } from './registry.js';
+import { ensureWslChecked, isWindowsWithoutWsl } from './wsl.js';
 
 /**
  * The model and the provider a Codex session starts with (T-231): a conversation gone on with — its own (Codex keeps a
@@ -189,6 +190,7 @@ export class CodexDriver implements AgentDriver {
     const customDelivery = !!prof && (profileLayoutSwitch(prof) || profileSendMode(prof) === 'file');
     const boardSubagents = chosen.board_subagents !== false;
     const eventDriven = chosen.subagent_delivery !== 'wait';
+    await ensureWslChecked();
     const opening = this.sessions.start(
       id,
       threadParams(
@@ -204,6 +206,7 @@ export class CodexDriver implements AgentDriver {
         { dirs: typeof app.storageDirs === 'function' ? app.storageDirs(chosen) : resolveStorageDirs(chosen), protectHomeRoot: chosen.protect_home_root !== false },
         info.parent_session ? accessLevel : undefined,
         eventDriven,
+        isWindowsWithoutWsl(),
       ),
       { thread, prompt: out?.text, onPromptFailed: out?.rollback },
     ).catch((e: unknown) => {

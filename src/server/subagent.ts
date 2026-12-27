@@ -66,6 +66,7 @@ import {
   type SubagentPermission,
   type SubagentPhase,
   type SubagentProgram,
+  type SubagentStallWarning,
   type SubagentStartResponse,
   type SubagentStatus,
   type SubagentWaitResponse,
@@ -127,6 +128,7 @@ import {
   type EnqueueMailboxEventInput,
   type MarkChildDeliveredOptions,
 } from './subagent-mailbox.js';
+import { SubagentLoopTracker } from './subagent-loop.js';
 
 /** Default long-poll slice for `GET /api/sessions/subagent/:id/wait` (ms). */
 export const WAIT_SLICE_DEFAULT_MS = 25_000;
@@ -426,6 +428,7 @@ export interface SubagentReadResult {
   usage?: ChatUsage;
   error?: string;
   pending_question?: { kind: 'question' | 'blocker'; message: string; at: string };
+  stall_warning?: SubagentStallWarning;
   files?: ChatFile[];
   total_chars: number;
   offset: number;
@@ -550,6 +553,8 @@ interface SubagentRun {
   queuedSteers: string[];
   /** T-390: completed turn-end outcome deferred while `pendingSteers > 0` */
   deferredTurnEnd?: DeferredChildTurnEnd;
+  /** T-410: active soft loop / no-progress warning (cleared on genuine progress or turn boundary) */
+  stallWarning?: SubagentStallWarning;
 }
 
 /** A call by a role (T-293): what its line in `~/.qed/roles-log.jsonl` says. */
@@ -973,6 +978,7 @@ export class SubagentManager {
   private readonly opening = new Set<Promise<void>>();
   private readonly store: SubagentStore;
   readonly mailbox: SubagentMailbox;
+  private readonly loopTracker = new SubagentLoopTracker();
   private readonly parentWaves = new Map<string, { id: string; seq: number; sealed: boolean }>();
   private readonly wakeTimers = new Map<string, { timer: NodeJS.Timeout; urgent: boolean }>();
   private readonly deliveringParents = new Set<string>();
@@ -1523,6 +1529,7 @@ export class SubagentManager {
       ...(wait.usage ? { usage: wait.usage } : {}),
       ...(wait.error ? { error: wait.error } : {}),
       ...(wait.pending_question ? { pending_question: wait.pending_question } : {}),
+      ...(wait.stall_warning ? { stall_warning: wait.stall_warning } : {}),
       ...(wait.files?.length ? { files: wait.files } : {}),
       total_chars: full.length,
       offset,
@@ -2306,6 +2313,8 @@ export class SubagentManager {
       delete run.deferredTurnEnd;
       delete run.pendingQuestion;
       delete run.pendingFinalAnswer;
+      delete run.stallWarning;
+      this.loopTracker.reset(run.id);
       if (run.status !== 'running' || run.phase !== 'running') {
         const wasEnded = run.status !== 'running';
         run.status = 'running';
@@ -2548,6 +2557,7 @@ export class SubagentManager {
     }
     this.parentWaves.delete(id);
     this.wakeRetryAttempts.delete(id);
+    this.loopTracker.reset(id);
     const run = this.runs.get(id);
     if (run) {
       this.clearRunTimers(run);
@@ -2558,6 +2568,7 @@ export class SubagentManager {
     for (const [cid, r] of [...this.runs]) {
       if (r.parent !== id) continue;
       removedChild = true;
+      this.loopTracker.reset(cid);
       this.clearRunTimers(r);
       r.stoppedByParent = true;
       if (isActiveSubagentStatus(r.status)) this.finishRun(r, 'stopped', '', 'родительская сессия закрыта');
@@ -2580,6 +2591,7 @@ export class SubagentManager {
     this.deliveredInMemory.clear();
     this.deliveringParents.clear();
     this.wakeRetryAttempts.clear();
+    this.loopTracker.clearAll();
     for (const run of this.runs.values()) {
       this.clearRunTimers(run);
       run.stopSeq++;
@@ -2949,6 +2961,8 @@ export class SubagentManager {
       choice = picked;
     }
 
+    const reqAccess = subagentAccessFromMode(req.mode);
+    const isRestricted = reqAccess !== 'full';
     let profile: ModelProfile | null = choice?.profile ?? null;
     if (!choice) {
       if (live) {
@@ -2960,12 +2974,11 @@ export class SubagentManager {
         if (prevProf && profileAgent(prevProf) === 'claude') {
           profile = prevProf;
         } else if (parentProf && profileAgent(parentProf) === 'claude') {
-          profile = parentProf;
-        } else if (!prev) {
-          const defProfileId = readSettings(settingsFile).chat_profile;
-          const found = defProfileId ? this.app.providers.findProfile(defProfileId) : null;
-          if (found && profileAgent(found) === 'claude') profile = found;
+          // T-410: restricted technical subagents (read-only/sandbox, e.g. review/audit) do not pull a parent profile
+          // without explicit model/profile selection; normal same-engine children still inherit parent profile (T-367).
+          if (!isRestricted) profile = parentProf;
         }
+        // T-410: never fall back to board default `chat_profile` for child subagents without explicit model/profile.
       }
     }
 
@@ -3320,6 +3333,8 @@ export class SubagentManager {
       delete run.pendingQuestion;
       delete run.pendingFinalAnswer;
       delete run.stoppedByParent;
+      delete run.stallWarning;
+      this.loopTracker.reset(run.id);
       run.pendingSteers = 0;
       run.queuedSteers.length = 0;
       if (req.desc) {
@@ -3649,32 +3664,22 @@ export class SubagentManager {
         if (!modelLabelText) modelLabelText = prev.codex_model;
       }
     } else {
+      const isRestricted = subagentAccessFromMode(req.mode) !== 'full';
       const parentProf = !req.role ? this.parentProfileOf(parentInfo) : null;
-      if (parentProf && profileAgent(parentProf) === 'codex' && !this.app.codexChoiceProblem(parentProf.model, parentProf.provider ?? null)) {
+      if (!isRestricted && parentProf && profileAgent(parentProf) === 'codex' && !this.app.codexChoiceProblem(parentProf.model, parentProf.provider ?? null)) {
         prof = parentProf;
         inheritedParent = true;
         info.profile = prof.id;
         info.codex_model = prof.model;
         if (prof.provider) info.codex_provider = prof.provider;
         modelLabelText = prof.name;
-      } else if (!req.role && subagentProgramOf(parentInfo) === 'codex' && parentInfo.codex_model && !this.app.codexChoiceProblem(parentInfo.codex_model, parentInfo.codex_provider ?? null)) {
+      } else if (!req.role && !(isRestricted && req.no_prompt) && subagentProgramOf(parentInfo) === 'codex' && parentInfo.codex_model && !this.app.codexChoiceProblem(parentInfo.codex_model, parentInfo.codex_provider ?? null)) {
         inheritedParent = true;
         info.codex_model = parentInfo.codex_model;
         if (parentInfo.codex_provider) info.codex_provider = parentInfo.codex_provider;
         modelLabelText = parentInfo.codex_model;
-      } else {
-        const defId = readSettings(settingsFile).codex_profile;
-        if (defId) {
-          const defProf = readProfiles(settingsFile).find((p) => p.id === defId && profileAgent(p) === 'codex') ?? null;
-          if (defProf && !this.app.codexChoiceProblem(defProf.model, defProf.provider ?? null)) {
-            prof = defProf;
-            info.profile = prof.id;
-            info.codex_model = prof.model;
-            if (prof.provider) info.codex_provider = prof.provider;
-            modelLabelText = prof.name;
-          }
-        }
       }
+      // T-410: never fall back to board default `codex_profile` for technical child subagents without explicit model/profile.
     }
     if (req.effort) {
       const effModel = info.codex_model || readSettings(settingsFile).codex_model || list.find((m) => !m.provider && m.is_default)?.value;
@@ -3809,46 +3814,31 @@ export class SubagentManager {
         if (!modelLabelText) modelLabelText = prev.agy_model;
       }
     } else {
+      const isRestricted = subagentAccessFromMode(req.mode) !== 'full';
       const parentProf = !req.role ? this.parentProfileOf(parentInfo) : null;
-      let inheritedParentModel = false;
-      if (parentProf && profileAgent(parentProf) === 'antigravity') {
+      if (!isRestricted && parentProf && profileAgent(parentProf) === 'antigravity') {
         const prov = parentProf.provider ?? null;
         const split = !prov ? splitAgyLevel(parentProf.model) : null;
         const modelId = split ? split.base : parentProf.model;
         const eff = isAgyEffort(parentProf.level) ? parentProf.level : split?.level ?? parentInfo.agy_effort;
         if (!this.app.agyChoiceProblem(modelId, prov, null)) {
           prof = parentProf;
-          inheritedParentModel = true;
           info.profile = prof.id;
           info.agy_model = modelId;
           if (prov) info.agy_provider = prov;
           if (eff) implicitEffort = eff;
           modelLabelText = prof.name;
         }
-      } else if (!req.role && subagentProgramOf(parentInfo) === 'antigravity' && parentInfo.agy_model) {
+      } else if (!req.role && !(isRestricted && req.no_prompt) && subagentProgramOf(parentInfo) === 'antigravity' && parentInfo.agy_model) {
         const prov = parentInfo.agy_provider ?? null;
         if (!this.app.agyChoiceProblem(parentInfo.agy_model, prov, null)) {
-          inheritedParentModel = true;
           info.agy_model = parentInfo.agy_model;
           if (prov) info.agy_provider = prov;
           if (parentInfo.agy_effort) implicitEffort = parentInfo.agy_effort;
           modelLabelText = parentInfo.agy_model;
         }
       }
-      if (!prof && !inheritedParentModel) {
-        const defId = readSettings(settingsFile).agy_profile;
-        if (defId) {
-          const defProf = readProfiles(settingsFile).find((p) => p.id === defId && profileAgent(p) === 'antigravity') ?? null;
-          if (defProf && !this.app.agyChoiceProblem(defProf.model, defProf.provider ?? null, null)) {
-            prof = defProf;
-            info.profile = prof.id;
-            info.agy_model = prof.model;
-            if (prof.provider) info.agy_provider = prof.provider;
-            if (isAgyEffort(prof.level)) implicitEffort = prof.level;
-            modelLabelText = prof.name;
-          }
-        }
-      }
+      // T-410: never fall back to board default `agy_profile` for technical child subagents without explicit model/profile.
     }
 
     if (req.effort !== undefined) {
@@ -4105,6 +4095,8 @@ export class SubagentManager {
       settled = true;
       run.pendingSteers = Math.max(0, run.pendingSteers - 1);
       if (confirmed) {
+        delete run.stallWarning;
+        this.loopTracker.reset(run.id);
         if (run.deferredTurnEnd) {
           delete run.deferredTurnEnd;
           run.turnItemFloor = this.app.chat.items(run.id).length;
@@ -4762,6 +4754,8 @@ export class SubagentManager {
     delete run.pendingFinalAnswer;
     delete run.needsChildSynthesis;
     delete run.wakeExhaustedError;
+    delete run.stallWarning;
+    this.loopTracker.reset(run.id);
     run.pendingSteers = 0;
     run.queuedSteers.length = 0;
     run.stopSeq++;
@@ -4853,13 +4847,49 @@ export class SubagentManager {
     const { steps, last } = lastStepOf(items);
     const snap = this.app.chat.snapshot(sessionId);
     const model = snap?.model;
-    if (steps === run.steps && last === run.last && (!model || model === run.modelLabel)) return;
-    run.steps = steps;
-    if (last !== undefined) run.last = last;
-    if (model && (!run.modelLabel || run.modelLabel === 'Claude Code' || run.modelLabel === 'Codex' || run.modelLabel === 'Antigravity')) {
-      run.modelLabel = model;
+    const changedMeta = !(steps === run.steps && last === run.last && (!model || model === run.modelLabel));
+    if (changedMeta) {
+      run.steps = steps;
+      if (last !== undefined) run.last = last;
+      if (model && (!run.modelLabel || run.modelLabel === 'Claude Code' || run.modelLabel === 'Codex' || run.modelLabel === 'Antigravity')) {
+        run.modelLabel = model;
+      }
+      this.syncParent(run);
     }
-    this.syncParent(run);
+    if (run.status === 'running' && run.phase === 'running' && !this.closing) {
+      const check = this.loopTracker.evaluate(run.id, run.turnGen, items, run.turnItemFloor);
+      if (check.cleared) {
+        delete run.stallWarning;
+      } else if (check.emit) {
+        const { detection, warning } = check.emit;
+        run.stallWarning = warning;
+        this.app.log(`субагент ${run.id} («${shorten(run.description, 40)}»): мягкое предупреждение о зацикливании — ${detection.detail}`);
+        if (this.isEventDrivenParent(run.parent) && run.wakePolicy !== 'manual') {
+          try {
+            this.mailbox.enqueue({
+              idempotencyKey: `${run.id}:t${run.turnGen}:stall:${detection.key}:${detection.completedTools}`,
+              parentId: run.parent,
+              childId: run.id,
+              waveId: run.waveId,
+              turnGen: run.turnGen,
+              kind: 'stall_warning',
+              childDesc: run.description,
+              childAgent: run.agent,
+              childModel: run.modelLabel,
+              fullText: `Возможный цикл без прогресса: ${detection.detail}.`,
+              steps: run.steps,
+              wakePolicy: run.wakePolicy,
+              urgent: true,
+            });
+            this.scheduleWake(run.parent);
+          } catch {
+            /* logged by mailbox; non-fatal soft warning */
+          }
+        }
+      } else if (check.active) {
+        run.stallWarning = check.active;
+      }
+    }
   }
 
   private buildChatAgent(run: SubagentRun): ChatAgent {
@@ -5000,6 +5030,7 @@ export class SubagentManager {
       ...(run.phase === 'waiting_parent' && run.pendingQuestion
         ? { pending_question: { kind: run.pendingQuestion.kind, message: run.pendingQuestion.message, at: run.pendingQuestion.at } }
         : {}),
+      ...(run.status === 'running' && run.stallWarning ? { stall_warning: run.stallWarning } : {}),
     };
   }
 }

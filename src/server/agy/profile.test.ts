@@ -18,9 +18,11 @@ import {
   prepareServerProfile,
   prepareSubagentProfile,
   prepareTerminalHome,
+  pruneDisabledAgySkills,
   pruneSubagentProfiles,
   requireReadOnlyHooks,
   restoreMcpHomeEnv,
+  skillBody,
 } from './profile.js';
 
 describe('Antigravity profile serialization, cache and subagent isolation (T-275)', () => {
@@ -581,4 +583,60 @@ describe('Antigravity profile serialization, cache and subagent isolation (T-275
     ]);
     expect(res.map((r) => r.decision)).toEqual(['allow', 'allow', 'deny', 'deny', 'deny', 'deny', 'deny', 'deny']);
   }, 45_000);
+
+  it('T-410: FULL.md omits duplicated YAML frontmatter, pruneDisabledAgySkills removes disabled optional skills immediately, and subagents omit main-chat QED skills', async () => {
+    const cwd = path.join(tmp, 'proj-t410');
+    fs.mkdirSync(cwd, { recursive: true });
+    // Owner has one custom skill that must remain available to subagents
+    fs.mkdirSync(path.join(ownerGemini, 'config', 'skills', 'owner-helper'), { recursive: true });
+    fs.writeFileSync(path.join(ownerGemini, 'config', 'skills', 'owner-helper', 'SKILL.md'), '---\nname: owner-helper\ndescription: Custom helper\n---\n# Helper\n');
+
+    const shipped = path.join(PACKAGE_ROOT, 'skills');
+    const mainRes = prepareMainProfile({ cwd, ownerGemini, qedSkills: shipped, env, force: true });
+    expect(mainRes.skills).toContain('qed-done');
+    expect(mainRes.skills).toContain('qed-task');
+    expect(mainRes.skills).toContain('qed-visual');
+
+    // 1. qed-done (>24 KiB) creates SKILL.md stub + FULL.md WITHOUT duplicated YAML frontmatter
+    const doneDir = path.join(agyMainConfig(env), 'skills', 'qed-done');
+    const doneStub = fs.readFileSync(path.join(doneDir, 'SKILL.md'), 'utf8');
+    const doneFull = fs.readFileSync(path.join(doneDir, 'FULL.md'), 'utf8');
+    expect(doneStub).toContain('description:');
+    expect(doneStub).toContain('FULL.md');
+    expect(doneFull.startsWith('---')).toBe(false);
+    expect(doneFull).not.toMatch(/^description:/m);
+    expect(doneFull).toContain('qed done');
+    // Companion split files copied alongside qed-done and qed-task
+    expect(fs.existsSync(path.join(doneDir, 'analysis.md'))).toBe(true);
+    expect(fs.existsSync(path.join(doneDir, 'examples.md'))).toBe(true);
+    // qed-task (<=24 KiB after split) has no FULL.md wrapper
+    const taskDir = path.join(agyMainConfig(env), 'skills', 'qed-task');
+    expect(fs.existsSync(path.join(taskDir, 'FULL.md'))).toBe(false);
+    expect(fs.existsSync(path.join(taskDir, 'create.md'))).toBe(true);
+    expect(fs.existsSync(path.join(taskDir, 'analysis.md'))).toBe(true);
+    expect(fs.existsSync(path.join(taskDir, 'memory.md'))).toBe(true);
+
+    // Pure skillBody helper strips leading frontmatter and preserves body verbatim
+    expect(skillBody('---\nname: x\ndescription: y\n---\n# Title\nBody\n')).toBe('# Title\nBody\n');
+    expect(skillBody('# No frontmatter\n')).toBe('# No frontmatter\n');
+
+    // 2. Child subagent profile omits main-chat QED skills (qed-task, qed-done, qed-visual, etc.) while keeping qed-agent & owner skills
+    const sub = await prepareSubagentProfile('sub-t410', { cwd, ownerGemini, qedSkills: shipped, env });
+    const subSkillsDir = path.join(sub.geminiDir, 'config', 'skills');
+    expect(fs.existsSync(path.join(subSkillsDir, 'qed-agent', 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(subSkillsDir, 'owner-helper', 'SKILL.md'))).toBe(true);
+    for (const omitted of ['qed-task', 'qed-done', 'qed-review', 'qed-release', 'qed-later', 'qed-notify', 'qed-device', 'qed-visual']) {
+      expect(fs.existsSync(path.join(subSkillsDir, omitted)), omitted).toBe(false);
+    }
+    // Main profile still retains all QED skills
+    expect(fs.existsSync(path.join(agyMainConfig(env), 'skills', 'qed-task', 'SKILL.md'))).toBe(true);
+
+    // 3. pruneDisabledAgySkills removes disabled optional skills immediately without touching core/owner skills
+    const removed = pruneDisabledAgySkills(['qed-visual', 'qed-task' as never], env);
+    expect(removed).toContain('qed-visual');
+    expect(removed).not.toContain('qed-task');
+    expect(fs.existsSync(path.join(agyMainConfig(env), 'skills', 'qed-visual'))).toBe(false);
+    expect(fs.existsSync(path.join(agyMainConfig(env), 'skills', 'qed-task', 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(agyMainConfig(env), 'skills', 'owner-helper', 'SKILL.md'))).toBe(true);
+  });
 });

@@ -1209,6 +1209,11 @@ export class QedMcpBridge {
       );
       lines.push(`Ответь через send_to_agent(session_id="${res.session_id}", message="...") или останови через stop_agent.`);
     }
+    if (res.stall_warning) {
+      lines.push(
+        `Предупреждение о зацикливании (субагент не остановлен): ${res.stall_warning.detail}. При необходимости направь через send_to_agent(session_id="${res.session_id}", message="...") или останови через stop_agent.`,
+      );
+    }
     if (res.text) {
       lines.push('', res.text);
       if (res.has_more) {
@@ -1550,9 +1555,13 @@ export class QedMcpBridge {
     if (last.status === 'running') {
       const live = resolvedParent ? this.app.chat.liveAgentOf(resolvedParent, last.session_id) : undefined;
       const progress = live ? `шагов: ${live.steps}${live.last ? `, последний шаг: ${live.last}` : ''}` : '';
+      const stallLine = last.stall_warning
+        ? `Предупреждение о зацикливании (субагент продолжает работу): ${last.stall_warning.detail}. При необходимости направь через send_to_agent(session_id="${last.session_id}", message="...") или останови через stop_agent.`
+        : '';
       return okTool(
         [
           `Субагент ещё работает (${meta}${progress ? ` · ${progress}` : ''}).`,
+          stallLine,
           eventDriven && !continueHint
             ? `Не вызывай блокирующий wait_agent — освободи ход, и QED сам разбудит тебя скрытым уведомлением, когда субагент закончит работу.`
             : continueHint

@@ -18,7 +18,7 @@
     "!dist/**/*.map",
     "!dist/**/*.test.js",
     "!dist/**/*testkit.js",
-    "skills/*/SKILL.md",
+    "skills/*/*.md",
     "skills/*/templates/*.html",
     "output-styles/*.md",
     "src/skills/launcher/QED.cs",

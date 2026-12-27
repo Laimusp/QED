@@ -5,7 +5,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { END_REASON_CHAT_CLOSED, END_REASON_IDLE, END_REASON_KILLED, END_REASON_SHUTDOWN, END_REASON_TASK_CLOSED } from '../shared/api.js';
+import { END_REASON_CHAT_CLOSED, END_REASON_IDLE, END_REASON_KILLED, END_REASON_SHUTDOWN, END_REASON_TASK_CLOSED, LARGE_OUTPUT_READ_RULE } from '../shared/api.js';
 import { DONE_MARKER_RE, LIMITS, claimsDone, nowIso, type Task } from '../shared/schema.js';
 import { TASK_FIELD_LABEL } from '../shared/labels.js';
 import { addTaskImages, ensureLooseRoot, isLooseRoot, listRecords, listTasks, newTask, readRecord, readSession, readTask, sessionPath, setTaskStatus, writeRecord, writeSession, writeTask } from '../shared/store.js';
@@ -100,7 +100,7 @@ describe('hook session-start', () => {
     expect(ctx).toContain('# Карточка T-002');
     expect(ctx).toContain('название: Кэш ответов API\nвид: реализация\nстатус: в работе\n');
     expect(ctx).not.toContain('Вид «анализ»'); // the rule of an analysis only on an analysis card
-    expect(ctx).toContain(`слияние ветки: —\n${consentRule('task')}\n${ASK_RULE}\n${FILE_RULE}\n${storageRule(storageContextOf(hookEnv))}\n\n## Задача\n`); // the consent, «Тебе:», «приложи в чат» and storage rules on every card
+    expect(ctx).toContain(`слияние ветки: —\n${consentRule('task')}\n${ASK_RULE}\n${FILE_RULE}\n${storageRule(storageContextOf(hookEnv))}\n${LARGE_OUTPUT_READ_RULE}\n\n## Задача\n`); // the consent, «Тебе:», «приложи в чат», storage and large-output rules on every card
     expect(ctx).toContain('решения: D-2026-10-18-T002 «Map с TTL внутри процесса вместо Redis»');
     expect(ctx).toContain('## Задача');
     // the old English line of the fixture card is shown in the new form, with the title and its reason
@@ -150,12 +150,14 @@ describe('hook session-start', () => {
       ASK_RULE,
       FILE_RULE,
       expectedStorage,
+      LARGE_OUTPUT_READ_RULE,
     ]);
     expect(OUTSIDE_TASKS_RULE).toContain('qed log "');
     expect(claimsDone(OUTSIDE_TASKS_RULE)).toBe(false);
     expect(claimsDone(ASK_RULE)).toBe(false);
     expect(claimsDone(FILE_RULE)).toBe(false);
     expect(claimsDone(expectedStorage)).toBe(false);
+    expect(claimsDone(LARGE_OUTPUT_READ_RULE)).toBe(false);
     expect(expectedStorage).toContain('reports');
     expect(expectedStorage).toContain('scratch');
     expect(expectedStorage).toContain('≥ 3 связанных файлов');
@@ -240,6 +242,7 @@ describe('hook session-start', () => {
       ASK_RULE,
       FILE_RULE,
       expectedStorage,
+      LARGE_OUTPUT_READ_RULE,
     ]);
     // T-225: a project's task is made and opened with --repo, its work goes on in its own session
     expect(LOOSE_TASK_RULE).toContain('qed new --repo <папка проекта>, затем qed open T-NNN --repo <папка проекта>');
@@ -279,14 +282,22 @@ describe('hook session-start', () => {
     expect(task).not.toContain('вид «анализ»');
     expect(both).toContain('вид «анализ» — по одному');
     expect(both).toContain('вид «реализация» — обычно ни одного');
-    // the skill sections the rules send Claude to are there
-    const skill = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../skills/qed-task/SKILL.md'), 'utf8');
+    // the skill sections the rules send Claude to are there (including split companion files, T-410)
+    const taskSkillDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../skills/qed-task');
+    const skill = fs.readFileSync(path.join(taskSkillDir, 'SKILL.md'), 'utf8');
+    const createDoc = fs.readFileSync(path.join(taskSkillDir, 'create.md'), 'utf8');
+    const analysisDoc = fs.readFileSync(path.join(taskSkillDir, 'analysis.md'), 'utf8');
+    const memoryDoc = fs.readFileSync(path.join(taskSkillDir, 'memory.md'), 'utf8');
     expect(skill).toContain(`\n## ${/«([^»]+)»\)\.$/.exec(both)![1]} — `);
-    expect(skill).toContain('\n## Как заводить задачи\n');
+    expect(skill).toContain('create.md');
+    expect(skill).toContain('analysis.md');
+    expect(skill).toContain('memory.md');
+    expect(createDoc).toContain('## Как заводить задачи\n');
+    expect(memoryDoc).toContain('## Спор с прошлым решением\n');
     // T-276: quiet start in «СДВГ» and showing the plan before «Тебе: заводим?»
     expect(skill).toContain('В стиле «СДВГ» (тихий старт)');
     expect(skill).toContain('6-строчную анкету ниже не писать');
-    expect(skill).toContain('перед «Тебе: заводим?» дай саму суть решения в 2–4 пунктах по строке до 15 слов');
+    expect(analysisDoc).toContain('перед «Тебе: заводим?» дай саму суть решения в 2–4 пунктах по строке до 15 слов');
   });
 
   it('appends the session id to the card once', async () => {
@@ -413,7 +424,7 @@ describe('hook: the task kind, an analysis, what the task builds on (T-025)', ()
     expect(ctx).toContain('название: Кэш ответов API\nвид: анализ\nстатус: в работе\n');
     expect(ctx).toContain(
       'слияние ветки: —\nВид «анализ»: код проекта не меняют; выводы — сразу в .qed/analysis/T-002.md, первым разделом «## Суть»; ' +
-        `в конце — предложить задачи реализации и завести их после согласия пользователя (навык qed-task, «Как заводить задачи»).\n${consentRule('analysis')}\n${ASK_RULE}\n${FILE_RULE}\n${storageRule(storageContextOf(hookEnv))}\n\n## Задача\n`,
+        `в конце — предложить задачи реализации и завести их после согласия пользователя (навык qed-task, «Как заводить задачи»).\n${consentRule('analysis')}\n${ASK_RULE}\n${FILE_RULE}\n${storageRule(storageContextOf(hookEnv))}\n${LARGE_OUTPUT_READ_RULE}\n\n## Задача\n`,
     );
     expect(ctx).toContain('## Заметки\n\n# Разбор .qed/analysis/T-002.md — Суть\n- **Выбор:** кэш в памяти процесса\n- второй вывод\n\n# Может касаться задачи');
     expect(ctx).not.toContain('этого в контексте нет');
@@ -510,7 +521,7 @@ describe('hook: the task kind, an analysis, what the task builds on (T-025)', ()
     const root = fixtureRepo();
     analysisRecord(root, 'D-2026-10-20-T001');
     const t = readTask(root, 'T-002');
-    const notes = Array.from({ length: 87 }, (_, i) => `23.10.2026 12:${String(i % 60).padStart(2, '0')} — заметка номер ${i + 1} о ходе работы над кэшем`).join('\n\n');
+    const notes = Array.from({ length: 85 }, (_, i) => `23.10.2026 12:${String(i % 60).padStart(2, '0')} — заметка номер ${i + 1} о ходе работы над кэшем`).join('\n\n');
     writeTask(root, { ...t, builds_on: [{ decision: 'D-2026-10-20-T001', reason: 'формат уже выбран' }], body: t.body.replace('## Заметки\n', `## Заметки\n${notes}\n`) });
     const titleOf = titleLookup(listTasks(root), listRecords(root));
     const whole = renderCard(readTask(root, 'T-002'), titleOf);
@@ -525,7 +536,7 @@ describe('hook: the task kind, an analysis, what the task builds on (T-025)', ()
     // the notes: their start, cut from the end with « …»
     expect(ctx).toContain('## Заметки\n23.10.2026 12:00 — заметка номер 1 о ходе работы над кэшем\n');
     const lastNote = (c: string): number => Math.max(...[...c.matchAll(/заметка номер (\d+) /g)].map((m) => Number(m[1])));
-    expect(lastNote(ctx)).toBeLessThan(87);
+    expect(lastNote(ctx)).toBeLessThan(85);
     expect(ctx).toMatch(/над кэшем …\n\n# Опоры — записи, на которые задача опирается\n/);
     // the footing — whole, and the candidate after it
     expect(ctx).toContain('  почему опирается: формат уже выбран\n  запись: .qed/decisions/D-2026-10-20-T001.md · разбор: .qed/analysis/T-001.md\n');
@@ -1929,13 +1940,17 @@ describe('hook: live child subagent isolation (T-274)', () => {
     expect(readAnswer(root, SID)).toBeNull();
   });
 
-  it('QED_SUBAGENT=1: session-start prints no context, writes no session file or card link, and still reports state to the server', async () => {
+  it('QED_SUBAGENT=1: session-start emits only LARGE_OUTPUT_READ_RULE (no card/records), writes no session file or card link, and still reports state to the server', async () => {
     const root = fixtureRepo();
     const beforeCard = readTask(root, 'T-002');
     const bodies = await withHookServer(async (port) => {
       const e = env({ QED_PORT: String(port), QED_SESSION: SID, QED_SUBAGENT: '1', QED_SUBAGENT_DEPTH: '1' });
       const r = await runHook('session-start', hookPayload('session-start', { cwd: root, session_id: SID }), e);
-      expect(r).toEqual({ stdout: '', stderr: '' });
+      expect(r.stderr).toBe('');
+      expect(JSON.parse(r.stdout).hookSpecificOutput).toEqual({
+        hookEventName: 'SessionStart',
+        additionalContext: LARGE_OUTPUT_READ_RULE,
+      });
     });
     expect(readSession(root, SID)).toBeNull();
     expect(readTask(root, 'T-002').sessions).toEqual(beforeCard.sessions);

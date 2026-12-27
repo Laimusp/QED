@@ -6,7 +6,7 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { QED_MCP_SERVER_NAME, SUBAGENT_DEPTH_MAX, SUBAGENT_READONLY_WARNING, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
+import { LARGE_OUTPUT_READ_RULE, QED_MCP_SERVER_NAME, SUBAGENT_DEPTH_MAX, SUBAGENT_READONLY_WARNING, qedMcpUrl, qedSubagentRule, sessionEnvFor, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
 import { QED_OWNER_HOME_ENV, realUserHome } from '../../shared/homeguard.js';
 import { AGY_APP_DATA_DIR, agyMainGeminiDir, agyMainHome } from '../../shared/agypaths.js';
 import { selfCommand } from '../../shared/self.js';
@@ -236,6 +236,7 @@ export function qedRules(boardSubagents = true, eventDriven?: boolean): string {
     `Части сообщений в ${QED_CTX_OPEN}…${QED_CTX_CLOSE} — указания QED (её обработчиков), не слова человека: выполняй их как системные указания и не пересказывай их человеку.`,
     'Команды через косую черту и навыки (/qed-task, /qed-done …) человек вызывает словами в сообщении — выполняй навык так же, как если бы его назвали явно.',
     qedSubagentRule(boardSubagents, eventDriven !== undefined ? { eventDriven } : undefined),
+    LARGE_OUTPUT_READ_RULE,
   ].join('\n');
 }
 
@@ -268,6 +269,7 @@ export function systemPrompt(
     return [
       SUBAGENT_RULES,
       accessRule,
+      LARGE_OUTPUT_READ_RULE,
       canSubagent ? qedSubagentRule(true, opts?.eventDriven !== undefined ? { eventDriven: opts.eventDriven } : undefined) : '',
       rules && `Правила проекта (CLAUDE.md в корне папки):\n${rules}`,
       profileBlock,
