@@ -12,8 +12,11 @@ import type { ChatToolItem } from '../../shared/api.js';
 import {
   AttachmentStore,
   MCP_ATTACH_FILE_TOOL,
+  codexGeneratedImageDirs,
   extractAttachmentGrantId,
   formatAttachmentMarker,
+  isAllowedCodexGeneratedImagePath,
+  isCodexGeneratedImageExt,
   isForbiddenFilePath,
   newGrantId,
   resolveAttachPath,
@@ -320,5 +323,134 @@ describe('explicit attachment path security (T-350)', () => {
     ]);
     expect(store3.findGrantForFile('sess-A', target, 'item-1')?.file.realPath).toBe(real);
     expect(store3.findGrantForFile('sess-A', target, 'item-other')).toBeUndefined();
+  });
+
+  it('allows Codex generated raster images ONLY with allowedCodexGeneratedImageDirs while keeping all other ~/.codex and $CODEX_HOME files blocked (T-407)', () => {
+    const defaultGenDir = path.join(home, '.codex', 'generated_images', 'thr-default');
+    const customCodexHome = path.join(tmp, 'custom-codex-home');
+    const customGenDir = path.join(customCodexHome, 'generated_images', 'thr-custom');
+    const siblingGenDir = path.join(home, '.codex', 'generated_images_evil');
+    const customSessionsDir = path.join(customCodexHome, 'sessions', '2026', '12', '27');
+    for (const d of [defaultGenDir, customGenDir, siblingGenDir, customSessionsDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+
+    const defaultPng = path.join(defaultGenDir, 'exec-1.png');
+    const defaultWebp = path.join(defaultGenDir, 'exec-2.WEBP');
+    const customJpg = path.join(customGenDir, 'exec-3.jpg');
+    const rootGenPng = path.join(customCodexHome, 'generated_images', 'direct.png');
+    const siblingPng = path.join(siblingGenDir, 'sneaky.png');
+    const outsidePng = path.join(home, '.codex', 'outside.png');
+    const customOutsidePng = path.join(customCodexHome, 'outside.png');
+    const customAuth = path.join(customCodexHome, 'auth.json');
+    const customConfig = path.join(customCodexHome, 'config.toml');
+    const customIndex = path.join(customCodexHome, 'session_index.jsonl');
+    const customRollout = path.join(customSessionsDir, 'rollout-1.jsonl');
+    const genSvg = path.join(defaultGenDir, 'evil.svg');
+    const genTxt = path.join(defaultGenDir, 'notes.txt');
+    const genJson = path.join(defaultGenDir, 'auth.json');
+    const genKey = path.join(defaultGenDir, 'id_ed25519');
+    const fakePngDir = path.join(defaultGenDir, 'folder.png');
+
+    for (const f of [defaultPng, defaultWebp, customJpg, rootGenPng, siblingPng, outsidePng, customOutsidePng]) {
+      fs.writeFileSync(f, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    }
+    fs.writeFileSync(customAuth, '{"token":"secret"}');
+    fs.writeFileSync(customConfig, 'model = "gpt-5"');
+    fs.writeFileSync(customIndex, '{}');
+    fs.writeFileSync(customRollout, '{}');
+    fs.writeFileSync(genSvg, '<svg onload="alert(1)"/>');
+    fs.writeFileSync(genTxt, 'secret');
+    fs.writeFileSync(genJson, '{}');
+    fs.writeFileSync(genKey, 'PRIVATE KEY');
+    fs.mkdirSync(fakePngDir, { recursive: true });
+
+    const env = { CODEX_HOME: customCodexHome };
+    const defaultCtx = ctx({ env });
+    const genDirs = codexGeneratedImageDirs(home, env);
+    const allowedCtx = ctx({ env, allowedCodexGeneratedImageDirs: genDirs });
+
+    // Extension helper only allows raster image extensions
+    expect(isCodexGeneratedImageExt(defaultPng)).toBe(true);
+    expect(isCodexGeneratedImageExt(defaultWebp)).toBe(true);
+    expect(isCodexGeneratedImageExt(customJpg)).toBe(true);
+    expect(isCodexGeneratedImageExt(genSvg)).toBe(false);
+    expect(isCodexGeneratedImageExt(genTxt)).toBe(false);
+    expect(isCodexGeneratedImageExt(customAuth)).toBe(false);
+
+    // Without allowedCodexGeneratedImageDirs (attach_file, text mentions, other tools): ALL generated_images stay blocked
+    for (const f of [defaultPng, customJpg, rootGenPng]) {
+      expect(validateAttachPath(f, defaultCtx)).toMatchObject({ ok: false, code: 'forbidden' });
+      expect(verifyServingPath(f, defaultCtx)).toMatchObject({ ok: false, kind: 'denied' });
+    }
+
+    // With allowedCodexGeneratedImageDirs: raster images strictly inside ~/.codex/generated_images and $CODEX_HOME/generated_images pass
+    for (const f of [defaultPng, defaultWebp, customJpg, rootGenPng]) {
+      expect(isAllowedCodexGeneratedImagePath(f, genDirs)).toBe(true);
+      expect(verifyServingPath(f, allowedCtx).ok, f).toBe(true);
+    }
+
+    // All other files inside ~/.codex and $CODEX_HOME, sibling prefixes, traversal, non-images, SVGs, and directories stay strictly blocked
+    const denied = [
+      path.join(home, '.codex', 'auth.json'),
+      customAuth,
+      customConfig,
+      customIndex,
+      customRollout,
+      outsidePng,
+      customOutsidePng,
+      siblingPng,
+      genSvg,
+      genTxt,
+      genJson,
+      genKey,
+      path.join(home, '.codex', 'generated_images'),
+      defaultGenDir,
+      fakePngDir,
+      path.join(defaultGenDir, '..', '..', 'auth.json'),
+      path.join(customGenDir, '..', '..', 'auth.json'),
+      path.join(customGenDir, '..', '..', 'outside.png'),
+    ];
+    for (const f of denied) {
+      expect(verifyServingPath(f, allowedCtx), f).toMatchObject({ ok: false, kind: 'denied' });
+    }
+
+    // Symlink file & directory junction escapes inside generated_images are blocked
+    const fileSym = path.join(defaultGenDir, 'sym-auth.png');
+    try {
+      fs.symlinkSync(path.join(home, '.codex', 'auth.json'), fileSym, 'file');
+      expect(verifyServingPath(fileSym, allowedCtx)).toMatchObject({ ok: false, kind: 'denied' });
+    } catch {
+      /* symlink creation may require privilege on some Windows hosts */
+    }
+    const dirSym = path.join(defaultGenDir, 'sym-codex');
+    try {
+      fs.symlinkSync(customCodexHome, dirSym, process.platform === 'win32' ? 'junction' : 'dir');
+      expect(verifyServingPath(path.join(dirSym, 'outside.png'), allowedCtx)).toMatchObject({ ok: false, kind: 'denied' });
+      expect(verifyServingPath(path.join(dirSym, 'auth.json'), allowedCtx)).toMatchObject({ ok: false, kind: 'denied' });
+    } catch {
+      /* ignore if junctions unavailable */
+    }
+
+    // A symlinked `generated_images` directory pointing to ~/.codex must NEVER open ~/.codex/*
+    const symCodexHome = path.join(tmp, 'sym-codex-home');
+    fs.mkdirSync(symCodexHome, { recursive: true });
+    const symOutsidePng = path.join(symCodexHome, 'secret.png');
+    fs.writeFileSync(symOutsidePng, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    const symGenRoot = path.join(symCodexHome, 'generated_images');
+    try {
+      fs.symlinkSync(symCodexHome, symGenRoot, process.platform === 'win32' ? 'junction' : 'dir');
+      const symEnv = { CODEX_HOME: symCodexHome };
+      const symCtx = ctx({ env: symEnv, allowedCodexGeneratedImageDirs: codexGeneratedImageDirs(home, symEnv) });
+      expect(verifyServingPath(path.join(symGenRoot, 'secret.png'), symCtx)).toMatchObject({ ok: false, kind: 'denied' });
+      expect(isAllowedCodexGeneratedImagePath(symOutsidePng, codexGeneratedImageDirs(home, symEnv))).toBe(false);
+    } catch {
+      /* ignore if junctions unavailable */
+    }
+
+    // Even if CODEX_HOME were pointed at ~/.claude or ~/.ssh, those directories stay blocked
+    const evilEnv = { CODEX_HOME: path.join(home, '.ssh') };
+    const evilCtx = ctx({ env: evilEnv, allowedCodexGeneratedImageDirs: codexGeneratedImageDirs(home, evilEnv) });
+    expect(isForbiddenFilePath(path.join(home, '.ssh', 'generated_images', 'leak.png'), evilCtx)).toBeTruthy();
   });
 });

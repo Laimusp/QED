@@ -154,6 +154,65 @@ describe('messages', () => {
     expect(c.files).toHaveLength(1);
   });
 
+  it('T-407: imageGeneration attaches only confirmed raster image files and omits running, failed, SVG or non-image paths', () => {
+    const pngPath = 'C:\\Users\\dev\\.codex\\generated_images\\thr-1\\exec-1.png';
+    const sent = (paths: unknown) => {
+      const list = Array.isArray(paths) ? (paths as string[]) : [];
+      return list.map((p) => ({
+        path: p,
+        name: path.win32.basename(p),
+        size: 128,
+        kind: /\.(?:png|jpg|jpeg|webp|gif|avif|bmp|svg)$/i.test(p) ? ('image' as const) : ('file' as const),
+      }));
+    };
+
+    const ok = one<ChatToolItem>(
+      { type: 'imageGeneration', id: 'ig-ok', status: 'completed', revisedPrompt: 'Логотип в тёмной теме', savedPath: pngPath },
+      ctx({ done: true, sent }),
+    );
+    expect(ok).toMatchObject({
+      kind: 'tool',
+      id: 'ig-ok',
+      name: 'ImageGeneration',
+      status: 'ok',
+      title: 'Логотип в тёмной теме',
+      files: [{ path: pngPath, name: 'exec-1.png', size: 128, kind: 'image' }],
+    });
+
+    const running = one<ChatToolItem>(
+      { type: 'imageGeneration', id: 'ig-run', status: 'inProgress', revisedPrompt: 'В процессе', savedPath: pngPath },
+      ctx({ done: false, sent }),
+    );
+    expect(running.status).toBe('running');
+    expect(running.files).toBeUndefined();
+
+    const failed = one<ChatToolItem>(
+      { type: 'imageGeneration', id: 'ig-fail', status: 'failed', failure: { type: 'usageLimitExceeded' }, savedPath: pngPath },
+      ctx({ done: true, sent }),
+    );
+    expect(failed.status).toBe('error');
+    expect(failed.files).toBeUndefined();
+
+    const cancelled = one<ChatToolItem>(
+      { type: 'imageGeneration', id: 'ig-cancel', status: 'cancelled', savedPath: pngPath },
+      ctx({ done: true, sent }),
+    );
+    expect(cancelled.status).toBe('error');
+    expect(cancelled.files).toBeUndefined();
+
+    for (const bad of [
+      'C:\\Users\\dev\\.codex\\auth.json',
+      'C:\\Users\\dev\\.codex\\generated_images\\thr-1\\evil.svg',
+      'C:\\Users\\dev\\.codex\\generated_images\\thr-1\\notes.txt',
+    ]) {
+      const item = one<ChatToolItem>(
+        { type: 'imageGeneration', id: `ig-bad-${path.win32.basename(bad)}`, status: 'completed', revisedPrompt: 'bad', savedPath: bad },
+        ctx({ done: true, sent }),
+      );
+      expect(item.files, bad).toBeUndefined();
+    }
+  });
+
   it('reasoning gives nothing; the compaction a note once it ends', () => {
     expect(mapItem(completed('rs_dddddddddddddddddddddddddddddddddddddddddddd500001'), ctx())).toEqual([]);
     const compact = completed('dddddddd-0000-4000-8000-000000500025');

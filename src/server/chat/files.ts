@@ -368,36 +368,45 @@ export interface NamedFileHit {
 }
 
 /**
- * Resolves `file` (a `ChatFile.path` as the board sends it back) together with the specific chat item authorizing it:
+ * Resolves all chat items authorizing `file` (a `ChatFile.path` as the board sends it back), newest first:
  * a person's message with uploaded or pasted files (T-405, T-406), a settled text naming a known file type, a confirmed non-error
  * SendUserFile / attach_file / ImageGeneration tool call, or a finished child agent result (`ChatAgentItem.files`).
  * When `itemId` is given, only that exact item is accepted.
  */
-export function namedFileEntry(items: readonly ChatItem[], file: string, itemId?: string): NamedFileHit | undefined {
-  if (!file) return undefined;
+export function namedFileEntries(items: readonly ChatItem[], file: string, itemId?: string): NamedFileHit[] {
+  if (!file) return [];
+  const out: NamedFileHit[] = [];
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
     if (itemId && it.id !== itemId) continue;
     if (it.kind === 'user') {
       if (!it.files) continue;
       const f = it.files.find((x) => x.path === file);
-      if (f) return { file: f, item: it };
+      if (f) out.push({ file: f, item: it });
     } else if (it.kind === 'text') {
       if (it.live || !it.files) continue;
       const f = it.files.find((x) => x.path === file);
-      if (f) return { file: f, item: it };
+      if (f) out.push({ file: f, item: it });
     } else if (it.kind === 'tool') {
       if (!it.files || it.status === 'error') continue;
-      if (it.name === 'mcp__qed__attach_file' && it.status !== 'ok') continue;
+      if ((it.name === 'mcp__qed__attach_file' || it.name === 'ImageGeneration') && it.status !== 'ok') continue;
       const f = it.files.find((x) => x.path === file);
-      if (f) return { file: f, item: it };
+      if (f) out.push({ file: f, item: it });
     } else if (it.kind === 'agent') {
       if (!it.files || it.status !== 'ok') continue;
       const f = it.files.find((x) => x.path === file);
-      if (f) return { file: f, item: it };
+      if (f) out.push({ file: f, item: it });
     }
   }
-  return undefined;
+  return out;
+}
+
+/**
+ * Resolves `file` (a `ChatFile.path` as the board sends it back) together with the newest chat item authorizing it.
+ * When `itemId` is given, only that exact item is accepted.
+ */
+export function namedFileEntry(items: readonly ChatItem[], file: string, itemId?: string): NamedFileHit | undefined {
+  return namedFileEntries(items, file, itemId)[0];
 }
 
 /**

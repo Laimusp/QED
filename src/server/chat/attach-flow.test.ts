@@ -26,12 +26,13 @@ import { AgyConversation } from '../agy/chat.js';
 import { mapCall, mergeCall } from '../agy/items.js';
 import type { AgyStep } from '../agy/ls.js';
 import { mapItem } from '../codex/items.js';
+import { CodexChat } from '../codex/chat.js';
 import { createRequestHandler, type DeviceHttp } from '../http.js';
 import type { PtyManager } from '../pty.js';
 import { DeviceRegistry } from '../remote/devices.js';
 import { startServer, type RunningServer } from '../serve.js';
 import { FAKE_CLAUDE, FakeJournal, FakePty, api, makeRepo, noRunner } from '../chat-testkit.js';
-import { findFiles } from './files.js';
+import { findFiles, sentFiles } from './files.js';
 
 const sha256 = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
 
@@ -809,6 +810,393 @@ describe('explicit TXT attachment end-to-end across engines, subagents and devic
       expect(Buffer.from(await rChild2.arrayBuffer()).equals(childBytes)).toBe(true);
     } finally {
       await srv2.close();
+    }
+  });
+
+  it('T-407: Codex ImageGeneration serves generated PNGs (including custom CODEX_HOME, /clear prefix and device tickets) while blocking auth.json, traversal, symlinks, text mentions, attach_file and non-Codex sessions', async () => {
+    const prevCodexHome = process.env.CODEX_HOME;
+    const customCodexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-t407-codex-'));
+    process.env.CODEX_HOME = customCodexHome;
+
+    // Real 1x1 PNG bytes
+    const png1 = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8cf000002050102a7293c530000000049454e44ae426082',
+      'hex',
+    );
+    const png2 = Buffer.from(
+      '89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082',
+      'hex',
+    );
+    const thr1Dir = path.join(customCodexHome, 'generated_images', 'thr-old-1111');
+    const thr2Dir = path.join(customCodexHome, 'generated_images', 'thr-new-2222');
+    const sessionsDir = path.join(customCodexHome, 'sessions', '2026', '12', '27');
+    for (const d of [thr1Dir, thr2Dir, sessionsDir]) fs.mkdirSync(d, { recursive: true });
+
+    const img1 = path.join(thr1Dir, 'exec-before-clear.png');
+    const img2 = path.join(thr2Dir, 'exec-after-clear.png');
+    const authFile = path.join(customCodexHome, 'auth.json');
+    const configFile = path.join(customCodexHome, 'config.toml');
+    const rolloutFile = path.join(sessionsDir, 'rollout-2026.jsonl');
+    const outsidePng = path.join(customCodexHome, 'outside.png');
+    const genSvg = path.join(thr2Dir, 'evil.svg');
+    const genTxt = path.join(thr2Dir, 'secret.txt');
+    fs.writeFileSync(img1, png1);
+    fs.writeFileSync(img2, png2);
+    fs.writeFileSync(authFile, '{"access_token":"secret-token"}');
+    fs.writeFileSync(configFile, 'model = "gpt-5"');
+    fs.writeFileSync(rolloutFile, '{"type":"session_meta"}');
+    fs.writeFileSync(outsidePng, png1);
+    fs.writeFileSync(genSvg, '<svg onload="alert(1)"/>');
+    fs.writeFileSync(genTxt, 'never serve');
+
+    const codexChats = new Map<string, CodexChat>();
+    const codexJournals = new Map<string, FakeJournal>();
+    const histories = new Map<string, { turns: Array<{ id: string; status: string }>; items: Array<{ turn: string; item: Record<string, unknown> }> }>();
+
+    const ptyC = new FakePty();
+    const srvC = await startServer({
+      root,
+      port: 0,
+      runner: noRunner,
+      pty: ptyC as unknown as PtyManager,
+      staticDir: null,
+      recentFile: path.join(home, 'recent-t407.json'),
+      settingsFile,
+      log: () => undefined,
+      watch: false,
+      createJournal: (o) => {
+        const j = new FakeJournal(o);
+        const sid = path.basename(o.file, path.extname(o.file));
+        codexJournals.set(sid, j);
+        return j;
+      },
+    });
+    srvC.app.codex.chatFor = (o, info) => {
+      if (!o.file.startsWith('codex:')) return null;
+      const sid = o.file.slice('codex:'.length);
+      const thread = info(sid)?.codex_thread ?? null;
+      const chat = new CodexChat({
+        ...o,
+        thread,
+        source: {
+          history: async (t) => histories.get(t) ?? { turns: [], items: [] },
+        },
+      });
+      codexChats.set(sid, chat);
+      return chat;
+    };
+    const baseC = `http://127.0.0.1:${srvC.port}`;
+
+    try {
+      // Seed thread-1 history with a confirmed ImageGeneration + a running one + a failed one
+      histories.set('thr-old-1111', {
+        turns: [{ id: 'turn-1', status: 'completed' }],
+        items: [
+          {
+            turn: 'turn-1',
+            item: { type: 'imageGeneration', id: 'ig-1', status: 'completed', revisedPrompt: 'График нагрузки', savedPath: img1 },
+          },
+          {
+            turn: 'turn-1',
+            item: { type: 'imageGeneration', id: 'ig-fail', status: 'failed', failure: { type: 'usageLimitExceeded' }, savedPath: img1 },
+          },
+        ],
+      });
+      histories.set('thr-new-2222', {
+        turns: [{ id: 'turn-2', status: 'completed' }],
+        items: [
+          {
+            turn: 'turn-2',
+            item: { type: 'imageGeneration', id: 'ig-2', status: 'completed', revisedPrompt: 'После clear', savedPath: img2 },
+          },
+          {
+            turn: 'turn-2',
+            item: { type: 'agentMessage', id: 'msg-echo-2', text: `Картинка: \`${img2}\`` },
+          },
+        ],
+      });
+      histories.set('thr-foreign-9999', {
+        turns: [{ id: 'turn-f', status: 'completed' }],
+        items: [
+          {
+            turn: 'turn-f',
+            item: { type: 'agentMessage', id: 'msg-foreign-mention', text: `Чужая картинка: \`${img1}\`` },
+          },
+        ],
+      });
+
+      const nowIso = new Date().toISOString();
+      srvC.app.sessions.register(
+        { session_id: 'codex-sess-a', task: null, cwd: root, state: 'waiting', agent: 'codex', codex_thread: 'thr-old-1111', started: nowIso, updated: nowIso, cols: 100, rows: 30 },
+        root,
+      );
+      ptyC.spawn({ id: 'codex-sess-a', file: 'fake-codex', args: [], cwd: root, env: {}, cols: 100, rows: 30 });
+      srvC.app.sessions.register(
+        { session_id: 'codex-sess-b', task: null, cwd: root, state: 'waiting', agent: 'codex', codex_thread: 'thr-foreign-9999', started: nowIso, updated: nowIso, cols: 100, rows: 30 },
+        root,
+      );
+      // Also create a Claude Code session to verify non-Codex sessions NEVER get the Codex generated_images bypass
+      const claudeCreated = await api<CreateSessionResponse>(baseC, 'POST', ROUTES.sessions, { task: null, cols: 100, rows: 30 });
+      expect(claudeCreated.status).toBe(201);
+      const claudeId = claudeCreated.body.session.session_id;
+      const claudeOwner = srvC.app.openChat(claudeId)!;
+      await srvC.app.chat.whenReady(claudeOwner);
+
+      // 1. Confirmed ImageGeneration in Codex serves inline preview & attachment download with exact PNG bytes
+      const r1 = await fetch(`${baseC}${chatFileUrl('codex-sess-a', img1, false, undefined, 'ig-1')}`);
+      expect(r1.status).toBe(200);
+      expect(r1.headers.get('content-type')).toBe('image/png');
+      expect(r1.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(r1.headers.get('content-disposition')).toContain('inline;');
+      expect(Buffer.from(await r1.arrayBuffer()).equals(png1)).toBe(true);
+
+      const r1Dl = await fetch(`${baseC}${chatFileUrl('codex-sess-a', img1, true, undefined, 'ig-1')}`);
+      expect(r1Dl.status).toBe(200);
+      expect(r1Dl.headers.get('content-disposition')).toContain('attachment;');
+      expect(Buffer.from(await r1Dl.arrayBuffer()).equals(png1)).toBe(true);
+
+      // Failed ImageGeneration is denied
+      expect((await fetch(`${baseC}${chatFileUrl('codex-sess-a', img1, false, undefined, 'ig-fail')}`)).status).toBe(404);
+
+      // 2. After /clear (thread switch to thr-new-2222): old img1 lives in CodexChat.prefix AND still opens!
+      const chatA = codexChats.get('codex-sess-a')!;
+      await chatA.setThread('thr-new-2222');
+      srvC.app.sessions.get('codex-sess-a')!.codex_thread = 'thr-new-2222';
+      expect(srvC.app.chat.composedItems('codex-sess-a').some((i) => i.id === 'clear:thr-new-2222')).toBe(true);
+
+      const r1AfterClear = await fetch(`${baseC}${chatFileUrl('codex-sess-a', img1, false, undefined, 'ig-1')}`);
+      expect(r1AfterClear.status).toBe(200);
+      expect(Buffer.from(await r1AfterClear.arrayBuffer()).equals(png1)).toBe(true);
+
+      const r2 = await fetch(`${baseC}${chatFileUrl('codex-sess-a', img2, false, undefined, 'ig-2')}`);
+      expect(r2.status).toBe(200);
+      expect(Buffer.from(await r2.arrayBuffer()).equals(png2)).toBe(true);
+
+      // Text echo of img2 cannot authorize access under the text item id, while omitting item falls back to ig-2
+      expect((await fetch(`${baseC}${chatFileUrl('codex-sess-a', img2, false, undefined, 'msg-echo-2')}`)).status).toBe(404);
+      const r2NoItem = await fetch(`${baseC}${chatFileUrl('codex-sess-a', img2)}`);
+      expect(r2NoItem.status).toBe(200);
+      expect(Buffer.from(await r2NoItem.arrayBuffer()).equals(png2)).toBe(true);
+
+      // 3. Foreign Codex session (text mention only) and Claude session (even with forged ImageGeneration item) are denied
+      expect((await fetch(`${baseC}${chatFileUrl('codex-sess-b', img1, false, undefined, 'msg-foreign-mention')}`)).status).toBe(404);
+      expect((await fetch(`${baseC}${chatFileUrl('codex-sess-b', img1)}`)).status).toBe(404);
+
+      codexJournals.get(claudeOwner)!.push([
+        {
+          op: 'put',
+          item: {
+            kind: 'tool',
+            id: 'forged-claude-ig',
+            at: nowIso,
+            name: 'ImageGeneration',
+            title: 'forged',
+            status: 'ok',
+            files: sentFiles([img1], root),
+          },
+        },
+      ]);
+      expect((await fetch(`${baseC}${chatFileUrl(claudeOwner, img1, false, undefined, 'forged-claude-ig')}`)).status).toBe(404);
+
+      // 4. MCP attach_file STILL blocks generated_images and auth.json
+      const attGen = await mcpCall(baseC, 'codex-sess-a', 'tools/call', { name: 'attach_file', arguments: { files: [img1] } });
+      expect((attGen.json.result as { isError?: boolean }).isError).toBe(true);
+      const attAuth = await mcpCall(baseC, 'codex-sess-a', 'tools/call', { name: 'attach_file', arguments: { files: [authFile] } });
+      expect((attAuth.json.result as { isError?: boolean }).isError).toBe(true);
+
+      // 5. Rest of $CODEX_HOME (auth.json, config.toml, rollout, outside.png, traversal, SVG/TXT) stay blocked even via forged items
+      const forgeCodexSess = 'codex-sess-forged';
+      srvC.app.sessions.register(
+        { session_id: forgeCodexSess, task: null, cwd: root, state: 'waiting', agent: 'codex', codex_thread: 'thr-forged', started: nowIso, updated: nowIso, cols: 100, rows: 30 },
+        root,
+      );
+      // Use a FakeJournal-backed Codex session to test forged ChatToolItems directly against App.chatFile
+      const srvForged = await startServer({
+        root,
+        port: 0,
+        runner: noRunner,
+        pty: new FakePty() as unknown as PtyManager,
+        staticDir: null,
+        recentFile: path.join(home, 'recent-t407-forged.json'),
+        settingsFile,
+        log: () => undefined,
+        watch: false,
+      });
+      srvForged.app.codex.chatFor = (o) => {
+        if (!o.file.startsWith('codex:')) return null;
+        const j = new FakeJournal(o);
+        codexJournals.set(o.file, j);
+        return j;
+      };
+      try {
+        const baseF = `http://127.0.0.1:${srvForged.port}`;
+        srvForged.app.sessions.register(
+          { session_id: forgeCodexSess, task: null, cwd: root, state: 'waiting', agent: 'codex', codex_thread: 'thr-forged', started: nowIso, updated: nowIso, cols: 100, rows: 30 },
+          root,
+        );
+        srvForged.app.openChat(forgeCodexSess);
+        await srvForged.app.chat.whenReady(forgeCodexSess);
+        const jF = codexJournals.get(`codex:${forgeCodexSess}`)!;
+        const badPaths = [
+          authFile,
+          configFile,
+          rolloutFile,
+          outsidePng,
+          genSvg,
+          genTxt,
+          path.join(thr1Dir, '..', '..', 'auth.json'),
+          path.join(thr1Dir, '..', '..', 'outside.png'),
+        ];
+        jF.push([
+          {
+            op: 'put',
+            item: {
+              kind: 'tool',
+              id: 'ig-forged-bad',
+              at: nowIso,
+              name: 'ImageGeneration',
+              title: 'forged',
+              status: 'ok',
+              files: badPaths.map((p) => ({ path: p, name: path.basename(p), size: 10, kind: 'image' })),
+            },
+          },
+          {
+            op: 'put',
+            item: {
+              kind: 'tool',
+              id: 'ig-running',
+              at: nowIso,
+              name: 'ImageGeneration',
+              title: 'running',
+              status: 'running',
+              files: [{ path: img1, name: 'exec-before-clear.png', size: png1.length, kind: 'image' }],
+            },
+          },
+        ]);
+        for (const p of badPaths) {
+          expect((await fetch(`${baseF}${chatFileUrl(forgeCodexSess, p, false, undefined, 'ig-forged-bad')}`)).status, p).toBe(404);
+        }
+        expect((await fetch(`${baseF}${chatFileUrl(forgeCodexSess, img1, false, undefined, 'ig-running')}`)).status).toBe(404);
+      } finally {
+        await srvForged.close();
+      }
+
+      // 6. Paired device: cookie preview/download + item-bound single-file ticket + tampering & auth.json rejection
+      const devStore = new DeviceRegistry({ file: path.join(home, 'devices-t407.json'), log: () => undefined });
+      const origin = 'https://board.example.test';
+      const pair = devStore.startPairing('board.example.test');
+      const claimed = devStore.claim(pair.code, 'Phone PWA');
+      devStore.decide(devStore.pairing()!.requests[0].id, true);
+      const cookie = devStore.pairStatus(claimed.request).setCookie!.split(';')[0];
+      const devHttp: DeviceHttp = {
+        origin,
+        hostAllowed: () => true,
+        authenticate: (h) => devStore.authenticate(h),
+        canSettings: (a) => devStore.canSettings(a.id),
+        issueFileTicket: (a, s, p, i) => devStore.issueFileTicket(a.id, s, p, i),
+        authenticateFileTicket: (t, s, p, i) => devStore.authenticateFileTicket(t, s, p, i),
+        me: () => { throw new Error('unused'); },
+        unpair: () => '',
+        claim: () => { throw new Error('unused'); },
+        pairStatus: () => { throw new Error('unused'); },
+        pushKey: () => ({ key: '' }),
+        setPush: () => undefined,
+      };
+      const devSrv = http.createServer(createRequestHandler(srvC.app, { staticDir: null, log: () => undefined, remote: devHttp }));
+      await new Promise<void>((resolve) => devSrv.listen(0, '127.0.0.1', resolve));
+      const devPort = (devSrv.address() as { port: number }).port;
+      const devReq = (method: string, reqPath: string, opts: { cookie?: string; origin?: string; body?: unknown } = {}) =>
+        new Promise<{ status: number; headers: http.IncomingHttpHeaders; buf: Buffer }>((resolve, reject) => {
+          const payload = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+          const req = http.request(
+            {
+              hostname: '127.0.0.1',
+              port: devPort,
+              path: reqPath,
+              method,
+              headers: {
+                Host: 'board.example.test',
+                ...(opts.cookie ? { Cookie: opts.cookie } : {}),
+                ...(opts.origin ? { Origin: opts.origin } : {}),
+                ...(payload !== undefined ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+              },
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on('data', (c: Buffer) => chunks.push(c));
+              res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, buf: Buffer.concat(chunks) }));
+            },
+          );
+          req.on('error', reject);
+          if (payload !== undefined) req.write(payload);
+          req.end();
+        });
+
+      try {
+        // Cookie preview (prefix image from before /clear)
+        const devCookieRes = await devReq('GET', chatFileUrl('codex-sess-a', img1, false, undefined, 'ig-1'), { cookie });
+        expect(devCookieRes.status).toBe(200);
+        expect(devCookieRes.headers['content-type']).toBe('image/png');
+        expect(devCookieRes.buf.equals(png1)).toBe(true);
+
+        // Single-file ticket bound to (device, session, path, item)
+        const t1 = await devReq('POST', `${ROUTES.sessions}/codex-sess-a/file/ticket`, {
+          cookie,
+          origin,
+          body: { path: img1, item: 'ig-1' },
+        });
+        expect(t1.status, t1.buf.toString('utf8')).toBe(200);
+        const { ticket } = JSON.parse(t1.buf.toString('utf8')) as { ticket: string };
+
+        const devTicketRes = await devReq('GET', chatFileUrl('codex-sess-a', img1, true, ticket, 'ig-1'));
+        expect(devTicketRes.status).toBe(200);
+        expect(devTicketRes.headers['cache-control']).toBe('private, no-store');
+        expect(devTicketRes.buf.equals(png1)).toBe(true);
+
+        // Tampered item → 401; ticket for auth.json or text echo → 404
+        expect((await devReq('GET', chatFileUrl('codex-sess-a', img1, true, ticket, 'ig-2'))).status).toBe(401);
+        expect((await devReq('GET', chatFileUrl('codex-sess-a', img1, true, ticket))).status).toBe(401);
+        expect((await devReq('POST', `${ROUTES.sessions}/codex-sess-a/file/ticket`, { cookie, origin, body: { path: authFile } })).status).toBe(404);
+        expect((await devReq('POST', `${ROUTES.sessions}/codex-sess-a/file/ticket`, { cookie, origin, body: { path: img2, item: 'msg-echo-2' } })).status).toBe(404);
+
+        // 7. Post-generation TOCTOU symlink swap & disappearance blocked immediately (even with a valid ticket!)
+        fs.rmSync(img1);
+        const goneTicket = await devReq('POST', `${ROUTES.sessions}/codex-sess-a/file/ticket`, {
+          cookie,
+          origin,
+          body: { path: img1, item: 'ig-1' },
+        });
+        expect(goneTicket.status).toBe(404);
+        expect((JSON.parse(goneTicket.buf.toString('utf8')) as ErrorResponse).error).toBe('файла уже нет на диске');
+        expect((await fetch(`${baseC}${chatFileUrl('codex-sess-a', img1, false, undefined, 'ig-1')}`)).status).toBe(404);
+
+        let swapped = false;
+        try {
+          fs.symlinkSync(authFile, img1, 'file');
+          swapped = true;
+        } catch {
+          swapped = false;
+        }
+        if (swapped) {
+          const symFetch = await fetch(`${baseC}${chatFileUrl('codex-sess-a', img1, false, undefined, 'ig-1')}`);
+          expect(symFetch.status).toBe(404);
+          expect(((await symFetch.json()) as ErrorResponse).error).toBe('этого файла в чате нет');
+          expect((await devReq('GET', chatFileUrl('codex-sess-a', img1, true, ticket, 'ig-1'))).status).toBe(404);
+        }
+      } finally {
+        devStore.stop();
+        await new Promise<void>((resolve) => devSrv.close(() => resolve()));
+      }
+
+      // 8. Rewind removing ig-2 immediately revokes access
+      histories.set('thr-new-2222', { turns: [], items: [] });
+      await chatA.reloadThread('thr-new-2222');
+      expect((await fetch(`${baseC}${chatFileUrl('codex-sess-a', img2, false, undefined, 'ig-2')}`)).status).toBe(404);
+    } finally {
+      await srvC.close();
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+      fs.rmSync(customCodexHome, { recursive: true, force: true });
     }
   });
 });

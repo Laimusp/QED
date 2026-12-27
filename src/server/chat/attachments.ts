@@ -28,6 +28,8 @@ const QED_SERVICE_SUBDIRS = new Set(['sessions', 'review', 'release', 'plans', '
 const QED_SERVICE_FILES = new Set(['config.yaml', 'config.local.yaml']);
 const SETTINGS_SERVICE_FILES = new Set(['settings.json', 'devices.json', 'providers.json', 'recent.json', 'voice.json', 'roles-log.jsonl']);
 const SETTINGS_SERVICE_DIRS = new Set(['subagents', 'attachments', 'chat-originals', 'agy-main']);
+/** Raster image extensions allowed for Codex `imageGeneration` output (excludes scriptable `.svg` and all non-images, T-407). */
+const CODEX_GENERATED_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp']);
 
 export interface StoredAttachmentFile extends ChatFile {
   /** Canonical realpath recorded when `attach_file` validated the file; re-checked on serve to defeat TOCTOU swaps. */
@@ -71,6 +73,8 @@ export interface AttachSecurityContext {
   allowedScratchDirs?: readonly string[];
   /** Explicit per-session upload/paste directories allowed ONLY when serving a user's own attached chat files (T-405, T-406). */
   allowedUserUploadDirs?: readonly string[];
+  /** Explicit `<codexHome>/generated_images` directories allowed ONLY when serving a confirmed Codex `ImageGeneration` step (T-407). */
+  allowedCodexGeneratedImageDirs?: readonly string[];
 }
 
 export type PathValidationResult =
@@ -274,6 +278,76 @@ export function isAllowedUserUploadPath(p: string, dirs: readonly string[] | und
   return false;
 }
 
+/** True when `p` has a raster image extension that Codex `imageGeneration` can save (excludes `.svg` and non-images, T-407). */
+export function isCodexGeneratedImageExt(p: string): boolean {
+  const m = /\.([A-Za-z0-9]{2,5})$/.exec(p);
+  return !!m && CODEX_GENERATED_IMAGE_EXTS.has(m[1].toLowerCase());
+}
+
+/**
+ * Returns the `generated_images` directories under `~/.codex` and (when set) `$CODEX_HOME` (T-407).
+ * Passed to `AttachSecurityContext.allowedCodexGeneratedImageDirs` ONLY for confirmed Codex `ImageGeneration` steps.
+ */
+export function codexGeneratedImageDirs(
+  home: string = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const lib = pathLib(platform);
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  const add = (base: string | undefined) => {
+    const trimmed = base?.trim();
+    if (!trimmed) return;
+    const dir = lib.join(lib.resolve(trimmed), 'generated_images');
+    const key = normCase(dir, platform);
+    if (seen.has(key)) return;
+    seen.add(key);
+    dirs.push(dir);
+  };
+  add(lib.join(home, '.codex'));
+  add(env.CODEX_HOME);
+  return dirs;
+}
+
+/**
+ * True when `p` is a raster image strictly inside one of the explicitly allowed `<codexHome>/generated_images`
+ * directories (never the directory itself, never a sibling prefix, never a non-image, and never via a symlinked
+ * `generated_images` root, T-407).
+ */
+export function isAllowedCodexGeneratedImagePath(
+  p: string,
+  dirs: readonly string[] | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!dirs?.length) return false;
+  const lib = pathLib(platform);
+  const resolved = lib.resolve(p);
+  if (!isCodexGeneratedImageExt(resolved)) return false;
+  const normP = normCase(resolved, platform);
+  const sep = platform === 'win32' ? '\\' : '/';
+  const strictlyInside = (dir: string): boolean => {
+    const base = normCase(lib.resolve(dir), platform);
+    const prefix = base.endsWith(sep) ? base : base + sep;
+    return normP.startsWith(prefix);
+  };
+  for (const dir of dirs) {
+    if (!dir) continue;
+    if (strictlyInside(dir)) return true;
+    try {
+      const st = fs.lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const realDir = safeRealpath(dir);
+    if (realDir && normCase(lib.basename(realDir), platform) === 'generated_images' && strictlyInside(realDir)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** True when `dir` is a shared root (tmpdir, home, or filesystem root) where we must block only QED's specific files/dirs rather than the entire folder. */
 function isSharedContainerDir(dir: string, home: string, platform: NodeJS.Platform): boolean {
   const lib = pathLib(platform);
@@ -376,18 +450,22 @@ export function isForbiddenFilePath(candidate: string, ctx: AttachSecurityContex
   }
 
   // 7. Agent configuration / session / credential directories
-  const agentDirs: Array<{ dir: string; allowScratch?: boolean }> = [
+  const agentDirs: Array<{ dir: string; allowScratch?: boolean; allowCodexGeneratedImages?: boolean }> = [
     { dir: lib.join(home, '.claude') },
-    { dir: lib.join(home, '.codex') },
+    { dir: lib.join(home, '.codex'), allowCodexGeneratedImages: true },
     { dir: lib.join(home, '.gemini'), allowScratch: true },
   ];
-  if (env.CLAUDE_CONFIG_DIR) agentDirs.push({ dir: lib.resolve(env.CLAUDE_CONFIG_DIR) });
-  if (env.CODEX_HOME) agentDirs.push({ dir: lib.resolve(env.CODEX_HOME) });
-  if (env.QED_CLAUDE_HOME && !isSharedContainerDir(env.QED_CLAUDE_HOME, home, platform)) {
-    agentDirs.push({ dir: lib.resolve(env.QED_CLAUDE_HOME) });
+  if (env.CLAUDE_CONFIG_DIR?.trim()) agentDirs.push({ dir: lib.resolve(env.CLAUDE_CONFIG_DIR.trim()) });
+  if (env.CODEX_HOME?.trim()) agentDirs.push({ dir: lib.resolve(env.CODEX_HOME.trim()), allowCodexGeneratedImages: true });
+  if (env.QED_CLAUDE_HOME?.trim() && !isSharedContainerDir(env.QED_CLAUDE_HOME.trim(), home, platform)) {
+    agentDirs.push({ dir: lib.resolve(env.QED_CLAUDE_HOME.trim()) });
   }
   for (const entry of agentDirs) {
-    if (matchesDir(entry.dir) && !(entry.allowScratch && isAllowedScratchPath(abs, ctx, platform))) {
+    if (
+      matchesDir(entry.dir) &&
+      !(entry.allowScratch && isAllowedScratchPath(abs, ctx, platform)) &&
+      !(entry.allowCodexGeneratedImages && isAllowedCodexGeneratedImagePath(abs, ctx.allowedCodexGeneratedImageDirs, platform))
+    ) {
       return 'служебные файлы агента не прикрепляются';
     }
   }

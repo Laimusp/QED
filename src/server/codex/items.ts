@@ -27,6 +27,7 @@ import type {
 import { oneLine, shorten, toolLabel } from '../../shared/labels.js';
 import { extractAsyncQuestions, parseCodexQuestionReplyText, stripAsyncQuestionEcho } from '../../shared/quick-reply.js';
 import { CHAT_MESSAGE_MAX, TITLE_MAX, clip, head, personText, relPath, resultText, toolDetail, toolTitle, withoutImageMarks } from '../chat/parse.js';
+import { isCodexGeneratedImageExt } from '../chat/attachments.js';
 import { extractAttachedFiles } from '../chat/uploads.js';
 
 type Obj = Record<string, unknown>;
@@ -434,14 +435,14 @@ function searchItem(raw: Obj, id: string, at: string, ctx: MapContext): ChatTool
 function imageItem(raw: Obj, id: string, at: string, ctx: MapContext): ChatToolItem {
   const failure = isObj(raw.failure) ? raw.failure : null;
   const state = str(raw.status);
-  const status: ChatToolStatus = failure || /fail|error/i.test(state) ? 'error' : ctx.done || /complet|succe|done/i.test(state) ? 'ok' : 'running';
+  const status: ChatToolStatus = failure || /fail|error|declin|interrupt|cancel/i.test(state) ? 'error' : ctx.done || /complet|succe|done/i.test(state) ? 'ok' : 'running';
   const prompt = str(raw.revisedPrompt);
   const t: ChatToolItem = { kind: 'tool', id, at, name: 'ImageGeneration', title: shorten(prompt, TITLE_MAX), status };
   if (prompt.trim()) t.detail = clip(prompt);
   if (failure) t.result = str(failure.type) === 'usageLimitExceeded' ? 'лимит на создание картинок исчерпан' : `не вышло: ${str(failure.type)}`;
   const saved = str(raw.savedPath);
   if (saved && status === 'ok') {
-    const files = ctx.sent?.([saved], ctx.cwd) ?? [];
+    const files = (ctx.sent?.([saved], ctx.cwd) ?? []).filter((f) => f.kind === 'image' && isCodexGeneratedImageExt(f.path));
     if (files.length) t.files = files;
   }
   return t;
