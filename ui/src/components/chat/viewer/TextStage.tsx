@@ -59,7 +59,7 @@ export function highlightLong(text: string, lang: string): Run[] {
   return out;
 }
 
-export default function TextStage({ file, url, itemId, onFail }: StageProps) {
+export default function TextStage({ file, url, itemId, readOnly = false, onFail }: StageProps) {
   const { actions } = useChatEnv();
   const { touch } = useViewer();
   const ext = chatFileExt(file.name);
@@ -96,7 +96,7 @@ export default function TextStage({ file, url, itemId, onFail }: StageProps) {
         const dec = decodeText(data, { partial });
         if (!dec) return fail.current('это не текст — доска такой файл не показывает');
         setSt({ kind: 'ready', dec, etag, partial });
-        if (partial) return;
+        if (partial || readOnly) return;
         const kept = takeDraft<string>(draftKey, etag);
         if (kept !== null) {
           setEdit(kept);
@@ -111,10 +111,10 @@ export default function TextStage({ file, url, itemId, onFail }: StageProps) {
         if (!ctl.signal.aborted) fail.current(e.message);
       });
     return () => ctl.abort();
-  }, [url, file.size, draftKey, reload]);
+  }, [url, file.size, draftKey, reload, readOnly]);
 
   const ready = st.kind === 'ready' ? st : null;
-  const editable = !!ready && !ready.partial && ready.dec.encoding === 'utf-8' && chatFileEditable(file.path);
+  const editable = !readOnly && !!ready && !ready.partial && ready.dec.encoding === 'utf-8' && chatFileEditable(file.path);
   const dirty = edit !== null && !!ready && edit !== ready.dec.text.replace(/\r\n|\r/g, '\n');
   // edits outlive a close of the viewer (Back on a phone closes it without asking); a close with nothing unsaved leaves
   // the kept draft alone — it is dropped by a save, «Отменить» or its taking (a clean unmount before the load, as
@@ -245,7 +245,7 @@ export default function TextStage({ file, url, itemId, onFail }: StageProps) {
           </>
         )}
       </StageTools>
-      {(note || ready.partial || (ready.dec.encoding !== 'utf-8' && chatFileEditable(file.path))) && (
+      {(note || ready.partial || (!readOnly && ready.dec.encoding !== 'utf-8' && chatFileEditable(file.path))) && (
         <div className={`fv-bar${note?.error ? ' err' : ''}`} role={note?.error ? 'alert' : 'status'}>
           {note ? <span>{note.text}</span> : ready.partial ? <span>Показано начало: {fileSizeWords(TEXT_HEAD_BYTES)} из {fileSizeWords(file.size)} — весь файл в программе или «Скачать»</span> : <span>Кодировка {ready.dec.encoding !== 'utf-8' ? ENCODING_LABEL[ready.dec.encoding] : 'UTF-8'}: здесь только чтение, правь в программе</span>}
           {stale !== null && (

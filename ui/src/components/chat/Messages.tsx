@@ -123,18 +123,20 @@ export const UserMessage = memo(function UserMessage({ item, task = false }: { i
     );
   const fallbackPics = !!item.images && !resolved.showGrid;
   const picsNote = fallbackPics && !!item.text;
+  const hasFiles = !!item.files?.length;
   const who = agentWho(agent);
   return (
     <div className={`cu${item.queued ? ' queued' : ''}`}>
       {resolved.showGrid && <MessagePictures itemKey={item.id} urls={urls} resolved={resolved} onBroken={onBroken} />}
+      {hasFiles && <ChatFiles files={item.files!} itemId={item.id} className="cu-files" />}
       {item.command ? (
         <div className="cu-cmd">{item.text}</div>
       ) : item.text ? (
         <Bubble text={item.text} />
-      ) : !item.images ? (
+      ) : !item.images && !hasFiles ? (
         <Bubble text={item.text} />
       ) : fallbackPics ? (
-        <PicturesBubble n={item.images} />
+        <PicturesBubble n={item.images!} />
       ) : null}
       {(picsNote || !!item.queued) && (
         <div className="cu-note">
@@ -169,7 +171,8 @@ function PicturesBubble({ n }: { n: number }) {
 /** A message of this board not in the journal yet: dimmed until its echo; refused — why, and «Повторить» / «Убрать». */
 export const LocalBubble = memo(function LocalBubble({ msg }: { msg: LocalMessage }) {
   const { actions, agent, openModelPicker } = useChatEnv();
-  const command = !msg.questionReply && /^\/\S/.test(msg.text.trim());
+  const hasFiles = !!msg.files?.length;
+  const command = !msg.questionReply && !hasFiles && /^\/\S/.test(msg.text.trim());
   const urls = useMemo(() => (msg.pictures?.length ? msg.pictures.map(base64ImageDataUrl) : []), [msg.pictures]);
   const { resolved, onBroken } = useMessageImages(urls);
   const fallbackPics = !!msg.images && !resolved.showGrid;
@@ -177,14 +180,15 @@ export const LocalBubble = memo(function LocalBubble({ msg }: { msg: LocalMessag
   return (
     <div className={`cu local${msg.failed ? ' failed' : ''}`}>
       {resolved.showGrid && <MessagePictures itemKey={msg.id} urls={urls} resolved={resolved} onBroken={onBroken} />}
+      {hasFiles && <ChatFiles files={msg.files!} className="cu-files" />}
       {command ? (
         <div className="cu-cmd">{msg.text.trim()}</div>
       ) : msg.text ? (
         <Bubble text={msg.text} />
-      ) : !msg.images ? (
+      ) : !msg.images && !hasFiles ? (
         <Bubble text={msg.text} />
       ) : fallbackPics ? (
-        <PicturesBubble n={msg.images} />
+        <PicturesBubble n={msg.images!} />
       ) : null}
       {fallbackPics && !!msg.text && (
         <div className="cu-note">

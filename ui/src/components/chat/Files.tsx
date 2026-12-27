@@ -113,20 +113,47 @@ function kindWords(file: ChatFile): string {
   return CHAT_FILE_FORMAT_LABEL[fileFormat(file) ?? ''] ?? CHAT_FILE_KIND_LABEL.file;
 }
 
-export const ChatFiles = memo(function ChatFiles({ files, itemId }: { files: readonly ChatFile[]; itemId?: string }) {
+export const ChatFiles = memo(function ChatFiles({ files, itemId, className = '' }: { files: readonly ChatFile[]; itemId?: string; className?: string }) {
   const device = useAccess(isDevice);
   const [shown, setShown] = useState<number | null>(null);
-  const viewable = files.filter((f) => fileAction(f, device) === 'view');
+  const viewable = files.filter((f) => !!f.path && fileAction(f, device) === 'view');
   return (
-    <div className="cf-row">
-      {files.map((f) => (
-        <FileButton key={f.path} file={f} itemId={itemId} action={fileAction(f, device)} onView={() => setShown(viewable.indexOf(f))} />
-      ))}
+    <div className={className ? `cf-row ${className}` : 'cf-row'}>
+      {files.map((f, i) =>
+        f.path ? (
+          <FileButton key={f.path} file={f} itemId={itemId} action={fileAction(f, device)} onView={() => setShown(viewable.indexOf(f))} />
+        ) : (
+          <PendingFileCard key={`${f.name}:${i}`} file={f} />
+        ),
+      )}
       {/* in <body>, not in the entry: an entry of the feed is `content-visibility: auto` (FeedList), the window is not its part */}
       {shown !== null && viewable.length > 0 && createPortal(<FileViewer files={viewable} itemId={itemId} index={Math.min(shown, viewable.length - 1)} onIndex={setShown} onClose={() => setShown(null)} />, document.body)}
     </div>
   );
 });
+
+/** Optimistic in-flight file card shown in `LocalBubble` before the server echo provides the real disk path (T-405). */
+function PendingFileCard({ file }: { file: ChatFile }) {
+  const format = fileFormat(file);
+  const Icon = (format && FORMAT_ICON[format]) || KIND_ICON[file.kind];
+  const { stem, ext } = nameParts(file.name);
+  return (
+    <div className="cf pending" title={file.name}>
+      <span className={`cf-face k-${file.kind}`} aria-hidden="true">
+        <Icon size={20} />
+      </span>
+      <span className="cf-text">
+        <span className="cf-name">
+          <span className="cf-stem">{stem}</span>
+          {ext && <span className="cf-ext">{ext}</span>}
+        </span>
+        <span className="cf-meta">
+          {kindWords(file)} · {fileSizeWords(file.size)}
+        </span>
+      </span>
+    </div>
+  );
+}
 
 /** The face of a file: a picture's thumbnail (its icon while it loads or when it does not), otherwise the icon of its kind. */
 function FileFace({ file, itemId, busy }: { file: ChatFile; itemId?: string; busy: boolean }) {
@@ -196,7 +223,22 @@ function FileButton({ file, itemId, action, onView }: { file: ChatFile; itemId?:
  * the keys (they seek there) or the stage is a document (its arrows stay in the head so they never cover its controls).
  * While it is open the page itself never zooms (T-309): Ctrl + the wheel, a pinch, Ctrl + / − / 0 zoom the file.
  */
-function FileViewer({ files, itemId, index, onIndex, onClose }: { files: readonly ChatFile[]; itemId?: string; index: number; onIndex: (i: number) => void; onClose: () => void }) {
+export function FileViewer({
+  files,
+  itemId,
+  index,
+  onIndex,
+  onClose,
+  local = false,
+}: {
+  files: readonly ChatFile[];
+  itemId?: string;
+  index: number;
+  onIndex: (i: number) => void;
+  onClose: () => void;
+  /** Preview-only mode for unsent local composer files whose `file.path` is a `blob:` URL (T-405). */
+  local?: boolean;
+}) {
   const { actions, touch } = useChatEnv();
   const device = useAccess(isDevice);
   const ref = useRef<HTMLDialogElement>(null);
@@ -239,10 +281,10 @@ function FileViewer({ files, itemId, index, onIndex, onClose }: { files: readonl
   }, [many, docLike]);
   // pre-fetch a short-lived single-file ticket for «Новая вкладка» on a paired device so the link stays synchronous
   // (Safari / iOS standalone PWA never blocks a native <a target="_blank"> tap)
-  const tabbed = isPage || format === 'pdf';
+  const tabbed = !local && (isPage || format === 'pdf');
   useEffect(() => {
     setTabTicket(null);
-    if (!device || !tabbed) return;
+    if (local || !device || !tabbed) return;
     let alive = true;
     const load = () => {
       void actions.fileTicket(f.path, itemId).then((t) => {
@@ -257,7 +299,7 @@ function FileViewer({ files, itemId, index, onIndex, onClose }: { files: readonl
       alive = false;
       clearInterval(timer);
     };
-  }, [actions, device, tabbed, f.path, itemId]);
+  }, [actions, device, tabbed, local, f.path, itemId]);
 
   const onSave = () => {
     if (saving) return;
@@ -312,7 +354,7 @@ function FileViewer({ files, itemId, index, onIndex, onClose }: { files: readonl
             </button>
           </>
         )}
-        {opensInProgram(f, device) && (
+        {!local && opensInProgram(f, device) && (
           <button type="button" className="btn ghost fv-save" onClick={() => void actions.openFile(f.path, itemId)} title={`Открыть ${f.name} в программе компьютера`} aria-label="Открыть в программе">
             <IcExpand size={16} />
             <span className="fv-save-word">В программе</span>
@@ -343,24 +385,25 @@ function FileViewer({ files, itemId, index, onIndex, onClose }: { files: readonl
               <span className="fv-save-word">Новая вкладка</span>
             </button>
           ))}
-        {device ? (
-          <button
-            type="button"
-            className="btn ghost fv-save"
-            onClick={onSave}
-            aria-busy={saving || undefined}
-            title={`Скачать ${f.name} · ${fileSizeWords(f.size)}`}
-            aria-label="Скачать"
-          >
-            {saving ? <IcSpinner size={16} className="spin" /> : <IcDownload size={16} />}
-            <span className="fv-save-word">Скачать</span>
-          </button>
-        ) : (
-          <a className="btn ghost fv-save" href={actions.fileUrl(f.path, true, undefined, itemId)} download={f.name} title={`Скачать ${f.name} · ${fileSizeWords(f.size)}`} aria-label="Скачать">
-            <IcDownload size={16} />
-            <span className="fv-save-word">Скачать</span>
-          </a>
-        )}
+        {!local &&
+          (device ? (
+            <button
+              type="button"
+              className="btn ghost fv-save"
+              onClick={onSave}
+              aria-busy={saving || undefined}
+              title={`Скачать ${f.name} · ${fileSizeWords(f.size)}`}
+              aria-label="Скачать"
+            >
+              {saving ? <IcSpinner size={16} className="spin" /> : <IcDownload size={16} />}
+              <span className="fv-save-word">Скачать</span>
+            </button>
+          ) : (
+            <a className="btn ghost fv-save" href={actions.fileUrl(f.path, true, undefined, itemId)} download={f.name} title={`Скачать ${f.name} · ${fileSizeWords(f.size)}`} aria-label="Скачать">
+              <IcDownload size={16} />
+              <span className="fv-save-word">Скачать</span>
+            </a>
+          ))}
         <button type="button" className="btn icon ghost pv-btn" onClick={() => ref.current?.close()} title="Закрыть (Esc)" aria-label="Закрыть">
           <IcClose />
         </button>
@@ -372,7 +415,7 @@ function FileViewer({ files, itemId, index, onIndex, onClose }: { files: readonl
           </button>
         )}
         <ViewerContext.Provider value={viewerApi}>
-          <FileStage key={f.path} file={f} itemId={itemId} format={format} />
+          <FileStage key={f.path} file={f} itemId={itemId} format={format} local={local} />
         </ViewerContext.Provider>
         {many && !headArrows && (
           <button type="button" className="btn icon ghost pv-btn pv-next" onClick={() => go(1)} title="Следующий (→)" aria-label="Следующий файл">
@@ -401,15 +444,16 @@ const STAGES: Partial<Record<FileFormat, LazyExoticComponent<ComponentType<Stage
 };
 
 /** The file itself on the stage; one that does not open (gone from the disk, a kind the browser does not play) — why, and «Скачать». */
-function FileStage({ file, itemId, format }: { file: ChatFile; itemId?: string; format: FileFormat }) {
+function FileStage({ file, itemId, format, local = false }: { file: ChatFile; itemId?: string; format: FileFormat; local?: boolean }) {
   const { actions } = useChatEnv();
   const [failed, setFailed] = useState<string | null>(null);
   const onFail = useCallback((why?: string) => setFailed(why ?? ''), []);
-  const url = actions.fileUrl(file.path, false, undefined, itemId);
-  if (failed !== null) return <StageFail file={file} itemId={itemId} why={failed} />;
+  const url = local ? file.path : actions.fileUrl(file.path, false, undefined, itemId);
+  if (failed !== null) return <StageFail file={file} itemId={itemId} why={failed} local={local} />;
+  if (local && format === 'sqlite') return <StageFail file={file} itemId={itemId} why="базу SQLite можно открыть после отправки в чат" local />;
   switch (format) {
     case 'image':
-      return <ImageStage file={file} url={url} itemId={itemId} onFail={onFail} />;
+      return <ImageStage file={file} url={url} itemId={itemId} readOnly={local} onFail={onFail} />;
     case 'video':
       return <video className="fv-video" src={url} controls autoPlay playsInline preload="metadata" onError={() => setFailed('')} />;
     case 'audio':
@@ -424,7 +468,7 @@ function FileStage({ file, itemId, format }: { file: ChatFile; itemId?: string; 
       return <PageStage file={file} url={url} onFail={() => setFailed('')} />;
   }
   const Stage = STAGES[format];
-  if (!Stage) return <StageFail file={file} itemId={itemId} why="" />;
+  if (!Stage) return <StageFail file={file} itemId={itemId} why="" local={local} />;
   return (
     <StageGuard onFail={onFail}>
       <Suspense
@@ -435,7 +479,7 @@ function FileStage({ file, itemId, format }: { file: ChatFile; itemId?: string; 
           </div>
         }
       >
-        <Stage file={file} url={url} itemId={itemId} onFail={onFail} />
+        <Stage file={file} url={url} itemId={itemId} readOnly={local} onFail={onFail} />
       </Suspense>
     </StageGuard>
   );
@@ -481,39 +525,42 @@ function PageStage({ file, url, onFail }: { file: ChatFile; url: string; onFail:
 }
 
 /** «Не открылось» with why (the stage's words; none — the file is gone or the browser does not show its kind), «В программе» on the PC, «Скачать». */
-function StageFail({ file, itemId, why }: { file: ChatFile; itemId?: string; why: string }) {
+function StageFail({ file, itemId, why, local = false }: { file: ChatFile; itemId?: string; why: string; local?: boolean }) {
   const { actions } = useChatEnv();
   const device = useAccess(isDevice);
   const [saving, setSaving] = useState(false);
   return (
     <div className="fv-fail" role="alert">
-      <span>Не открылось: {why || 'файла уже нет на диске или браузер не показывает такой вид'}</span>
-      {opensInProgram(file, device) && (
+      <span>
+        Не открылось: {why || (local ? 'браузер не показывает этот вид файла, но агент сможет прочитать его после отправки' : 'файла уже нет на диске или браузер не показывает такой вид')}
+      </span>
+      {!local && opensInProgram(file, device) && (
         <button type="button" className="btn sm" onClick={() => void actions.openFile(file.path, itemId)}>
           <IcExpand size={16} />
           Открыть в программе
         </button>
       )}
-      {device ? (
-        <button
-          type="button"
-          className="btn sm"
-          aria-busy={saving || undefined}
-          onClick={() => {
-            if (saving) return;
-            setSaving(true);
-            void downloadDeviceFile(actions, file, true, itemId).finally(() => setSaving(false));
-          }}
-        >
-          {saving ? <IcSpinner size={16} className="spin" /> : <IcDownload size={16} />}
-          Скачать
-        </button>
-      ) : (
-        <a className="btn sm" href={actions.fileUrl(file.path, true, undefined, itemId)} download={file.name}>
-          <IcDownload size={16} />
-          Скачать
-        </a>
-      )}
+      {!local &&
+        (device ? (
+          <button
+            type="button"
+            className="btn sm"
+            aria-busy={saving || undefined}
+            onClick={() => {
+              if (saving) return;
+              setSaving(true);
+              void downloadDeviceFile(actions, file, true, itemId).finally(() => setSaving(false));
+            }}
+          >
+            {saving ? <IcSpinner size={16} className="spin" /> : <IcDownload size={16} />}
+            Скачать
+          </button>
+        ) : (
+          <a className="btn sm" href={actions.fileUrl(file.path, true, undefined, itemId)} download={file.name}>
+            <IcDownload size={16} />
+            Скачать
+          </a>
+        ))}
     </div>
   );
 }

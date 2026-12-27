@@ -154,5 +154,12 @@ describe('stashPreview (T-285)', () => {
 
     const onlyPics = stashPreview({ entry: { text: '', shots: [shot('1'), shot('2'), shot('3'), shot('4'), shot('5')] }, count: 1 });
     expect(onlyPics.preview).toBe('5 картинок');
+
+    const fileShot = (id: string) => ({ id, file: {} as File, url: `blob:${id}`, kind: 'file' as const });
+    const onlyFiles = stashPreview({ entry: { text: '', shots: [fileShot('a'), fileShot('b')] }, count: 1 });
+    expect(onlyFiles.preview).toBe('2 файла');
+
+    const mixed = stashPreview({ entry: { text: 'Проверь', shots: [shot('1'), fileShot('a'), fileShot('b')] }, count: 1 });
+    expect(mixed.preview).toBe('Проверь · 3 вложения');
   });
 });

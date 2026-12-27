@@ -69,6 +69,8 @@ export interface AttachSecurityContext {
   extraBlockedDirs?: readonly string[];
   /** Explicit per-session scratch directories allowed under an otherwise blocked agent home (e.g. own Antigravity scratchpad). */
   allowedScratchDirs?: readonly string[];
+  /** Explicit per-session upload directories allowed ONLY when serving a user's own uploaded chat files (T-405). */
+  allowedUserUploadDirs?: readonly string[];
 }
 
 export type PathValidationResult =
@@ -252,6 +254,26 @@ function isAllowedScratchPath(p: string, ctx: AttachSecurityContext, platform: N
   return false;
 }
 
+/** True when `p` falls inside one of this session's own user-upload directories (strictly inside, never the root dir itself, T-405). */
+export function isAllowedUserUploadPath(p: string, dirs: readonly string[] | undefined, platform: NodeJS.Platform = process.platform): boolean {
+  if (!dirs?.length) return false;
+  const lib = pathLib(platform);
+  const resolved = normCase(lib.resolve(p), platform);
+  const sep = platform === 'win32' ? '\\' : '/';
+  const inside = (dir: string): boolean => {
+    const base = normCase(lib.resolve(dir), platform);
+    const prefix = base.endsWith(sep) ? base : base + sep;
+    return resolved.startsWith(prefix);
+  };
+  for (const dir of dirs) {
+    if (!dir) continue;
+    if (inside(dir)) return true;
+    const realDir = safeRealpath(dir);
+    if (realDir && inside(realDir)) return true;
+  }
+  return false;
+}
+
 /** True when `dir` is a shared root (tmpdir, home, or filesystem root) where we must block only QED's specific files/dirs rather than the entire folder. */
 function isSharedContainerDir(dir: string, home: string, platform: NodeJS.Platform): boolean {
   const lib = pathLib(platform);
@@ -294,13 +316,17 @@ export function isForbiddenFilePath(candidate: string, ctx: AttachSecurityContex
   // 2. Private key filenames anywhere
   if (PRIVATE_KEY_NAMES.has(baseLow)) return 'приватные ключи не прикрепляются';
 
+  const inUserUploads = isAllowedUserUploadPath(abs, ctx.allowedUserUploadDirs, platform);
+
   // 3. Repo-level `.qed` internal runtime directories & config, plus foreign `.qed/wt/<other>` worktrees
-  for (let i = 0; i < lowSegs.length; i++) {
-    if (lowSegs[i] !== '.qed') continue;
-    const next = lowSegs[i + 1];
-    if (!next) return 'служебные файлы QED не прикрепляются';
-    if (QED_SERVICE_SUBDIRS.has(next)) return 'служебные файлы QED не прикрепляются';
-    if (i + 1 === lowSegs.length - 1 && QED_SERVICE_FILES.has(next)) return 'служебные настройки QED не прикрепляются';
+  if (!inUserUploads) {
+    for (let i = 0; i < lowSegs.length; i++) {
+      if (lowSegs[i] !== '.qed') continue;
+      const next = lowSegs[i + 1];
+      if (!next) return 'служебные файлы QED не прикрепляются';
+      if (QED_SERVICE_SUBDIRS.has(next)) return 'служебные файлы QED не прикрепляются';
+      if (i + 1 === lowSegs.length - 1 && QED_SERVICE_FILES.has(next)) return 'служебные настройки QED не прикрепляются';
+    }
   }
   const targetWt = worktreePrefixOf(abs, platform);
   if (targetWt) {
@@ -314,14 +340,14 @@ export function isForbiddenFilePath(candidate: string, ctx: AttachSecurityContex
   }
 
   // 4. Extra server service dirs (uploaded images, temp outgoing messages, codex/agy host specs)
-  if (ctx.extraBlockedDirs) {
+  if (!inUserUploads && ctx.extraBlockedDirs) {
     for (const dir of ctx.extraBlockedDirs) {
       if (matchesDir(dir)) return 'служебные временные файлы QED не прикрепляются';
     }
   }
 
   // 5. QED settings file & settings dir
-  if (ctx.settingsFile) {
+  if (!inUserUploads && ctx.settingsFile) {
     const sf = lib.resolve(ctx.settingsFile);
     if (normCase(abs, platform) === normCase(sf, platform)) return 'служебные настройки QED не прикрепляются';
     const sfReal = safeRealpath(sf);
@@ -345,7 +371,7 @@ export function isForbiddenFilePath(candidate: string, ctx: AttachSecurityContex
 
   // 6. Global QED home (`~/.qed` / `QED_HOME`)
   const qedHomeDir = ctx.qedHomeDir ?? (env.QED_HOME ? lib.resolve(env.QED_HOME) : lib.join(home, '.qed'));
-  if (!isSharedContainerDir(qedHomeDir, home, platform) && matchesDir(qedHomeDir) && !isAllowedScratchPath(abs, ctx, platform)) {
+  if (!inUserUploads && !isSharedContainerDir(qedHomeDir, home, platform) && matchesDir(qedHomeDir) && !isAllowedScratchPath(abs, ctx, platform)) {
     return 'служебные файлы QED не прикрепляются';
   }
 

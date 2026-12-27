@@ -93,7 +93,7 @@ function useStableActions(actions: ChatActions, onQuickSent?: () => void): ChatA
   quickSent.current = onQuickSent;
   return useMemo<ChatActions>(
     () => ({
-      send: (t, p) => latest.current.send(t, p),
+      send: (t, p, f) => latest.current.send(t, p, f),
       replyQuestion: async (r) => {
         const ok = await latest.current.replyQuestion(r);
         if (ok) quickSent.current?.();
@@ -619,7 +619,7 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
     return (
       fieldDrop.current ?? {
         canAccept: false,
-        blockedReason: 'Чат сейчас не принимает фото',
+        blockedReason: 'Чат сейчас не принимает файлы',
         remaining: 0,
         accept: async () => ({ added: 0, why: '' }),
         refuse: () => {},
@@ -724,7 +724,7 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
         return;
       }
       dropAccepting.current = true;
-      let res: { added: number; why: string };
+      let res: { added: number; addedImages?: number; addedFiles?: number; why: string };
       try {
         res = await target.accept(part.candidates, part.why);
       } finally {
@@ -732,10 +732,12 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
       }
       if (gen !== dropGen.current || !mounted.current) return;
       if (res.added > 0 && motionMs('--t-slow') > 0) {
+        const droppedImages = res.addedImages ?? 0;
+        const droppedFiles = res.addedFiles ?? Math.max(0, res.added - droppedImages);
         commitDropState(
           buildDropOverlayState({
             phase: 'dropped',
-            inspection: { verdict: 'ready', total: res.added, images: res.added, ambiguous: 0, unsupported: 0 },
+            inspection: { verdict: 'ready', total: res.added, images: droppedImages, files: droppedFiles, ambiguous: 0, unsupported: 0 },
             canAccept: true,
             remaining: Math.max(0, target.remaining - res.added),
             overComposer: true,

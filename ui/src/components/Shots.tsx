@@ -4,24 +4,36 @@
  * above/below the text, «×» takes one away; what the server would refuse (kind, count, bytes together) is said at once
  * in one quiet line, and the pictures that fit stay.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type Ref, type RefObject } from 'react';
-import { CHAT_IMAGES_BYTES_MAX, CHAT_IMAGES_MAX, CHAT_IMAGE_TYPES } from '@shared/api';
-import { IcClose, IcCopy, IcImage, IcSpinner } from '../icons2';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactElement, type Ref, type RefObject } from 'react';
+import { CHAT_ATTACHMENTS_BYTES_MAX, CHAT_ATTACHMENTS_MAX, CHAT_IMAGES_BYTES_MAX, CHAT_IMAGES_MAX, CHAT_IMAGE_TYPES, chatFileKind, type ChatFileKind } from '@shared/api';
+import { CHAT_FILE_FORMAT_LABEL, CHAT_FILE_KIND_LABEL } from '@shared/labels';
+import { IcArchive, IcAttach, IcClose, IcCopy, IcDatabase, IcFile, IcGlobe, IcImage, IcMusic, IcSlides, IcSpinner, IcTable, IcVideo, type IconProps } from '../icons2';
 import { photoMenuPlace } from '../lib/menu';
-import { canReadClipboard, isLikelyImageFile, preparePictures, readClipboardPictures } from '../lib/pictures';
+import { canReadClipboard, isLikelyImageFile, prepareChatAttachments, preparePictures, readClipboardPictures, type PreparedAttachment } from '../lib/pictures';
 import { PhotoViewer, type PhotoItem } from './PhotoViewer';
+import { fileFormat, fileSizeWords, nameParts, type FileFormat } from './chat/fileview';
 
-/** A picture pasted/picked and not sent yet: its file and the address of its thumbnail. */
+/** An attachment pasted/picked and not sent yet: its file, preview blob URL, and kind (`'image'` by default). */
 export interface Shot {
   id: string;
   file: File;
   url: string;
+  kind?: 'image' | 'file';
+}
+
+export function isFileShot(s: Pick<Shot, 'kind'>): boolean {
+  return s.kind === 'file';
 }
 
 let shotSeq = 0;
 /** A thumbnail of `file`: its address lives until `URL.revokeObjectURL` (or the page goes). */
 export function newShot(file: File): Shot {
-  return { id: `shot:${++shotSeq}`, file, url: URL.createObjectURL(file) };
+  return { id: `shot:${++shotSeq}`, file, url: URL.createObjectURL(file), kind: 'image' };
+}
+
+/** A non-image file attachment chip (T-405): its blob URL supports pre-send preview until revoked. */
+export function newFileShot(file: File): Shot {
+  return { id: `shot:${++shotSeq}`, file, url: URL.createObjectURL(file), kind: 'file' };
 }
 
 export const MB = 1024 * 1024;
@@ -39,6 +51,32 @@ export function pastedPictures(data: DataTransfer): File[] {
     .filter((f): f is File => !!f && isLikelyImageFile(f));
   if (fromItems.length) return fromItems;
   return Array.from(data.files ?? []).filter((f) => isLikelyImageFile(f));
+}
+
+/**
+ * Any files carried by a clipboard paste in the chat (T-405):
+ * - Windows Explorer file copy / screenshots: empty `text/plain` + file items → returns all files;
+ * - macOS Finder file copy: `text/plain` equals the filename(s) with no `text/html` → returns all files;
+ * - Rich text copies (Excel/Word cells carrying `text/html` + a synthetic `image.png`): returns `[]` so text pastes.
+ */
+export function pastedAttachments(data: DataTransfer): File[] {
+  const fromItems = Array.from(data.items ?? [])
+    .filter((i) => i.kind === 'file')
+    .map((i) => i.getAsFile())
+    .filter((f): f is File => !!f);
+  const files = fromItems.length ? fromItems : Array.from(data.files ?? []);
+  if (!files.length) return [];
+  const plain = data.getData('text/plain').trim();
+  if (!plain) return files;
+  const html = data.getData('text/html').trim();
+  if (!html) {
+    const lines = plain
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === files.length && lines.every((l, i) => l === files[i]!.name)) return files;
+  }
+  return [];
 }
 
 /** A picture's bytes in base64 — what goes to the server (`images` of the chat's message and of a new task). */
@@ -89,6 +127,237 @@ export function fitShots(shots: readonly Shot[], files: readonly File[], what: S
     next = [...next, make(f)];
   }
   return { next, why };
+}
+
+/**
+ * Fits mixed chat attachments (images + any files, T-405) within the combined count (`CHAT_ATTACHMENTS_MAX`),
+ * image-only byte cap (`CHAT_IMAGES_BYTES_MAX`), and combined byte cap (`CHAT_ATTACHMENTS_BYTES_MAX`).
+ */
+export function fitAttachments(
+  shots: readonly Shot[],
+  items: readonly PreparedAttachment[],
+  makeImage: (f: File) => Shot = newShot,
+  makeFile: (f: File) => Shot = newFileShot,
+): { next: Shot[]; why: string; addedImages: number; addedFiles: number } {
+  let next = [...shots];
+  let totalBytes = next.reduce((n, s) => n + s.file.size, 0);
+  let imageBytes = next.reduce((n, s) => n + (isFileShot(s) ? 0 : s.file.size), 0);
+  let why = '';
+  let addedImages = 0;
+  let addedFiles = 0;
+  for (const item of items) {
+    if (next.length >= CHAT_ATTACHMENTS_MAX) {
+      why = `В одном сообщении — до ${CHAT_ATTACHMENTS_MAX} вложений`;
+      break;
+    }
+    const kind: 'image' | 'file' = item.kind === 'image' && CHAT_IMAGE_TYPES.includes(item.file.type) ? 'image' : 'file';
+    if (kind === 'image' && imageBytes + item.file.size > CHAT_IMAGES_BYTES_MAX) {
+      why = `Картинки одного сообщения — до ${CHAT_IMAGES_BYTES_MAX / MB} МБ вместе`;
+      break;
+    }
+    if (totalBytes + item.file.size > CHAT_ATTACHMENTS_BYTES_MAX) {
+      why = `Вложения одного сообщения — до ${CHAT_ATTACHMENTS_BYTES_MAX / MB} МБ вместе`;
+      break;
+    }
+    totalBytes += item.file.size;
+    if (kind === 'image') {
+      imageBytes += item.file.size;
+      addedImages++;
+      next = [...next, makeImage(item.file)];
+    } else {
+      addedFiles++;
+      next = [...next, makeFile(item.file)];
+    }
+  }
+  return { next, why, addedImages, addedFiles };
+}
+
+/**
+ * Chat attachment hook supporting any files + native images via file picker, mobile photo picker, clipboard, or drop (T-405).
+ */
+export function useChatAttach({
+  shotsNow,
+  onShots,
+  onWhy,
+  onMenuClose,
+}: {
+  shotsNow: RefObject<readonly Shot[]>;
+  onShots: (next: Shot[]) => void;
+  onWhy: (why: string) => void;
+  onMenuClose?: () => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const photoInputRef = useRef<HTMLInputElement>(null);
+  const [preparing, setPreparing] = useState(false);
+  const [readingClipboard, setReadingClipboard] = useState(false);
+  const pendingRef = useRef(0);
+  const readingRef = useRef(false);
+  const mounted = useRef(true);
+  const callbacks = useRef({ onShots, onWhy, onMenuClose });
+  callbacks.current = { onShots, onWhy, onMenuClose };
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const addFiles = async (files: readonly File[], fallbackWhy = ''): Promise<{ added: number; addedImages: number; addedFiles: number; why: string }> => {
+    if (!files.length) return { added: 0, addedImages: 0, addedFiles: 0, why: fallbackWhy };
+    pendingRef.current++;
+    setPreparing(true);
+    try {
+      const remaining = Math.max(0, CHAT_ATTACHMENTS_MAX - shotsNow.current.length);
+      const ready = await prepareChatAttachments(files, remaining);
+      if (!mounted.current) return { added: 0, addedImages: 0, addedFiles: 0, why: '' };
+      const { next, why, addedImages, addedFiles } = fitAttachments(shotsNow.current, ready);
+      const added = addedImages + addedFiles;
+      const note = why || fallbackWhy;
+      callbacks.current.onShots(next);
+      callbacks.current.onWhy(note);
+      return { added, addedImages, addedFiles, why: note };
+    } finally {
+      pendingRef.current = Math.max(0, pendingRef.current - 1);
+      if (mounted.current && pendingRef.current === 0) setPreparing(false);
+    }
+  };
+
+  const pickFiles = () => {
+    callbacks.current.onMenuClose?.();
+    inputRef.current?.click();
+  };
+
+  const pickPhotos = () => {
+    callbacks.current.onMenuClose?.();
+    photoInputRef.current?.click();
+  };
+
+  const pasteClipboard = () => {
+    if (readingRef.current) return;
+    readingRef.current = true;
+    setReadingClipboard(true);
+    void readClipboardPictures().then((res) => {
+      readingRef.current = false;
+      if (!mounted.current) return;
+      setReadingClipboard(false);
+      callbacks.current.onMenuClose?.();
+      if (res.files.length) void addFiles(res.files);
+      else callbacks.current.onWhy(res.why);
+    });
+  };
+
+  const onInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.currentTarget.files ?? []);
+    e.currentTarget.value = '';
+    if (files.length) void addFiles(files);
+  };
+
+  return {
+    inputRef,
+    photoInputRef,
+    busy: preparing || readingClipboard,
+    readingClipboard,
+    addFiles,
+    pickFiles,
+    pickPhotos,
+    pasteClipboard,
+    onInputChange,
+  };
+}
+
+/** Hidden inputs for chat attachments: all files (desktop & mobile «Файлы») + photos (mobile «Фото», T-405). */
+export function AttachInput({
+  inputRef,
+  photoInputRef,
+  onChange,
+}: {
+  inputRef: Ref<HTMLInputElement>;
+  photoInputRef?: Ref<HTMLInputElement>;
+  onChange: (e: ChangeEvent<HTMLInputElement>) => void;
+}) {
+  return (
+    <>
+      <input ref={inputRef} type="file" multiple hidden tabIndex={-1} aria-hidden="true" onChange={onChange} />
+      {photoInputRef && <input ref={photoInputRef} type="file" accept="image/*" multiple hidden tabIndex={-1} aria-hidden="true" onChange={onChange} />}
+    </>
+  );
+}
+
+/** Quiet icon-only attach button for the chat composer (T-405): opens file picker on desktop, menu on touch. */
+export function AttachButton({
+  btnRef,
+  open = false,
+  busy = false,
+  disabled = false,
+  hasMenu = false,
+  className = '',
+  onClick,
+}: {
+  btnRef?: Ref<HTMLButtonElement>;
+  open?: boolean;
+  busy?: boolean;
+  disabled?: boolean;
+  hasMenu?: boolean;
+  className?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      ref={btnRef}
+      type="button"
+      className={`cmp-btn pic${open ? ' on' : ''}${className ? ` ${className}` : ''}`}
+      title="Прикрепить файлы"
+      aria-label="Прикрепить файлы"
+      aria-haspopup={hasMenu ? 'menu' : undefined}
+      aria-expanded={hasMenu ? open : undefined}
+      disabled={disabled || busy}
+      onPointerDown={(e) => e.preventDefault()}
+      onClick={onClick}
+    >
+      {busy ? <IcSpinner size={16} className="spin" /> : <IcAttach size={18} />}
+    </button>
+  );
+}
+
+/** Compact mobile attachment menu: pick any file, pick from photo library, or paste image from clipboard (T-405). */
+export function AttachMenuItems({
+  reading = false,
+  showClipboard = false,
+  onPickFiles,
+  onPickPhotos,
+  onPasteClipboard,
+}: {
+  reading?: boolean;
+  showClipboard?: boolean;
+  onPickFiles: () => void;
+  onPickPhotos: () => void;
+  onPasteClipboard: () => void;
+}) {
+  return (
+    <>
+      <button type="button" role="menuitem" className="item" disabled={reading} onClick={onPickFiles}>
+        <IcAttach size={16} />
+        <span className="main">
+          <span>Выбрать файлы</span>
+        </span>
+      </button>
+      <button type="button" role="menuitem" className="item" disabled={reading} onClick={onPickPhotos}>
+        <IcImage size={16} />
+        <span className="main">
+          <span>Выбрать фото</span>
+        </span>
+      </button>
+      {showClipboard && (
+        <button type="button" role="menuitem" className="item" disabled={reading} onClick={onPasteClipboard}>
+          {reading ? <IcSpinner size={16} className="spin" /> : <IcCopy size={16} />}
+          <span className="main">
+            <span>Вставить из буфера</span>
+          </span>
+        </button>
+      )}
+    </>
+  );
 }
 
 /**
@@ -370,58 +639,145 @@ export function PhotoPopupMenu({
   );
 }
 
+const CHIP_KIND_ICON: Record<ChatFileKind, (p: IconProps) => ReactElement> = {
+  image: IcImage,
+  video: IcVideo,
+  audio: IcMusic,
+  table: IcTable,
+  doc: IcFile,
+  pdf: IcFile,
+  page: IcGlobe,
+  file: IcFile,
+};
+
+const CHIP_FORMAT_ICON: Partial<Record<FileFormat, (p: IconProps) => ReactElement>> = {
+  pptx: IcSlides,
+  sqlite: IcDatabase,
+  zip: IcArchive,
+};
+
+function chipFileMeta(file: File): { kind: ChatFileKind; format: FileFormat | null; label: string } {
+  const kind = chatFileKind(file.name);
+  const format = fileFormat({ kind, name: file.name });
+  const label = kind !== 'file' ? CHAT_FILE_KIND_LABEL[kind] : (CHAT_FILE_FORMAT_LABEL[format ?? ''] ?? CHAT_FILE_KIND_LABEL.file);
+  return { kind, format, label };
+}
+
 /**
- * The thumbnails of the pictures above the text: a press on a thumbnail opens it fullscreen with navigation across
- * all attached pictures (T-329); a press on «×» takes one away (it shows on hover; a finger sees it always — `touch`).
- * A picture that cannot go — one quiet line why.
+ * The thumbnails and file chips above the text: pressing a photo thumbnail opens it fullscreen with navigation across
+ * all attached photos (T-329); pressing a file chip invokes `onPreviewFile` to open the built-in viewer (T-405);
+ * pressing «×» removes an item. Anything that cannot go — one quiet line why.
  */
-export function Shots({ shots, why, onDrop, touch = false, className = '' }: { shots: readonly Shot[]; why: string; onDrop: (id: string) => void; touch?: boolean; className?: string }) {
+export function Shots({
+  shots,
+  why,
+  onDrop,
+  onPreviewFile,
+  touch = false,
+  className = '',
+}: {
+  shots: readonly Shot[];
+  why: string;
+  onDrop: (id: string) => void;
+  onPreviewFile?: (shot: Shot, allFiles: readonly Shot[]) => void;
+  touch?: boolean;
+  className?: string;
+}) {
   const [shown, setShown] = useState<number | null>(null);
+  const imageShots = useMemo(() => shots.filter((s) => !isFileShot(s)), [shots]);
+  const fileShots = useMemo(() => shots.filter(isFileShot), [shots]);
   const photos = useMemo<PhotoItem[]>(
-    () => shots.map((s, i) => ({ key: s.id, url: s.url, label: `Картинка ${i + 1}`, meta: sizeWords(s.file.size) })),
-    [shots],
+    () => imageShots.map((s, i) => ({ key: s.id, url: s.url, label: `Картинка ${i + 1}`, meta: sizeWords(s.file.size) })),
+    [imageShots],
   );
   useEffect(() => {
-    if (shown !== null && shots.length === 0) setShown(null);
-  }, [shown, shots.length]);
+    if (shown !== null && imageShots.length === 0) setShown(null);
+  }, [shown, imageShots.length]);
 
+  let imgIdx = 0;
   return (
     <div className={`cmp-shots${touch ? ' touch' : ''}${className ? ` ${className}` : ''}`}>
-      {shots.map((s, i) => (
-        <div key={s.id} className="cmp-shot">
-          <button
-            type="button"
-            className="cmp-shot-open"
-            title={`Картинка ${i + 1} · ${sizeWords(s.file.size)} — открыть`}
-            aria-label={`Открыть картинку ${i + 1}`}
-            onClick={() => setShown(i)}
-          >
-            <img src={s.url} alt="" draggable={false} />
-          </button>
-          <button
-            type="button"
-            className="cmp-shot-x"
-            title="Убрать картинку"
-            aria-label={`Убрать картинку ${i + 1}`}
-            // the text keeps the focus (and a phone's keyboard stays open)
-            onPointerDown={(e) => e.preventDefault()}
-            onClick={(e) => {
-              e.stopPropagation();
-              onDrop(s.id);
-            }}
-          >
-            <span>
-              <IcClose size={16} />
-            </span>
-          </button>
-        </div>
-      ))}
+      {shots.map((s) => {
+        if (isFileShot(s)) {
+          const { kind, format, label } = chipFileMeta(s.file);
+          const Icon = (format && CHIP_FORMAT_ICON[format]) || CHIP_KIND_ICON[kind];
+          const { stem, ext } = nameParts(s.file.name);
+          const meta = `${label} · ${fileSizeWords(s.file.size)}`;
+          return (
+            <div key={s.id} className="cmp-shot cmp-file">
+              <button
+                type="button"
+                className="cmp-file-open"
+                title={onPreviewFile ? `${s.file.name} · ${meta} — открыть` : `${s.file.name} · ${meta}`}
+                aria-label={`Открыть файл ${s.file.name}`}
+                onClick={() => onPreviewFile?.(s, fileShots)}
+              >
+                <span className={`cf-face k-${kind}`} aria-hidden="true">
+                  <Icon size={20} />
+                </span>
+                <span className="cf-text">
+                  <span className="cf-name">
+                    <span className="cf-stem">{stem}</span>
+                    {ext && <span className="cf-ext">{ext}</span>}
+                  </span>
+                  <span className="cf-meta">{meta}</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="cmp-shot-x"
+                title="Убрать файл"
+                aria-label={`Убрать файл ${s.file.name}`}
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDrop(s.id);
+                }}
+              >
+                <span>
+                  <IcClose size={16} />
+                </span>
+              </button>
+            </div>
+          );
+        }
+        const i = imgIdx++;
+        return (
+          <div key={s.id} className="cmp-shot">
+            <button
+              type="button"
+              className="cmp-shot-open"
+              title={`Картинка ${i + 1} · ${sizeWords(s.file.size)} — открыть`}
+              aria-label={`Открыть картинку ${i + 1}`}
+              onClick={() => setShown(i)}
+            >
+              <img src={s.url} alt="" draggable={false} />
+            </button>
+            <button
+              type="button"
+              className="cmp-shot-x"
+              title="Убрать картинку"
+              aria-label={`Убрать картинку ${i + 1}`}
+              // the text keeps the focus (and a phone's keyboard stays open)
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onDrop(s.id);
+              }}
+            >
+              <span>
+                <IcClose size={16} />
+              </span>
+            </button>
+          </div>
+        );
+      })}
       {why && (
         <span className="cmp-shots-why" role="status">
           {why}
         </span>
       )}
-      {shown !== null && photos.length > 0 && <PhotoViewer photos={photos} index={shown} onIndex={setShown} onClose={() => setShown(null)} touch={touch} />}
+      {shown !== null && photos.length > 0 && <PhotoViewer photos={photos} index={Math.min(shown, photos.length - 1)} onIndex={setShown} onClose={() => setShown(null)} touch={touch} />}
     </div>
   );
 }

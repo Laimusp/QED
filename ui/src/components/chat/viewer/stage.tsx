@@ -14,6 +14,8 @@ export interface StageProps {
   url: string;
   /** Optional chat item id binding the file to a specific message/call/agent result (T-350). */
   itemId?: string;
+  /** Preview-only mode for unsent local composer attachments (T-405): disables in-place saving/drafts. */
+  readOnly?: boolean;
   /** it cannot be shown: the card «Не открылось» with `why` (for a person) and «Скачать» */
   onFail(why?: string): void;
 }

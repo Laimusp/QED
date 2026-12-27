@@ -575,4 +575,41 @@ describe('T-343: board-wired background voice delivery (away sessions, parked ch
     expect(await sendMessage('s-away', '  привет  ')).toBe(true);
     expect(mockChat).toHaveBeenCalledWith('s-away', { text: 'привет' });
   });
+
+  it('T-405: background voice delivery encodes mixed images and non-image files separately and restores both on failure', async () => {
+    setState({
+      loaded: true,
+      sessions: [baseSession('s-mix')],
+    });
+    const imgShot: ComposerShot = { id: 'img1', file: { name: 'a.png', size: 10, type: 'image/png' } as unknown as File, url: 'blob:img1', kind: 'image' };
+    const docShot: ComposerShot = { id: 'doc1', file: { name: 'report.html', size: 20, type: 'text/html' } as unknown as File, url: 'blob:doc1', kind: 'file' };
+    setShotDrafts('s-mix', [imgShot, docShot]);
+
+    mockChat.mockResolvedValueOnce(undefined);
+    await handleChatVoiceKeep('s-mix', 'проверь оба', 'send', {
+      startAsk: null,
+      startLabel: 'чат',
+      toBase64: async (f) => `b64:${(f as File).name}`,
+    });
+    expect(mockChat).toHaveBeenCalledWith('s-mix', {
+      text: 'проверь оба',
+      images: ['b64:a.png'],
+      files: [{ name: 'report.html', mime: 'text/html', data: 'b64:report.html' }],
+    });
+    expect(getLastSent('s-mix')?.shots?.map((s) => [s.file.name, s.kind])).toEqual([
+      ['a.png', 'image'],
+      ['report.html', 'file'],
+    ]);
+
+    // Failure puts both shots back
+    setShotDrafts('s-mix', [imgShot, docShot]);
+    mockChat.mockRejectedValueOnce(new ApiError(500, 'fail'));
+    await handleChatVoiceKeep('s-mix', 'повтор', 'send', {
+      startAsk: null,
+      startLabel: 'чат',
+      toBase64: async (f) => `b64:${(f as File).name}`,
+    });
+    expect(getShotDrafts('s-mix')).toEqual([imgShot, docShot]);
+    clearComposerSession('s-mix');
+  });
 });

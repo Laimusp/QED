@@ -37,6 +37,7 @@ import type { DriverSendOptions, SystemWakeResult } from '../agent/driver.js';
 import { ChatRefusal } from '../chat/asks.js';
 import { SEND_NOT_LIVE } from '../chat/input.js';
 import { relPath } from '../chat/parse.js';
+import { extractAttachedFiles, hasAttachedFiles } from '../chat/uploads.js';
 import { REWIND_GONE } from '../chat/rewind.js';
 import { CODEX_CHAT_UNNAMED, codexThreadName, shownCodexTitle } from '../chats.js';
 import { isLiveState } from '../graph.js';
@@ -1370,7 +1371,7 @@ export class CodexSession {
     const thread = this.thread;
     if (!rpc || !thread || !this.threadLoaded) throw new ChatRefusal(409, 'Codex ещё не готов — подожди, пока запустится, и отправь снова');
     const trimmed = text.trim();
-    if (trimmed.startsWith('/') && !images.length) {
+    if (trimmed.startsWith('/') && !images.length && !hasAttachedFiles(trimmed)) {
       const done = await this.command(trimmed);
       if (done) return;
     }
@@ -3418,15 +3419,17 @@ export class CodexSession {
     const row = `${WAIT_ROW_PREFIX}${randomUUID()}`;
     this.parked.push({ text, input, client, row });
     const parsed = parseCodexQuestionReplyText(text);
+    const extracted = extractAttachedFiles(parsed.text);
     const item: ChatUserItem = {
       kind: 'user',
       id: row,
       at: new Date().toISOString(),
-      text: parsed.text,
+      text: extracted.text,
       queued: true,
       ...(parsed.replies.length ? { questionReplies: parsed.replies } : {}),
-      ...(!parsed.replies.length && parsed.text.trim().startsWith('/') ? { command: true } : {}),
+      ...(!parsed.replies.length && !extracted.files.length && extracted.text.trim().startsWith('/') ? { command: true } : {}),
       ...(images ? { images } : {}),
+      ...(extracted.files.length ? { files: extracted.files } : {}),
     };
     this.chatRef?.putItem(item);
   }

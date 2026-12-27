@@ -26,6 +26,7 @@ import { shorten, toolLabel } from '../../shared/labels.js';
 import { findFiles } from '../chat/files.js';
 import { imagePayload } from '../chat/images.js';
 import { CHAT_MESSAGE_MAX, TITLE_MAX, clip, personText } from '../chat/parse.js';
+import { extractAttachedFiles } from '../chat/uploads.js';
 import { MAX_LINE_BYTES } from '../chat/tail.js';
 import type { JournalChat, JournalChatOptions, UserImageBytes } from '../chat/types.js';
 import { agyFailure } from './failure.js';
@@ -106,6 +107,14 @@ class Store {
 /** Whitespace-normalized comparison for matching live/terminal rows with ACP `session/load` replayed rows. */
 function sameReplayedText(a: string, b: string): boolean {
   return a === b || a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
+}
+
+function sameReplayedUser(prev: ChatUserItem, text: string, files: readonly ChatFile[]): boolean {
+  if (!sameReplayedText(prev.text, text)) return false;
+  const prevFiles = prev.files ?? [];
+  if (prevFiles.length !== files.length) return false;
+  if (files.length && !files.every((f, i) => prevFiles[i].path === f.path)) return false;
+  return text !== '' || files.length > 0 || (prev.images ?? 0) > 0;
 }
 
 function normReplayed(s: string): string {
@@ -229,8 +238,8 @@ function iso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-/** The person's text of a prompt's parts: QED's parts taken out; pictures counted. */
-export function promptText(parts: unknown): { text: string; images: number } {
+/** The person's text of a prompt's parts: QED's parts taken out; pictures counted; `<qed-files>` extracted when present. */
+export function promptText(parts: unknown): { text: string; images: number; files?: ChatFile[] } {
   const list = Array.isArray(parts) ? parts.filter(isObj) : [];
   const text = list
     .filter((p) => p.type === 'text')
@@ -238,7 +247,8 @@ export function promptText(parts: unknown): { text: string; images: number } {
     .filter((t) => t.trim())
     .join('\n');
   const images = list.filter((p) => p.type === 'image').length;
-  return { text: personText(text), images };
+  const extracted = extractAttachedFiles(personText(text));
+  return extracted.files.length ? { text: extracted.text, images, files: extracted.files } : { text: extracted.text, images };
 }
 
 /** ACP's tokens of a turn (`usage` of the prompt's answer) → the chat's: agy's input counts no cached part (total = input + cached + output). */
@@ -498,7 +508,7 @@ export class AgyConversation {
       this.turnStart = e.t;
       this.lastText = '';
       const mark = this.marks.get(id);
-      const { text, images } = promptText(p.prompt);
+      const { text, images, files = [] } = promptText(p.prompt);
       if (this.ask && this.ask.ask && !p.shared && !mark?.systemWake) {
         // the open question: answered by this prompt (the board's answer, or the person's own words instead)
         const answers = mark?.answers ?? (text ? { [this.ask.questions[0]?.question ?? '']: text } : {});
@@ -508,13 +518,14 @@ export class AgyConversation {
         this.store.put(card, ops);
         if (mark?.ask) return;
       }
-      if (mark?.hidden || mark?.ask || (!text && !images)) return;
+      if (mark?.hidden || mark?.ask || (!text && !images && !files.length)) return;
       const u: ChatUserItem = { kind: 'user', id: `u:${e.s}`, at: iso(e.t), text: clip(text, CHAT_MESSAGE_MAX) };
-      if (text.startsWith('/')) u.command = true;
+      if (!files.length && text.startsWith('/')) u.command = true;
       if (images) {
         u.images = images;
         if (loc) this.imageSources.set(u.id, { kind: 'prompt', loc });
       }
+      if (files.length) u.files = files;
       this.store.put(u, ops);
     }
   }
@@ -736,10 +747,12 @@ export class AgyConversation {
         this.closeText(ops);
         const c = isObj(u.content) ? u.content : {};
         const rawText = c.type === 'text' ? str(c.text) : '';
-        const text = c.type === 'text' ? personText(stripQedContext(rawText)) : '';
+        const extracted = c.type === 'text' ? extractAttachedFiles(personText(stripQedContext(rawText))) : { text: '', files: [] };
+        const text = extracted.text;
+        const files = extracted.files;
         const image = c.type === 'image' ? 1 : 0;
         const hasImageData = image === 1 && typeof c.data === 'string' && c.data.length > 0 && !!loc;
-        if (c.type === 'text' && !text) {
+        if (c.type === 'text' && !text && !files.length) {
           // A QED-only `<qed-context>` chunk starts a new user input so following image-only parts do not attach to an older user row.
           if (rawText.includes('<qed-context>')) {
             this.userRow = null;
@@ -761,7 +774,7 @@ export class AgyConversation {
             return;
           }
         }
-        if (!text && !image) return;
+        if (!text && !image && !files.length) return;
         if (this.ask && this.ask.ask) {
           // A replayed `pending` `ask_question` followed by the user's answer closes the card consistently (hiding QED's board-formatted answer line).
           const parsed = text ? parseBoardAnswer(text, this.ask.questions) : null;
@@ -789,12 +802,12 @@ export class AgyConversation {
           while (
             this.replayUserIdx < this.prevUsers.length &&
             this.prevUsers[this.replayUserIdx].absorbedAsk &&
-            !(sameReplayedText(this.prevUsers[this.replayUserIdx].item.text, clipped) && (clipped !== '' || (this.prevUsers[this.replayUserIdx].item.images ?? 0) > 0))
+            !sameReplayedUser(this.prevUsers[this.replayUserIdx].item, clipped, files)
           ) {
             this.replayUserIdx++;
           }
           const cand = this.prevUsers[this.replayUserIdx];
-          if (cand && sameReplayedText(cand.item.text, clipped) && (clipped !== '' || (cand.item.images ?? 0) > 0)) {
+          if (cand && sameReplayedUser(cand.item, clipped, files)) {
             prev = cand.item;
             matchedCand = cand;
             this.replayUserIdx++;
@@ -804,11 +817,12 @@ export class AgyConversation {
         }
         const row: ChatUserItem = { kind: 'user', id: prev ? prev.id : `ru:${e.s}`, at: prev ? prev.at : iso(e.t), text: clipped };
         this.turnStart = prev ? Date.parse(prev.at) : e.t;
-        if (text.startsWith('/')) row.command = true;
+        if (!files.length && text.startsWith('/')) row.command = true;
         if (image) {
           row.images = 1;
           if (hasImageData) this.addChunkImage(row.id, loc);
         }
+        if (files.length) row.files = files;
         this.userRow = row.id;
         this.userRowExpectedImages = prev ? (prev.images ?? 0) : null;
         this.replayLastPrev = matchedCand;

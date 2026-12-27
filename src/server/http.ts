@@ -23,6 +23,7 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import {
   AGENT_KINDS,
+  CHAT_ATTACHMENTS_BYTES_MAX,
   CHAT_IMAGES_BYTES_MAX,
   CHAT_SESSION_HEADER,
   DNS_PROVIDERS,
@@ -108,8 +109,10 @@ export const MAX_BODY_BYTES = 1024 * 1024;
 export const ASK_BODY_BYTES = 8 * 1024 * 1024;
 /** Safe body ceiling for `POST /hook/guard` (T-376): handles large `Write` payloads and falls back to prefix inspection above it. */
 export const GUARD_BODY_BYTES = 16 * 1024 * 1024;
-/** A message of the chat with its pictures in base64 (4 characters per 3 bytes) and the text: whole MB, so the refusal reads «больше 28 МБ». */
-export const CHAT_BODY_BYTES = Math.ceil((CHAT_IMAGES_BYTES_MAX * 4) / 3 / MAX_BODY_BYTES + 1) * MAX_BODY_BYTES;
+/** A task body with its pictures in base64 (4 characters per 3 bytes) and the text: whole MB (28 МБ). */
+export const TASK_BODY_BYTES = Math.ceil((CHAT_IMAGES_BYTES_MAX * 4) / 3 / MAX_BODY_BYTES + 1) * MAX_BODY_BYTES;
+/** A message of the chat with its attachments in base64 (4 characters per 3 bytes) and the text: whole MB (35 МБ). */
+export const CHAT_BODY_BYTES = Math.ceil((Math.max(CHAT_IMAGES_BYTES_MAX, CHAT_ATTACHMENTS_BYTES_MAX) * 4) / 3 / MAX_BODY_BYTES + 1) * MAX_BODY_BYTES;
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -559,8 +562,8 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
   }
 
   if (p === ROUTES.tasks && method === 'POST') {
-    // a new task may bring its pictures (T-094): the room of a chat message with them
-    const created = await app.createTask(asObject(await readJson(req, CHAT_BODY_BYTES)) as never);
+    // a new task may bring its pictures (T-094): the room of 20 MB pictures in base64
+    const created = await app.createTask(asObject(await readJson(req, TASK_BODY_BYTES)) as never);
     noteBoard();
     sendJson(res, 200, created);
     return;

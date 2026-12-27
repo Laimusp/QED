@@ -92,6 +92,7 @@ function firstMessage(lines: readonly string[]): { text: string; any: boolean } 
       if (ev.e !== 'user') continue;
       any = true;
       if (!ev.command && ev.text.trim()) return { text: ev.text, any };
+      if (!ev.command && ev.files?.length) return { text: ev.files.map((f) => f.name).join(', '), any };
     }
   }
   return { text: '', any };

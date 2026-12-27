@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppState, CreateTaskResponse, QedConfig, Task } from '@shared/api';
-import { CHAT_IMAGES_BYTES_MAX, CHAT_IMAGES_MAX, taskImageUrl } from '@shared/api';
+import { CHAT_ATTACHMENTS_BYTES_MAX, CHAT_ATTACHMENTS_MAX, CHAT_IMAGES_BYTES_MAX, CHAT_IMAGES_MAX, taskImageUrl } from '@shared/api';
 
 vi.mock('./terminals', () => ({ terminals: {} }));
 vi.mock('./api', () => {
@@ -19,7 +19,7 @@ vi.mock('./api', () => {
 
 import { createTask } from './actions';
 import { rest } from './api';
-import { fitShots, type Shot } from './components/Shots';
+import { fitAttachments, fitShots, pastedAttachments, type Shot } from './components/Shots';
 import { applyServer, applyState, getState, resetStore } from './store';
 
 const file = (type: string, size: number, name = 'a') => new File([new Uint8Array(size)], name, { type });
@@ -44,6 +44,71 @@ describe('T-094: pictures pasted into a field', () => {
     const two = fitShots(one.next, [half], 'task', make);
     expect(two.next).toHaveLength(1);
     expect(two.why).toBe('Картинки одной задачи — до 20 МБ вместе');
+  });
+});
+
+describe('T-405: mixed chat attachments (fitAttachments & pastedAttachments)', () => {
+  const makeImg = (f: File): Shot => ({ id: `i${++seq}`, file: f, url: `blob:i${seq}`, kind: 'image' });
+  const makeFile = (f: File): Shot => ({ id: `f${++seq}`, file: f, url: `blob:f${seq}`, kind: 'file' });
+
+  it('enforces combined count, image byte cap, combined byte cap, and allows 0-byte files', () => {
+    const png = file('image/png', 100, 'shot.png');
+    const html = file('text/html', 200, 'report.html');
+    const empty = file('text/plain', 0, 'empty.txt');
+
+    const r1 = fitAttachments(
+      [],
+      [
+        { file: png, kind: 'image' },
+        { file: html, kind: 'file' },
+        { file: empty, kind: 'file' },
+      ],
+      makeImg,
+      makeFile,
+    );
+    expect(r1.why).toBe('');
+    expect(r1.addedImages).toBe(1);
+    expect(r1.addedFiles).toBe(2);
+    expect(r1.next.map((s) => s.kind)).toEqual(['image', 'file', 'file']);
+
+    // Combined count cap (8)
+    const many = fitAttachments(
+      [],
+      Array.from({ length: CHAT_ATTACHMENTS_MAX + 1 }, (_, i) => ({ file: file('application/pdf', 10, `f${i}.pdf`), kind: 'file' as const })),
+      makeImg,
+      makeFile,
+    );
+    expect(many.next).toHaveLength(CHAT_ATTACHMENTS_MAX);
+    expect(many.why).toBe(`В одном сообщении — до ${CHAT_ATTACHMENTS_MAX} вложений`);
+
+    // Combined 25 MB cap (15 MB image + 12 MB archive -> rejected)
+    const bigImg = file('image/png', 15 * 1024 * 1024, 'big.png');
+    const bigZip = file('application/zip', CHAT_ATTACHMENTS_BYTES_MAX - 14 * 1024 * 1024, 'pack.zip');
+    const step1 = fitAttachments([], [{ file: bigImg, kind: 'image' }], makeImg, makeFile);
+    expect(step1.why).toBe('');
+    const step2 = fitAttachments(step1.next, [{ file: bigZip, kind: 'file' }], makeImg, makeFile);
+    expect(step2.next).toHaveLength(1);
+    expect(step2.why).toBe('Вложения одного сообщения — до 25 МБ вместе');
+  });
+
+  it('handles Windows Explorer, macOS Finder, and Excel/Word rich-text clipboard pastes', () => {
+    const makeData = (plain: string, html: string, files: File[]) =>
+      ({
+        getData: (t: string) => (t === 'text/plain' ? plain : t === 'text/html' ? html : ''),
+        items: files.map((f) => ({ kind: 'file', getAsFile: () => f })),
+        files,
+      }) as unknown as DataTransfer;
+
+    const pdf = file('application/pdf', 50, 'spec.pdf');
+    const png = file('image/png', 50, 'image.png');
+    // Windows Explorer copy: empty text/plain -> attach file
+    expect(pastedAttachments(makeData('', '', [pdf]))).toEqual([pdf]);
+    // macOS Finder copy: text/plain matches filenames, no text/html -> attach file
+    expect(pastedAttachments(makeData('spec.pdf', '', [pdf]))).toEqual([pdf]);
+    // Excel / Word copy: text/plain + text/html + synthetic image.png -> paste text instead
+    expect(pastedAttachments(makeData('100\t200', '<table><tr><td>100</td></tr></table>', [png]))).toEqual([]);
+    // Plain prose with a file whose name doesn't match -> paste text
+    expect(pastedAttachments(makeData('просто текст', '', [pdf]))).toEqual([]);
   });
 });
 

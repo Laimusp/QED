@@ -364,20 +364,25 @@ export function sentFiles(paths: unknown, cwd: string, o: FindOptions = {}): Cha
 
 export interface NamedFileHit {
   file: ChatFile;
-  item: Extract<ChatItem, { kind: 'text' | 'tool' | 'agent' }>;
+  item: Extract<ChatItem, { kind: 'user' | 'text' | 'tool' | 'agent' }>;
 }
 
 /**
  * Resolves `file` (a `ChatFile.path` as the board sends it back) together with the specific chat item authorizing it:
- * a settled text naming a known file type, a confirmed non-error SendUserFile / attach_file / ImageGeneration tool call,
- * or a finished child agent result (`ChatAgentItem.files`). When `itemId` is given, only that exact item is accepted.
+ * a person's message with uploaded files (T-405), a settled text naming a known file type, a confirmed non-error
+ * SendUserFile / attach_file / ImageGeneration tool call, or a finished child agent result (`ChatAgentItem.files`).
+ * When `itemId` is given, only that exact item is accepted.
  */
 export function namedFileEntry(items: readonly ChatItem[], file: string, itemId?: string): NamedFileHit | undefined {
   if (!file) return undefined;
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
     if (itemId && it.id !== itemId) continue;
-    if (it.kind === 'text') {
+    if (it.kind === 'user') {
+      if (!it.files) continue;
+      const f = it.files.find((x) => x.path === file);
+      if (f) return { file: f, item: it };
+    } else if (it.kind === 'text') {
       if (it.live || !it.files) continue;
       const f = it.files.find((x) => x.path === file);
       if (f) return { file: f, item: it };

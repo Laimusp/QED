@@ -37,6 +37,7 @@
  */
 import { promptKey } from '../../shared/prompt.js';
 import { ChatRefusal } from './asks.js';
+import { stripAttachedFiles } from './uploads.js';
 
 export const PASTE_START = '\x1b[200~';
 export const PASTE_END = '\x1b[201~';
@@ -121,7 +122,8 @@ export function pasteText(text: string): string {
  * characters it takes out, whitespace collapsed) — its prompt and its journal line carry the text so (T-189).
  */
 export function messageKey(text: string): string {
-  return promptKey(text.replace(/<\/?pasted_content\b[^>]*>/g, ' ').replace(/\[Image #\d+\]/g, ' '));
+  const cleaned = stripAttachedFiles(text.replace(/<\/?pasted_content\b[^>]*>/g, ' ').replace(/\[Image #\d+\]/g, ' '));
+  return promptKey(cleaned);
 }
 
 /** A word of arrival is of this message: the same text, or (a long one) the same start. */

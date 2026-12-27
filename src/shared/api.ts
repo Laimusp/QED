@@ -3419,6 +3419,8 @@ export interface ChatUserItem extends ChatItemBase {
   queued?: boolean;
   /** pictures the message carries (the chat shows only their number) */
   images?: number;
+  /** non-image files attached by the person to this message (T-405): shown as clickable viewer cards instead of raw paths */
+  files?: ChatFile[];
   /** structured quick-question replies parsed from Codex `<send_user_message_question_reply>` (T-353) */
   questionReplies?: ChatQuestionReply[];
 }
@@ -3550,6 +3552,22 @@ export const CHAT_TEXT_EXTS: ReadonlySet<string> = new Set([
 export function chatFileEditable(file: string): boolean {
   const ext = chatFileExt(file);
   return ext === 'csv' || ext === 'tsv' || ext === 'xlsx' || ext === 'xlsm' || CHAT_TEXT_EXTS.has(ext);
+}
+
+/** Coarse `ChatFileKind` by file extension (shared between server upload/parsing and UI optimistic cards, T-405). */
+export const CHAT_FILE_KIND_BY_EXT: Readonly<Record<string, ChatFileKind>> = {
+  png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image', avif: 'image', bmp: 'image', svg: 'image',
+  mp4: 'video', m4v: 'video', webm: 'video', mov: 'video', ogv: 'video',
+  mp3: 'audio', wav: 'audio', ogg: 'audio', oga: 'audio', opus: 'audio', m4a: 'audio', aac: 'audio', flac: 'audio',
+  csv: 'table', tsv: 'table', xlsx: 'table', xls: 'table', ods: 'table',
+  docx: 'doc', doc: 'doc', odt: 'doc', rtf: 'doc', pptx: 'doc', ppt: 'doc', odp: 'doc',
+  pdf: 'pdf',
+  html: 'page', htm: 'page',
+};
+
+/** Coarse `ChatFileKind` of `file` by its extension; unknown extensions are `'file'`. */
+export function chatFileKind(file: string): ChatFileKind {
+  return CHAT_FILE_KIND_BY_EXT[chatFileExt(file)] ?? 'file';
 }
 
 /** The extension of a file in lower case without the dot (`отчёт.XLSX` → `xlsx`, `Dockerfile` → `dockerfile`); '' — none. */
@@ -4018,10 +4036,22 @@ export const DRAFTS_MAX = 200;
  * the text — Claude Code takes a pasted path of a picture for the picture itself (`[Image #1]`, as dragged in); `text`
  * may then be empty.
  */
+/** A non-image file attached by the person to a chat message (T-405). */
+export interface ChatUploadFile {
+  /** Original file name from the user's device/OS (sanitized on the server). */
+  name: string;
+  /** Optional browser-reported MIME type (informational only). */
+  mime?: string;
+  /** Raw file bytes encoded as base64. */
+  data: string;
+}
+
 export interface ChatSendRequest {
   text?: string;
   /** each — the bytes of a png, jpeg, gif or webp in base64; ≤ CHAT_IMAGES_MAX, together ≤ CHAT_IMAGES_BYTES_MAX */
   images?: string[];
+  /** non-image files attached to the message (T-405): saved in the session folder, absolute paths passed to the agent */
+  files?: ChatUploadFile[];
   key?: 'esc';
 }
 
@@ -4054,6 +4084,10 @@ export const CHAT_IMAGE_TYPES: readonly string[] = ['image/png', 'image/jpeg', '
 export const CHAT_IMAGES_MAX = 8;
 /** The bytes of all the pictures of one message (Claude Code makes each smaller for Claude itself). */
 export const CHAT_IMAGES_BYTES_MAX = 20 * 1024 * 1024;
+/** Total attachments (pictures + non-image files) allowed in one chat message (T-405). */
+export const CHAT_ATTACHMENTS_MAX = 8;
+/** Total bytes of all attachments (pictures + non-image files) in one chat message (T-405). */
+export const CHAT_ATTACHMENTS_BYTES_MAX = 25 * 1024 * 1024;
 
 /**
  * POST /api/sessions/:id/answer — the board answers what the `PreToolUse` hook holds (`ChatQuestionItem.ask`,

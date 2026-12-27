@@ -18,11 +18,12 @@ export interface StashedCaret {
   end: number;
 }
 
-/** Minimal picture shape kept in a stashed entry (structurally matches `Shot` in components/Shots.tsx). */
+/** Minimal attachment shape kept in a stashed entry (structurally matches `Shot` in components/Shots.tsx). */
 export interface StashedShot {
   readonly id: string;
   readonly file: File;
   readonly url: string;
+  readonly kind?: 'image' | 'file';
 }
 
 export interface StashedEntry<P = StashedShot> {
@@ -225,17 +226,25 @@ export function stashPreview<P>(snap: StashSnapshot<P>, hasFieldContent = false)
   const { entry, count } = snap;
   const label = count > 1 ? `Отложено · ${count}` : 'Отложено';
   const one = entry.text.replace(/\s+/g, ' ').trim();
-  const pics = entry.shots.length ? `${entry.shots.length} ${plural(entry.shots.length, ['картинка', 'картинки', 'картинок'])}` : '';
-  const preview = one && pics ? `${one} · ${pics}` : one || pics;
+  const total = entry.shots.length;
+  let attach = '';
+  if (total > 0) {
+    const fileCount = entry.shots.filter((s) => (s as { kind?: string }).kind === 'file').length;
+    const imgCount = total - fileCount;
+    if (fileCount === 0) attach = `${imgCount} ${plural(imgCount, ['картинка', 'картинки', 'картинок'])}`;
+    else if (imgCount === 0) attach = `${fileCount} ${plural(fileCount, ['файл', 'файла', 'файлов'])}`;
+    else attach = `${total} ${plural(total, ['вложение', 'вложения', 'вложений'])}`;
+  }
+  const preview = one && attach ? `${one} · ${attach}` : one || attach;
   const action = hasFieldContent ? 'Поменять с текстом в поле' : 'Вернуть в поле (Ctrl+S)';
-  const clip = one ? shorten(one, 300) : pics;
+  const clip = one ? shorten(one, 300) : attach;
   const title = clip ? `${action}\n${clip}` : action;
   return { label, preview, title };
 }
 
 function revokeShotUrls(entry: StashedEntry<StashedShot>): void {
   if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
-  for (const s of entry.shots) URL.revokeObjectURL(s.url);
+  for (const s of entry.shots) if (s.url) URL.revokeObjectURL(s.url);
 }
 
 /** The board's stashed drafts across all sessions. */

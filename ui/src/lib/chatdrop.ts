@@ -1,16 +1,13 @@
 /**
- * Drag-and-drop photo intake for the session chat (T-322, ui/design/chat.md §«Картинки в поле»).
+ * Drag-and-drop file intake for the session chat (T-322, T-405, ui/design/chat.md §«Картинки в поле»).
  * Pure classification, overlay state derivation, flicker-free depth tracking, and internal-drag guards — all testable
- * without DOM globals. Shares MIME normalization and image detection rules with `pictures.ts` (T-310) and server caps
- * with `Shots.tsx` (T-064).
+ * without DOM globals. Accepts images and any regular files while rejecting directories cleanly.
  */
-import { CHAT_IMAGES_BYTES_MAX, CHAT_IMAGES_MAX } from '@shared/api';
+import { CHAT_ATTACHMENTS_BYTES_MAX, CHAT_ATTACHMENTS_MAX } from '@shared/api';
 import { plural } from '@shared/labels';
-import { isLikelyImageFile, normalizeMime } from './pictures';
+import { isLikelyRasterImageFile, normalizeMime } from './pictures';
 
 const MB = 1024 * 1024;
-const FORMATS_LIST = 'png, jpeg, gif и webp';
-const FORMATS_UPPER = 'PNG, JPEG, GIF, WebP';
 
 /** Lifecycle phase of the chat drag-and-drop overlay. */
 export type ChatDropPhase = 'idle' | 'over' | 'dropped';
@@ -26,6 +23,7 @@ export interface DragInspection {
   verdict: DragVerdict;
   total: number;
   images: number;
+  files: number;
   ambiguous: number;
   unsupported: number;
 }
@@ -37,6 +35,7 @@ export interface ChatDropOverlayState {
   /** True when the pointer is over the lower composer region for extra visual focus. */
   overComposer: boolean;
   imageCount: number;
+  fileCount: number;
   unsupportedCount: number;
   totalCount: number;
   remaining: number;
@@ -45,12 +44,12 @@ export interface ChatDropOverlayState {
   subtitle: string;
 }
 
-/** Ref contract exposed by `Composer` to `ChatView` so drops reuse the exact photo pipeline without extra re-renders. */
+/** Ref contract exposed by `Composer` to `ChatView` so drops reuse the exact attachment pipeline without extra re-renders. */
 export interface ChatDropTarget {
   canAccept: boolean;
   blockedReason: string;
   remaining: number;
-  accept: (files: readonly File[], fallbackWhy?: string) => Promise<{ added: number; why: string }>;
+  accept: (files: readonly File[], fallbackWhy?: string) => Promise<{ added: number; addedImages?: number; addedFiles?: number; why: string }>;
   refuse: (why: string) => void;
 }
 
@@ -82,9 +81,10 @@ export const IDLE_DROP_OVERLAY: ChatDropOverlayState = {
   status: 'ready',
   overComposer: false,
   imageCount: 0,
+  fileCount: 0,
   unsupportedCount: 0,
   totalCount: 0,
-  remaining: CHAT_IMAGES_MAX,
+  remaining: CHAT_ATTACHMENTS_MAX,
   droppedCount: 0,
   title: '',
   subtitle: '',
@@ -165,52 +165,54 @@ export function isInternalDragActive(): boolean {
 
 /** Classifies files exposed by `DataTransfer` during `dragenter`/`dragover` (before `drop` grants file bytes). */
 export function inspectDragTransfer(data: DragDataLike | null | undefined): DragInspection {
-  if (!data) return { verdict: 'ready', total: 0, images: 0, ambiguous: 0, unsupported: 0 };
+  if (!data) return { verdict: 'ready', total: 0, images: 0, files: 0, ambiguous: 0, unsupported: 0 };
   const fileItems = Array.from(data.items ?? []).filter((i) => i.kind === 'file');
   const rawFiles = Array.from(data.files ?? []);
 
   let images = 0;
+  let files = 0;
   let ambiguous = 0;
-  let unsupported = 0;
 
   if (fileItems.length > 0) {
     for (let idx = 0; idx < fileItems.length; idx++) {
       const item = fileItems[idx]!;
       const mime = normalizeMime(item.type || '');
-      if (mime.startsWith('image/')) {
+      if (mime === 'image/svg+xml') {
+        files++;
+      } else if (mime.startsWith('image/')) {
         images++;
       } else if (!mime) {
         const companion = rawFiles[idx];
         if (companion?.name) {
-          if (isLikelyImageFile({ type: '', name: companion.name })) images++;
-          else if (hasFileExtension(companion.name)) unsupported++;
+          if (isLikelyRasterImageFile({ type: '', name: companion.name })) images++;
+          else if (hasFileExtension(companion.name)) files++;
           else ambiguous++;
         } else {
           ambiguous++;
         }
       } else {
-        unsupported++;
+        files++;
       }
     }
   } else if (rawFiles.length > 0) {
     for (const file of rawFiles) {
       const mime = normalizeMime(file.type || '');
-      if (mime.startsWith('image/')) images++;
-      else if (!mime) {
-        if (isLikelyImageFile({ type: '', name: file.name })) images++;
-        else if (hasFileExtension(file.name)) unsupported++;
+      if (mime === 'image/svg+xml') {
+        files++;
+      } else if (mime.startsWith('image/')) {
+        images++;
+      } else if (!mime) {
+        if (isLikelyRasterImageFile({ type: '', name: file.name })) images++;
+        else if (hasFileExtension(file.name)) files++;
         else ambiguous++;
       } else {
-        unsupported++;
+        files++;
       }
     }
   }
 
-  const total = images + ambiguous + unsupported;
-  let verdict: DragVerdict = 'ready';
-  if (total > 0 && images === 0 && ambiguous === 0) verdict = 'invalid';
-  else if (images > 0 && unsupported > 0) verdict = 'partial';
-  return { verdict, total, images, ambiguous, unsupported };
+  const total = images + files + ambiguous;
+  return { verdict: 'ready', total, images, files, ambiguous, unsupported: 0 };
 }
 
 /**
@@ -244,47 +246,28 @@ export function extractDroppedFiles(data: DragDataLike | null | undefined): { fi
 }
 
 export interface PartitionedDrop {
-  /** Files sent through `preparePictures` + `fitShots` (images or extensionless files needing magic-byte sniffing). */
+  /** Regular files sent through `prepareChatAttachments` + `fitAttachments`. */
   candidates: File[];
-  /** Definitely non-image files filtered out immediately so we can explain why cleanly. */
+  /** Kept for compatibility; all regular files are accepted (only directories are refused). */
   rejected: File[];
   directoryCount: number;
-  /** Human-readable refusal or partial-skip note (empty when every file is an image candidate). */
+  /** Human-readable refusal or partial-skip note (empty when no directories were dropped). */
   why: string;
 }
 
-/** Splits dropped files into image candidates and non-image rejections with concise Russian feedback. */
+/** Passes all regular dropped files through and builds clear Russian feedback when folders were dropped (T-405). */
 export function partitionDroppedFiles(files: readonly File[], directoryCount = 0): PartitionedDrop {
-  const candidates: File[] = [];
+  const candidates = [...files];
   const rejected: File[] = [];
-  for (const file of files) {
-    const mime = normalizeMime(file.type || '');
-    if (mime.startsWith('image/')) {
-      candidates.push(file);
-    } else if (!mime && (isLikelyImageFile(file) || !hasFileExtension(file.name))) {
-      candidates.push(file);
-    } else {
-      rejected.push(file);
-    }
-  }
 
   let why = '';
-  const skipped = rejected.length + directoryCount;
-  if (candidates.length === 0) {
-    if (rejected.length === 0 && directoryCount > 0) {
-      why = directoryCount === 1
-        ? `Папку не прикрепить — перетащи сами картинки (${FORMATS_LIST})`
-        : `Папки не прикрепить — перетащи сами картинки (${FORMATS_LIST})`;
-    } else if (rejected.length === 1 && directoryCount === 0) {
-      const name = rejected[0]!.name.trim();
-      why = name
-        ? `Файл «${name}» не вставить — подходят ${FORMATS_LIST}`
-        : `Этот файл не вставить — подходят ${FORMATS_LIST}`;
-    } else if (skipped > 0) {
-      why = `Эти файлы (${skipped}) не вставить — подходят ${FORMATS_LIST}`;
-    }
-  } else if (skipped > 0) {
-    why = `${plural(skipped, ['Пропущен', 'Пропущено', 'Пропущено'])} ${skipped} ${plural(skipped, ['неподходящий файл', 'неподходящих файла', 'неподходящих файлов'])} — подходят ${FORMATS_LIST}`;
+  if (candidates.length === 0 && directoryCount > 0) {
+    why = directoryCount === 1 ? 'Папку не прикрепить — перетащи файлы из неё' : 'Папки не прикрепить — перетащи сами файлы';
+  } else if (candidates.length > 0 && directoryCount > 0) {
+    why =
+      directoryCount === 1
+        ? 'Папку пропустили — прикрепились только файлы'
+        : `Пропустили ${directoryCount} ${plural(directoryCount, ['папку', 'папки', 'папок'])} — прикрепились только файлы`;
   }
 
   return { candidates, rejected, directoryCount, why };
@@ -306,7 +289,7 @@ export function buildDropOverlayState(opts: {
   droppedCount?: number;
 }): ChatDropOverlayState {
   const { phase, inspection, canAccept, blockedReason = '', remaining, overComposer, droppedCount = 0 } = opts;
-  const safeRemaining = Math.max(0, Math.min(CHAT_IMAGES_MAX, remaining));
+  const safeRemaining = Math.max(0, Math.min(CHAT_ATTACHMENTS_MAX, remaining));
 
   if (phase === 'idle') {
     return { ...IDLE_DROP_OVERLAY, remaining: safeRemaining };
@@ -314,16 +297,30 @@ export function buildDropOverlayState(opts: {
 
   if (phase === 'dropped') {
     const n = Math.max(1, droppedCount);
+    const imagesOnly = inspection.images > 0 && inspection.files === 0;
+    const filesOnly = inspection.files > 0 && inspection.images === 0;
+    const title = imagesOnly
+      ? n === 1
+        ? 'Фото прикреплено'
+        : `Прикреплено ${n} фото`
+      : filesOnly
+        ? n === 1
+          ? 'Файл прикреплён'
+          : `Прикреплено ${n} ${plural(n, ['файл', 'файла', 'файлов'])}`
+        : n === 1
+          ? 'Файл прикреплён'
+          : `Прикреплено ${n} ${plural(n, ['вложение', 'вложения', 'вложений'])}`;
     return {
       phase: 'dropped',
       status: 'ready',
       overComposer: true,
-      imageCount: n,
+      imageCount: inspection.images,
+      fileCount: inspection.files,
       unsupportedCount: 0,
       totalCount: n,
       remaining: safeRemaining,
       droppedCount: n,
-      title: n === 1 ? 'Фото прикреплено' : `Прикреплено ${n} фото`,
+      title,
       subtitle: 'Можно добавить текст или сразу отправить',
     };
   }
@@ -334,38 +331,44 @@ export function buildDropOverlayState(opts: {
   else if (safeRemaining <= 0) status = 'limit';
   else if (inspection.verdict === 'partial') status = 'partial';
 
-  const maxMb = Math.round(CHAT_IMAGES_BYTES_MAX / MB);
-  let title = 'Отпусти, чтобы прикрепить фото';
-  let subtitle = safeRemaining < CHAT_IMAGES_MAX
-    ? `${FORMATS_UPPER} · можно добавить ещё ${safeRemaining}`
-    : `${FORMATS_UPPER} · до ${CHAT_IMAGES_MAX} фото, ${maxMb} МБ`;
+  const maxMb = Math.round(CHAT_ATTACHMENTS_BYTES_MAX / MB);
+  const imagesOnly = inspection.images > 0 && inspection.files === 0 && inspection.ambiguous === 0;
+  const filesOnly = inspection.files > 0 && inspection.images === 0 && inspection.ambiguous === 0;
+  const knownCount = inspection.images + inspection.files;
+
+  let title = imagesOnly ? 'Отпусти, чтобы прикрепить фото' : filesOnly ? 'Отпусти, чтобы прикрепить файл' : 'Отпусти, чтобы прикрепить файлы';
+  let subtitle =
+    safeRemaining < CHAT_ATTACHMENTS_MAX
+      ? `Фото и любые файлы · можно добавить ещё ${safeRemaining}`
+      : `Фото и любые файлы · до ${CHAT_ATTACHMENTS_MAX} вложений, ${maxMb} МБ`;
 
   if (status === 'blocked') {
-    title = 'Сейчас фото не прикрепить';
+    title = 'Сейчас файлы не прикрепить';
     subtitle = blockedReason || 'Чат сейчас не принимает сообщения';
-  } else if (status === 'invalid') {
-    title = 'Подходят только изображения';
-    subtitle = `Можно прикрепить ${FORMATS_UPPER}`;
   } else if (status === 'limit') {
-    title = `В сообщении уже ${CHAT_IMAGES_MAX} фото`;
-    subtitle = 'Убери лишние миниатюры в поле, чтобы добавить новые';
-  } else if (status === 'partial') {
-    const take = Math.min(inspection.images, safeRemaining);
-    title = take === 1 ? 'Отпусти — прикрепится 1 фото' : `Отпусти — прикрепятся ${take} фото`;
-    const skip = inspection.unsupported;
-    subtitle = `${skip} ${plural(skip, ['неподходящий файл пропустим', 'неподходящих файла пропустим', 'неподходящих файлов пропустим'])}`;
-  } else if (inspection.images > 1 && inspection.ambiguous === 0) {
-    if (inspection.images > safeRemaining) {
-      title = `Прикрепятся первые ${safeRemaining} из ${inspection.images} фото`;
-      subtitle = `В одном сообщении — до ${CHAT_IMAGES_MAX} картинок`;
+    title = `В сообщении уже ${CHAT_ATTACHMENTS_MAX} вложений`;
+    subtitle = 'Убери лишние вложения в поле, чтобы добавить новые';
+  } else if (knownCount > 1 && inspection.ambiguous === 0) {
+    if (knownCount > safeRemaining) {
+      title = imagesOnly
+        ? `Прикрепятся первые ${safeRemaining} из ${knownCount} фото`
+        : filesOnly
+          ? `Прикрепятся первые ${safeRemaining} из ${knownCount} файлов`
+          : `Прикрепятся первые ${safeRemaining} из ${knownCount} вложений`;
+      subtitle = `В одном сообщении — до ${CHAT_ATTACHMENTS_MAX} вложений`;
     } else {
-      title = `Отпусти, чтобы прикрепить ${inspection.images} фото`;
-      subtitle = overComposer ? 'Прикрепятся прямо к сообщению' : `${FORMATS_UPPER} · до ${CHAT_IMAGES_MAX} фото, ${maxMb} МБ`;
+      title = imagesOnly
+        ? `Отпусти, чтобы прикрепить ${knownCount} фото`
+        : filesOnly
+          ? `Отпусти, чтобы прикрепить ${knownCount} ${plural(knownCount, ['файл', 'файла', 'файлов'])}`
+          : `Отпусти, чтобы прикрепить ${knownCount} ${plural(knownCount, ['вложение', 'вложения', 'вложений'])}`;
+      subtitle = overComposer ? 'Прикрепятся прямо к сообщению' : `Фото и любые файлы · до ${CHAT_ATTACHMENTS_MAX} вложений, ${maxMb} МБ`;
     }
   } else if (overComposer) {
-    subtitle = safeRemaining < CHAT_IMAGES_MAX
-      ? `Прикрепится к сообщению · ещё до ${safeRemaining} фото`
-      : 'Прикрепится прямо к сообщению внизу';
+    subtitle =
+      safeRemaining < CHAT_ATTACHMENTS_MAX
+        ? `Прикрепится к сообщению · ещё до ${safeRemaining}`
+        : 'Прикрепится прямо к сообщению внизу';
   }
 
   return {
@@ -373,6 +376,7 @@ export function buildDropOverlayState(opts: {
     status,
     overComposer,
     imageCount: inspection.images,
+    fileCount: inspection.files,
     unsupportedCount: inspection.unsupported,
     totalCount: inspection.total,
     remaining: safeRemaining,
@@ -414,6 +418,7 @@ export function sameDropOverlayState(a: ChatDropOverlayState, b: ChatDropOverlay
     a.status === b.status &&
     a.overComposer === b.overComposer &&
     a.imageCount === b.imageCount &&
+    a.fileCount === b.fileCount &&
     a.unsupportedCount === b.unsupportedCount &&
     a.totalCount === b.totalCount &&
     a.remaining === b.remaining &&

@@ -5,7 +5,7 @@
  * connection, and tells the view (useChat.ts) when a chat changed. The view draws a `ChatModel` and never talks to the
  * server itself.
  */
-import { isIdleAsleep, type ChatAgent, type ChatItem, type ChatJournalState, type ChatOp, type ChatQuestionReply, type ChatSnapshot, type ChatUsage, type ClientMessage, type SessionInfo, type TokenCount } from '@shared/api';
+import { chatFileKind, isIdleAsleep, type ChatAgent, type ChatItem, type ChatJournalState, type ChatOp, type ChatQuestionReply, type ChatSnapshot, type ChatUploadFile, type ChatUsage, type ClientMessage, type SessionInfo, type TokenCount } from '@shared/api';
 import { promptKey } from '@shared/prompt';
 import { ws, type ChatServerMessage } from '../api';
 import { PHONE_QUERY, matches } from '../lib/mobile';
@@ -45,6 +45,8 @@ export interface PendingMessage extends LocalMessage {
   before: string[];
   /** its pictures in base64 (T-064): «Повторить» sends them again */
   pictures?: readonly string[];
+  /** its non-image upload payloads (T-405): «Повторить» sends them again */
+  uploadFiles?: readonly ChatUploadFile[];
   /** raw wire payload when different from display `text` (e.g. Codex `<send_user_message_question_reply>`, T-353) */
   sendText?: string;
 }
@@ -233,7 +235,19 @@ function matchesLocalEcho(m: PendingMessage, x: ChatItem): boolean {
     const ans = normalizeText(r.answer);
     if (x.questionReplies.some((e) => e.itemId === r.itemId && e.index === r.index && normalizeText(e.answer) === ans)) return true;
   }
-  return normalizeText(x.text) === normalizeText(m.text);
+  const mx = normalizeText(m.text);
+  if (normalizeText(x.text) !== mx) return false;
+  if (mx === '') {
+    if ((m.images ?? 0) !== (x.images ?? 0)) return false;
+    if ((m.files?.length ?? 0) !== (x.files?.length ?? 0)) return false;
+  }
+  return true;
+}
+
+function approxBase64Bytes(s: string): number {
+  const t = s.trim();
+  if (!t) return 0;
+  return Math.floor((t.length * 3) / 4) - (t.endsWith('==') ? 2 : t.endsWith('=') ? 1 : 0);
 }
 
 /**
@@ -261,9 +275,10 @@ let localSeq = 0;
 export interface LocalMessageOptions {
   sendText?: string;
   questionReply?: ChatQuestionReply;
+  files?: readonly ChatUploadFile[];
 }
 
-/** A message being sent, shown at once (its echo replaces it, `reconcile`); `pictures` — in base64. */
+/** A message being sent, shown at once (its echo replaces it, `reconcile`); `pictures` — in base64, `opts.files` — non-image uploads. */
 export function withLocal(
   chat: SessionChat,
   text: string,
@@ -279,11 +294,20 @@ export function withLocal(
     ...(opts?.sendText !== undefined ? { sendText: opts.sendText } : {}),
     ...(opts?.questionReply ? { questionReply: opts.questionReply } : {}),
   };
-  local.before = chat.items.filter((x) => matchesLocalEcho(local, x)).map((x) => x.id);
   if (pictures.length) {
     local.images = pictures.length;
     local.pictures = pictures;
   }
+  if (opts?.files?.length) {
+    local.uploadFiles = opts.files;
+    local.files = opts.files.map((f) => ({
+      path: '',
+      name: f.name,
+      size: approxBase64Bytes(f.data),
+      kind: chatFileKind(f.name),
+    }));
+  }
+  local.before = chat.items.filter((x) => matchesLocalEcho(local, x)).map((x) => x.id);
   return { chat: { ...chat, local: [...chat.local, local] }, local };
 }
 
@@ -319,7 +343,12 @@ export function returnedOf(items: readonly ChatItem[], ops: readonly ChatOp[]): 
     if (op?.op !== 'del' || op.back !== true) continue;
     const it = put.get(op.id) ?? items.find((x) => x.id === op.id);
     if (it?.kind !== 'user') continue;
-    return it.images ? { id: it.id, text: it.text, images: it.images } : { id: it.id, text: it.text };
+    return {
+      id: it.id,
+      text: it.text,
+      ...(it.images ? { images: it.images } : {}),
+      ...(it.files?.length ? { files: it.files.length } : {}),
+    };
   }
   return undefined;
 }
@@ -677,10 +706,17 @@ export class ChatHub {
     if (next.length !== chat.local.length) this.set(session, { ...chat, local: next });
   }
 
-  /** The same text (and as many pictures) sent a moment ago and still on its way: a double press, not a second message. */
-  justSent(session: string, text: string, pictures = 0): boolean {
+  /** The same text (and as many attachments) sent a moment ago and still on its way: a double press, not a second message. */
+  justSent(session: string, text: string, pictures = 0, files = 0): boolean {
     const last = this.chats.get(session)?.local.at(-1);
-    return !!last && !last.failed && (last.sendText ?? last.text) === text && (last.images ?? 0) === pictures && this.now() - Date.parse(last.at) < DOUBLE_SEND_MS;
+    return (
+      !!last &&
+      !last.failed &&
+      (last.sendText ?? last.text) === text &&
+      (last.images ?? 0) === pictures &&
+      (last.files?.length ?? 0) === files &&
+      this.now() - Date.parse(last.at) < DOUBLE_SEND_MS
+    );
   }
 
   /** The request failed: the message stays with the reason. false — it is gone (the chat closed, discarded). */
@@ -697,6 +733,7 @@ export class ChatHub {
     const r = withLocal(rest, m.text, new Date(this.now()).toISOString(), m.pictures, {
       ...(m.sendText !== undefined ? { sendText: m.sendText } : {}),
       ...(m.questionReply ? { questionReply: m.questionReply } : {}),
+      ...(m.uploadFiles?.length ? { files: m.uploadFiles } : {}),
     });
     this.set(session, r.chat);
     return r.local;

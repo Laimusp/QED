@@ -4,7 +4,9 @@ import {
   COMPRESS_PNG_OVER_BYTES,
   base64ImageDataUrl,
   isLikelyImageFile,
+  isLikelyRasterImageFile,
   normalizeMime,
+  prepareChatAttachments,
   preparePicture,
   preparePictures,
   readClipboardPictures,
@@ -156,5 +158,37 @@ describe('readClipboardPictures', () => {
     });
     expect(failed.files).toEqual([]);
     expect(failed.why).toContain('Не удалось прочитать буфер');
+  });
+});
+
+describe('isLikelyRasterImageFile & prepareChatAttachments (T-405)', () => {
+  it('excludes SVG from raster images and keeps it as a file attachment without transcoding', async () => {
+    expect(isLikelyRasterImageFile({ type: 'image/svg+xml', name: 'icon.svg' })).toBe(false);
+    expect(isLikelyRasterImageFile({ type: '', name: 'diagram.SVG' })).toBe(false);
+    expect(isLikelyRasterImageFile({ type: 'image/png', name: 'a.png' })).toBe(true);
+
+    const transcode = vi.fn();
+    const svg = new File(['<svg xmlns="http://www.w3.org/2000/svg"/>'], 'logo.svg', { type: 'image/svg+xml' });
+    const html = new File(['<h1>Report</h1>'], 'report.html', { type: 'text/html' });
+    const png = makeFile(PNG_HEAD, 256, 'shot.png', 'image/png');
+    const out = await prepareChatAttachments([png, svg, html], 8, transcode);
+    expect(out.map((x) => [x.file.name, x.kind])).toEqual([
+      ['shot.png', 'image'],
+      ['logo.svg', 'file'],
+      ['report.html', 'file'],
+    ]);
+    expect(transcode).not.toHaveBeenCalled();
+  });
+
+  it('transcodes decodable HEIC to native image and falls back to file when browser cannot decode it', async () => {
+    const heic = makeFile(HEIC_HEAD, 1000, 'IMG_1.heic', 'image/heic');
+    const jpegBlob = new Blob([JPEG_HEAD, new Uint8Array(128)], { type: 'image/jpeg' });
+    const [ok] = await prepareChatAttachments([heic], 8, async () => jpegBlob);
+    expect(ok.kind).toBe('image');
+    expect(ok.file.type).toBe('image/jpeg');
+
+    const [fallback] = await prepareChatAttachments([heic], 8, async () => null);
+    expect(fallback.kind).toBe('file');
+    expect(fallback.file).toBe(heic);
   });
 });

@@ -17,6 +17,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { ChatUserItem } from '../../shared/api.js';
+import { extractAttachedFiles } from '../chat/uploads.js';
 
 /** The model reads it before the turn that goes on after a turn failed on Antigravity's limit. */
 export const AGY_LIMIT_BACK_NOTE = 'QED: лимит Antigravity снова есть. Прошлый ход прервался на лимите — продолжи работу с того места, где остановился.';
@@ -123,7 +124,17 @@ export class AgyLimitWait {
     if (!this.wait || this.closed) return false;
     const row = `${AGY_WAIT_ROW_PREFIX}${randomUUID()}`;
     this.parked.push({ payload, row });
-    const item: ChatUserItem = { kind: 'user', id: row, at: new Date().toISOString(), text, queued: true, ...(text.trim().startsWith('/') ? { command: true } : {}), ...(images ? { images } : {}) };
+    const extracted = extractAttachedFiles(text);
+    const item: ChatUserItem = {
+      kind: 'user',
+      id: row,
+      at: new Date().toISOString(),
+      text: extracted.text,
+      queued: true,
+      ...(!extracted.files.length && extracted.text.trim().startsWith('/') ? { command: true } : {}),
+      ...(images ? { images } : {}),
+      ...(extracted.files.length ? { files: extracted.files } : {}),
+    };
     this.host.putRow(item);
     return true;
   }

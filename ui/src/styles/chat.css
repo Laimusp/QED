@@ -554,8 +554,8 @@
   font-size: var(--fs-14);
 }
 /* not in the journal yet (sent from here a moment ago) or waiting in Claude Code's queue: the same block, dimmed */
-.cu.queued :is(.cu-bubble, .cu-cmd, .cu-thumbs),
-.cu.local:not(.failed) :is(.cu-bubble, .cu-cmd, .cu-thumbs) {
+.cu.queued :is(.cu-bubble, .cu-cmd, .cu-thumbs, .cu-files),
+.cu.local:not(.failed) :is(.cu-bubble, .cu-cmd, .cu-thumbs, .cu-files) {
   opacity: 0.55;
 }
 .cu-more {
@@ -2062,6 +2062,45 @@ button.ct-row:hover .ct-title,
   object-fit: cover;
   border-radius: calc(var(--r-md) - 1px);
 }
+/* non-image file chip in the composer (T-405): same 56 px height as photo thumbnails, card face matching .cf */
+.cmp-shot.cmp-file {
+  width: auto;
+  min-width: 140px;
+  max-width: min(240px, 100%);
+  border-color: transparent;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--raise);
+}
+.cmp-file-open {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+  padding: 7px 14px 7px 7px;
+  border: 0;
+  border-radius: calc(var(--r-lg) - 1px);
+  background: transparent;
+  color: var(--fg-0);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+}
+.cmp-file-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.cmp-file-open .cf-face {
+  width: 38px;
+  height: 38px;
+}
+@media (hover: hover) {
+  .cmp-shot.cmp-file:hover {
+    background: var(--bg-ctl-hover);
+  }
+}
 /* a target of 32 over the corner; the mark itself — a disc of 22 */
 .cmp-shot-x {
   position: absolute;
@@ -2955,7 +2994,8 @@ button.ct-row:hover .ct-title,
     white-space: normal;
   }
   .cu-bubble,
-  .cu-thumbs {
+  .cu-thumbs,
+  .cf-row.cu-files {
     max-width: 88%;
   }
   .cu-thumb {
@@ -2983,6 +3023,15 @@ button.ct-row:hover .ct-title,
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 12px;
+}
+/* files attached to a user message (T-405): right-aligned row of viewer cards matching .cu-thumbs */
+.cf-row.cu-files {
+  justify-content: flex-end;
+  margin-top: 0;
+  max-width: min(85%, 40em);
+}
+.cf.pending {
+  cursor: default;
 }
 /* files Claude sent (SendUserFile, T-221) or explicitly attached (attach_file, T-350): under the call's row, flush with the column edges (compensating .ce.tool's -8px inline margin; T-372) */
 .ct > .cf-row {

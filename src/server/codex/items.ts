@@ -27,6 +27,7 @@ import type {
 import { oneLine, shorten, toolLabel } from '../../shared/labels.js';
 import { extractAsyncQuestions, parseCodexQuestionReplyText, stripAsyncQuestionEcho } from '../../shared/quick-reply.js';
 import { CHAT_MESSAGE_MAX, TITLE_MAX, clip, head, personText, relPath, resultText, toolDetail, toolTitle, withoutImageMarks } from '../chat/parse.js';
+import { extractAttachedFiles } from '../chat/uploads.js';
 
 type Obj = Record<string, unknown>;
 
@@ -165,13 +166,16 @@ function userItem(raw: Obj, id: string, at: string): ChatUserItem | null {
   // a skill the board sent as «/name …» goes to Codex as `$name …`: the chat shows it as the person typed it, as Claude's
   if (skill && SKILL_RE.test(text)) text = `/${text.slice(1)}`;
   const parsed = parseCodexQuestionReplyText(text);
-  text = parsed.text;
+  const extracted = extractAttachedFiles(parsed.text);
+  text = extracted.text;
+  const files = extracted.files;
   // an empty input (the turn QED starts after a Stop's block: `input: []`) is no message of the person
-  if (!text && !images) return null;
+  if (!text && !images && !files.length) return null;
   const u: ChatUserItem = { kind: 'user', id, at, text: clip(text, CHAT_MESSAGE_MAX) };
   if (parsed.replies.length) u.questionReplies = parsed.replies;
-  if (!parsed.replies.length && (skill || text.startsWith('/') || SKILL_RE.test(text))) u.command = true;
+  if (!parsed.replies.length && !files.length && (skill || text.startsWith('/') || SKILL_RE.test(text))) u.command = true;
   if (images) u.images = images;
+  if (files.length) u.files = files;
   return u;
 }
 

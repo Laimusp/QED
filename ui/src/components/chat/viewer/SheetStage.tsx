@@ -134,7 +134,7 @@ async function readBook(data: ArrayBuffer, ext: string): Promise<{ book: Book; t
   return { book, text: null };
 }
 
-export default function SheetStage({ file, url, itemId, onFail }: StageProps) {
+export default function SheetStage({ file, url, itemId, readOnly = false, onFail }: StageProps) {
   const { actions } = useChatEnv();
   const { touch } = useViewer();
   const ext = chatFileExt(file.name);
@@ -194,7 +194,7 @@ export default function SheetStage({ file, url, itemId, onFail }: StageProps) {
       if (!alive) return;
       let restored: EditMap = new Map();
       let note: Notice | null = null;
-      if (hasDraft(draftKey)) {
+      if (!readOnly && hasDraft(draftKey)) {
         const d = takeDraft<DraftData>(draftKey, etag);
         if (d) {
           restored = fromDraft(d);
@@ -217,12 +217,13 @@ export default function SheetStage({ file, url, itemId, onFail }: StageProps) {
       alive = false;
       ctl.abort();
     };
-  }, [url, ext, reload, draftKey, setEdits, setEditor]);
+  }, [url, ext, reload, draftKey, readOnly, setEdits, setEditor]);
 
   // unsaved edits outlive the viewer (Back on a phone closes it without asking): kept on any close — with the text of
   // an editor still open — and given back when the same file opens again
   useEffect(
     () => () => {
+      if (readOnly) return;
       const l = loadedRef.current;
       if (!l) return;
       let e = editsRef.current;
@@ -265,7 +266,9 @@ export default function SheetStage({ file, url, itemId, onFail }: StageProps) {
   const tooBig = (loaded ? loaded.bytes.byteLength : file.size) > CHAT_FILE_SAVE_BYTES;
   const readOnlyBook: string | null = !book
     ? null
-    : !chatFileEditable(file.name)
+    : readOnly
+      ? 'предпросмотр до отправки — правка доступна после отправки'
+      : !chatFileEditable(file.name)
       ? `книгу .${ext} здесь не правят — правь её в Excel`
       : tooBig
         ? `файл больше ${fileSizeWords(CHAT_FILE_SAVE_BYTES)} — правь его в Excel`

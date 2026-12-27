@@ -8,9 +8,10 @@
  */
 import path from 'node:path';
 import { CHAT_TEXT_MAX } from '../../shared/api.js';
-import type { ChatNoteKind, ChatQuestion, ChatToolItem } from '../../shared/api.js';
+import type { ChatFile, ChatNoteKind, ChatQuestion, ChatToolItem } from '../../shared/api.js';
 import { EFFORT_LABEL, apiErrorText, oneLine, shorten } from '../../shared/labels.js';
 import { imagePayload } from './images.js';
+import { extractAttachedFiles } from './uploads.js';
 import type { UserImageBytes } from './types.js';
 
 type Obj = Record<string, unknown>;
@@ -95,13 +96,14 @@ export interface PeerNote {
   agentId?: string;
 }
 
-/** A message of the person: typed, a slash command or a `!` command (`command`), with pictures (`images`). */
+/** A message of the person: typed, a slash command or a `!` command (`command`), with pictures (`images`) and files (`files`). */
 export interface UserEv {
   e: 'user';
   id: string;
   text: string;
   command?: boolean;
   images?: number;
+  files?: ChatFile[];
 }
 
 export type Ev =
@@ -485,11 +487,13 @@ function personEv(t: string, id: string, images: number): Ev | null {
     const out = [tag('bash-stdout', t), tag('bash-stderr', t)].map((s) => cleanOutput(s ?? '')).filter(Boolean).join('\n');
     return out ? { e: 'note', id, note: 'command', text: clip(out) } : null;
   }
-  const text = images ? withoutImageMarks(personText(t)) : personText(t);
-  if (!text && !images) return null;
+  const rawText = images ? withoutImageMarks(personText(t)) : personText(t);
+  const { text, files } = extractAttachedFiles(rawText);
+  if (!text && !images && !files.length) return null;
   const ev: UserEv = { e: 'user', id, text: clip(text, CHAT_MESSAGE_MAX) };
-  if (text.startsWith('/')) ev.command = true;
+  if (text.startsWith('/') && !files.length) ev.command = true;
   if (images) ev.images = images;
+  if (files.length) ev.files = files;
   return ev;
 }
 
@@ -698,21 +702,28 @@ export function peerNote(t: string, origin?: Obj): PeerNote | null | undefined {
  * the person stopped (`Background agent "x" was stopped by the user.`, `3 background agents were stopped…`).
  */
 const NOT_PERSON_RE =
-  /^\s*(?:<(?!pasted_content\b|bash-input\b)[a-z][\w-]*[\s>]|\[(?:Cross-session|SYSTEM NOTIFICATION)|Background agent ".*" was stopped by the user\.|\d+ background agents were stopped by the user:)/i;
+  /^\s*(?:<(?!pasted_content\b|bash-input\b|qed-files\b)[a-z][\w-]*[\s>]|\[(?:Cross-session|SYSTEM NOTIFICATION)|Background agent ".*" was stopped by the user\.|\d+ background agents were stopped by the user:)/i;
 
 /** Whether a queued text (`queue-operation` content) is a message of the person — the chat shows it while it waits. */
 export function queuedByPerson(content: string): boolean {
   return !!content.trim() && !NOT_PERSON_RE.test(content);
 }
 
-/** A message as Claude Code queued it → what the chat shows while it waits; its pictures — by their marks. */
-export function queuedMessage(content: string): { text: string; command?: boolean; images?: number } {
+/** A message as Claude Code queued it → what the chat shows while it waits; its pictures — by their marks; its files — from `<qed-files>`. */
+export function queuedMessage(content: string): { text: string; command?: boolean; images?: number; files?: ChatFile[] } {
   const t = content.trimStart();
   if (t.startsWith('<bash-input>')) return { text: `! ${(tag('bash-input', t) ?? '').trim()}`, command: true };
   const typed = personText(t);
   const images = typed.match(IMAGE_MARK_RE)?.length ?? 0;
-  const text = clip(images ? withoutImageMarks(typed) : typed, CHAT_MESSAGE_MAX);
-  return { text, ...(text.startsWith('/') && { command: true }), ...(images > 0 && { images }) };
+  const withoutPics = images ? withoutImageMarks(typed) : typed;
+  const { text: clean, files } = extractAttachedFiles(withoutPics);
+  const text = clip(clean, CHAT_MESSAGE_MAX);
+  return {
+    text,
+    ...(text.startsWith('/') && !files.length && { command: true }),
+    ...(images > 0 && { images }),
+    ...(files.length > 0 && { files }),
+  };
 }
 
 /** `<command-message>qed-task</command-message><command-name>/qed-task</command-name><command-args>T-1</command-args>` → `/qed-task T-1`. */

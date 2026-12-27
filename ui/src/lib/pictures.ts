@@ -4,7 +4,7 @@
  * MIME type; checking the first bytes matches `src/server/chat/images.ts` (`imageExt`), and browser canvas transcoding
  * shrinks oversized photos or converts decodable formats before upload without touching normal screenshots.
  */
-import { CHAT_IMAGES_MAX, CHAT_IMAGE_TYPES } from '@shared/api';
+import { CHAT_ATTACHMENTS_MAX, CHAT_IMAGES_MAX, CHAT_IMAGE_TYPES } from '@shared/api';
 
 const MB = 1024 * 1024;
 /** Longest edge when downscaling oversized camera photos or converting unsupported image formats. */
@@ -28,6 +28,14 @@ export function normalizeMime(type: string): string {
 /** True when a pasted file looks like an image even if the platform omitted its MIME type. */
 export function isLikelyImageFile(file: Pick<File, 'type' | 'name'>): boolean {
   const mime = normalizeMime(file.type);
+  if (mime.startsWith('image/')) return true;
+  return !mime && IMAGE_EXT_RE.test(file.name);
+}
+
+/** True when a file looks like a raster photo (excludes SVG so vector markup stays an editable file attachment, T-405). */
+export function isLikelyRasterImageFile(file: Pick<File, 'type' | 'name'>): boolean {
+  const mime = normalizeMime(file.type);
+  if (mime === 'image/svg+xml' || /\.svg$/i.test(file.name)) return false;
   if (mime.startsWith('image/')) return true;
   return !mime && IMAGE_EXT_RE.test(file.name);
 }
@@ -231,6 +239,52 @@ export async function preparePictures(
       valid++;
       if (valid > cap) break;
     }
+  }
+  return out;
+}
+
+/** A prepared chat attachment: native raster image (sent as photo) or general file (saved to disk, T-405). */
+export interface PreparedAttachment {
+  file: File;
+  kind: 'image' | 'file';
+}
+
+/**
+ * Prepares any picked, dropped, or pasted files for a chat message (T-405):
+ * - PNG/JPEG/GIF/WebP (by magic bytes) are normalized & oversized photos compressed, staying native `'image'`;
+ * - Decodable raster formats (HEIC on Safari, AVIF/BMP/TIFF) convert to JPEG `'image'`; if undecodable, fall back to
+ *   `'file'` instead of refusing;
+ * - SVG and all non-image files (HTML, PDF, DOCX, XLSX, code, archives, media…) stay untouched as `'file'`.
+ */
+export async function prepareChatAttachments(
+  files: readonly File[],
+  remaining: number = CHAT_ATTACHMENTS_MAX,
+  transcode: PictureTranscoder = browserTranscode,
+): Promise<PreparedAttachment[]> {
+  const out: PreparedAttachment[] = [];
+  const cap = Math.max(0, remaining);
+  const maxWork = Math.min(files.length, Math.max(cap + 1, CHAT_ATTACHMENTS_MAX * 3));
+  for (let i = 0; i < maxWork; i++) {
+    const file = files[i]!;
+    if (normalizeMime(file.type) === 'image/svg+xml' || /\.svg$/i.test(file.name)) {
+      out.push({ file, kind: 'file' });
+    } else {
+      let sniffed: string | null = null;
+      try {
+        const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+        sniffed = sniffImageType(head);
+      } catch {
+        sniffed = null;
+      }
+      if (sniffed || isLikelyRasterImageFile(file)) {
+        const ready = await preparePicture(file, transcode);
+        if (CHAT_IMAGE_TYPES.includes(ready.type)) out.push({ file: ready, kind: 'image' });
+        else out.push({ file, kind: 'file' });
+      } else {
+        out.push({ file, kind: 'file' });
+      }
+    }
+    if (out.length > cap) break;
   }
   return out;
 }

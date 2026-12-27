@@ -67,6 +67,7 @@ export { IcTool } from './tool';
 export { IcGauge } from './gauge';
 export { IcStats } from './stats';
 export { IcImage } from './image';
+export { IcAttach } from './attach';
 export { IcVideo } from './video';
 export { IcTable } from './table';
 export { IcMusic } from './music';
@@ -101,5 +102,5 @@ export { IcStateDone } from './state-done';
 export { IcState, type SessionGlyphState } from './state';
 
 /** Names in sheet order (used by the showcase). */
-export const ICON_NAMES = ['Board', 'Graph', 'Search', 'Plus', 'Terminal', 'Expand', 'Collapse', 'Close', 'Play', 'Pause', 'Check', 'Accept', 'Drop', 'Folder', 'FolderOpen', 'Folders', 'ChevronDown', 'ChevronUp', 'ChevronRight', 'ChevronLeft', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Link', 'Warning', 'Info', 'NoticeOk', 'NoticeInfo', 'NoticeWarn', 'NoticeError', 'Retry', 'History', 'Clock', 'SoundOn', 'SoundOff', 'Kebab', 'More', 'Split', 'Repo', 'Record', 'Stale', 'MergePending', 'Settings', 'Swap', 'Edit', 'Keyboard', 'Enter', 'Backspace', 'Tab', 'TabBack', 'ChevronsUp', 'ChevronsDown', 'Copy', 'Chat', 'Stop', 'Mic', 'File', 'Globe', 'List', 'Plug', 'Tool', 'Gauge', 'Stats', 'Image', 'Video', 'Table', 'Music', 'Download', 'Review', 'Trash', 'Pin', 'Grip', 'Groups', 'Update', 'Minus', 'Database', 'Archive', 'Slides', 'Models', 'Roles', 'Broadcast', 'Devices', 'Shield', 'Palette', 'Release'] as const;
+export const ICON_NAMES = ['Board', 'Graph', 'Search', 'Plus', 'Terminal', 'Expand', 'Collapse', 'Close', 'Play', 'Pause', 'Check', 'Accept', 'Drop', 'Folder', 'FolderOpen', 'Folders', 'ChevronDown', 'ChevronUp', 'ChevronRight', 'ChevronLeft', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Link', 'Warning', 'Info', 'NoticeOk', 'NoticeInfo', 'NoticeWarn', 'NoticeError', 'Retry', 'History', 'Clock', 'SoundOn', 'SoundOff', 'Kebab', 'More', 'Split', 'Repo', 'Record', 'Stale', 'MergePending', 'Settings', 'Swap', 'Edit', 'Keyboard', 'Enter', 'Backspace', 'Tab', 'TabBack', 'ChevronsUp', 'ChevronsDown', 'Copy', 'Chat', 'Stop', 'Mic', 'File', 'Globe', 'List', 'Plug', 'Tool', 'Gauge', 'Stats', 'Image', 'Attach', 'Video', 'Table', 'Music', 'Download', 'Review', 'Trash', 'Pin', 'Grip', 'Groups', 'Update', 'Minus', 'Database', 'Archive', 'Slides', 'Models', 'Roles', 'Broadcast', 'Devices', 'Shield', 'Palette', 'Release'] as const;
 export const STATE_NAMES = ['StateRunning', 'StateWaiting', 'StateBackground', 'StateNeedsInput', 'StateMerge', 'StateRelease', 'StateDone', 'StateIdle', 'StateCrashed', 'StateStarting'] as const;

@@ -491,8 +491,8 @@ describe('the chat of a session over HTTP and WebSocket: lifecycle and profiles'
       expect(r.status, JSON.stringify(body).slice(0, 60)).toBe(400);
       expect(r.body.error).toMatch(error);
     }
-    // the body takes 20 MB of pictures in base64, not more than 28 MB at all
-    const big = await api(base, 'POST', `/api/sessions/${id}/chat`, { text: 'x'.repeat(29 * 1024 * 1024) });
+    // the body takes 25 MB of attachments in base64 (CHAT_BODY_BYTES = 35 MB), not more at all
+    const big = await api(base, 'POST', `/api/sessions/${id}/chat`, { text: 'x'.repeat(36 * 1024 * 1024) });
     expect(big.status).toBe(413);
     // a window open in the terminal: no file is written
     await api(base, 'POST', '/hook', { event: 'notification', session_id: id, task: null, cwd: root, payload: { notification_type: 'permission_prompt' }, state: 'needs_input' });

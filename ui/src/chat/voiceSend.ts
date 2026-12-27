@@ -6,7 +6,7 @@
  * session. On any failure or unsafe state (ended/crashed session, `needs_input`, multi-step question, changed `ask`,
  * picture read failure), text and pictures are restored to the session's draft without losing edits typed meanwhile.
  */
-import type { ChatItem } from '@shared/api';
+import type { ChatItem, ChatUploadFile } from '@shared/api';
 import { blockBoardReload } from '../boardreload';
 import { addToast, getState, isLive, subscribe } from '../store';
 import { joinWords } from '../voice/audio';
@@ -16,16 +16,18 @@ import { profileDrafts } from './profileDraft';
 import { stashes } from './stash';
 import { chatHub, drafts } from './store';
 
-/** Picture attached to a chat draft (structurally matches `Shot` in components/Shots.tsx and `StashedShot` in stash.ts). */
+/** Attachment of a chat draft (structurally matches `Shot` in components/Shots.tsx and `StashedShot` in stash.ts). */
 export interface ComposerShot {
   id: string;
   file: File;
   url: string;
+  kind?: 'image' | 'file';
 }
 
 export interface LastSentEntry {
   text: string;
   files: File[];
+  shots?: Array<{ file: File; kind: 'image' | 'file' }>;
 }
 
 /** Waiting question or plan snapshot captured when ↑ / «Повторить» was pressed or read from the session's chat. */
@@ -57,7 +59,7 @@ export interface VoiceSendDeps<S extends ComposerShot = ComposerShot> {
   /** Human-readable name of `sid` for notices. */
   who(sid: string): string;
   toast(level: 'info' | 'warn' | 'error', message: string): void;
-  sendMessage(sid: string, text: string, pictures: readonly string[]): Promise<boolean>;
+  sendMessage(sid: string, text: string, pictures: readonly string[], files?: readonly ChatUploadFile[]): Promise<boolean>;
   rejectPlan(sid: string, ask: string, feedback: string): Promise<boolean>;
   answerQuestion(sid: string, ask: string, answers: Record<string, string>): Promise<boolean>;
 }
@@ -323,23 +325,37 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
   d.setDraft(sid, '');
   if (sent.length) d.setShots(sid, []);
 
+  const imageShots = sent.filter((s) => s.kind !== 'file');
+  const fileShots = sent.filter((s) => s.kind === 'file');
   let pictures: string[] = [];
+  let uploadFiles: ChatUploadFile[] = [];
   try {
-    pictures = await Promise.all(sent.map((s) => d.toBase64(s.file)));
+    pictures = await Promise.all(imageShots.map((s) => d.toBase64(s.file)));
+    uploadFiles = await Promise.all(
+      fileShots.map(async (s) => ({
+        name: s.file.name,
+        ...(s.file.type ? { mime: s.file.type } : {}),
+        data: await d.toBase64(s.file),
+      })),
+    );
   } catch {
     putBack(text, sent);
-    d.toast('error', `${d.who(sid)}: картинка не прочиталась — сообщение сохранено в черновике`);
+    d.toast('error', `${d.who(sid)}: вложение не прочиталось — сообщение сохранено в черновике`);
     return;
   }
 
-  const ok = await d.sendMessage(sid, text, pictures);
+  const ok = uploadFiles.length ? await d.sendMessage(sid, text, pictures, uploadFiles) : await d.sendMessage(sid, text, pictures);
   if (!ok) {
     putBack(text, sent);
     return;
   }
 
   d.markStarted(sid);
-  d.setLastSent(sid, { text, files: sent.map((s) => s.file) });
+  d.setLastSent(sid, {
+    text,
+    files: sent.map((s) => s.file),
+    ...(fileShots.length ? { shots: sent.map((s) => ({ file: s.file, kind: s.kind === 'file' ? 'file' : 'image' })) } : {}),
+  });
   for (const s of sent) d.revokeUrl(s.url);
   restoreStash(false);
 }
@@ -380,7 +396,7 @@ export async function handleChatVoiceKeep(
       refusal: (id) => sessionSendRefusal(id),
       who: (id) => sessionLabel(id, ctx.startLabel),
       toast: (level, message) => addToast(level, message),
-      sendMessage: (id, text, pictures) => sendMessage(id, text, pictures, { awaitDelivery: true, fallbackLabel: ctx.startLabel }),
+      sendMessage: (id, text, pictures, files) => sendMessage(id, text, pictures, { awaitDelivery: true, fallbackLabel: ctx.startLabel, ...(files?.length ? { files } : {}) }),
       rejectPlan: (id, ask, feedback) => answerAsk(id, { ask, approve: false, feedback }, 'план не возвращён', ctx.startLabel),
       answerQuestion: (id, ask, answers) => answerAsk(id, { ask, answers }, 'ответ не отправлен', ctx.startLabel),
     });

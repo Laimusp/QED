@@ -11,7 +11,8 @@
  * bar with the wave while it records; its words come into the field (■) or go at once (↑).
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
-import { CHAT_IMAGES_MAX, formatVoiceHotkey, isIdleAsleep, matchesVoiceHotkey, profileAgent, providerModelProfiles, type ChatAgent, type ChatItem, type ModelProfile, type SessionPermission, type SlashCommand } from '@shared/api';
+import { createPortal } from 'react-dom';
+import { CHAT_ATTACHMENTS_MAX, chatFileKind, formatVoiceHotkey, isIdleAsleep, matchesVoiceHotkey, profileAgent, providerModelProfiles, type ChatAgent, type ChatFile, type ChatItem, type ChatUploadFile, type ModelProfile, type SessionPermission, type SlashCommand } from '@shared/api';
 import { PERMISSION_MODE_LABEL, SESSION_STATE_LABEL, endReasonLabel, modelLabel, toolLabel } from '@shared/labels';
 import { sessionLabelFromState } from '../../chat/actions';
 import { modelPicks, usePickShown } from '../../chat/picks';
@@ -39,16 +40,18 @@ import {
 import { IcArrowLeft, IcArrowUp, IcCheck, IcChevronDown, IcChevronRight, IcClose, IcEdit, IcRetry, IcSpinner, IcStateNeedsInput, IcStop, IcTerminal } from '../../icons2';
 import { MAC, macEscape } from '../../lib/appwindow';
 import type { ChatDropTarget } from '../../lib/chatdrop';
+import { canReadClipboard } from '../../lib/pictures';
 import { catalogFacts, isProviderModelId, moneyHint, sessionMoney, sessionProfile } from '../../lib/providers';
 import { loadProfiles } from '../../profiles';
 import { loadProviders } from '../../providers';
 import { loadAgyModels, loadCodexModels, loadModels, noAnswerStyle } from '../../settings';
 import { addToast, useStore } from '../../store';
 import { sessionLabel } from '../../chat/actions';
-import { PhotoButton, PhotoInput, PhotoMenuItems, Shots, newShot, pastedPictures, toBase64, usePhotoAttach, usePhotoMenuMode, type Shot } from '../Shots';
+import { AttachButton, AttachInput, AttachMenuItems, Shots, isFileShot, newFileShot, newShot, pastedAttachments, toBase64, useChatAttach, type Shot } from '../Shots';
 import { AgentsMenu, agentsWords } from './Agents';
 import { CodexMenu, codexChipName } from './CodexMenu';
 import { AgyMenu, agyChipName } from './AgyMenu';
+import { FileViewer } from './Files';
 import { ownStep } from './ask';
 import { useAgentProgram, useAgentWho, useAsk, useChatEnv } from './env';
 import { chatBlank, chipName, enterSends, isCurrentModel, profileSwitchable, profileWords } from './feed';
@@ -507,8 +510,18 @@ export function Composer({
   /** draft parked by Ctrl+S (T-285, ui/design/chat-stash.md): returns automatically after the next message is sent */
   const subscribeStash = useCallback((fn: () => void) => stashes.subscribe(sid, fn), [sid]);
   const stashed = useSyncExternalStore(subscribeStash, () => stashes.peek(sid), () => stashes.peek(sid));
-  /** why a pasted picture did not go in ('' — nothing to say) */
+  /** why an attached file did not go in ('' — nothing to say) */
   const [shotWhy, setShotWhy] = useState('');
+  /** pre-send preview of an attached non-image file in the built-in viewer (T-405) */
+  const [previewFileIdx, setPreviewFileIdx] = useState<number | null>(null);
+  const fileShots = useMemo(() => shots.filter(isFileShot), [shots]);
+  const previewFiles = useMemo<ChatFile[]>(
+    () => fileShots.map((s) => ({ path: s.url, name: s.file.name, size: s.file.size, kind: chatFileKind(s.file.name) })),
+    [fileShots],
+  );
+  useEffect(() => {
+    if (previewFileIdx !== null && previewFiles.length === 0) setPreviewFileIdx(null);
+  }, [previewFileIdx, previewFiles.length]);
   const [menu, setMenu] = useState<'none' | 'photo' | 'commands' | 'agents'>('none');
   const [agyMenuPage, setAgyMenuPage] = useState<'main' | 'model'>('main');
   const tools = useRef<HTMLDivElement>(null);
@@ -611,15 +624,15 @@ export function Composer({
     setShots(next);
     setShotDrafts(sid, next);
   };
-  const photo = usePhotoAttach({
+  const attach = useChatAttach({
     shotsNow,
     onShots: editShots,
     onWhy: setShotWhy,
-    what: 'message',
     onMenuClose: () => setMenu((m) => (m === 'photo' ? 'none' : m)),
   });
-  const photoHasMenu = usePhotoMenuMode(touch);
-  useDismiss(menu !== 'none' && !photo.readingClipboard, tools, close);
+  const attachHasMenu = touch;
+  const attachCanClipboard = touch && canReadClipboard();
+  useDismiss(menu !== 'none' && !attach.readingClipboard, tools, close);
   const dropShot = (id: string) => {
     const gone = shotsNow.current.find((s) => s.id === id);
     if (gone) URL.revokeObjectURL(gone.url);
@@ -911,21 +924,35 @@ ${draft}` : back);
     const sent = shotsNow.current;
     if (sent.length) editShots([]);
     setShotWhy('');
+    const imageShots = sent.filter((s) => !isFileShot(s));
+    const attachedFileShots = sent.filter(isFileShot);
     let pictures: string[] = [];
+    let uploadFiles: ChatUploadFile[] = [];
     try {
-      pictures = await Promise.all(sent.map((s) => toBase64(s.file)));
+      pictures = await Promise.all(imageShots.map((s) => toBase64(s.file)));
+      uploadFiles = await Promise.all(
+        attachedFileShots.map(async (s) => ({
+          name: s.file.name,
+          ...(s.file.type ? { mime: s.file.type } : {}),
+          data: await toBase64(s.file),
+        })),
+      );
     } catch {
       putBack(t, sent);
-      setShotWhy('Картинка не прочиталась — вставь её ещё раз');
+      setShotWhy('Файл не прочитался — прикрепи его ещё раз');
       return;
     }
-    if (!(await actions.send(t, pictures))) {
+    if (!(await actions.send(t, pictures, uploadFiles))) {
       putBack(t, sent);
       return;
     }
     profileDrafts.markStarted(sid);
-    setLastSent(sid, { text: t, files: sent.map((s) => s.file) });
-    for (const s of sent) URL.revokeObjectURL(s.url);
+    setLastSent(sid, {
+      text: t,
+      files: sent.map((s) => s.file),
+      ...(attachedFileShots.length ? { shots: sent.map((s) => ({ file: s.file, kind: isFileShot(s) ? 'file' : 'image' })) } : {}),
+    });
+    for (const s of sent) if (s.url) URL.revokeObjectURL(s.url);
     restoreStash(true);
   };
   /** A command chosen in the «/» list goes as it is, without the pictures (they wait for the next message). */
@@ -959,8 +986,11 @@ ${draft}` : back);
     if (back) edit(text.trim() ? `${back}
 
 ${text}` : back);
-    if (own && returned.images && own.files.length) {
-      editShots([...own.files.map(newShot), ...shotsNow.current]);
+    if (own && (returned.images || returned.files) && (own.shots?.length || own.files.length)) {
+      const restored = own.shots?.length
+        ? own.shots.map((s) => (s.kind === 'file' ? newFileShot(s.file) : newShot(s.file)))
+        : own.files.map(newShot);
+      editShots([...restored, ...shotsNow.current]);
     }
     if (own) deleteLastSent(sid);
     if (!touch) field.current?.focus();
@@ -995,11 +1025,11 @@ ${text}` : back);
             ? 'Сначала ответь на запрос разрешения внизу'
             : 'Сначала ответь на запрос в терминале'
           : pending?.kind === 'question'
-            ? 'Сначала ответь на вопрос — фото приложишь к следующему сообщению'
+            ? 'Сначала ответь на вопрос — файлы приложишь к следующему сообщению'
             : pending?.kind === 'plan'
-              ? 'Сначала ответь на план — фото приложишь к следующему сообщению'
+              ? 'Сначала ответь на план — файлы приложишь к следующему сообщению'
               : recording
-                ? 'Идёт запись голоса — останови её, чтобы прикрепить фото'
+                ? 'Идёт запись голоса — останови её, чтобы прикрепить файлы'
                 : !can
                   ? state === 'starting'
                     ? `${program} запускается…`
@@ -1008,9 +1038,9 @@ ${text}` : back);
       dropTarget.current = {
         canAccept,
         blockedReason,
-        remaining: Math.max(0, CHAT_IMAGES_MAX - shotsNow.current.length),
+        remaining: Math.max(0, CHAT_ATTACHMENTS_MAX - shotsNow.current.length),
         accept: async (files, fallbackWhy) => {
-          const res = await photo.addFiles(files, fallbackWhy);
+          const res = await attach.addFiles(files, fallbackWhy);
           if (res.added > 0 && !touch) field.current?.focus();
           return res;
         },
@@ -1106,8 +1136,31 @@ ${text}` : back);
           </button>
         </div>
       )}
-      <PhotoInput inputRef={photo.inputRef} onChange={photo.onInputChange} />
-      {(shots.length > 0 || !!shotWhy) && <Shots shots={shots} why={shotWhy} onDrop={dropShot} touch={touch} />}
+      <AttachInput inputRef={attach.inputRef} photoInputRef={attach.photoInputRef} onChange={attach.onInputChange} />
+      {(shots.length > 0 || !!shotWhy) && (
+        <Shots
+          shots={shots}
+          why={shotWhy}
+          onDrop={dropShot}
+          onPreviewFile={(shot, list) => {
+            const idx = list.indexOf(shot);
+            if (idx >= 0) setPreviewFileIdx(idx);
+          }}
+          touch={touch}
+        />
+      )}
+      {previewFileIdx !== null &&
+        previewFiles.length > 0 &&
+        createPortal(
+          <FileViewer
+            files={previewFiles}
+            index={Math.min(previewFileIdx, previewFiles.length - 1)}
+            onIndex={setPreviewFileIdx}
+            onClose={() => setPreviewFileIdx(null)}
+            local
+          />,
+          document.body,
+        )}
       <VoiceWhy v={voice} />
       {recording ? (
         <VoiceBar v={voice} touch={touch} hotkey={voiceHotkeyLabel} />
@@ -1126,10 +1179,10 @@ ${text}` : back);
             autoFocus={!touch}
             onChange={(e) => edit(e.currentTarget.value)}
             onPaste={(e) => {
-              const files = pastedPictures(e.clipboardData);
+              const files = pastedAttachments(e.clipboardData);
               if (!files.length) return;
               e.preventDefault();
-              void photo.addFiles(files);
+              void attach.addFiles(files);
             }}
             onKeyDown={(e) => {
               const n = e.nativeEvent;
@@ -1178,15 +1231,21 @@ ${text}` : back);
           <div className="cmp-tools" ref={tools}>
             {can && !pending && (
               <div className="menu-wrap pic-wrap">
-                <PhotoButton
+                <AttachButton
                   open={menu === 'photo'}
-                  busy={photo.busy}
-                  hasMenu={photoHasMenu}
-                  onClick={() => (photoHasMenu ? setMenu((m) => (m === 'photo' ? 'none' : 'photo')) : photo.pickFiles())}
+                  busy={attach.busy}
+                  hasMenu={attachHasMenu}
+                  onClick={() => (attachHasMenu ? setMenu((m) => (m === 'photo' ? 'none' : 'photo')) : attach.pickFiles())}
                 />
                 {menu === 'photo' && (
-                  <div className="menu cmp-menu pic-menu" role="menu" aria-label="Добавить фото">
-                    <PhotoMenuItems reading={photo.readingClipboard} onPickFiles={photo.pickFiles} onPasteClipboard={photo.pasteClipboard} />
+                  <div className="menu cmp-menu pic-menu" role="menu" aria-label="Прикрепить файлы">
+                    <AttachMenuItems
+                      reading={attach.readingClipboard}
+                      showClipboard={attachCanClipboard}
+                      onPickFiles={attach.pickFiles}
+                      onPickPhotos={attach.pickPhotos}
+                      onPasteClipboard={attach.pasteClipboard}
+                    />
                   </div>
                 )}
               </div>

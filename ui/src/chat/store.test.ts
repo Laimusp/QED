@@ -788,3 +788,41 @@ describe('T-363: failedCode on unavailable Antigravity model survives park/reope
     expect(retried.failedCode).toBeUndefined();
   });
 });
+
+describe('T-405: local file attachments, reconciliation, retry and Esc return', () => {
+  it('tracks optimistic ChatFile cards, matches file-only echoes without confusing image-only ones, preserves uploadFiles on retry, and returns file count on Esc', () => {
+    const hub = new ChatHub(() => true, () => T0 + 2000);
+    hub.want(['s1']);
+    hub.receive({ type: 'chat', snapshot: snap([], 1) });
+
+    const upload = [{ name: 'report.html', mime: 'text/html', data: 'PGgxPmhpPC9oMT4=' }];
+    const loc = hub.addLocal('s1', '', [], { files: upload })!;
+    expect(loc.files).toEqual([{ path: '', name: 'report.html', size: 11, kind: 'page' }]);
+    expect(loc.uploadFiles).toEqual(upload);
+    expect(hub.justSent('s1', '', 0, 1)).toBe(true);
+    expect(hub.justSent('s1', '', 1, 0)).toBe(false);
+
+    // An unrelated image-only echo must NOT drop the file-only local bubble
+    hub.receive({ type: 'chat-ops', session: 's1', seq: 2, ops: [{ op: 'put', item: user('u-img', '', T0 + 2500, { images: 1 }) }] });
+    expect(hub.get('s1')!.local).toHaveLength(1);
+
+    // Retry keeps uploadFiles intact
+    hub.failLocal('s1', loc.id, 'ошибка сети');
+    const retried = hub.retryLocal('s1', loc.id)!;
+    expect(retried.uploadFiles).toEqual(upload);
+    expect(retried.files).toEqual([{ path: '', name: 'report.html', size: 11, kind: 'page' }]);
+
+    // Matching file-only echo clears the local bubble
+    const serverFiles = [{ path: 'C:\\repo\\.qed\\sessions\\uploads\\s1\\b\\report.html', name: 'report.html', size: 11, kind: 'page' as const }];
+    hub.receive({ type: 'chat-ops', session: 's1', seq: 3, ops: [{ op: 'put', item: user('u-file', '', T0 + 2600, { files: serverFiles }) }] });
+    expect(hub.get('s1')!.local).toEqual([]);
+
+    // Esc return carries files count alongside images
+    expect(returnedOf([user('u-file', 'текст', T0 + 2600, { images: 1, files: serverFiles })], [{ op: 'del', id: 'u-file', back: true }])).toEqual({
+      id: 'u-file',
+      text: 'текст',
+      images: 1,
+      files: 1,
+    });
+  });
+});

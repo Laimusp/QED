@@ -779,6 +779,7 @@ function userItem(ev: UserEv, at: string): ChatUserItem {
   const item: ChatUserItem = { kind: 'user', id: ev.id, at, text: ev.text };
   if (ev.command) item.command = true;
   if (ev.images) item.images = ev.images;
+  if (ev.files?.length) item.files = ev.files;
   return item;
 }
 

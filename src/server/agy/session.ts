@@ -31,6 +31,7 @@ import type { AgentHost, DriverSendOptions, SystemWakeResult } from '../agent/dr
 import { hookPayload, type HookOutput } from '../agent/hooks.js';
 import { ChatRefusal } from '../chat/asks.js';
 import { SEND_NOT_LIVE } from '../chat/input.js';
+import { hasAttachedFiles } from '../chat/uploads.js';
 import { agyBridgeFamily } from '../providers/agy.js';
 import { AgyLs, agyLsToken } from './ls.js';
 import { AgyBackground } from './background.js';
@@ -868,12 +869,12 @@ export class AgySession {
     if (handoff) await handoff;
     if (this.needReload && !(this.serverPort && this.isWorking())) await this.reloadConversation();
     const trimmed = text.trim();
-    if (trimmed.startsWith('/') && !images.length && (await this.command(trimmed))) {
+    if (trimmed.startsWith('/') && !images.length && !hasAttachedFiles(trimmed) && (await this.command(trimmed))) {
       opts?.onWakeSkipped?.();
       return;
     }
     if (this.serverPort && this.ask) {
-      if (images.length) throw new ChatRefusal(409, 'Antigravity ждёт ответ → отправь картинки после ответа');
+      if (images.length || hasAttachedFiles(text)) throw new ChatRefusal(409, 'Antigravity ждёт ответ → отправь вложения после ответа');
       if (!trimmed) return;
       opts?.onWakeSkipped?.();
       await this.answerShared(this.ask.callId, { [this.ask.question]: text });

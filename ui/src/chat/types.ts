@@ -3,7 +3,7 @@
  * open session from the server's snapshot and changes, and gives the view (`ui/src/components/chat/`) a `ChatModel` and
  * `ChatActions`; the view draws it for its screen and never talks to the server itself.
  */
-import type { AnswerStyle, ChatAgent, ChatFileDbResponse, ChatItem, ChatJournalState, ChatQuestionReply, ChatRewindResponse, ChatUsage, CommandsResponse, SessionAgyRequest, SessionCodexRequest, SessionInfo } from '@shared/api';
+import type { AnswerStyle, ChatAgent, ChatFile, ChatFileDbResponse, ChatItem, ChatJournalState, ChatQuestionReply, ChatRewindResponse, ChatUploadFile, ChatUsage, CommandsResponse, SessionAgyRequest, SessionCodexRequest, SessionInfo } from '@shared/api';
 
 /** How a save of a file of the chat ended (T-309): its new `ETag`, or why not — `changed` on the disk since, `busy` (a program holds it). */
 export type ChatSaveOutcome = { ok: true; etag: string; size: number } | { ok: false; error: string; code?: 'changed' | 'busy' | 'gone' };
@@ -21,6 +21,8 @@ export interface LocalMessage {
   images?: number;
   /** base64 image payloads of an unsent/in-flight message (T-329) so thumbnails and fullscreen viewer work at once */
   pictures?: readonly string[];
+  /** non-image files attached to an unsent/in-flight message (T-405) so optimistic file cards render immediately */
+  files?: readonly ChatFile[];
   /** the server refused it or the connection was down: why, one line — the view offers to send it again */
   failed?: string;
   /** machine-readable failure code from the server (e.g. `agy-model-unavailable` → offer picking another model, T-363) */
@@ -39,6 +41,8 @@ export interface ReturnedMessage {
   text: string;
   /** its pictures (their number): the field takes them from what it sent, when it still has them */
   images?: number;
+  /** its attached non-image files (their number, T-405): restored alongside pictures from what this field sent */
+  files?: number;
 }
 
 /** The conversation of one agent opened from the agents list. */
@@ -79,11 +83,10 @@ export interface ChatModel {
 
 export interface ChatActions {
   /**
-   * sends a message (or a slash command) as typed, with the pictures pasted into the field (T-064: each the bytes of a
-   * png, jpeg, gif or webp in base64; the text may then be empty); false — not sent (the session takes no input), with
-   * a notice
+   * sends a message (or a slash command) as typed, with the pictures (T-064) and/or non-image files (T-405) attached
+   * to the field (with attachments the text may be empty); false — not sent (the session takes no input), with a notice
    */
-  send(text: string, pictures?: readonly string[]): Promise<boolean>;
+  send(text: string, pictures?: readonly string[], files?: readonly ChatUploadFile[]): Promise<boolean>;
   /** sends a native Codex quick-answer reply (`<send_user_message_question_reply>`) over the regular chat path (T-353) */
   replyQuestion(reply: ChatQuestionReply): Promise<boolean>;
   /** what Claude Code takes after «/» in the session's folder (T-078); rejects when the server does not answer */

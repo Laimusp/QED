@@ -145,3 +145,22 @@ export class ChatImages {
     if (gone) this.log(`чат: убраны картинки старше ${IMAGE_KEEP_MS / 86_400_000} дней — ${gone}`);
   }
 }
+
+export {
+  ATTACHED_FILES_CLOSE,
+  ATTACHED_FILES_OPEN,
+  ChatUploads,
+  UPLOAD_KEEP_MS,
+  UPLOAD_NAME_MAX,
+  UPLOAD_PRUNE_EVERY_MS,
+  UPLOADS_SUBDIR,
+  appendAttachedFiles,
+  chatUploadsRoot,
+  chatUploadsSessionDir,
+  decodeUploadFiles,
+  extractAttachedFiles,
+  hasAttachedFiles,
+  sanitizeUploadName,
+  stripAttachedFiles,
+  type DecodedUploadFile,
+} from './uploads.js';

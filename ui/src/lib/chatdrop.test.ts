@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CHAT_IMAGES_MAX } from '@shared/api';
+import { CHAT_ATTACHMENTS_MAX } from '@shared/api';
 import {
   buildDropOverlayState,
   dropEffectForStatus,
@@ -52,65 +52,66 @@ describe('hasFilePayload & board drag guards', () => {
   });
 });
 
-describe('inspectDragTransfer', () => {
+describe('inspectDragTransfer (T-405)', () => {
   it('treats hidden browser payloads (`Files` with empty items) as ready until drop', () => {
     expect(inspectDragTransfer({ types: ['Files'], items: [] })).toEqual({
       verdict: 'ready',
       total: 0,
       images: 0,
+      files: 0,
       ambiguous: 0,
       unsupported: 0,
     });
   });
 
-  it('classifies single and multiple image items as ready', () => {
-    const res = inspectDragTransfer({
-      types: ['Files'],
-      items: [fileItem('image/png'), fileItem('image/jpeg'), fileItem('image/webp')],
-    });
-    expect(res).toEqual({ verdict: 'ready', total: 3, images: 3, ambiguous: 0, unsupported: 0 });
+  it('classifies raster images, non-image files, SVG, and mixed payloads as ready', () => {
+    expect(
+      inspectDragTransfer({
+        types: ['Files'],
+        items: [fileItem('image/png'), fileItem('image/jpeg'), fileItem('image/webp')],
+      }),
+    ).toEqual({ verdict: 'ready', total: 3, images: 3, files: 0, ambiguous: 0, unsupported: 0 });
+
+    expect(
+      inspectDragTransfer({
+        types: ['Files'],
+        items: [fileItem('application/pdf'), fileItem('text/html'), fileItem('image/svg+xml')],
+      }),
+    ).toEqual({ verdict: 'ready', total: 3, images: 0, files: 3, ambiguous: 0, unsupported: 0 });
+
+    expect(
+      inspectDragTransfer({
+        types: ['Files'],
+        items: [fileItem('image/png'), fileItem('application/pdf'), fileItem('image/gif')],
+      }),
+    ).toEqual({ verdict: 'ready', total: 3, images: 2, files: 1, ambiguous: 0, unsupported: 0 });
   });
 
-  it('classifies exclusively non-image items as invalid', () => {
-    const res = inspectDragTransfer({
-      types: ['Files'],
-      items: [fileItem('application/pdf'), fileItem('text/plain')],
-    });
-    expect(res).toEqual({ verdict: 'invalid', total: 2, images: 0, ambiguous: 0, unsupported: 2 });
-  });
-
-  it('classifies mixed image and non-image items as partial', () => {
-    const res = inspectDragTransfer({
-      types: ['Files'],
-      items: [fileItem('image/png'), fileItem('application/pdf'), fileItem('image/gif')],
-    });
-    expect(res).toEqual({ verdict: 'partial', total: 3, images: 2, ambiguous: 0, unsupported: 1 });
-  });
-
-  it('treats empty-MIME items without file names as ambiguous so HEIC/unknown images stay droppable', () => {
-    const res = inspectDragTransfer({
-      types: ['Files'],
-      items: [fileItem('')],
-    });
-    expect(res).toEqual({ verdict: 'ready', total: 1, images: 0, ambiguous: 1, unsupported: 0 });
-  });
-
-  it('uses companion file names when MIME is empty', () => {
+  it('uses companion file names when MIME is empty and keeps extensionless files ambiguous', () => {
     const heic = makeFile('IMG_001.heic', '');
     const pdf = makeFile('spec.pdf', '');
-    expect(inspectDragTransfer({ types: ['Files'], files: [heic] }).verdict).toBe('ready');
-    expect(inspectDragTransfer({ types: ['Files'], files: [pdf] }).verdict).toBe('invalid');
-    expect(inspectDragTransfer({ types: ['Files'], files: [heic, pdf] }).verdict).toBe('partial');
+    const svg = makeFile('logo.svg', '');
+    expect(inspectDragTransfer({ types: ['Files'], items: [fileItem('')] })).toEqual({
+      verdict: 'ready',
+      total: 1,
+      images: 0,
+      files: 0,
+      ambiguous: 1,
+      unsupported: 0,
+    });
+    expect(inspectDragTransfer({ types: ['Files'], files: [heic] })).toMatchObject({ verdict: 'ready', images: 1, files: 0 });
+    expect(inspectDragTransfer({ types: ['Files'], files: [pdf, svg] })).toMatchObject({ verdict: 'ready', images: 0, files: 2 });
+    expect(inspectDragTransfer({ types: ['Files'], files: [heic, pdf] })).toMatchObject({ verdict: 'ready', images: 1, files: 1 });
   });
 });
 
-describe('extractDroppedFiles & partitionDroppedFiles', () => {
+describe('extractDroppedFiles & partitionDroppedFiles (T-405)', () => {
   it('separates dropped directories from regular files via webkitGetAsEntry', () => {
-    const png = makeFile('shot.png', 'image/png');
+    const html = makeFile('index.html', 'text/html');
     const extracted = extractDroppedFiles({
-      items: [fileItem('', null, true), fileItem('image/png', png, false)],
+      items: [fileItem('', null, true), fileItem('text/html', html, false)],
     });
-    expect(extracted.files).toEqual([png]);
+    expect(extracted.files).toEqual([html]);
     expect(extracted.directoryCount).toBe(1);
   });
 
@@ -121,142 +122,137 @@ describe('extractDroppedFiles & partitionDroppedFiles', () => {
     expect(extracted.directoryCount).toBe(0);
   });
 
-  it('keeps images and extensionless files as candidates and explains rejected files in plain Russian', () => {
+  it('accepts all regular files (images, PDF, HTML, TXT, archives) and refuses only directories', () => {
     const png = makeFile('shot.png', 'image/png');
-    const heic = makeFile('IMG_2.HEIC', '');
-    const noExt = makeFile('clipboard', '');
     const pdf = makeFile('invoice.pdf', 'application/pdf');
+    const html = makeFile('index.html', 'text/html');
     const txt = makeFile('notes.txt', '');
 
-    expect(partitionDroppedFiles([png, heic, noExt])).toEqual({
-      candidates: [png, heic, noExt],
+    expect(partitionDroppedFiles([png, pdf, html, txt])).toEqual({
+      candidates: [png, pdf, html, txt],
       rejected: [],
       directoryCount: 0,
       why: '',
     });
 
-    const singleBad = partitionDroppedFiles([pdf]);
-    expect(singleBad.candidates).toEqual([]);
-    expect(singleBad.why).toContain('«invoice.pdf»');
-    expect(singleBad.why).toContain('png, jpeg, gif и webp');
-
-    const manyBad = partitionDroppedFiles([pdf, txt]);
-    expect(manyBad.candidates).toEqual([]);
-    expect(manyBad.why).toContain('(2)');
-
     const onlyDir = partitionDroppedFiles([], 1);
+    expect(onlyDir.candidates).toEqual([]);
     expect(onlyDir.why).toContain('Папку не прикрепить');
 
-    const mixed = partitionDroppedFiles([png, pdf, txt], 0);
-    expect(mixed.candidates).toEqual([png]);
-    expect(mixed.rejected).toEqual([pdf, txt]);
-    expect(mixed.why).toBe('Пропущено 2 неподходящих файла — подходят png, jpeg, gif и webp');
+    const mixedWithDir = partitionDroppedFiles([pdf, html], 2);
+    expect(mixedWithDir.candidates).toEqual([pdf, html]);
+    expect(mixedWithDir.why).toContain('2 папки');
   });
 });
 
-describe('buildDropOverlayState & dropEffectForStatus', () => {
-  it('builds ready, multi-image, remaining-cap, partial, invalid, limit, blocked, and dropped states', () => {
-    const readyOne = buildDropOverlayState({
+describe('buildDropOverlayState & dropEffectForStatus (T-405)', () => {
+  it('builds image, file, mixed, remaining-cap, limit, blocked, and dropped states', () => {
+    const readyPhoto = buildDropOverlayState({
       phase: 'over',
-      inspection: { verdict: 'ready', total: 1, images: 1, ambiguous: 0, unsupported: 0 },
+      inspection: { verdict: 'ready', total: 1, images: 1, files: 0, ambiguous: 0, unsupported: 0 },
       canAccept: true,
-      remaining: CHAT_IMAGES_MAX,
+      remaining: CHAT_ATTACHMENTS_MAX,
       overComposer: false,
     });
-    expect(readyOne.status).toBe('ready');
-    expect(readyOne.title).toBe('Отпусти, чтобы прикрепить фото');
-    expect(dropEffectForStatus(readyOne.status)).toBe('copy');
+    expect(readyPhoto.status).toBe('ready');
+    expect(readyPhoto.title).toBe('Отпусти, чтобы прикрепить фото');
+    expect(dropEffectForStatus(readyPhoto.status)).toBe('copy');
 
-    const readyMany = buildDropOverlayState({
+    const readyFile = buildDropOverlayState({
       phase: 'over',
-      inspection: { verdict: 'ready', total: 3, images: 3, ambiguous: 0, unsupported: 0 },
+      inspection: { verdict: 'ready', total: 1, images: 0, files: 1, ambiguous: 0, unsupported: 0 },
+      canAccept: true,
+      remaining: CHAT_ATTACHMENTS_MAX,
+      overComposer: false,
+    });
+    expect(readyFile.title).toBe('Отпусти, чтобы прикрепить файл');
+
+    const readyFiles = buildDropOverlayState({
+      phase: 'over',
+      inspection: { verdict: 'ready', total: 3, images: 0, files: 3, ambiguous: 0, unsupported: 0 },
       canAccept: true,
       remaining: 5,
       overComposer: true,
     });
-    expect(readyMany.title).toBe('Отпусти, чтобы прикрепить 3 фото');
-    expect(readyMany.overComposer).toBe(true);
+    expect(readyFiles.title).toBe('Отпусти, чтобы прикрепить 3 файла');
+    expect(readyFiles.overComposer).toBe(true);
+
+    const readyMixed = buildDropOverlayState({
+      phase: 'over',
+      inspection: { verdict: 'ready', total: 3, images: 2, files: 1, ambiguous: 0, unsupported: 0 },
+      canAccept: true,
+      remaining: CHAT_ATTACHMENTS_MAX,
+      overComposer: false,
+    });
+    expect(readyMixed.title).toBe('Отпусти, чтобы прикрепить 3 вложения');
 
     const capped = buildDropOverlayState({
       phase: 'over',
-      inspection: { verdict: 'ready', total: 5, images: 5, ambiguous: 0, unsupported: 0 },
+      inspection: { verdict: 'ready', total: 5, images: 2, files: 3, ambiguous: 0, unsupported: 0 },
       canAccept: true,
       remaining: 2,
       overComposer: false,
     });
-    expect(capped.title).toBe('Прикрепятся первые 2 из 5 фото');
-
-    const partial = buildDropOverlayState({
-      phase: 'over',
-      inspection: { verdict: 'partial', total: 3, images: 2, ambiguous: 0, unsupported: 1 },
-      canAccept: true,
-      remaining: CHAT_IMAGES_MAX,
-      overComposer: false,
-    });
-    expect(partial.status).toBe('partial');
-    expect(partial.title).toBe('Отпусти — прикрепятся 2 фото');
-    expect(partial.subtitle).toBe('1 неподходящий файл пропустим');
-    expect(dropEffectForStatus(partial.status)).toBe('copy');
-
-    const invalid = buildDropOverlayState({
-      phase: 'over',
-      inspection: { verdict: 'invalid', total: 1, images: 0, ambiguous: 0, unsupported: 1 },
-      canAccept: true,
-      remaining: 0,
-      overComposer: false,
-    });
-    expect(invalid.status).toBe('invalid');
-    expect(invalid.title).toBe('Подходят только изображения');
-    expect(dropEffectForStatus(invalid.status)).toBe('none');
+    expect(capped.title).toBe('Прикрепятся первые 2 из 5 вложений');
 
     const limit = buildDropOverlayState({
       phase: 'over',
-      inspection: { verdict: 'ready', total: 1, images: 1, ambiguous: 0, unsupported: 0 },
+      inspection: { verdict: 'ready', total: 1, images: 0, files: 1, ambiguous: 0, unsupported: 0 },
       canAccept: true,
       remaining: 0,
       overComposer: false,
     });
     expect(limit.status).toBe('limit');
-    expect(limit.title).toBe(`В сообщении уже ${CHAT_IMAGES_MAX} фото`);
+    expect(limit.title).toBe(`В сообщении уже ${CHAT_ATTACHMENTS_MAX} вложений`);
     expect(dropEffectForStatus(limit.status)).toBe('none');
 
     const blocked = buildDropOverlayState({
       phase: 'over',
-      inspection: { verdict: 'ready', total: 1, images: 1, ambiguous: 0, unsupported: 0 },
+      inspection: { verdict: 'ready', total: 1, images: 0, files: 1, ambiguous: 0, unsupported: 0 },
       canAccept: false,
       blockedReason: 'Сначала ответь на вопрос',
-      remaining: CHAT_IMAGES_MAX,
+      remaining: CHAT_ATTACHMENTS_MAX,
       overComposer: false,
     });
     expect(blocked.status).toBe('blocked');
     expect(blocked.subtitle).toBe('Сначала ответь на вопрос');
     expect(dropEffectForStatus(blocked.status)).toBe('none');
 
-    const dropped = buildDropOverlayState({
+    const droppedFiles = buildDropOverlayState({
       phase: 'dropped',
-      inspection: { verdict: 'ready', total: 2, images: 2, ambiguous: 0, unsupported: 0 },
+      inspection: { verdict: 'ready', total: 2, images: 0, files: 2, ambiguous: 0, unsupported: 0 },
       canAccept: true,
       remaining: 6,
       overComposer: true,
       droppedCount: 2,
     });
-    expect(dropped.phase).toBe('dropped');
-    expect(dropped.title).toBe('Прикреплено 2 фото');
+    expect(droppedFiles.phase).toBe('dropped');
+    expect(droppedFiles.title).toBe('Прикреплено 2 файла');
+
+    const droppedMixed = buildDropOverlayState({
+      phase: 'dropped',
+      inspection: { verdict: 'ready', total: 3, images: 1, files: 2, ambiguous: 0, unsupported: 0 },
+      canAccept: true,
+      remaining: 5,
+      overComposer: true,
+      droppedCount: 3,
+    });
+    expect(droppedMixed.title).toBe('Прикреплено 3 вложения');
   });
 });
 
 describe('flicker-free depth tracking & rect checks', () => {
   it('never drops to 0 when crossing child elements and resets cleanly on exit', () => {
     let d = 0;
-    d = nextDragDepth(d, 'enter'); // entered .chat
+    d = nextDragDepth(d, 'enter');
     expect(d).toBe(1);
-    d = nextDragDepth(d, 'enter'); // entered child .ce
+    d = nextDragDepth(d, 'enter');
     expect(d).toBe(2);
-    d = nextDragDepth(d, 'leave', true); // left .chat into child
+    d = nextDragDepth(d, 'leave', true);
     expect(d).toBe(1);
-    d = nextDragDepth(d, 'leave', true); // unbalanced child transition stays >= 1
+    d = nextDragDepth(d, 'leave', true);
     expect(d).toBe(1);
-    d = nextDragDepth(d, 'leave', false); // explicitly left to outside element
+    d = nextDragDepth(d, 'leave', false);
     expect(d).toBe(0);
   });
 
@@ -274,7 +270,7 @@ describe('flicker-free depth tracking & rect checks', () => {
   it('compares overlay states by value to prevent dragover re-render churn', () => {
     const a = buildDropOverlayState({
       phase: 'over',
-      inspection: { verdict: 'ready', total: 2, images: 2, ambiguous: 0, unsupported: 0 },
+      inspection: { verdict: 'ready', total: 2, images: 1, files: 1, ambiguous: 0, unsupported: 0 },
       canAccept: true,
       remaining: 6,
       overComposer: false,

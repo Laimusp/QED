@@ -4,7 +4,7 @@
  * the last non-idle copy while fading back to `idle` so exit transitions stay smooth without text disappearing early.
  */
 import { useLayoutEffect, useRef } from 'react';
-import { IcCheck, IcImage, IcNoticeError, IcWarning } from '../../icons2';
+import { IcAttach, IcCheck, IcImage, IcNoticeError, IcWarning } from '../../icons2';
 import type { ChatDropOverlayState } from '../../lib/chatdrop';
 
 const icons = {
@@ -25,10 +25,11 @@ export function ChatDropOverlay({ state }: { state: ChatDropOverlayState }) {
   const view = active ? state : shown.current;
   // The confirmation also has status 'ready' and overComposer set. Keep its check and colour through the fade.
   const confirmed = view.phase === 'dropped';
-  const Icon = confirmed ? IcCheck : icons[view.status];
+  const imagesOnly = view.imageCount > 0 && view.fileCount === 0 && view.totalCount === view.imageCount;
+  const Icon = confirmed ? IcCheck : view.status === 'ready' || view.status === 'partial' ? (imagesOnly ? IcImage : IcAttach) : icons[view.status];
   const accepts = !confirmed && (view.status === 'ready' || view.status === 'partial');
   const near = accepts && view.overComposer;
-  const stack = accepts && Math.min(view.imageCount, view.remaining) > 1;
+  const stack = accepts && Math.min(view.totalCount || view.imageCount, view.remaining) > 1;
 
   return (
     <div

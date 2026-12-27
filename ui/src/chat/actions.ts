@@ -4,7 +4,7 @@
  * notices with its words, as other actions of the board (ui/src/actions.ts); a message that did not go stays in the
  * chat with the reason (send it again / drop it).
  */
-import { CHAT_IMAGES_BYTES_MAX, CHAT_IMAGES_MAX, CHAT_SEND_MAX, agentOf, chatFileUrl, chatImageUrl, isIdleAsleep, type AnswerStyle, type ChatAnswerRequest, type ChatQuestionReply, type ChatRewindResponse, type ChatSendRequest, type SessionAgyRequest, type SessionCodexRequest, type SessionInfo } from '@shared/api';
+import { CHAT_ATTACHMENTS_BYTES_MAX, CHAT_ATTACHMENTS_MAX, CHAT_IMAGES_BYTES_MAX, CHAT_IMAGES_MAX, CHAT_SEND_MAX, agentOf, chatFileUrl, chatImageUrl, isIdleAsleep, type AnswerStyle, type ChatAnswerRequest, type ChatQuestionReply, type ChatRewindResponse, type ChatSendRequest, type ChatUploadFile, type SessionAgyRequest, type SessionCodexRequest, type SessionInfo } from '@shared/api';
 import { CHAT_REF, taskRef } from '@shared/labels';
 import { formatCodexQuestionReply, formatQuickRepliesDisplay } from '@shared/quick-reply';
 import { closeTabAsking, exclusive, openSession, resumeBusy, resumeChat, wakeSession } from '../actions';
@@ -77,9 +77,13 @@ function awaitEcho(sessionId: string, localId: string): void {
   }, LOCAL_ECHO_MS);
 }
 
-/** The body of a message: its pictures only when there are some. */
-function sendBody(text: string, pictures: readonly string[] | undefined): ChatSendRequest {
-  return pictures?.length ? { text, images: [...pictures] } : { text };
+/** The body of a message: its pictures and/or files only when present. */
+function sendBody(text: string, pictures: readonly string[] | undefined, files: readonly ChatUploadFile[] | undefined): ChatSendRequest {
+  return {
+    text,
+    ...(pictures?.length ? { images: [...pictures] } : {}),
+    ...(files?.length ? { files: files.map((f) => ({ name: f.name, ...(f.mime ? { mime: f.mime } : {}), data: f.data })) } : {}),
+  };
 }
 
 /** The bytes a base64 string carries. */
@@ -94,6 +98,18 @@ export function picturesRefusal(count: number, bytes: number): string | null {
   return null;
 }
 
+/** Why mixed chat attachments (images + files, T-405) do not go; null — they do. */
+export function attachmentsRefusal(imagesCount: number, imagesBytes: number, filesCount: number, filesBytes: number): string | null {
+  if (filesCount === 0) return picturesRefusal(imagesCount, imagesBytes);
+  if (imagesCount + filesCount > CHAT_ATTACHMENTS_MAX) return `вложений больше ${CHAT_ATTACHMENTS_MAX} — отправь их частями`;
+  const picProblem = picturesRefusal(imagesCount, imagesBytes);
+  if (picProblem) return picProblem;
+  if (imagesBytes + filesBytes > CHAT_ATTACHMENTS_BYTES_MAX) {
+    return `вложения вместе больше ${CHAT_ATTACHMENTS_BYTES_MAX / (1024 * 1024)} МБ — отправь их частями`;
+  }
+  return null;
+}
+
 /** Machine-readable code returned in ErrorResponse (`code`), if any. */
 function errorCode(e: unknown): string | undefined {
   if (!(e instanceof ApiError) || !e.body || typeof e.body !== 'object') return undefined;
@@ -103,7 +119,7 @@ function errorCode(e: unknown): string | undefined {
 
 async function post(sessionId: string, local: PendingMessage): Promise<void> {
   try {
-    await rest.chat(sessionId, sendBody(local.sendText ?? local.text, local.pictures));
+    await rest.chat(sessionId, sendBody(local.sendText ?? local.text, local.pictures, local.uploadFiles));
     awaitEcho(sessionId, local.id);
   } catch (e) {
     const code = errorCode(e);
@@ -118,12 +134,14 @@ export interface SendMessageOptions {
   awaitDelivery?: boolean;
   /** Fallback session name for toasts if the session already left the store. */
   fallbackLabel?: string;
+  /** Non-image files attached to the message (T-405). */
+  files?: readonly ChatUploadFile[];
 }
 
 /**
- * A message or a slash command, as typed (spaces at the ends dropped), with its pictures (base64). true — taken: it
- * shows at once as the board's own message, and whether it went shows on it; false — not taken (empty, too long, the
- * session takes no input), a notice says why and the text and the pictures stay where they were.
+ * A message or a slash command, as typed (spaces at the ends dropped), with its pictures (base64) and/or non-image
+ * files. true — taken: it shows at once as the board's own message, and whether it went shows on it; false — not taken
+ * (empty, too long, the session takes no input), a notice says why and the text and attachments stay where they were.
  */
 export async function sendMessage(
   sessionId: string,
@@ -132,13 +150,19 @@ export async function sendMessage(
   opts: SendMessageOptions = {},
 ): Promise<boolean> {
   const label = () => who(sessionId, opts.fallbackLabel);
+  const files = opts.files ?? [];
   const text = typed.trim();
-  if (!text && !pictures.length) return false;
+  if (!text && !pictures.length && !files.length) return false;
   if (text.length > CHAT_SEND_MAX) {
     addToast('error', `${label()}: сообщение длиннее ${CHAT_SEND_MAX.toLocaleString('ru-RU')} знаков — сократи его`);
     return false;
   }
-  const tooMany = picturesRefusal(pictures.length, pictures.reduce((n, p) => n + base64Bytes(p), 0));
+  const tooMany = attachmentsRefusal(
+    pictures.length,
+    pictures.reduce((n, p) => n + base64Bytes(p), 0),
+    files.length,
+    files.reduce((n, f) => n + base64Bytes(f.data), 0),
+  );
   if (tooMany) {
     addToast('error', `${label()}: ${tooMany}`);
     return false;
@@ -150,14 +174,14 @@ export async function sendMessage(
   }
   clearAttention(sessionId);
   // Enter and a press of «send» together: one message
-  if (chatHub.justSent(sessionId, text, pictures.length)) return true;
-  const local = chatHub.addLocal(sessionId, text, pictures);
+  if (chatHub.justSent(sessionId, text, pictures.length, files.length)) return true;
+  const local = chatHub.addLocal(sessionId, text, pictures, files.length ? { files } : undefined);
   if (local && !opts.awaitDelivery) {
     void post(sessionId, local);
     return true;
   }
   try {
-    await rest.chat(sessionId, sendBody(text, pictures));
+    await rest.chat(sessionId, sendBody(text, pictures, files));
     if (local) awaitEcho(sessionId, local.id);
     return true;
   } catch (e) {
@@ -198,7 +222,7 @@ export async function sendQuestionReply(sessionId: string, reply: ChatQuestionRe
     return true;
   }
   try {
-    await rest.chat(sessionId, sendBody(wireText, undefined));
+    await rest.chat(sessionId, sendBody(wireText, undefined, undefined));
     return true;
   } catch (e) {
     addToast('error', `${label()}: ответ не отправлен: ${reason(e)}`);
@@ -460,7 +484,7 @@ export function chatActions(sessionId: string): ChatActions {
   let a = cache.get(sessionId);
   if (a) return a;
   a = {
-    send: (text, pictures) => sendMessage(sessionId, text, pictures),
+    send: (text, pictures, files) => sendMessage(sessionId, text, pictures, files?.length ? { files } : undefined),
     replyQuestion: (reply) => sendQuestionReply(sessionId, reply),
     stop: () => void stopClaude(sessionId),
     takeReturned: (id) => chatHub.takeReturned(sessionId, id),

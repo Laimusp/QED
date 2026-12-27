@@ -172,9 +172,10 @@ import { ChatRefusal, LET_GO, heldAskLine, parseAskInput, parsePermissionInput, 
 import { REWIND_BUSY, REWIND_FILES_CLAUDE, REWIND_GONE, REWIND_NOT_HERE, REWIND_RUNNING, REWIND_STARTING, rewindFiles, rewindInTerminal, rewindTarget } from './chat/rewind.js';
 import { ChatHub, parseDisplayInput } from './chat/hub.js';
 import { namedFileEntry, openInProgram, saveFileBytes } from './chat/files.js';
-import { AttachmentStore, MCP_ATTACH_FILE_TOOL, verifyServingPath, type AttachSecurityContext } from './chat/attachments.js';
+import { AttachmentStore, MCP_ATTACH_FILE_TOOL, isAllowedUserUploadPath, verifyServingPath, type AttachSecurityContext } from './chat/attachments.js';
 import { readDb } from './chat/sqlite.js';
 import { ChatImages, decodeImages, imageExt } from './chat/images.js';
+import { ChatUploads, appendAttachedFiles, chatUploadsRoot, chatUploadsSessionDir, decodeUploadFiles, type DecodedUploadFile } from './chat/uploads.js';
 import { ChatMessageFiles, MessageOriginals, fileReferencePrompt, isChatCommand, messageFilesRoot, ruToEnLayout } from './chat/delivery.js';
 import { ChatInput, SEND_NOT_LIVE, SEND_WINDOW_OPEN, pasteText, type ChatDeliveryOutcome, type Pictures } from './chat/input.js';
 import { isKeptSubagent, SubagentManager, type KeptSubagent } from './subagent.js';
@@ -739,6 +740,8 @@ export class App extends EventEmitter {
   readonly input: ChatInput;
   /** the files of the pictures the chat pastes into Claude Code's input (T-064) */
   readonly images: ChatImages;
+  /** general (non-image) files attached from the chat, stored inside `<cwd>/.qed/sessions/uploads/<session>/` (T-405) */
+  readonly uploads: ChatUploads;
   /** per-session original user messages when a profile transforms outgoing text (T-328) */
   readonly originals: MessageOriginals;
   /** temporary files for profile file-mode outgoing messages inside `<cwd>/.qed/sessions/messages/` (T-328) */
@@ -1052,6 +1055,7 @@ export class App extends EventEmitter {
     this.chat.on('returned', (id, at) => this.withChat('остановка хода', () => this.onChatInterrupted(id, at)));
     this.input = new ChatInput((id, data) => this.pty.write(id, data), undefined, this.log);
     this.images = new ChatImages(opts.imageDir, undefined, this.log);
+    this.uploads = new ChatUploads(undefined, this.log);
     this.reviews = new ReviewService({
       log: this.log,
       root: () => this.root,
@@ -5238,7 +5242,7 @@ export class App extends EventEmitter {
     if (this.pendingChatCloses.get(owner)?.exiting) throw new HttpError(409, { error: 'чат уже закрывается' });
     this.cancelChatClose(owner);
     const req = chatSendRequest(body, info.parent_session ? SUBAGENT_PROMPT_MAX : CHAT_SEND_MAX);
-    const directive = !info.parent_session && 'text' in req && !req.images.length ? chatRestart(req.text) : null;
+    const directive = !info.parent_session && 'text' in req && !req.images.length && !req.files.length ? chatRestart(req.text) : null;
     if (directive) {
       const restart = this.serverRestart;
       if (!restart || !this.pty.keepsSessions) throw new HttpError(409, { error: 'Перезапуск из чата недоступен: сервер не может сохранить живые сессии' });
@@ -5271,7 +5275,7 @@ export class App extends EventEmitter {
       const cur = this.sessions.get(owner);
       if (cur && isIdleAsleep(cur)) await this.wakeIdleSession(owner, { waitReady: true });
     }
-    if (!info.parent_session && 'text' in req && !req.images.length && CLOSE_CHAT.test(req.text.trim())) {
+    if (!info.parent_session && 'text' in req && !req.images.length && !req.files.length && CLOSE_CHAT.test(req.text.trim())) {
       const root = this.sessions.rootOf(owner);
       const target = /\bT-\d{3,}\b/i.exec(req.text)?.[0].toUpperCase() ?? info.task;
       if (root && target) {
@@ -5408,13 +5412,28 @@ export class App extends EventEmitter {
       }
       const refused = check();
       if (refused) throw new ChatRefusal(409, refused);
-      const out = await this.prepareOutgoing(owner, this.sessions.get(owner), req.text);
+      const curInfo = this.sessions.get(owner);
+      let savedUploadPaths: string[] = [];
+      if (req.files.length) {
+        const saved = await this.uploads.save(curInfo?.cwd ?? '', owner, req.files).catch((e: unknown) => {
+          throw new Error(`файлы не сохранены: ${(e as Error).message}`);
+        });
+        savedUploadPaths = saved.map((f) => f.path);
+      }
+      let out: { text: string; rollback: () => Promise<void> };
+      try {
+        out = await this.prepareOutgoing(owner, curInfo, req.text);
+      } catch (e) {
+        await this.uploads.remove(savedUploadPaths);
+        throw e;
+      }
+      const wireText = appendAttachedFiles(out.text, savedUploadPaths);
       if (pictures) this.chat.noteSentImages(owner, out.text, pictures.paths);
       try {
         handedToInput = true;
         await this.input.send(
           owner,
-          out.text,
+          wireText,
           check,
           pictures,
           onTurn,
@@ -5427,6 +5446,7 @@ export class App extends EventEmitter {
         );
       } catch (e) {
         await out.rollback();
+        await this.uploads.remove(savedUploadPaths);
         throw e;
       }
     } catch (e) {
@@ -5477,13 +5497,28 @@ export class App extends EventEmitter {
               throw new Error(`картинки не сохранены во временной папке: ${(e as Error).message}`);
             });
           }
-          const out = await this.prepareOutgoing(owner, this.sessions.get(owner), req.text);
+          const curInfo = this.sessions.get(owner);
+          let savedUploadPaths: string[] = [];
+          if (req.files.length) {
+            const saved = await this.uploads.save(curInfo?.cwd ?? '', owner, req.files).catch((e: unknown) => {
+              throw new Error(`файлы не сохранены: ${(e as Error).message}`);
+            });
+            savedUploadPaths = saved.map((f) => f.path);
+          }
+          let out: { text: string; rollback: () => Promise<void> };
+          try {
+            out = await this.prepareOutgoing(owner, curInfo, req.text);
+          } catch (e) {
+            await this.uploads.remove(savedUploadPaths);
+            throw e;
+          }
+          const wireText = appendAttachedFiles(out.text, savedUploadPaths);
           if (paths.length) this.chat.noteSentImages(owner, out.text, paths);
           const claimedWake = this.subagents.claimWakeForUserTurn(owner);
           let accepted = false;
           let wakeSkipped = false;
           try {
-            await d0.send(owner, out.text, paths, {
+            await d0.send(owner, wireText, paths, {
               ...(claimedWake
                 ? {
                     systemWakeContext: claimedWake.envelope,
@@ -5503,6 +5538,7 @@ export class App extends EventEmitter {
           } catch (e) {
             if (!accepted && !wakeSkipped) claimedWake?.rollback();
             await out.rollback();
+            await this.uploads.remove(savedUploadPaths);
             throw e;
           } finally {
             if (!accepted && !wakeSkipped) claimedWake?.rollback();
@@ -5552,18 +5588,37 @@ export class App extends EventEmitter {
           });
         }
         if (cancelled) throw new ChatRefusal(409, 'отправка отменена');
-        const out = await this.prepareOutgoing(owner, info, req.text);
+        let savedUploadPaths: string[] = [];
+        if (req.files.length) {
+          const saved = await this.uploads.save(info.cwd, owner, req.files).catch((e: unknown) => {
+            throw new Error(`файлы не сохранены: ${(e as Error).message}`);
+          });
+          savedUploadPaths = saved.map((f) => f.path);
+        }
+        if (cancelled) {
+          await this.uploads.remove(savedUploadPaths);
+          throw new ChatRefusal(409, 'отправка отменена');
+        }
+        let out: { text: string; rollback: () => Promise<void> };
+        try {
+          out = await this.prepareOutgoing(owner, info, req.text);
+        } catch (e) {
+          await this.uploads.remove(savedUploadPaths);
+          throw e;
+        }
         if (cancelled) {
           await out.rollback();
+          await this.uploads.remove(savedUploadPaths);
           throw new ChatRefusal(409, 'отправка отменена');
         }
         dropCancel();
+        const wireText = appendAttachedFiles(out.text, savedUploadPaths);
         if (paths.length) this.chat.noteSentImages(owner, out.text, paths);
         const claimedWake = this.subagents.claimWakeForUserTurn(owner);
         let accepted = false;
         let wakeSkipped = false;
         const delivery = d
-          .send(owner, out.text, paths, {
+          .send(owner, wireText, paths, {
             ...(claimedWake
               ? {
                   systemWakeContext: claimedWake.envelope,
@@ -5587,6 +5642,7 @@ export class App extends EventEmitter {
             async (e: unknown) => {
               if (!accepted && !wakeSkipped) claimedWake?.rollback();
               await out.rollback();
+              await this.uploads.remove(savedUploadPaths);
               throw e;
             },
           );
@@ -6065,13 +6121,34 @@ export class App extends EventEmitter {
     return { text, files: back, ...(warning ? { warning } : {}) };
   }
 
-  /** Security context for validating or serving chat attachments for session `id` (T-350). */
-  attachSecurityContext(id: string): AttachSecurityContext {
+  /** Upload directories belonging strictly to `owner` (own cwd, loose chats root if moved, fallback tmpdir, T-405). */
+  private userUploadDirsFor(owner: string): string[] {
+    const info = this.sessions.get(owner) ?? this.subagents.historicalSession(owner);
+    const cwd = info?.cwd ?? '';
+    const dirs: string[] = [];
+    if (cwd) dirs.push(chatUploadsSessionDir(cwd, owner));
+    dirs.push(chatUploadsSessionDir(this.looseRoot, owner));
+    dirs.push(chatUploadsSessionDir('', owner));
+    return dirs;
+  }
+
+  /** Security context for validating or serving chat attachments for session `id` (T-350, T-405). */
+  attachSecurityContext(id: string, opts?: { allowUserUploads?: boolean }): AttachSecurityContext {
     const owner = this.sessions.resolve(id);
     const info = this.sessions.get(owner) ?? this.subagents.historicalSession(owner);
     const cwd = info?.cwd ?? '';
-    const extraBlockedDirs: string[] = [this.images.rootDir, codexHostDir(), agyHostDir(), messageFilesRoot('')];
-    if (cwd) extraBlockedDirs.push(messageFilesRoot(cwd));
+    const extraBlockedDirs: string[] = [
+      this.images.rootDir,
+      codexHostDir(),
+      agyHostDir(),
+      messageFilesRoot(''),
+      chatUploadsRoot(''),
+      chatUploadsRoot(this.looseRoot),
+    ];
+    if (cwd) {
+      extraBlockedDirs.push(messageFilesRoot(cwd));
+      extraBlockedDirs.push(chatUploadsRoot(cwd));
+    }
     const allowedScratchDirs: string[] = [];
     if (info && agentOf(info) === 'antigravity' && info.agy_session) {
       const serverHome = readAgyHostSpec(owner)?.server?.home;
@@ -6080,19 +6157,22 @@ export class App extends EventEmitter {
       }
       allowedScratchDirs.push(path.join(agyMainHome(), '.gemini', 'antigravity-cli', 'brain', info.agy_session, 'scratch'));
     }
+    const allowedUserUploadDirs = opts?.allowUserUploads ? this.userUploadDirsFor(owner) : [];
     return {
       cwd,
       settingsFile: this.settingsFile,
       qedHomeDir: qedHome(),
       extraBlockedDirs,
       ...(allowedScratchDirs.length ? { allowedScratchDirs } : {}),
+      ...(allowedUserUploadDirs.length ? { allowedUserUploadDirs } : {}),
     };
   }
 
   /**
-   * `GET /api/sessions/:id/file?path=[&item=]` (T-206, T-221, T-350): a file the chat named, explicitly attached via
-   * `SendUserFile` / `mcp__qed__attach_file`, or surfaced from an allowed finished child subagent result — no other path
-   * is reachable from here. Re-verifies symlink, TOCTOU and service-path protections on every request.
+   * `GET /api/sessions/:id/file?path=[&item=]` (T-206, T-221, T-350, T-405): a file the chat named, uploaded by the
+   * user in their message, explicitly attached via `SendUserFile` / `mcp__qed__attach_file`, or surfaced from an
+   * allowed finished child subagent result — no other path is reachable from here. Re-verifies symlink, TOCTOU and
+   * service-path protections on every request.
    */
   async chatFile(id: string, file: string, itemId?: string, opts?: { requireExists?: boolean }): Promise<ChatFile> {
     if (!file) throw new HttpError(400, { error: 'какой файл — нужен ?path=' });
@@ -6104,7 +6184,12 @@ export class App extends EventEmitter {
 
     let expectedRealPath: string | undefined;
     let secOwner = owner;
-    if (hit.item.kind === 'tool' && hit.item.name === MCP_ATTACH_FILE_TOOL) {
+    const allowUserUploads = hit.item.kind === 'user';
+    if (allowUserUploads) {
+      if (!isAllowedUserUploadPath(hit.file.path, this.userUploadDirsFor(owner))) {
+        throw new HttpError(404, { error: 'этого файла в чате нет' });
+      }
+    } else if (hit.item.kind === 'tool' && hit.item.name === MCP_ATTACH_FILE_TOOL) {
       if (hit.item.status !== 'ok') throw new HttpError(404, { error: 'этого файла в чате нет' });
       const grant = this.attachments.findGrantForFile(owner, hit.file.path, hit.item.id);
       if (!grant) throw new HttpError(404, { error: 'этого файла в чате нет' });
@@ -6117,7 +6202,7 @@ export class App extends EventEmitter {
       secOwner = hit.item.agent;
     }
 
-    const check = verifyServingPath(hit.file.path, this.attachSecurityContext(secOwner), expectedRealPath);
+    const check = verifyServingPath(hit.file.path, this.attachSecurityContext(secOwner, { allowUserUploads }), expectedRealPath);
     if (!check.ok) {
       if (check.kind === 'denied') throw new HttpError(404, { error: 'этого файла в чате нет' });
       if (opts?.requireExists) throw new HttpError(404, { error: 'файла уже нет на диске' });
@@ -7521,27 +7606,36 @@ function claudeSessionOf(body: unknown): string {
 }
 
 /**
- * The body of `POST /api/sessions/:id/chat`: `{key: 'esc'}`, or `{text, images}` — something to send once control
- * characters are taken out, ≤ CHAT_SEND_MAX, and pictures (decodeImages); with pictures the text may be empty or
- * absent; else 400.
+ * The body of `POST /api/sessions/:id/chat`: `{key: 'esc'}`, or `{text, images, files}` — something to send once
+ * control characters are taken out, ≤ CHAT_SEND_MAX, pictures (`decodeImages`) and/or files (`decodeUploadFiles`);
+ * with attachments the text may be empty or absent; else 400.
  */
-function chatSendRequest(b: Record<string, unknown>, maxChars: number = CHAT_SEND_MAX): { key: 'esc' } | { text: string; images: Buffer[] } {
+function chatSendRequest(
+  b: Record<string, unknown>,
+  maxChars: number = CHAT_SEND_MAX,
+): { key: 'esc' } | { text: string; images: Buffer[]; files: DecodedUploadFile[] } {
   if (b.key !== undefined) {
     if (b.key !== 'esc') throw new HttpError(400, { error: 'клавиша: бывает только esc' });
-    if (b.text !== undefined || b.images !== undefined) throw new HttpError(400, { error: 'сообщение: либо text и images, либо key — не вместе' });
+    if (b.text !== undefined || b.images !== undefined || b.files !== undefined) {
+      throw new HttpError(400, { error: 'сообщение: либо text и вложения, либо key — не вместе' });
+    }
     return { key: 'esc' };
   }
   let images: Buffer[];
+  let files: DecodedUploadFile[];
   try {
     images = decodeImages(b.images);
+    const imagesBytes = images.reduce((n, buf) => n + buf.length, 0);
+    files = decodeUploadFiles(b.files, images.length, imagesBytes);
   } catch (e) {
     throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
   }
-  const text = b.text === undefined && images.length ? '' : b.text;
+  const hasAttachments = images.length > 0 || files.length > 0;
+  const text = b.text === undefined && hasAttachments ? '' : b.text;
   if (typeof text !== 'string') throw new HttpError(400, { error: 'сообщение: не указан текст (поле text)' });
   if (text.length > maxChars) throw new HttpError(400, { error: `сообщение длиннее ${groupDigits(maxChars)} символов` });
-  if (!pasteText(text).trim() && !images.length) throw new HttpError(400, { error: 'сообщение пустое' });
-  return { text, images };
+  if (!pasteText(text).trim() && !hasAttachments) throw new HttpError(400, { error: 'сообщение пустое' });
+  return { text, images, files };
 }
 
 /** The record of a `builds_on` entry to drop (`unuse`): one line as the card holds it, else 400. */

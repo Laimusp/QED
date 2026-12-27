@@ -8,7 +8,7 @@
  * A small in-memory data side answers the actions (send, stop, answer, plan, older pages, agents) without a server.
  */
 import { useMemo, useRef, useState, type ReactNode } from 'react';
-import type { AgentKind, AnswerStyle, ChatAgent, ChatItem, ChatPlanItem, ChatQuestionItem, ChatToolItem, ChatUsage, LimitWindow, SessionInfo, SessionPermission, SessionState } from '@shared/api';
+import { chatFileKind, type AgentKind, type AnswerStyle, type ChatAgent, type ChatItem, type ChatPlanItem, type ChatQuestionItem, type ChatToolItem, type ChatUsage, type LimitWindow, type SessionInfo, type SessionPermission, type SessionState } from '@shared/api';
 import type { AgentConversation, ChatActions, ChatModel, LocalMessage, ReturnedMessage } from '../chat/types';
 import { AgentCall, AgentGroup, AgentsMenu } from '../components/chat/Agents';
 import { PlanCard, QuestionCard } from '../components/chat/Cards';
@@ -240,8 +240,14 @@ function useFakeChat(init: Initial): { model: ChatModel; actions: ChatActions; v
     // a session on Codex (T-229) changes its model or level between turns: nothing to show here
     codex: async () => true,
     agy: async () => true,
-    send: async (text) => {
-      const m: LocalMessage = { id: `m${++n.current}`, text, at: new Date().toISOString() };
+    send: async (text, pictures, files) => {
+      const m: LocalMessage = {
+        id: `m${++n.current}`,
+        text,
+        at: new Date().toISOString(),
+        ...(pictures?.length ? { images: pictures.length, pictures } : {}),
+        ...(files?.length ? { files: files.map((f) => ({ path: '', name: f.name, size: Math.floor((f.data.length * 3) / 4), kind: chatFileKind(f.name) })) } : {}),
+      };
       if (/ошибк/i.test(text)) m.failed = 'нет связи с ПК — проверь, что QED запущен';
       setLocal((l) => [...l, m]);
       if (!m.failed) echo(m);
