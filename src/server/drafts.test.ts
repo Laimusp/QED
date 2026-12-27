@@ -43,4 +43,32 @@ describe('DraftStore (T-148)', () => {
     d.setEnabled(true);
     expect(d.snapshot()).toEqual({ on: true, drafts: {} });
   });
+
+  it('T-406: keeps optional pastes alongside text, omits draftPastes when empty, and clears on disable/forget/evict', () => {
+    const d = new DraftStore(true, 2);
+    const p1 = [{ id: 'p1', index: 1, token: '[Файл 1]', name: 'файл-1.txt', text: 'длинный текст' }];
+    const p2 = [{ id: 'p2', index: 1, token: '[Файл 1]', name: 'файл-1.txt', text: 'обновлённый текст' }];
+    expect(d.set('s1', 'Смотри [Файл 1]', p1)).toBe(true);
+    expect(d.set('s1', 'Смотри [Файл 1]', p1)).toBe(false);
+    expect(d.snapshot()).toEqual({ on: true, drafts: { s1: 'Смотри [Файл 1]' }, draftPastes: { s1: p1 } });
+
+    // Same text with updated pastes counts as changed
+    expect(d.set('s1', 'Смотри [Файл 1]', p2)).toBe(true);
+    expect(d.snapshot().draftPastes).toEqual({ s1: p2 });
+
+    // Clearing pastes omits draftPastes from snapshot
+    expect(d.set('s1', 'Обычный текст', [])).toBe(true);
+    expect(d.snapshot()).toEqual({ on: true, drafts: { s1: 'Обычный текст' } });
+
+    // Eviction and disable clean pastes too
+    d.set('s1', 'А [Файл 1]', p1);
+    d.set('s2', 'Б');
+    d.set('s3', 'В');
+    expect(d.snapshot().draftPastes).toBeUndefined();
+
+    d.set('s3', 'Г [Файл 1]', p1);
+    expect(d.snapshot().draftPastes).toEqual({ s3: p1 });
+    d.setEnabled(false);
+    expect(d.snapshot()).toEqual({ on: false, drafts: {} });
+  });
 });

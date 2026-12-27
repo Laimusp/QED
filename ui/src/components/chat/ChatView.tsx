@@ -93,7 +93,7 @@ function useStableActions(actions: ChatActions, onQuickSent?: () => void): ChatA
   quickSent.current = onQuickSent;
   return useMemo<ChatActions>(
     () => ({
-      send: (t, p, f) => latest.current.send(t, p, f),
+      send: (t, p, f, pastes) => latest.current.send(t, p, f, pastes),
       replyQuestion: async (r) => {
         const ok = await latest.current.replyQuestion(r);
         if (ok) quickSent.current?.();

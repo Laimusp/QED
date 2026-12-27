@@ -369,7 +369,7 @@ export interface NamedFileHit {
 
 /**
  * Resolves `file` (a `ChatFile.path` as the board sends it back) together with the specific chat item authorizing it:
- * a person's message with uploaded files (T-405), a settled text naming a known file type, a confirmed non-error
+ * a person's message with uploaded or pasted files (T-405, T-406), a settled text naming a known file type, a confirmed non-error
  * SendUserFile / attach_file / ImageGeneration tool call, or a finished child agent result (`ChatAgentItem.files`).
  * When `itemId` is given, only that exact item is accepted.
  */

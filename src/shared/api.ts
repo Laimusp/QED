@@ -1131,6 +1131,18 @@ export const OUTPUT_STYLE_NAME: Record<AnswerStyle, string> = { default: 'defaul
 
 export const DEFAULT_ANSWER_STYLE: AnswerStyle = 'default';
 
+/** How long pasted texts in the chat field are delivered to the agent (T-406). */
+export const LONG_PASTE_MODES = ['file', 'inline'] as const;
+export type LongPasteMode = (typeof LONG_PASTE_MODES)[number];
+export function isLongPasteMode(v: unknown): v is LongPasteMode {
+  return typeof v === 'string' && (LONG_PASTE_MODES as readonly string[]).includes(v);
+}
+export const DEFAULT_LONG_PASTE_FILE = true;
+export const DEFAULT_LONG_PASTE_THRESHOLD = 1024;
+export const LONG_PASTE_THRESHOLD_MIN = 100;
+export const LONG_PASTE_THRESHOLD_MAX = 50_000;
+export const DEFAULT_LONG_PASTE_MODE: LongPasteMode = 'file';
+
 /**
  * The level Claude Code runs when a model does not take the chosen one: the nearest lower level the model has, else its
  * lowest (checked on 2.1.309: `xhigh` on Opus 4.6, which has no `xhigh`, runs `high`). `levels` empty = the model has
@@ -1220,6 +1232,12 @@ export interface BoardSettings extends Record<LaunchAgentSetting, AgentKind | nu
   /** T-312: idle duration before putting a free session to sleep, minutes (`IDLE_SLEEP_MINUTES_MIN`…`IDLE_SLEEP_MINUTES_MAX`) */
   idle_sleep_minutes: number;
   draft_sync: boolean;
+  /** T-406: turn long pasted text in chat into a TXT attachment with an indivisible `[Файл N]` placeholder; on by default */
+  long_paste_file: boolean;
+  /** T-406: character threshold above which pasted text turns into a TXT attachment (`LONG_PASTE_THRESHOLD_MIN`…`LONG_PASTE_THRESHOLD_MAX`, default 1024) */
+  long_paste_threshold: number;
+  /** T-406: how pasted TXT attachments are expanded on send: `'file'` (saved TXT path) or `'inline'` (original text in prompt) */
+  long_paste_mode: LongPasteMode;
   chat_loose: boolean;
   claude_notify: boolean;
   answer_style: AnswerStyle;
@@ -3419,7 +3437,7 @@ export interface ChatUserItem extends ChatItemBase {
   queued?: boolean;
   /** pictures the message carries (the chat shows only their number) */
   images?: number;
-  /** non-image files attached by the person to this message (T-405): shown as clickable viewer cards instead of raw paths */
+  /** non-image files attached by the person to this message (uploaded files T-405, pasted TXT files T-406): clickable viewer cards */
   files?: ChatFile[];
   /** structured quick-question replies parsed from Codex `<send_user_message_question_reply>` (T-353) */
   questionReplies?: ChatQuestionReply[];
@@ -4023,7 +4041,32 @@ export const SUBAGENT_PROMPT_MAX = 500_000;
  * one stays on its own board; the server keeps at most DRAFTS_MAX sessions' drafts, the one changed longest ago goes first.
  */
 export const DRAFT_TEXT_MAX = CHAT_SEND_MAX;
+/** Max combined characters of draft text + pasted TXT attachments shared over WS `draft` (T-148, T-406). */
+export const DRAFT_PASTES_CHARS_MAX = 250_000;
 export const DRAFTS_MAX = 200;
+
+/** A pasted long text attached to a chat draft and synced with its `[Файл N]` placeholder (T-406). */
+export interface DraftPaste {
+  id: string;
+  index: number;
+  token: string;
+  name: string;
+  text: string;
+}
+
+/** A pasted long text sent with a chat message (`ChatSendRequest.pastes`, T-406). */
+export interface ChatPasteInput {
+  token: string;
+  name: string;
+  text: string;
+}
+
+/** Maximum pasted TXT attachments in one chat message (T-406). */
+export const CHAT_PASTES_MAX = 8;
+/** Maximum UTF-8 bytes of one pasted TXT attachment (T-406). */
+export const CHAT_PASTE_BYTES_MAX = 5 * 1024 * 1024;
+/** Maximum combined UTF-8 bytes of all pasted TXT attachments in one message (T-406). */
+export const CHAT_PASTES_BYTES_MAX = 20 * 1024 * 1024;
 
 /**
  * POST /api/sessions/:id/chat — the person writes to Claude from the chat. `text` — pasted into Claude Code's input
@@ -4052,6 +4095,10 @@ export interface ChatSendRequest {
   images?: string[];
   /** non-image files attached to the message (T-405): saved in the session folder, absolute paths passed to the agent */
   files?: ChatUploadFile[];
+  /** pasted long texts referenced by `[Файл N]` placeholders in `text` (T-406) */
+  pastes?: ChatPasteInput[];
+  /** optional delivery mode override (`'file'` | `'inline'`); defaults to board setting `long_paste_mode` */
+  paste_mode?: LongPasteMode;
   key?: 'esc';
 }
 
@@ -4074,6 +4121,8 @@ export interface ChatRewindResponse {
   text: string;
   /** the files went back too */
   files: boolean;
+  /** pasted TXT attachments recovered for the rewound user message when still on disk (T-406) */
+  pastes?: DraftPaste[];
   /** non-fatal warning when the conversation was cut, e.g. the chat feed failed to refresh (ВР1) */
   warning?: string;
 }
@@ -4322,9 +4371,9 @@ export type ServerMessage =
    * `on` false — `drafts` is empty and the board sends none. `drafts` — by session; '' — the draft was emptied
    * (sent, wiped) on some board: a board still holding the old text takes '' too
    */
-  | { type: 'drafts'; on: boolean; drafts: Record<string, string> }
+  | { type: 'drafts'; on: boolean; drafts: Record<string, string>; draftPastes?: Record<string, DraftPaste[]> }
   /** another board changed the draft of a session (its `draft`) */
-  | { type: 'draft'; session: string; text: string }
+  | { type: 'draft'; session: string; text: string; pastes?: DraftPaste[] }
   /**
    * the server took this board's `draft` (or dropped it: the setting off, the session gone): one per `draft`, in order —
    * a `draft` of another board that comes before it is older than this board's own text
@@ -4355,7 +4404,7 @@ export type ClientMessage =
    * the draft of a session's chat field now (T-148; '' — emptied), at most DRAFT_TEXT_MAX characters; only while the
    * server said `drafts` with `on` true → `draft-ack` to this board, `draft` to the others
    */
-  | { type: 'draft'; session: string; text: string };
+  | { type: 'draft'; session: string; text: string; pastes?: DraftPaste[] };
 
 // ---------- terminal stall journal ----------------------------------------------
 

@@ -309,7 +309,7 @@ describe('the themes of the app (T-102 → T-188 → T-385)', () => {
     expect(SETTINGS_THEMES.every((t) => typeof t.icon === 'function')).toBe(true);
     expect(SETTINGS_THEMES.find((t) => t.id === 'agents')?.sections.map((s) => s.title)).toEqual([undefined, 'Модели и глубина размышлений']);
     expect(SETTINGS_THEMES.find((t) => t.id === 'providers')?.sections.map((s) => s.title)).toEqual(['Провайдеры', 'Профили', undefined]);
-    expect(SETTINGS_THEMES.find((t) => t.id === 'chats')?.sections.map((s) => s.title)).toEqual([undefined, undefined, undefined]);
+    expect(SETTINGS_THEMES.find((t) => t.id === 'chats')?.sections.map((s) => s.title)).toEqual([undefined, undefined, undefined, undefined]);
     expect(SETTINGS_THEMES.find((t) => t.id === 'roles')?.sections.map((s) => s.title)).toEqual([undefined, 'Готовые роли', 'Свои роли', undefined]);
     expect(SETTINGS_THEMES.find((t) => t.id === 'skills')?.sections.map((s) => s.title)).toEqual(['Дополнительные навыки', 'Всегда включены', undefined]);
     expect(SETTINGS_THEMES.find((t) => t.id === 'view')?.sections.map((s) => s.title)).toEqual([undefined, undefined]);

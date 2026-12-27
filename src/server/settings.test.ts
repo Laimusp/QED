@@ -11,7 +11,7 @@ import { chatEffortEnv, chatModelEnv, inheritedEffort, parseSettingsUpdate, read
 import { parseAgyModelList } from './agy/models.js';
 import { networkFile, networkFromRaw } from './voice/network.js';
 
-const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], board_subagents: true, subagent_delivery: 'events' as const, protect_home_root: true, projects_dir: null, artifacts_dir: null, git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
+const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [] as OptionalSkillName[], board_subagents: true, subagent_delivery: 'events' as const, protect_home_root: true, projects_dir: null, artifacts_dir: null, git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, long_paste_file: true, long_paste_threshold: 1024, long_paste_mode: 'file' as const, answer_style: 'default' as const, chat_agent: 'claude' as const, task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [] as string[], discord_games_extra: [] as string[], discord_games_ignore: [] as string[] };
 
 describe('board settings file (~/.qed/settings.json)', () => {
   let dir: string;
@@ -761,6 +761,57 @@ describe('what the server says and logs', () => {
       expect(events).toEqual(NONE);
       expect(settingsLog({ subagent_delivery: 'events' }, events)).toEqual([
         'доставка ответов субагентов (Antigravity и Codex): события без блокировки хода',
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('T-406: long_paste_file, long_paste_threshold and long_paste_mode default cleanly, validate, persist and log', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-long-paste-settings-'));
+    const file = path.join(dir, 'settings.json');
+    try {
+      expect(readSettings(file)).toMatchObject({
+        long_paste_file: true,
+        long_paste_threshold: 1024,
+        long_paste_mode: 'file',
+      });
+      // Broken hand-edited values fall back to defaults cleanly
+      fs.writeFileSync(file, JSON.stringify({ long_paste_file: 'yes', long_paste_threshold: 50, long_paste_mode: 'raw' }));
+      expect(readSettings(file)).toMatchObject({
+        long_paste_file: true,
+        long_paste_threshold: 1024,
+        long_paste_mode: 'file',
+      });
+
+      expect(parseSettingsUpdate({ long_paste_file: false, long_paste_threshold: 2048, long_paste_mode: 'inline' })).toEqual({
+        long_paste_file: false,
+        long_paste_threshold: 2048,
+        long_paste_mode: 'inline',
+      });
+      for (const bad of [
+        { long_paste_file: 'no' },
+        { long_paste_file: null },
+        { long_paste_threshold: 99 },
+        { long_paste_threshold: 50001 },
+        { long_paste_threshold: 512.5 },
+        { long_paste_threshold: '1024' },
+        { long_paste_mode: 'text' },
+        { long_paste_mode: null },
+      ]) {
+        expect(parseSettingsUpdate(bad)).toBeTypeOf('string');
+      }
+
+      const off = writeSettings({ long_paste_file: false, long_paste_threshold: 4096, long_paste_mode: 'inline' }, file);
+      expect(off).toEqual({ ...NONE, long_paste_file: false, long_paste_threshold: 4096, long_paste_mode: 'inline' });
+      expect(readSettings(file)).toEqual(off);
+      expect(settingsLog({ long_paste_file: false, long_paste_threshold: 4096, long_paste_mode: 'inline' }, off)).toEqual([
+        'длинная вставка файлом: выключена',
+      ]);
+
+      const on = writeSettings({ long_paste_file: true, long_paste_mode: 'file' }, file);
+      expect(settingsLog({ long_paste_file: true, long_paste_mode: 'file' }, on)).toEqual([
+        'длинная вставка файлом: включена — от 4096 симв., отправка «Файлом»',
       ]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

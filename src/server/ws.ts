@@ -27,9 +27,10 @@
 import type http from 'node:http';
 import type https from 'node:https';
 import { WebSocketServer, type WebSocket, type RawData } from 'ws';
-import { CHAT_DEVICE_PAGE, CHAT_PAGE, DRAFT_TEXT_MAX, ROUTES, WS_CLOSE_UNPAIRED, isPresenceClientKind, type ClientMessage, type DeviceInfo, type PresenceClientKind, type ServerMessage } from '../shared/api.js';
+import { CHAT_DEVICE_PAGE, CHAT_PAGE, DRAFT_TEXT_MAX, ROUTES, WS_CLOSE_UNPAIRED, isPresenceClientKind, type ClientMessage, type DeviceInfo, type DraftPaste, type PresenceClientKind, type ServerMessage } from '../shared/api.js';
 import { shorten } from '../shared/labels.js';
 import { slimState, type App } from './app.js';
+import { decodeDraftPastes } from './chat/pastes.js';
 import { isLiveState } from './graph.js';
 import { localHostAllowed } from './http.js';
 import { originAllowed } from './origin.js';
@@ -644,8 +645,8 @@ export function attachWs(server: http.Server | https.Server, app: App, log: (lin
   };
   app.on('pty-restart', onPtyRestart);
 
-  // a board changed a draft (T-148): the other boards of both listeners get it, the one that typed it — its `draft-ack`
-  const onDraft = (session: string, text: string, from: unknown): void => {
+  // a board changed a draft (T-148, T-406): the other boards of both listeners get it, the one that typed it — its `draft-ack`
+  const onDraft = (session: string, text: string, from: unknown, pastes?: readonly DraftPaste[]): void => {
     let frame: string | null = null;
     for (const c of clients) {
       if (c === from) continue;
@@ -653,7 +654,9 @@ export function attachWs(server: http.Server | https.Server, app: App, log: (lin
         c.draftsDue = true;
         continue;
       }
-      frame ??= JSON.stringify({ type: 'draft', session, text } satisfies ServerMessage);
+      frame ??= JSON.stringify(
+        { type: 'draft', session, text, ...(pastes?.length ? { pastes: [...pastes] } : {}) } satisfies ServerMessage,
+      );
       sendRaw(c, frame);
     }
   };
@@ -968,7 +971,7 @@ export function attachWs(server: http.Server | https.Server, app: App, log: (lin
       case 'draft':
         // not taken (the setting just went off, the session is gone): no notice — the board learns it from `drafts` or
         // `session-removed`; the ack goes anyway, the board counts one per draft
-        app.setDraft(m.session, m.text, c);
+        app.setDraft(m.session, m.text, c, m.pastes);
         if (m.text.trim()) {
           const owner = app.sessions.resolve(m.session);
           if (!app.sessions.get(owner)?.parent_session) {
@@ -1092,10 +1095,13 @@ export function validate(msg: unknown): ClientMessage | string {
     case 'chat-agent':
       if (typeof m.agent !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(m.agent)) return 'чат: не указан агент (поле agent)';
       return { type: 'chat-agent', session, agent: m.agent };
-    case 'draft':
+    case 'draft': {
       if (typeof m.text !== 'string') return 'черновик: поле text должно быть строкой';
       if (m.text.length > DRAFT_TEXT_MAX) return `черновик длиннее ${DRAFT_TEXT_MAX} символов`;
-      return { type: 'draft', session, text: m.text };
+      const pastes = decodeDraftPastes(m.pastes, m.text.length);
+      if (typeof pastes === 'string') return pastes;
+      return { type: 'draft', session, text: m.text, ...(pastes.length ? { pastes } : {}) };
+    }
     default:
       return `неизвестный тип сообщения «${String(m.type)}»`;
   }

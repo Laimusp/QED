@@ -110,6 +110,8 @@ export interface ChatHubOptions {
   onLiveAgentBind?: (parent: string, childId: string, toolUse: string) => void;
   /** resolves transformed user messages (`ChatUserItem.id → originalText`) so the feed always shows the person's text (T-328) */
   resolveUserItems?: (session: string, items: readonly ChatItem[]) => ReadonlyMap<string, string>;
+  /** resolves transformed user messages & attached user files (`ChatUserItem.id → { text, files? }`, T-328, T-406) */
+  resolveUserDisplay?: (session: string, items: readonly ChatItem[]) => ReadonlyMap<string, { text: string; files?: readonly ChatFile[] }>;
   /** resolves a single transformed prompt/message text back to its recorded readable original (T-367) */
   resolveOriginalText?: (session: string, raw: string, atIso?: string) => string;
   /** resolves server-verified files attached by `mcp__qed__attach_file` for a confirmed tool item (T-350) */
@@ -686,12 +688,9 @@ export class ChatHub extends EventEmitter {
     if (!ch) return null;
     const all = await ch.journal.agentItems(agent);
     if (!all) return null;
-    const userMap = this.o.resolveUserItems ? this.o.resolveUserItems(session, all) : null;
+    const userMap = this.resolveUserMap(session, all);
     const projected = all.map((it) => {
-      if (it.kind === 'user') {
-        const orig = userMap?.get(it.id);
-        return orig !== undefined && orig !== it.text ? { ...it, text: orig } : it;
-      }
+      if (it.kind === 'user') return projectUserItem(it, userMap?.get(it.id));
       if (it.kind === 'tool') return this.hydrateToolItem(session, it);
       return it;
     });
@@ -769,11 +768,11 @@ export class ChatHub extends EventEmitter {
     return ch && !ch.closed ? this.compose(ch) : [];
   }
 
-  /** The person's original text for user item `itemId` when transformed by a profile (T-328), else `fallback`. */
+  /** The person's original text for user item `itemId` when transformed by a profile or long paste (T-328, T-406), else `fallback`. */
   displayUserText(session: string, itemId: string, fallback: string): string {
     const ch = this.channels.get(session);
     if (!ch || ch.closed) return fallback;
-    return this.userDisplayMap(ch)?.get(itemId) ?? fallback;
+    return this.userDisplayMap(ch)?.get(itemId)?.text ?? fallback;
   }
 
   /** The journal the chat of `session` follows now, else the last transcript path a hook brought; null — none known. */
@@ -1099,8 +1098,21 @@ export class ChatHub extends EventEmitter {
     }
   }
 
-  private userDisplayMap(ch: Channel, extra?: readonly ChatItem[]): ReadonlyMap<string, string> | null {
+  private resolveUserMap(session: string, list: readonly ChatItem[]): ReadonlyMap<string, { text: string; files?: readonly ChatFile[] }> | null {
+    if (this.o.resolveUserDisplay) {
+      const map = this.o.resolveUserDisplay(session, list);
+      return map.size ? map : null;
+    }
     if (!this.o.resolveUserItems) return null;
+    const raw = this.o.resolveUserItems(session, list);
+    if (!raw.size) return null;
+    const out = new Map<string, { text: string }>();
+    for (const [id, text] of raw) out.set(id, { text });
+    return out;
+  }
+
+  private userDisplayMap(ch: Channel, extra?: readonly ChatItem[]): ReadonlyMap<string, { text: string; files?: readonly ChatFile[] }> | null {
+    if (!this.o.resolveUserDisplay && !this.o.resolveUserItems) return null;
     const base = ch.journal.items();
     let list: readonly ChatItem[] = base;
     if (extra?.length) {
@@ -1108,8 +1120,7 @@ export class ChatHub extends EventEmitter {
       const add = extra.filter((x) => !have.has(x.id));
       if (add.length) list = [...base, ...add];
     }
-    const map = this.o.resolveUserItems(ch.session, list);
-    return map.size ? map : null;
+    return this.resolveUserMap(ch.session, list);
   }
 
   private onJournalOps(ch: Channel, ops: ChatOp[]): void {
@@ -1164,8 +1175,8 @@ export class ChatHub extends EventEmitter {
         }
         if (this.isSuppressedBgNote(ch, item)) continue;
         if (item.kind === 'user') {
-          const original = userText?.get(item.id);
-          out.push(original !== undefined && original !== item.text ? { ...op, item: { ...item, text: original } } : op);
+          const projectedUser = projectUserItem(item, userText?.get(item.id));
+          out.push(projectedUser !== item ? { ...op, item: projectedUser } : op);
           continue;
         }
         out.push(op);
@@ -1451,8 +1462,7 @@ export class ChatHub extends EventEmitter {
         continue;
       }
       if (item.kind === 'user') {
-        const original = userText?.get(item.id);
-        rawProjected.push(original !== undefined && original !== item.text ? { ...item, text: original } : item);
+        rawProjected.push(projectUserItem(item, userText?.get(item.id)));
         continue;
       }
       rawProjected.push(item);
@@ -1765,6 +1775,25 @@ function remember(map: Map<string, string>, key: string, value: string): void {
 }
 
 /** The journal side of a chat whose journal could not be opened: no conversation, `none`. */
+function projectUserItem(item: ChatUserItem, resolved: { text: string; files?: readonly ChatFile[] } | undefined): ChatUserItem {
+  if (!resolved) return item;
+  const textChanged = resolved.text !== item.text;
+  let nextFiles: ChatFile[] | undefined = item.files;
+  if (resolved.files?.length) {
+    const existing = item.files ?? [];
+    const seen = new Set(existing.map((f) => f.path));
+    const extra = resolved.files.filter((f) => !seen.has(f.path)).map((f) => ({ ...f }));
+    if (extra.length) nextFiles = [...existing, ...extra];
+  }
+  const filesChanged = nextFiles !== item.files;
+  if (!textChanged && !filesChanged) return item;
+  return {
+    ...item,
+    ...(textChanged ? { text: resolved.text } : {}),
+    ...(nextFiles?.length ? { files: nextFiles } : {}),
+  };
+}
+
 function unreadJournal(file: string): JournalChat {
   let cur = file;
   return {

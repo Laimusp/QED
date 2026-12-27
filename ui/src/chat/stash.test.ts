@@ -161,5 +161,27 @@ describe('stashPreview (T-285)', () => {
 
     const mixed = stashPreview({ entry: { text: 'Проверь', shots: [shot('1'), fileShot('a'), fileShot('b')] }, count: 1 });
     expect(mixed.preview).toBe('Проверь · 3 вложения');
+
+    const withPastes = stashPreview({
+      entry: {
+        text: 'Разбери [Файл 1]',
+        shots: [],
+        pastes: [{ id: 'p1', index: 1, token: '[Файл 1]', name: 'файл-1.txt', text: 'длинный текст' }],
+      },
+      count: 1,
+    });
+    expect(withPastes.preview).toBe('Разбери [Файл 1] · 1 текстовый файл');
+  });
+
+  it('T-406: preserves pastes on push/pop/swap and across board reload snapshots', () => {
+    const p1 = { id: 'p1', index: 1, token: '[Файл 1]', name: 'файл-1.txt', text: 'содержимое файла' };
+    const before = new StashStore<{ id: string; url: string }>();
+    expect(before.push('s1', { text: 'Смотри [Файл 1]', shots: [], pastes: [p1], caret: { start: 15, end: 15 } })).toBe(true);
+    expect(before.peek('s1')?.entry.pastes).toEqual([p1]);
+
+    const snap = before.forReload();
+    const after = new StashStore<{ id: string; url: string }>();
+    after.restore(snap);
+    expect(after.pop('s1')).toEqual({ text: 'Смотри [Файл 1]', shots: [], pastes: [p1], caret: { start: 15, end: 15 } });
   });
 });

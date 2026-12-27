@@ -69,7 +69,7 @@ export interface AttachSecurityContext {
   extraBlockedDirs?: readonly string[];
   /** Explicit per-session scratch directories allowed under an otherwise blocked agent home (e.g. own Antigravity scratchpad). */
   allowedScratchDirs?: readonly string[];
-  /** Explicit per-session upload directories allowed ONLY when serving a user's own uploaded chat files (T-405). */
+  /** Explicit per-session upload/paste directories allowed ONLY when serving a user's own attached chat files (T-405, T-406). */
   allowedUserUploadDirs?: readonly string[];
 }
 
@@ -254,7 +254,7 @@ function isAllowedScratchPath(p: string, ctx: AttachSecurityContext, platform: N
   return false;
 }
 
-/** True when `p` falls inside one of this session's own user-upload directories (strictly inside, never the root dir itself, T-405). */
+/** True when `p` falls inside one of this session's own user-upload/paste directories (strictly inside, never the root dir itself, T-405, T-406). */
 export function isAllowedUserUploadPath(p: string, dirs: readonly string[] | undefined, platform: NodeJS.Platform = process.platform): boolean {
   if (!dirs?.length) return false;
   const lib = pathLib(platform);

@@ -34,6 +34,7 @@ import type {
   HelperState,
   LimitWindowKind,
   LimitsProblem,
+  LongPasteMode,
   SleepThresholdInfo,
   FieldSource,
   ModelField,
@@ -1220,6 +1221,12 @@ export const BUILTIN_SKILL_HINT: Record<BuiltinSkillName, string> = {
 
 /** Пометка защищённых базовых навыков, на которых держатся кнопки карточек и доски. */
 export const CORE_SKILL_BADGE_LABEL = 'Всегда включён';
+
+/** Режим отправки длинной вставки в чате (T-406, `BoardSettings.long_paste_mode`). */
+export const LONG_PASTE_MODE_LABEL: Record<LongPasteMode, string> = {
+  file: 'Файлом',
+  inline: 'Текстом',
+};
 
 // ---------- текст -------------------------------------------------------------
 

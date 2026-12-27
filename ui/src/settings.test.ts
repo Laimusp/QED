@@ -1,6 +1,9 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { EFFORT_LEVELS, providerModelProfileId, type BoardSettings, type EffortLevel, type ModelOption, type ModelProfile, type Provider, type ProviderModel, type SettingsResponse, type SettingsUpdate } from '@shared/api';
 import { modelLabel } from '@shared/labels';
+import { LongPasteRow } from './components/Settings';
 
 vi.mock('./api', () => {
   class ApiError extends Error {
@@ -34,6 +37,7 @@ import {
   noHeaderLimits,
   noIdleSleep,
   noLimitsVisibility,
+  noLongPaste,
   oldServer,
   resetLimitsVisibility,
   resetSettingsSync,
@@ -56,6 +60,9 @@ import {
   setLinkEffort,
   setLinkModel,
   setLinkPick,
+  setLongPasteFile,
+  setLongPasteMode,
+  setLongPasteThreshold,
   toggleBuiltinSkill,
   toggleLimitsAgent,
   toggleLimitsHeaderWindow,
@@ -65,7 +72,7 @@ import { getState, resetStore } from './store';
 
 const LINK = { model: 'opus', effort: 'medium' as EffortLevel };
 const resp = (chat_effort: EffortLevel | null, inherited: EffortLevel | null = 'max', link: Partial<BoardSettings> = {}): SettingsResponse => ({
-  settings: { chat_effort, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, limits_dynamic: true, limits_agent: null, discord_presence: false, discord_app_id: null, discord_project_whitelist: [], discord_games_extra: [], discord_games_ignore: [], ...link } as BoardSettings,
+  settings: { chat_effort, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, long_paste_file: true, long_paste_threshold: 1024, long_paste_mode: 'file', limits_dynamic: true, limits_agent: null, discord_presence: false, discord_app_id: null, discord_project_whitelist: [], discord_games_extra: [], discord_games_ignore: [], ...link } as BoardSettings,
   inherited_effort: inherited,
   link_inherited: LINK,
 });
@@ -386,7 +393,7 @@ describe('model and effort of linking', () => {
     await tick();
     expect(patch).toHaveBeenLastCalledWith({ chat_effort: 'low', link_model: 'opus', link_effort: 'max' });
     await tick();
-    expect(link()).toEqual({ chat_effort: 'low', link_model: 'opus', link_effort: 'max', link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, limits_dynamic: true, limits_agent: null, discord_presence: false, discord_app_id: null, discord_project_whitelist: [], discord_games_extra: [], discord_games_ignore: [] });
+    expect(link()).toEqual({ chat_effort: 'low', link_model: 'opus', link_effort: 'max', link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, long_paste_file: true, long_paste_threshold: 1024, long_paste_mode: 'file', limits_dynamic: true, limits_agent: null, discord_presence: false, discord_app_id: null, discord_project_whitelist: [], discord_games_extra: [], discord_games_ignore: [] });
   });
 
   it('a refused model goes back to what the server holds, with an error that names it', async () => {
@@ -774,5 +781,79 @@ describe('T-211: the model of linking and of the sessions — the chat menu’s 
     await tick();
     expect(getState().settings?.settings.subagent_delivery).toBe('wait');
     expect(getState().toasts.at(-1)?.message).toBe('Режим ожидания субагентов не сохранён: нужно право Настройки');
+  });
+
+  it('T-406: patches long_paste_file, threshold and mode, detects old server, and renders LongPasteRow', async () => {
+    const full = resp(null, 'max', { long_paste_file: true, long_paste_threshold: 1024, long_paste_mode: 'file' });
+    get.mockResolvedValueOnce(full);
+    await loadSettings();
+
+    const { long_paste_file: _f, long_paste_threshold: _t, long_paste_mode: _m, ...older } = full.settings;
+    expect(noLongPaste(full)).toBe(false);
+    expect(noLongPaste({ ...full, settings: older as BoardSettings })).toBe(true);
+
+    patch.mockImplementation(async (u: SettingsUpdate) => {
+      const cur = getState().settings ?? full;
+      return { ...cur, settings: { ...cur.settings, ...u } };
+    });
+
+    setLongPasteThreshold(2048);
+    expect(patch).toHaveBeenLastCalledWith({ long_paste_threshold: 2048 });
+    await tick();
+    expect(getState().settings?.settings.long_paste_threshold).toBe(2048);
+
+    setLongPasteMode('inline');
+    expect(patch).toHaveBeenLastCalledWith({ long_paste_mode: 'inline' });
+    await tick();
+    expect(getState().settings?.settings.long_paste_mode).toBe('inline');
+
+    setLongPasteFile(false);
+    expect(patch).toHaveBeenLastCalledWith({ long_paste_file: false });
+    await tick();
+    expect(getState().settings?.settings.long_paste_file).toBe(false);
+
+    patch.mockRejectedValueOnce(new ApiError(400, 'порог вне диапазона'));
+    setLongPasteThreshold(50);
+    await tick();
+    expect(getState().settings?.settings.long_paste_threshold).toBe(2048);
+    expect(getState().toasts.at(-1)?.message).toBe('Настройка длинной вставки не сохранена: порог вне диапазона');
+
+    // SSR markup: enabled reveals threshold + mode controls; disabled hides them
+    const noop = () => {};
+    const htmlOn = renderToStaticMarkup(
+      createElement(LongPasteRow, {
+        on: true,
+        threshold: 1024,
+        mode: 'file',
+        problem: null,
+        thresholdProblem: null,
+        modeProblem: null,
+        onToggle: noop,
+        onThreshold: noop,
+        onMode: noop,
+      }),
+    );
+    expect(htmlOn).toContain('Длинная вставка файлом');
+    expect(htmlOn).toContain('Порог длины');
+    expect(htmlOn).toContain('Отправлять агенту');
+    expect(htmlOn).toContain('Файлом');
+    expect(htmlOn).toContain('Текстом');
+
+    const htmlOff = renderToStaticMarkup(
+      createElement(LongPasteRow, {
+        on: false,
+        threshold: 1024,
+        mode: 'file',
+        problem: null,
+        thresholdProblem: null,
+        modeProblem: null,
+        onToggle: noop,
+        onThreshold: noop,
+        onMode: noop,
+      }),
+    );
+    expect(htmlOff).toContain('Длинная вставка файлом');
+    expect(htmlOff).not.toContain('Порог длины');
+    expect(htmlOff).not.toContain('Отправлять агенту');
   });
 });

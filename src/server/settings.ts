@@ -5,8 +5,8 @@
  * a missing, broken or hand-edited file never stops them: a value this server does not know reads as «not chosen»,
  * keys it does not know are kept on write.
  */
-import { AGENT_KINDS, AGY_EFFORTS, ANSWER_STYLES, CODEX_EFFORTS, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, EFFORT_LEVELS, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LAUNCH_AGENT_SETTINGS, LIMIT_SLEEP_AT, LIMIT_WINDOWS_PER_AGENT_MAX, PROFILE_ID_RE, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isCoreSkill, isEffortLevel, isLaunchAgentSetting, isModelValue, isOptionalSkill, isSubagentDeliveryMode, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, type AgentKind, type AgyEffort, type AgyModel, type BoardSettings, type CodexModel, type EffortLevel, type HelperId, type LimitsWindowMap, type ModelOption, type OptionalSkillName, type QedConfig, type SettingsResponse, type SettingsUpdate } from '../shared/api.js';
-import { AGENT_LABEL, AGY_EFFORT_LABEL, ANSWER_STYLE_LABEL, CODEX_EFFORT_LABEL, EFFORT_LABEL, LAUNCH_AGENT_LABEL, idleSleepDuration } from '../shared/labels.js';
+import { AGENT_KINDS, AGY_EFFORTS, ANSWER_STYLES, CODEX_EFFORTS, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, EFFORT_LEVELS, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LAUNCH_AGENT_SETTINGS, LIMIT_SLEEP_AT, LIMIT_WINDOWS_PER_AGENT_MAX, LONG_PASTE_MODES, LONG_PASTE_THRESHOLD_MAX, LONG_PASTE_THRESHOLD_MIN, PROFILE_ID_RE, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isCoreSkill, isEffortLevel, isLaunchAgentSetting, isLongPasteMode, isModelValue, isOptionalSkill, isSubagentDeliveryMode, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, type AgentKind, type AgyEffort, type AgyModel, type BoardSettings, type CodexModel, type EffortLevel, type HelperId, type LimitsWindowMap, type ModelOption, type OptionalSkillName, type QedConfig, type SettingsResponse, type SettingsUpdate } from '../shared/api.js';
+import { AGENT_LABEL, AGY_EFFORT_LABEL, ANSWER_STYLE_LABEL, CODEX_EFFORT_LABEL, EFFORT_LABEL, LAUNCH_AGENT_LABEL, LONG_PASTE_MODE_LABEL, idleSleepDuration } from '../shared/labels.js';
 import { agyChoiceProblem, agySplitChoice } from './agy/models.js';
 import { linkAi } from '../shared/schema.js';
 import { resolveStorageDirs, storageDirProblem, type ResolveStorageOptions } from '../shared/homeguard.js';
@@ -127,6 +127,16 @@ export function parseSettingsUpdate(
     } else if (k === 'draft_sync') {
       if (typeof v !== 'boolean') return `черновик на всех устройствах ${JSON.stringify(v)} — нужно true или false`;
       out.draft_sync = v;
+    } else if (k === 'long_paste_file') {
+      if (typeof v !== 'boolean') return `длинная вставка файлом ${JSON.stringify(v)} — нужно true или false`;
+      out.long_paste_file = v;
+    } else if (k === 'long_paste_threshold') {
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < LONG_PASTE_THRESHOLD_MIN || v > LONG_PASTE_THRESHOLD_MAX)
+        return `порог длинной вставки ${JSON.stringify(v)} — нужно целое число символов от ${LONG_PASTE_THRESHOLD_MIN} до ${LONG_PASTE_THRESHOLD_MAX}`;
+      out.long_paste_threshold = v;
+    } else if (k === 'long_paste_mode') {
+      if (!isLongPasteMode(v)) return `режим длинной вставки ${JSON.stringify(v)} — нужен один из: ${LONG_PASTE_MODES.join(', ')}`;
+      out.long_paste_mode = v;
     } else if (k === 'chat_loose') {
       if (typeof v !== 'boolean') return `новый чат без проекта ${JSON.stringify(v)} — нужно true или false`;
       out.chat_loose = v;
@@ -355,6 +365,12 @@ export function settingsLog(update: SettingsUpdate, s: BoardSettings, nameOf: (i
   if ('idle_sleep' in update || 'idle_sleep_minutes' in update)
     out.push(`сон при простое: ${s.idle_sleep ? `включён — через ${idleSleepDuration(s.idle_sleep_minutes)} бездействия` : 'выключен'}`);
   if ('draft_sync' in update) out.push(`черновик поля чата на всех устройствах: ${s.draft_sync ? 'включён' : 'выключен — черновики остаются на своих устройствах'}`);
+  if ('long_paste_file' in update || 'long_paste_threshold' in update || 'long_paste_mode' in update)
+    out.push(
+      s.long_paste_file
+        ? `длинная вставка файлом: включена — от ${s.long_paste_threshold} симв., отправка «${LONG_PASTE_MODE_LABEL[s.long_paste_mode]}»`
+        : 'длинная вставка файлом: выключена',
+    );
   if ('chat_loose' in update) out.push(`новый чат: ${s.chat_loose ? 'без проекта' : 'в открытом проекте'}`);
   if ('claude_notify' in update) out.push(`сообщения агента на телефон: ${s.claude_notify ? 'включены' : 'выключены — qed notify отказывает'}`);
   if ('answer_style' in update) out.push(`стиль ответов новых сессий: «${ANSWER_STYLE_LABEL[s.answer_style]}»`);

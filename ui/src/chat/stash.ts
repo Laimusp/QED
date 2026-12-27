@@ -7,6 +7,7 @@
  * Kept per session outside the React tree so switching tabs, views, or collapsing the dock keeps the stashed draft.
  * Stored as a LIFO stack (up to STASH_MAX) so stashing a second draft never silently overwrites the first.
  */
+import { DRAFT_PASTES_CHARS_MAX, type DraftPaste } from '@shared/api';
 import { plural, shorten } from '@shared/labels';
 
 /** Maximum stashed entries per session: prevents unbounded memory / blob URL retention. */
@@ -29,6 +30,7 @@ export interface StashedShot {
 export interface StashedEntry<P = StashedShot> {
   readonly text: string;
   readonly shots: readonly P[];
+  readonly pastes?: readonly DraftPaste[];
   readonly caret?: StashedCaret;
 }
 
@@ -62,13 +64,14 @@ export function isStashKey(e: StashKeyEvent): boolean {
 
 export interface ReloadStashEntry {
   text: string;
+  pastes?: DraftPaste[];
   caret?: StashedCaret;
 }
 
 export type StashReloadSnapshot = [string, ReloadStashEntry[]][];
 
-const hasContent = <P>(entry: Pick<StashedEntry<P>, 'text' | 'shots'>): boolean =>
-  entry.text.trim() !== '' || entry.shots.length > 0;
+const hasContent = <P>(entry: Pick<StashedEntry<P>, 'text' | 'shots' | 'pastes'>): boolean =>
+  entry.text.trim() !== '' || entry.shots.length > 0 || (entry.pastes?.length ?? 0) > 0;
 
 function validCaret(v: unknown): StashedCaret | undefined {
   if (!v || typeof v !== 'object') return undefined;
@@ -111,7 +114,12 @@ export class StashStore<P = StashedShot> {
     if (!hasContent(entry)) return false;
     let stack = this.stacks.get(session);
     if (!stack) this.stacks.set(session, (stack = []));
-    stack.push({ text: entry.text, shots: [...entry.shots], ...(entry.caret ? { caret: entry.caret } : {}) });
+    stack.push({
+      text: entry.text,
+      shots: [...entry.shots],
+      ...(entry.pastes?.length ? { pastes: entry.pastes.map((p) => ({ ...p })) } : {}),
+      ...(entry.caret ? { caret: entry.caret } : {}),
+    });
     while (stack.length > STASH_MAX) {
       const oldest = stack.shift();
       if (oldest) this.onDispose?.(oldest);
@@ -139,7 +147,12 @@ export class StashStore<P = StashedShot> {
     if (!stack?.length) return undefined;
     const top = stack.pop()!;
     if (hasContent(current)) {
-      stack.push({ text: current.text, shots: [...current.shots], ...(current.caret ? { caret: current.caret } : {}) });
+      stack.push({
+        text: current.text,
+        shots: [...current.shots],
+        ...(current.pastes?.length ? { pastes: current.pastes.map((p) => ({ ...p })) } : {}),
+        ...(current.caret ? { caret: current.caret } : {}),
+      });
       while (stack.length > STASH_MAX) {
         const oldest = stack.shift();
         if (oldest) this.onDispose?.(oldest);
@@ -171,30 +184,43 @@ export class StashStore<P = StashedShot> {
     return [...this.stacks.keys()];
   }
 
-  /** True if any session (optionally limited to `live`) holds stashed pictures that cannot survive a page reload. */
+  /** True if any session (optionally limited to `live`) holds stashed pictures or oversized pastes that cannot survive reload. */
   hasShots(live?: ReadonlySet<string>): boolean {
     for (const [id, stack] of this.stacks) {
       if (live && !live.has(id)) continue;
-      if (stack.some((item) => item.shots.length > 0)) return true;
+      if (
+        stack.some(
+          (item) =>
+            item.shots.length > 0 ||
+            (item.pastes?.reduce((n, p) => n + p.text.length, 0) ?? 0) > DRAFT_PASTES_CHARS_MAX,
+        )
+      ) {
+        return true;
+      }
     }
     return false;
   }
 
-  /** Text-only snapshot for automatic board reloads (boardreload.ts, T-245). */
+  /** Text-and-pastes snapshot for automatic board reloads (boardreload.ts, T-245, T-406). */
   forReload(): StashReloadSnapshot {
     const out: StashReloadSnapshot = [];
     for (const [id, stack] of this.stacks) {
       const items: ReloadStashEntry[] = [];
       for (const item of stack) {
         if (!item.text.trim()) continue;
-        items.push(item.caret ? { text: item.text, caret: item.caret } : { text: item.text });
+        const pastes = item.pastes?.length ? item.pastes.map((p) => ({ ...p })) : undefined;
+        items.push({
+          text: item.text,
+          ...(pastes ? { pastes } : {}),
+          ...(item.caret ? { caret: item.caret } : {}),
+        });
       }
       if (items.length) out.push([id, items]);
     }
     return out;
   }
 
-  /** Restores stashed texts saved before an automatic board reload without overwriting newer entries. */
+  /** Restores stashed texts (and pastes) saved before an automatic board reload without overwriting newer entries. */
   restore(snapshot: unknown): void {
     if (!Array.isArray(snapshot)) return;
     for (const row of snapshot) {
@@ -207,7 +233,21 @@ export class StashStore<P = StashedShot> {
         const text = (raw as { text?: unknown }).text;
         if (typeof text !== 'string' || !text.trim()) continue;
         const caret = validCaret((raw as { caret?: unknown }).caret);
-        items.push({ text, shots: [], ...(caret ? { caret } : {}) });
+        const rawPastes = (raw as { pastes?: unknown }).pastes;
+        const pastes = Array.isArray(rawPastes)
+          ? rawPastes.filter(
+              (p): p is DraftPaste =>
+                !!p &&
+                typeof p === 'object' &&
+                typeof (p as DraftPaste).id === 'string' &&
+                typeof (p as DraftPaste).index === 'number' &&
+                typeof (p as DraftPaste).token === 'string' &&
+                typeof (p as DraftPaste).name === 'string' &&
+                typeof (p as DraftPaste).text === 'string' &&
+                text.includes((p as DraftPaste).token),
+            )
+          : [];
+        items.push({ text, shots: [], ...(pastes.length ? { pastes } : {}), ...(caret ? { caret } : {}) });
       }
       if (!items.length) continue;
       this.stacks.set(id, items.slice(-STASH_MAX));
@@ -235,9 +275,12 @@ export function stashPreview<P>(snap: StashSnapshot<P>, hasFieldContent = false)
     else if (imgCount === 0) attach = `${fileCount} ${plural(fileCount, ['файл', 'файла', 'файлов'])}`;
     else attach = `${total} ${plural(total, ['вложение', 'вложения', 'вложений'])}`;
   }
-  const preview = one && attach ? `${one} · ${attach}` : one || attach;
+  const pasteCount = entry.pastes?.length ?? 0;
+  const pasteMeta = pasteCount ? `${pasteCount} ${plural(pasteCount, ['текстовый файл', 'текстовых файла', 'текстовых файлов'])}` : '';
+  const meta = [attach, pasteMeta].filter(Boolean).join(' · ');
+  const preview = one && meta ? `${one} · ${meta}` : one || meta;
   const action = hasFieldContent ? 'Поменять с текстом в поле' : 'Вернуть в поле (Ctrl+S)';
-  const clip = one ? shorten(one, 300) : attach;
+  const clip = one ? shorten(one, 300) : meta;
   const title = clip ? `${action}\n${clip}` : action;
   return { label, preview, title };
 }

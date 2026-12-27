@@ -9,7 +9,7 @@ const fake = vi.hoisted(() => ({
     sessions: [{ session_id: 'chat' }] as Array<{ session_id: string; state?: string }>,
     settingsOpen: false,
   },
-  drafts: { forReload: () => ({ chat: 'Черновик' }), restore: vi.fn() },
+  drafts: { forReload: () => ({ chat: 'Черновик' }), restore: vi.fn(), hasLargePastes: () => false },
   setState: vi.fn(),
 }));
 vi.mock('./chat/store', () => ({ drafts: fake.drafts }));

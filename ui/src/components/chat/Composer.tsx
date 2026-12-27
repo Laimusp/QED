@@ -12,9 +12,19 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { CHAT_ATTACHMENTS_MAX, chatFileKind, formatVoiceHotkey, isIdleAsleep, matchesVoiceHotkey, profileAgent, providerModelProfiles, type ChatAgent, type ChatFile, type ChatItem, type ChatUploadFile, type ModelProfile, type SessionPermission, type SlashCommand } from '@shared/api';
+import { CHAT_ATTACHMENTS_MAX, DEFAULT_LONG_PASTE_THRESHOLD, chatFileKind, formatVoiceHotkey, isIdleAsleep, matchesVoiceHotkey, profileAgent, providerModelProfiles, type ChatAgent, type ChatFile, type ChatItem, type ChatUploadFile, type DraftPaste, type ModelProfile, type SessionPermission, type SlashCommand } from '@shared/api';
 import { PERMISSION_MODE_LABEL, SESSION_STATE_LABEL, endReasonLabel, modelLabel, toolLabel } from '@shared/labels';
 import { sessionLabelFromState } from '../../chat/actions';
+import {
+  addLongPaste,
+  handleTokenKeyDown,
+  mergePutBackWithPastes,
+  pruneOrphanPastes,
+  reconcileTextEdit,
+  removePasteById,
+  snapSelection,
+  type SelectionDir,
+} from '../../chat/pastes';
 import { modelPicks, usePickShown } from '../../chat/picks';
 import { chatPromptOf, isEmptyChatForProfileDraft, isStartedChatForProfileDraft, profileDrafts } from '../../chat/profileDraft';
 import { isStashKey, stashPreview, stashes, type StashedCaret } from '../../chat/stash';
@@ -44,10 +54,11 @@ import { canReadClipboard } from '../../lib/pictures';
 import { catalogFacts, isProviderModelId, moneyHint, sessionMoney, sessionProfile } from '../../lib/providers';
 import { loadProfiles } from '../../profiles';
 import { loadProviders } from '../../providers';
-import { loadAgyModels, loadCodexModels, loadModels, noAnswerStyle } from '../../settings';
+import { loadAgyModels, loadCodexModels, loadModels, noAnswerStyle, noLongPaste } from '../../settings';
 import { addToast, useStore } from '../../store';
 import { sessionLabel } from '../../chat/actions';
 import { AttachButton, AttachInput, AttachMenuItems, Shots, isFileShot, newFileShot, newShot, pastedAttachments, toBase64, useChatAttach, type Shot } from '../Shots';
+import { PasteCards } from './PasteCards';
 import { AgentsMenu, agentsWords } from './Agents';
 import { CodexMenu, codexChipName } from './CodexMenu';
 import { AgyMenu, agyChipName } from './AgyMenu';
@@ -467,6 +478,13 @@ export function Composer({
   const [text, setText] = useState(() => drafts.text(sid));
   const textNow = useRef(text);
   textNow.current = text;
+  const [pastes, setPastes] = useState<DraftPaste[]>(() => drafts.pastes(sid));
+  const pastesNow = useRef(pastes);
+  pastesNow.current = pastes;
+  /** Recently unlinked paste entries so Ctrl+Z in the textarea restores their file cards (T-406). */
+  const undoPoolRef = useRef<DraftPaste[]>([]);
+  const prevSelRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
+  const skipNextAutoConvertRef = useRef(false);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -474,7 +492,10 @@ export function Composer({
       mounted.current = false;
     };
   }, []);
-  // the text of another board (T-148) and background voice updates (T-343): sync on mount, `<Activity>` re-show and live mutations
+  useEffect(() => {
+    undoPoolRef.current = [];
+  }, [sid]);
+  // the text and paste attachments of another board (T-148, T-406) and background voice updates (T-343)
   const expectedPromptNow = useRef<string | null>(null);
   const [shots, setShots] = useState<Shot[]>(() => getShotDrafts(sid));
   /** the pictures as of the last change: two pastes before a render see each other */
@@ -486,6 +507,12 @@ export function Composer({
         setText(v);
       }
     };
+    const syncPastes = (next: DraftPaste[]) => {
+      if (pastesNow.current !== next && !(pastesNow.current.length === 0 && next.length === 0)) {
+        pastesNow.current = next;
+        setPastes(next);
+      }
+    };
     const syncShots = (next: Shot[]) => {
       if (shotsNow.current !== next && !(shotsNow.current.length === 0 && next.length === 0)) {
         shotsNow.current = next;
@@ -493,13 +520,16 @@ export function Composer({
       }
     };
     syncText(drafts.text(sid));
+    syncPastes(drafts.pastes(sid));
     syncShots(getShotDrafts(sid));
-    const offRemote = drafts.listen(sid, (v) => {
+    const offRemote = drafts.listen(sid, (v, remotePastes) => {
       profileDrafts.remoteDraft(sid, v, expectedPromptNow.current);
       syncText(v);
+      syncPastes(remotePastes);
     });
     const offLocal = subscribeComposerDraft(sid, () => {
       syncText(drafts.text(sid));
+      syncPastes(drafts.pastes(sid));
       syncShots(getShotDrafts(sid));
     });
     return () => {
@@ -534,6 +564,11 @@ export function Composer({
   const [rewinding, setRewinding] = useState(false);
   const escPair = useRef(new EscPair()).current;
   const models = useStore((s) => s.models)?.models;
+  /** Board settings for automatic long-paste TXT conversion (T-406); off on older servers (`noLongPaste`). */
+  const boardSettings = useStore((s) => s.settings);
+  const longPasteEnabled = !!boardSettings && !noLongPaste(boardSettings) && boardSettings.settings.long_paste_file === true;
+  const longPasteThreshold =
+    boardSettings && !noLongPaste(boardSettings) ? boardSettings.settings.long_paste_threshold : DEFAULT_LONG_PASTE_THRESHOLD;
   /** the model profiles (T-081): the chip names the session's one */
   const profiles = useStore((s) => s.profiles)?.profiles;
   /** a session on a provider's profile (T-134) or model (T-141): its money at the prices of the provider's model, counted here */
@@ -578,15 +613,31 @@ export function Composer({
   const pending = answering.pending;
   const question = pending?.kind === 'question' ? pending.item.questions[Math.min(answering.draft.step, pending.item.questions.length - 1)] : undefined;
 
-  const applyDraft = (v: string) => {
+  const rememberRemoved = (removed: readonly DraftPaste[]) => {
+    if (!removed.length) return;
+    const pool = undoPoolRef.current.filter((p) => !removed.some((r) => r.token === p.token));
+    pool.push(...removed);
+    if (pool.length > 16) pool.splice(0, pool.length - 16);
+    undoPoolRef.current = pool;
+  };
+  const forgetRestored = (restored: readonly DraftPaste[]) => {
+    if (!restored.length) return;
+    const tokens = new Set(restored.map((p) => p.token));
+    undoPoolRef.current = undoPoolRef.current.filter((p) => !tokens.has(p.token));
+  };
+  const applyDraft = (v: string, nextPastes?: readonly DraftPaste[]) => {
+    const resolvedPastes =
+      nextPastes !== undefined ? pruneOrphanPastes(v, nextPastes).kept : pruneOrphanPastes(v, pastesNow.current).kept;
     textNow.current = v;
+    pastesNow.current = resolvedPastes;
     setText(v);
-    drafts.edit(sid, v);
+    setPastes(resolvedPastes);
+    drafts.edit(sid, v, resolvedPastes);
     if (shotWhy) setShotWhy('');
   };
-  const edit = (v: string) => {
+  const edit = (v: string, nextPastes?: readonly DraftPaste[]) => {
     profileDrafts.userEdited(sid);
-    applyDraft(v);
+    applyDraft(v, nextPastes);
   };
   const emptyChat = isEmptyChatForProfileDraft({
     session: model.session,
@@ -639,36 +690,49 @@ export function Composer({
     editShots(shotsNow.current.filter((s) => s.id !== id));
     setShotWhy('');
   };
+  const dropPaste = (id: string) => {
+    const el = field.current;
+    const res = removePasteById(textNow.current, pastesNow.current, id, el?.selectionStart, el?.selectionEnd);
+    if (res.removed) rememberRemoved([res.removed]);
+    if (res.caret) setCaretAfterCommit(res.caret, false);
+    edit(res.text, res.pastes);
+  };
   const can = model.canSend || !!pending;
-  // an answer to a question or the plan is words only: the pictures wait for the next message
-  const ready = can && (text.trim() !== '' || (!pending && shots.length > 0)) && !(pending && answering.busy);
+  // an answer to a question or the plan is words only: the pictures and paste attachments wait for the next message
+  const ready = can && (text.trim() !== '' || (!pending && (shots.length > 0 || pastes.length > 0))) && !(pending && answering.busy);
   /** Applied synchronously in useLayoutEffect right after React commits restored text so fast typing never races rAF. */
-  const pendingCaret = useRef<StashedCaret | null>(null);
+  const pendingCaret = useRef<{ start: number; end: number; focus: boolean } | null>(null);
+  const setCaretAfterCommit = (caret: StashedCaret, focus = false) => {
+    pendingCaret.current = { start: caret.start, end: caret.end, focus };
+  };
   const focusAt = (value: string, caret?: StashedCaret) => {
     if (touch) return;
-    pendingCaret.current = caret ?? { start: value.length, end: value.length };
+    pendingCaret.current = { ...(caret ?? { start: value.length, end: value.length }), focus: true };
   };
   useLayoutEffect(() => {
     const caret = pendingCaret.current;
     if (!caret) return;
     pendingCaret.current = null;
     const el = field.current;
-    if (!el || touch) return;
-    el.focus();
+    if (!el) return;
+    if (caret.focus && !touch) el.focus();
+    if (document.activeElement !== el) return;
     const len = el.value.length;
     const start = Math.min(caret.start, len);
     const end = Math.min(Math.max(caret.end, start), len);
     el.setSelectionRange(start, end);
+    prevSelRef.current = { start, end };
   });
   const currentCaret = (): StashedCaret | undefined => {
     const el = field.current;
     return el ? { start: el.selectionStart, end: el.selectionEnd } : undefined;
   };
-  /** Ctrl+S with content: parks text (and pictures when not answering a question/plan) and clears the field (T-285). */
+  /** Ctrl+S with content: parks text, pasted TXT files (and pictures when not answering a question/plan) and clears the field (T-285, T-406). */
   const stashNow = () => {
     const curShots = pending ? [] : shotsNow.current;
-    if (!stashes.push(sid, { text: textNow.current, shots: curShots, caret: currentCaret() })) return;
-    edit('');
+    const curPastes = pending ? [] : pastesNow.current;
+    if (!stashes.push(sid, { text: textNow.current, shots: curShots, pastes: curPastes, caret: currentCaret() })) return;
+    edit('', []);
     if (curShots.length) editShots([]);
     setShotWhy('');
     if (!touch) field.current?.focus();
@@ -676,36 +740,37 @@ export function Composer({
   /** Pops the stashed draft back into an empty field (after a send, or on Ctrl+S in an empty field). */
   const restoreStash = (focus = true) => {
     if (!mounted.current) {
-      if (drafts.text(sid).trim() !== '' || (!pending && getShotDrafts(sid).length > 0)) return;
+      if (drafts.text(sid).trim() !== '' || (!pending && (getShotDrafts(sid).length > 0 || drafts.pastes(sid).length > 0))) return;
       const back = stashes.pop(sid);
       if (!back) return;
-      if (back.text) {
+      if (back.text || back.pastes?.length) {
         profileDrafts.userEdited(sid);
-        drafts.edit(sid, back.text);
+        drafts.edit(sid, back.text, back.pastes ?? []);
       }
       if (back.shots.length) setShotDrafts(sid, [...back.shots, ...getShotDrafts(sid)]);
       notifyComposerDraft(sid);
       return;
     }
-    if (textNow.current.trim() !== '' || (!pending && shotsNow.current.length > 0)) return;
+    if (textNow.current.trim() !== '' || (!pending && (shotsNow.current.length > 0 || pastesNow.current.length > 0))) return;
     const back = stashes.pop(sid);
     if (!back) return;
     if (focus) focusAt(back.text, back.caret);
-    edit(back.text);
+    edit(back.text, back.pastes ?? []);
     if (back.shots.length) editShots([...back.shots, ...shotsNow.current]);
   };
   const toggleStash = () => {
-    if (textNow.current.trim() !== '' || (!pending && shotsNow.current.length > 0)) stashNow();
+    if (textNow.current.trim() !== '' || (!pending && (shotsNow.current.length > 0 || pastesNow.current.length > 0))) stashNow();
     else restoreStash(true);
   };
   /** Clicking the stashed strip restores it and parks anything currently typed so nothing is lost. */
   const clickStash = () => {
     if (!can) return;
     const curShots = pending ? [] : shotsNow.current;
-    const back = stashes.swap(sid, { text: textNow.current, shots: curShots, caret: currentCaret() });
+    const curPastes = pending ? [] : pastesNow.current;
+    const back = stashes.swap(sid, { text: textNow.current, shots: curShots, pastes: curPastes, caret: currentCaret() });
     if (!back) return;
     focusAt(back.text, back.caret);
-    edit(back.text);
+    edit(back.text, back.pastes ?? []);
     if (pending) {
       if (back.shots.length) editShots([...back.shots, ...shotsNow.current]);
     } else {
@@ -872,37 +937,45 @@ export function Composer({
     setRewinding(false);
     rewindAtNow.current?.(null);
   }).current;
-  /** the rewind went: the person's message's text into the field, before anything typed; to Claude's item — nothing to put */
-  const rewound = (back: string) => {
+  /** the rewind went: the person's message's text (and recovered paste files, T-406) into the field, before anything typed */
+  const rewound = (back: string, backPastes?: DraftPaste[]) => {
     closeRewind();
-    if (!back) return;
-    const draft = textNow.current.trim() ? textNow.current : '';
-    edit(draft ? `${back}
-
-${draft}` : back);
+    if (!back && !backPastes?.length) return;
+    const merged = mergePutBackWithPastes(back, backPastes ?? [], textNow.current, pastesNow.current);
+    edit(merged.text, merged.pastes);
     if (!touch) field.current?.focus();
   };
-  /** not taken: the words come back, without losing edits made meanwhile; the pictures — before new ones */
-  const putBack = (t: string, back: readonly Shot[] = []) => {
+  /** not taken: the words and paste attachments come back without losing edits made meanwhile; the pictures — before new ones */
+  const putBack = (t: string, back: readonly Shot[] = [], backPastes: readonly DraftPaste[] = []) => {
     if (!mounted.current) {
-      if (t) {
-        const next = mergePutBackText(t, drafts.text(sid));
+      if (t || backPastes.length) {
+        const curPastes = drafts.pastes(sid);
+        const merged = backPastes.length || curPastes.length
+          ? mergePutBackWithPastes(t, backPastes, drafts.text(sid), curPastes)
+          : { text: mergePutBackText(t, drafts.text(sid)), pastes: [] as DraftPaste[] };
         profileDrafts.userEdited(sid);
-        drafts.edit(sid, next);
+        drafts.edit(sid, merged.text, merged.pastes);
       }
       if (back.length) setShotDrafts(sid, [...back, ...getShotDrafts(sid)]);
       notifyComposerDraft(sid);
       return;
     }
-    if (t) edit(mergePutBackText(t, textNow.current));
+    if (t || backPastes.length) {
+      const merged = backPastes.length || pastesNow.current.length
+        ? mergePutBackWithPastes(t, backPastes, textNow.current, pastesNow.current)
+        : { text: mergePutBackText(t, textNow.current), pastes: [] as DraftPaste[] };
+      edit(merged.text, merged.pastes);
+    }
     if (back.length) editShots([...back, ...shotsNow.current]);
   };
   /** `over` — the text to send instead of the field's state (the words of the voice input, set in the same moment) */
   const submit = async (over?: string) => {
     const now = over ?? text;
-    if (!(can && (now.trim() !== '' || (!pending && shots.length > 0)) && !(pending && answering.busy))) return;
+    const curPastes = pastesNow.current;
+    if (!(can && (now.trim() !== '' || (!pending && (shots.length > 0 || curPastes.length > 0))) && !(pending && answering.busy))) return;
     const t = now.trim();
-    edit('');
+    const sentPastes = pending ? [] : pruneOrphanPastes(t, curPastes).kept;
+    edit('', []);
     // a question waits: own words answer the question shown — then the next one without an answer, or the answer goes
     if (pending?.kind === 'question' && question) {
       const qs = pending.item.questions;
@@ -938,12 +1011,13 @@ ${draft}` : back);
         })),
       );
     } catch {
-      putBack(t, sent);
+      putBack(t, sent, sentPastes);
       setShotWhy('Файл не прочитался — прикрепи его ещё раз');
       return;
     }
-    if (!(await actions.send(t, pictures, uploadFiles))) {
-      putBack(t, sent);
+    const pasteInputs = sentPastes.map((p) => ({ token: p.token, name: p.name, text: p.text }));
+    if (!(await actions.send(t, pictures, uploadFiles, pasteInputs))) {
+      putBack(t, sent, sentPastes);
       return;
     }
     profileDrafts.markStarted(sid);
@@ -951,6 +1025,7 @@ ${draft}` : back);
       text: t,
       files: sent.map((s) => s.file),
       ...(attachedFileShots.length ? { shots: sent.map((s) => ({ file: s.file, kind: isFileShot(s) ? 'file' : 'image' })) } : {}),
+      ...(sentPastes.length ? { pastes: sentPastes } : {}),
     });
     for (const s of sent) if (s.url) URL.revokeObjectURL(s.url);
     restoreStash(true);
@@ -975,7 +1050,7 @@ ${draft}` : back);
     }
   };
   // «Стоп» before Claude answered: Claude Code put the message back into its input, and it left the chat — the field
-  // takes it back, before anything typed since; its pictures — from what this field sent, while it has them
+  // takes it back, before anything typed since; its pictures and pasted TXT attachments — from what this field sent
   const returned = model.returned;
   useEffect(() => {
     if (!returned) return;
@@ -983,9 +1058,11 @@ ${draft}` : back);
     const mine = getLastSent(sid);
     const own = mine && sameWords(mine.text, returned.text) ? mine : undefined;
     const back = own?.text ?? returned.text;
-    if (back) edit(text.trim() ? `${back}
-
-${text}` : back);
+    const backPastes = own?.pastes ?? [];
+    if (back || backPastes.length) {
+      const merged = mergePutBackWithPastes(back, backPastes, textNow.current, pastesNow.current);
+      edit(merged.text, merged.pastes);
+    }
     if (own && (returned.images || returned.files) && (own.shots?.length || own.files.length)) {
       const restored = own.shots?.length
         ? own.shots.map((s) => (s.kind === 'file' ? newFileShot(s.file) : newShot(s.file)))
@@ -994,7 +1071,7 @@ ${text}` : back);
     }
     if (own) deleteLastSent(sid);
     if (!touch) field.current?.focus();
-    // once per message put back: the text and the pictures of this render are the ones it goes before
+    // once per message put back: the text and attachments of this render are the ones it goes before
   }, [returned?.id]);
   // the cards see whether the field holds words (a flip, not every key) and their buttons send them as Enter does
   const has = shown && text.trim() !== '';
@@ -1082,7 +1159,7 @@ ${text}` : back);
     field.current?.focus();
   };
 
-  const hasFieldContent = text.trim() !== '' || (!pending && shots.length > 0);
+  const hasFieldContent = text.trim() !== '' || (!pending && (shots.length > 0 || pastes.length > 0));
   const stashInfo = stashed ? stashPreview(stashed, hasFieldContent) : null;
 
   return (
@@ -1149,6 +1226,7 @@ ${text}` : back);
           touch={touch}
         />
       )}
+      {!pending && pastes.length > 0 && <PasteCards pastes={pastes} onDrop={dropPaste} touch={touch} />}
       {previewFileIdx !== null &&
         previewFiles.length > 0 &&
         createPortal(
@@ -1177,15 +1255,106 @@ ${text}` : back);
             enterKeyHint={touch ? 'enter' : 'send'}
             // the page starts with the field ready on a computer; a phone's keyboard opens on a tap only
             autoFocus={!touch}
-            onChange={(e) => edit(e.currentTarget.value)}
+            onChange={(e) => {
+              const el = e.currentTarget;
+              const nextVal = el.value;
+              const inputType = (e.nativeEvent as InputEvent | undefined)?.inputType;
+              const skipAuto = skipNextAutoConvertRef.current;
+              skipNextAutoConvertRef.current = false;
+              const rec = reconcileTextEdit(
+                textNow.current,
+                nextVal,
+                pastesNow.current,
+                undoPoolRef.current,
+                el.selectionStart,
+                {
+                  longPasteEnabled: longPasteEnabled && !pending && !skipAuto,
+                  threshold: longPasteThreshold,
+                  inputType,
+                },
+              );
+              if (rec.removed.length) rememberRemoved(rec.removed);
+              if (rec.restored.length) forgetRestored(rec.restored);
+              if (rec.caret !== undefined) {
+                setCaretAfterCommit({ start: rec.caret, end: rec.caret }, false);
+              } else {
+                prevSelRef.current = { start: el.selectionStart, end: el.selectionEnd };
+              }
+              edit(rec.text, rec.pastes);
+              if (rec.why) setShotWhy(rec.why);
+            }}
+            onSelect={(e) => {
+              const el = e.currentTarget;
+              if (pastesNow.current.length > 0) {
+                const dir = (el.selectionDirection ?? 'none') as SelectionDir;
+                const snapped = snapSelection(
+                  el.value,
+                  pastesNow.current,
+                  el.selectionStart,
+                  el.selectionEnd,
+                  dir,
+                  prevSelRef.current.start,
+                  prevSelRef.current.end,
+                );
+                if (snapped.changed) {
+                  el.setSelectionRange(snapped.start, snapped.end, snapped.direction);
+                  prevSelRef.current = { start: snapped.start, end: snapped.end };
+                  return;
+                }
+              }
+              prevSelRef.current = { start: el.selectionStart, end: el.selectionEnd };
+            }}
             onPaste={(e) => {
               const files = pastedAttachments(e.clipboardData);
-              if (!files.length) return;
-              e.preventDefault();
-              void attach.addFiles(files);
+              if (files.length) {
+                e.preventDefault();
+                void attach.addFiles(files);
+                return;
+              }
+              if (longPasteEnabled && !pending) {
+                const plain = e.clipboardData.getData('text/plain');
+                if (plain.length > longPasteThreshold) {
+                  const el = e.currentTarget;
+                  const res = addLongPaste(textNow.current, el.selectionStart, el.selectionEnd, pastesNow.current, plain);
+                  if (res.ok) {
+                    e.preventDefault();
+                    rememberRemoved(res.removed);
+                    setCaretAfterCommit({ start: res.caret, end: res.caret }, false);
+                    edit(res.text, res.pastes);
+                    return;
+                  }
+                  setShotWhy(res.why);
+                  skipNextAutoConvertRef.current = true;
+                }
+              }
             }}
             onKeyDown={(e) => {
               const n = e.nativeEvent;
+              // Indivisible `[Файл N]` navigation and deletion (T-406): arrows jump over whole token, Backspace/Delete remove it whole
+              if (!(n.isComposing || n.keyCode === 229) && pastesNow.current.length > 0) {
+                const el = e.currentTarget;
+                const act = handleTokenKeyDown(
+                  el.value,
+                  pastesNow.current,
+                  el.selectionStart,
+                  el.selectionEnd,
+                  (el.selectionDirection ?? 'none') as SelectionDir,
+                  e.key,
+                  { shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey },
+                );
+                if (act) {
+                  e.preventDefault();
+                  if (act.kind === 'move') {
+                    el.setSelectionRange(act.start, act.end, act.direction);
+                    prevSelRef.current = { start: act.start, end: act.end };
+                  } else {
+                    rememberRemoved(act.removed);
+                    setCaretAfterCommit({ start: act.caret, end: act.caret }, false);
+                    edit(act.text, act.pastes);
+                  }
+                  return;
+                }
+              }
               // the «/» list (T-078): ↑/↓ — the row, Enter — run it, Tab — its name into the field (Esc — useDismiss)
               if (slashOpen && !(n.isComposing || n.keyCode === 229) && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
                 if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && rows.length) {

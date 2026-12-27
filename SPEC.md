@@ -1897,7 +1897,7 @@ REST (JSON, 127.0.0.1): `GET /api/state[?records=1]` (всё: repo, tasks, recor
 `POST /api/sessions/:id/resize` `{cols, rows}` (размер, который у сессии уже стоит, pty не трогает: встроенный ConPTY на каждый вызов перерисовывает весь экран);
 `POST /api/sessions/:id/move` `MoveChatRequest` `{to}` → `{session}` — чат в другой проект или без проекта (§«Сессии, обработчики, живое состояние» «Чаты без проекта»);
 `POST /api/sessions/:id/chat` `ChatSendRequest` → 204, когда Enter нажат или Esc записан (§«Сессии, обработчики, живое состояние» «Чат сессии»;
-400 — текст без картинок пуст после чистки управляющих знаков, длиннее `CHAT_SEND_MAX`, `key` не `esc`, заданы и `text` (или `images`), и `key`, картинки — не список строк base64, больше `CHAT_IMAGES_MAX`, вместе больше `CHAT_IMAGES_BYTES_MAX`, не png, jpeg, gif или webp;
+400 — текст без картинок и вставок пуст после чистки управляющих знаков, длиннее `CHAT_SEND_MAX`, `key` не `esc`, заданы и `text` (или `images`/`pastes`), и `key`, картинки — не список строк base64, больше `CHAT_IMAGES_MAX`, вместе больше `CHAT_IMAGES_BYTES_MAX`, не png, jpeg, gif или webp, текстовые вставки `pastes` (T-406) — больше `CHAT_PASTES_MAX` (8), одна больше `CHAT_PASTE_BYTES_MAX` (5 МБ), вместе больше `CHAT_PASTES_BYTES_MAX` (20 МБ), дублирующиеся или некорректные заглушки, либо `paste_mode` не `file`/`inline`;
 413 — тело больше 28 МБ;
 404 — сессии нет;
 409 — «сессия не принимает сообщения: процесс Claude не запущен или уже вышел» / «Claude Code показывает окно в терминале — ответь там (кнопка «Терминал»)»;
@@ -1907,7 +1907,7 @@ REST (JSON, 127.0.0.1): `GET /api/state[?records=1]` (всё: repo, tasks, recor
 400 — не ответ на этот вопрос;
 404 — сессии нет;
 409 — уже ответили или вопрос снят) — оба маршрута доске ПК и устройствам;
-`GET /api/sessions/:id/file?path=&download=[&item=]` (T-206, T-221, T-350, `chatFileUrl`) → файл, который назвал текст в чате этой сессии (`ChatTextItem.files`, §«Сессии, обработчики, живое состояние» «Чат сессии» «Файлы в ответе`), явно прикрепил вызов `SendUserFile` или `mcp__qed__attach_file` (`ChatToolItem.files`) либо передал разрешённый завершившийся дочерний субагент (`ChatAgentItem.files`) — другого пути отсюда не достать;
+`GET /api/sessions/:id/file?path=&download=[&item=]` (T-206, T-221, T-350, T-406, `chatFileUrl`) → файл, который назвал текст в чате этой сессии (`ChatTextItem.files`, §«Сессии, обработчики, живое состояние» «Чат сессии» «Файлы в ответе`), явно прикрепил вызов `SendUserFile` или `mcp__qed__attach_file` (`ChatToolItem.files`), прикрепил человек как длинную текстовую вставку (`ChatUserItem.files`, файлы внутри `<cwd>/.qed/sessions/pastes/<сессия>/`, проверяются по записи `MessageOriginals` и `realPath`) либо передал разрешённый завершившийся дочерний субагент (`ChatAgentItem.files`) — другого пути отсюда не достать;
 при переданном `item` проверяется точная привязка файла к этому элементу чата (и к нему же привязывается пропуск `POST …/file/ticket`), при каждой выдаче повторно проверяются отсутствие ссылок/подмены `realPath` и запрет служебных путей;
 тип — по виду (`FILE_TYPES` в `src/server/chat/files.ts`; вид `file` — `application/octet-stream` и всегда `attachment`), `X-Content-Type-Options: nosniff`, `Content-Disposition` inline или `attachment` (`download=1`) с именем в ASCII и в UTF-8, `Accept-Ranges: bytes`: один диапазон `Range` → 206 с `Content-Range`, начало за концом файла → 416, несколько или неразобранный — весь файл;
 `ETag` из размера и времени изменения в наносекундах (T-309: два сохранения за одну миллисекунду различимы), `If-None-Match` того же — 304, `Cache-Control: private, no-cache`;
@@ -1949,7 +1949,7 @@ MCP-серверы и обработчики выключены — команд
 список папки держится 60 с (`COMMANDS_TTL_MS`), потом отдаётся сразу и перечитывается в фоне, папок — до 16, сбой — как у моделей (повтор не чаще `COMMANDS_RETRY_MS`, подписи — `COMMANDS_PROBLEM_LABEL`);
 404 — сессии нет;
 доске ПК и устройствам;
-`POST /api/sessions/:id/rewind` `ChatRewindRequest` `{to, files?}` → `ChatRewindResponse` `{text, files}` (T-078, T-212): откат разговора до элемента `to` — сообщения человека (оно и всё после него уходят, его текст — в ответе) или элемента Claude (текст, вызов, агент, вопрос, план: остаётся вместе со своим шагом — вызовами того же ответа модели и их результатами, — всё после него уходит);
+`POST /api/sessions/:id/rewind` `ChatRewindRequest` `{to, files?}` → `ChatRewindResponse` `{text, files, pastes?}` (T-078, T-212, T-406): откат разговора до элемента `to` — сообщения человека (оно и всё после него уходят, его текст и привязанные текстовые вставки `pastes` — в ответе) или элемента Claude (текст, вызов, агент, вопрос, план: остаётся вместе со своим шагом — вызовами того же ответа модели и их результатами, — всё после него уходит);
 к сообщению человека — сам Claude Code (его двойной Esc, около секунды): сервер (`src/server/chat/rewind.ts`) в очереди сообщений сессии чистит строку ввода, шлёт Esc Esc, ↑ по одному до этой строки списка (сверка с экраном зеркала терминала: текст, обрезка «…», `Skill(имя)`, `! …`;
 одинаковые после неё пропускаются), Enter и цифру «Restore conversation» (`files: true` — «Restore code and conversation», если она есть), читая каждую с экрана;
 «Summarize…» не нажимается никогда;
@@ -1989,15 +1989,16 @@ MCP-серверы и обработчики выключены — команд
 `settings.draft_sync` — черновик поля чата на всех устройствах, `true | false`, так же `false` по умолчанию, ниже «Черновики поля чата»;
 `settings.chat_loose` — новый чат без проекта, `true | false`, `false` по умолчанию, §«Сессии, обработчики, живое состояние» «Чаты без проекта»;
 `settings.claude_notify` — сообщения Claude на телефон (T-201), `true | false`, по умолчанию `true`: выключает только `false` в файле;
+`settings.long_paste_file` / `settings.long_paste_threshold` / `settings.long_paste_mode` (T-406, `ui/design/chat-long-paste.md`) — вставка длинного текста файлом с неделимой заглушкой: включено по умолчанию (`true`), порог от `100` до `50000` символов (по умолчанию `1024`), способ отправки агенту `file | inline` (по умолчанию `file` — путь к TXT-файлу в `<cwd>/.qed/sessions/pastes/<сессия>/` в обратных кавычках, `inline` — исходный текст в месте заглушки; лента чата в обоих режимах показывает компактную заглушку и карточку файла из `MessageOriginals`);
 `settings.answer_style` — стиль ответов новых разговоров (T-223), `default | sut | adhd`, нет в файле или незнакомый — `sut`), `inherited_effort` — что сессия получит, пока ничего не выбрано (`CLAUDE_CODE_EFFORT_LEVEL` окружения сервера;
 `null` — неизвестно), и `link_inherited` `{model, effort}` — с чем идёт поиск связей, пока там ничего не выбрано (`.qed/config.yaml` открытого проекта, без проекта — значения по умолчанию;
 `model: ''` — модель Claude Code по умолчанию);
 `POST /api/trust` `TrustRequest` `{repo, commands[]}` → `TrustResponse` `{trusted, pending, released}` (T-185, «Разрешить» карточки «Команды проекта»): разрешает только те команды, что доска показала и что ещё есть в `config.yaml` открытого проекта, другой проект → 409;
 потом — проход очереди слияний и снова выкладки, остановленные на шаге «разрешение команды»;
 `AppState.repo.trust` — `{pending, waiting}`: неразрешённые команды открытого проекта и ждёт ли их ветка или выкладка (§«Классы и настройки» «Разрешение команд проекта»);
-`PATCH /api/settings` `{chat_effort?, chat_model?, chat_profile?, link_model?, link_profile?, link_effort?, link_agent?, link_codex_model?, link_codex_effort?, link_agy_model?, link_agy_effort?, limit_sleep?, idle_sleep?, idle_sleep_minutes?, draft_sync?, chat_loose?, claude_notify?, answer_style?}` → то же (`null` снимает выбор;
+`PATCH /api/settings` `{chat_effort?, chat_model?, chat_profile?, link_model?, link_profile?, link_effort?, link_agent?, link_codex_model?, link_codex_effort?, link_agy_model?, link_agy_effort?, limit_sleep?, idle_sleep?, idle_sleep_minutes?, draft_sync?, chat_loose?, claude_notify?, long_paste_file?, long_paste_threshold?, long_paste_mode?, answer_style?}` → то же (`null` снимает выбор;
 модель снимает профиль своей пары и наоборот, оба не `null` в одном теле → 400; профиль, которого нет или который сейчас не запустить, → 400 со словами почему;
-незнакомый ключ или уровень, модель не одним словом, `limit_sleep`, `idle_sleep`, `draft_sync`, `chat_loose` или `claude_notify` не `true`/`false`, `idle_sleep_minutes` не целое `1…10080` → 400;
+незнакомый ключ или уровень, модель не одним словом, `limit_sleep`, `idle_sleep`, `draft_sync`, `chat_loose`, `claude_notify` или `long_paste_file` не `true`/`false`, `idle_sleep_minutes` не целое `1…10080`, `long_paste_threshold` не целое `100…50000`, `long_paste_mode` не `file`/`inline` → 400;
 `chat_loose` действует на следующий чат;
 `answer_style` — один из трёх стилей, иначе (и `null`) 400, действует на следующий новый разговор;
 `limit_sleep` действует сразу: включили — сон читает лимиты, выключили — агенты просыпаются;
@@ -2414,9 +2415,9 @@ WS `/ws`: сервер → клиент `{type:"state", state}` при подк�
 перезапуск сервера их забывает, у каждой доски остаётся свой текст;
 опустевший черновик (`''` — отправили или стёрли) сервер тоже держит: доска, бывшая без связи, при подключении очищает поле, а не хранит ушедшее сообщение;
 убранная сессия (`session-removed`) уносит свой черновик.
-Сервер → клиент `{type:'drafts', on, drafts}` — после `state` при каждом подключении (и выключенный: `on: false`, `drafts: {}`) и всем доскам при переключении настройки;
-клиент → сервер `{type:'draft', session, text}` (`text` до `DRAFT_TEXT_MAX` = `CHAT_SEND_MAX` символов, длиннее или не строка — `error` словами) — только пока `on`;
-сервер отвечает этой доске `{type:'draft-ack', session}` всегда (настройка выключена, сессии нет, текст тот же — не берёт, но отвечает), остальным доскам обоих входов — `{type:'draft', session, text}`, если текст новый.
+Сервер → клиент `{type:'drafts', on, drafts, draftPastes?}` — после `state` при каждом подключении (и выключенный: `on: false`, `drafts: {}`) и всем доскам при переключении настройки;
+клиент → сервер `{type:'draft', session, text, pastes?}` (`text` до `DRAFT_TEXT_MAX` = `CHAT_SEND_MAX` символов, необязательные `pastes` с общим объёмом до `DRAFT_PASTES_CHARS_MAX` символов, длиннее или неверный формат — `error` словами) — только пока `on`;
+сервер отвечает этой доске `{type:'draft-ack', session}` всегда (настройка выключена, сессии нет, черновик тот же — не берёт, но отвечает), остальным доскам обоих входов — `{type:'draft', session, text, pastes?}`, если текст или вставки новые.
 Доска шлёт черновик не чаще раза в 400 мс, пока человек печатает, и сразу, когда страница скрывается;
 чужой текст ставит в поле, только пока своё не в пути: ничего не набрано после отправки и на каждую отправку пришёл `draft-ack` — `draft`, пришедший до ответа, сервер получил раньше её текста, он старее;
 так все доски сходятся на тексте, который сервер принял последним.

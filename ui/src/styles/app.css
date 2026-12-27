@@ -4548,6 +4548,32 @@ body.card-drag.card-drag-no * {
 .set-err {
   color: var(--err);
 }
+/* numeric threshold input row in settings (T-406) */
+.set-num {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.set-num .input {
+  width: 108px;
+  height: var(--ctl);
+  font-variant-numeric: tabular-nums;
+}
+.set-num-unit {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  white-space: nowrap;
+}
+.set-num .btn {
+  height: var(--ctl);
+}
+@media (pointer: coarse) {
+  .set-num .input,
+  .set-num .btn {
+    height: var(--ctl-xl);
+  }
+}
 /* built-in skill row label (T-351, T-385): human title with inline mono /command, wrapping cleanly on narrow screens */
 .skill-name {
   display: inline-flex;

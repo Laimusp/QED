@@ -11,7 +11,20 @@
  * over the server's copy (it is what the person typed last here). A text longer than DRAFT_TEXT_MAX stays on its board
  * and is never overwritten from another one.
  */
-import { DRAFT_TEXT_MAX, type ClientMessage, type ServerMessage } from '@shared/api';
+import { DRAFT_PASTES_CHARS_MAX, DRAFT_TEXT_MAX, type ClientMessage, type DraftPaste, type ServerMessage } from '@shared/api';
+import { pruneOrphanPastes, reconcileRemoteDraft } from './pastes';
+
+const EMPTY_PASTES: DraftPaste[] = [];
+
+function samePastes(a: readonly DraftPaste[], b: readonly DraftPaste[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x.id !== y.id || x.index !== y.index || x.token !== y.token || x.name !== y.name || x.text !== y.text) return false;
+  }
+  return true;
+}
 
 /** While the person types, the draft goes at most this often. */
 export const DRAFT_SEND_MS = 400;
@@ -34,12 +47,14 @@ const realTimers: DraftTimers = {
 
 export class DraftSync {
   private readonly texts = new Map<string, string>();
+  /** pasted TXT attachments kept alongside each session's draft text (T-406) */
+  private readonly pastesMap = new Map<string, DraftPaste[]>();
   /** typed here since the last send */
   private readonly dirty = new Set<string>();
   /** sends whose `draft-ack` has not come yet */
   private readonly inflight = new Map<string, number>();
   private readonly timers = new Map<string, unknown>();
-  private readonly listeners = new Map<string, Set<(text: string) => void>>();
+  private readonly listeners = new Map<string, Set<(text: string, pastes: DraftPaste[]) => void>>();
   private readonly forgetListeners = new Set<(session: string) => void>();
   /** T-321: sessions whose draft came from the server on this sync (snapshot or broadcast, including `''`) */
   private readonly remote = new Set<string>();
@@ -82,27 +97,62 @@ export class DraftSync {
     return this.texts.get(session) ?? '';
   }
 
-  /** Text known to this tab, and edits the next connection must still send. */
-  forReload(): { texts: [string, string][]; pending: string[] } {
-    return { texts: [...this.texts], pending: [...new Set([...this.dirty, ...this.inflight.keys()])] };
+  pastes(session: string): DraftPaste[] {
+    return this.pastesMap.get(session) ?? EMPTY_PASTES;
+  }
+
+  /** True if any session (optionally limited to `live`) holds pastes too large to serialize into `sessionStorage`. */
+  hasLargePastes(live?: ReadonlySet<string>): boolean {
+    for (const [id, list] of this.pastesMap) {
+      if (live && !live.has(id)) continue;
+      const chars = list.reduce((n, p) => n + p.text.length, 0);
+      if (chars > DRAFT_PASTES_CHARS_MAX) return true;
+    }
+    return false;
+  }
+
+  /** Text and pastes known to this tab, and edits the next connection must still send. */
+  forReload(): { texts: [string, string][]; pastes?: [string, DraftPaste[]][]; pending: string[] } {
+    const savedPastes: [string, DraftPaste[]][] = [];
+    for (const [id, list] of this.pastesMap) {
+      if (!list.length) continue;
+      const chars = list.reduce((n, p) => n + p.text.length, 0);
+      if (chars <= DRAFT_PASTES_CHARS_MAX) savedPastes.push([id, list.map((p) => ({ ...p }))]);
+    }
+    return {
+      texts: [...this.texts],
+      ...(savedPastes.length ? { pastes: savedPastes } : {}),
+      pending: [...new Set([...this.dirty, ...this.inflight.keys()])],
+    };
   }
 
   restore(snapshot: ReturnType<DraftSync['forReload']>): void {
     for (const [id, text] of snapshot.texts) if (!this.texts.has(id)) this.texts.set(id, text);
+    if (Array.isArray(snapshot.pastes)) {
+      for (const [id, list] of snapshot.pastes) {
+        if (!this.pastesMap.has(id) && Array.isArray(list) && list.length) {
+          const kept = pruneOrphanPastes(this.text(id), list).kept;
+          if (kept.length) this.pastesMap.set(id, kept);
+        }
+      }
+    }
     for (const id of snapshot.pending) this.dirty.add(id);
   }
 
-  /** The field changed: typed, emptied by a send, a message put back. */
-  edit(session: string, text: string): void {
+  /** The field changed: typed, emptied by a send, a paste added/removed, a message put back. */
+  edit(session: string, text: string, pastes?: readonly DraftPaste[]): void {
     if (text) this.texts.set(session, text);
     else this.texts.delete(session);
+    const nextPastes = pastes !== undefined ? pruneOrphanPastes(text, pastes).kept : pruneOrphanPastes(text, this.pastes(session)).kept;
+    if (nextPastes.length) this.pastesMap.set(session, nextPastes);
+    else this.pastesMap.delete(session);
     if (!this.on) return;
     this.dirty.add(session);
     if (!this.timers.has(session)) this.timers.set(session, this.timer.set(() => this.flush(session), DRAFT_SEND_MS));
   }
 
-  /** The text of another board for the field of `session`; returns the unsubscribe. */
-  listen(session: string, fn: (text: string) => void): () => void {
+  /** The text (and pasted attachments) of another board for the field of `session`; returns the unsubscribe. */
+  listen(session: string, fn: (text: string, pastes: DraftPaste[]) => void): () => void {
     let set = this.listeners.get(session);
     if (!set) this.listeners.set(session, (set = new Set()));
     set.add(fn);
@@ -113,12 +163,12 @@ export class DraftSync {
   }
 
   receive(msg: DraftMessage): void {
-    if (msg.type === 'drafts') this.snapshot(msg.on, msg.drafts);
+    if (msg.type === 'drafts') this.snapshot(msg.on, msg.drafts, msg.draftPastes);
     else if (msg.type === 'draft') {
       if (this.on && !this.busy(msg.session)) {
         const added = !this.remote.has(msg.session);
         this.remote.add(msg.session);
-        this.apply(msg.session, msg.text);
+        this.apply(msg.session, msg.text, msg.pastes);
         if (added) this.notifySync();
       }
     } else {
@@ -155,6 +205,7 @@ export class DraftSync {
   /** The session is gone. */
   forget(session: string): void {
     this.texts.delete(session);
+    this.pastesMap.delete(session);
     this.dirty.delete(session);
     this.inflight.delete(session);
     this.remote.delete(session);
@@ -165,7 +216,7 @@ export class DraftSync {
   }
 
   /** On connect, and to every board when the setting is switched. */
-  private snapshot(on: boolean, drafts: Record<string, string>): void {
+  private snapshot(on: boolean, drafts: Record<string, string>, draftPastes?: Record<string, DraftPaste[]>): void {
     const was = this.on;
     this.on = on;
     this.hasSnapshot = true;
@@ -182,7 +233,9 @@ export class DraftSync {
     // a new connection or the sync just switched on: no ack of before comes any more
     for (const s of this.inflight.keys()) this.dirty.add(s);
     this.inflight.clear();
-    for (const [s, text] of Object.entries(drafts)) if (!this.dirty.has(s)) this.apply(s, text);
+    for (const [s, text] of Object.entries(drafts)) {
+      if (!this.dirty.has(s)) this.apply(s, text, draftPastes ? (draftPastes[s] ?? []) : undefined);
+    }
     // switched on just now: this board's texts the server does not have go to the others
     if (!was) for (const s of this.texts.keys()) if (!(s in drafts)) this.dirty.add(s);
     for (const s of [...this.dirty]) this.flush(s);
@@ -195,9 +248,12 @@ export class DraftSync {
     this.timers.delete(session);
     if (!this.on || !this.dirty.has(session)) return;
     const text = this.text(session);
+    const pastes = this.pastes(session);
+    const totalChars = text.length + pastes.reduce((n, p) => n + p.text.length, 0);
     // too long to share: stays dirty, so no other board's text replaces it
-    if (text.length > DRAFT_TEXT_MAX) return;
-    if (!this.send({ type: 'draft', session, text })) return;
+    if (text.length > DRAFT_TEXT_MAX || totalChars > DRAFT_PASTES_CHARS_MAX) return;
+    const msg: ClientMessage = pastes.length ? { type: 'draft', session, text, pastes } : { type: 'draft', session, text };
+    if (!this.send(msg)) return;
     this.dirty.delete(session);
     this.inflight.set(session, (this.inflight.get(session) ?? 0) + 1);
   }
@@ -206,11 +262,15 @@ export class DraftSync {
     return this.dirty.has(session) || this.inflight.has(session);
   }
 
-  private apply(session: string, text: string): void {
-    if (this.text(session) === text) return;
+  private apply(session: string, text: string, remotePastes?: readonly DraftPaste[]): void {
+    const curPastes = this.pastes(session);
+    const nextPastes = reconcileRemoteDraft(text, remotePastes, curPastes);
+    if (this.text(session) === text && samePastes(curPastes, nextPastes)) return;
     if (text) this.texts.set(session, text);
     else this.texts.delete(session);
-    for (const fn of this.listeners.get(session) ?? []) fn(text);
+    if (nextPastes.length) this.pastesMap.set(session, nextPastes);
+    else this.pastesMap.delete(session);
+    for (const fn of this.listeners.get(session) ?? []) fn(text, nextPastes);
   }
 
   private clearTimers(): void {

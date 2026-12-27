@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_AGENT, DEFAULT_ANSWER_STYLE, DEFAULT_PROFILE_SEND_MODE, DEFAULT_SUBAGENT_DELIVERY, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, IDLE_SLEEP_MINUTES_DEFAULT, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LIMIT_WINDOWS_PER_AGENT_MAX, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isEffortLevel, isModelValue, isOptionalSkill, isProfileLevel, isProfilePromptMode, isProfileSendMode, isSubagentDeliveryMode, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, PROFILE_ID_RE, PROFILE_NAME_MAX, PROFILES_MAX, providerModelProfileId, type AgentKind, type AgentRole, type AgyEffort, type BoardSettings, type CodexEffort, type EffortLevel, type LimitsWindowMap, type ModelProfile } from './api.js';
+import { DEFAULT_AGENT, DEFAULT_ANSWER_STYLE, DEFAULT_LONG_PASTE_FILE, DEFAULT_LONG_PASTE_MODE, DEFAULT_LONG_PASTE_THRESHOLD, DEFAULT_PROFILE_SEND_MODE, DEFAULT_SUBAGENT_DELIVERY, DISCORD_APP_ID_RE, DISCORD_LIST_MAX, IDLE_SLEEP_MINUTES_DEFAULT, IDLE_SLEEP_MINUTES_MAX, IDLE_SLEEP_MINUTES_MIN, LIMIT_WINDOWS_PER_AGENT_MAX, LONG_PASTE_THRESHOLD_MAX, LONG_PASTE_THRESHOLD_MIN, isAgentKind, isAgyEffort, isAnswerStyle, isCodexEffort, isEffortLevel, isLongPasteMode, isModelValue, isOptionalSkill, isProfileLevel, isProfilePromptMode, isProfileSendMode, isSubagentDeliveryMode, isValidLimitWindowKey, normalizeDiscordGameEntry, normalizeDiscordProjectEntry, PROFILE_ID_RE, PROFILE_NAME_MAX, PROFILES_MAX, providerModelProfileId, type AgentKind, type AgentRole, type AgyEffort, type BoardSettings, type CodexEffort, type EffortLevel, type LimitsWindowMap, type ModelProfile } from './api.js';
 import { rolesFromRaw } from './roles.js';
 import { validStorageDirInput } from './homeguard.js';
 import { setStartAtTimeZoneReader, validTimeZone } from './startat.js';
@@ -51,6 +51,12 @@ export function readSettingsRaw(file: string): Record<string, unknown> {
 
 function idleSleepMinutesOf(v: unknown): number {
   return typeof v === 'number' && Number.isInteger(v) && v >= IDLE_SLEEP_MINUTES_MIN && v <= IDLE_SLEEP_MINUTES_MAX ? v : IDLE_SLEEP_MINUTES_DEFAULT;
+}
+
+function longPasteThresholdOf(v: unknown): number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= LONG_PASTE_THRESHOLD_MIN && v <= LONG_PASTE_THRESHOLD_MAX
+    ? v
+    : DEFAULT_LONG_PASTE_THRESHOLD;
 }
 
 function stringListOf(v: unknown, normalize: (item: unknown) => string | null): string[] {
@@ -156,6 +162,10 @@ export function settingsFromRaw(raw: Record<string, unknown>): BoardSettings {
     idle_sleep_minutes: idleSleepMinutesOf(raw.idle_sleep_minutes),
     // off unless switched on (T-148): the drafts stay on their own board
     draft_sync: raw.draft_sync === true,
+    // on unless switched off (T-406): long pasted text in chat turns into a TXT attachment with an indivisible placeholder
+    long_paste_file: raw.long_paste_file !== false,
+    long_paste_threshold: longPasteThresholdOf(raw.long_paste_threshold),
+    long_paste_mode: isLongPasteMode(raw.long_paste_mode) ? raw.long_paste_mode : DEFAULT_LONG_PASTE_MODE,
     // off unless switched on (T-200): a new chat opens in the open project, as before
     chat_loose: raw.chat_loose === true,
     // on unless switched off (T-201): only `false` stops Claude's messages to the phone

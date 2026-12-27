@@ -6,7 +6,7 @@
  * The model list of «Названия и связи задач» comes from GET /api/models — Claude Code's own list, kept by the server;
  * Codex's (T-229) from GET /api/codex/models.
  */
-import { AGENT_KINDS, EFFORT_LEVELS, OPTIONAL_SKILLS, clampEffort, isAgentKind, isAnswerStyle, isLaunchAgentSetting, isValidLimitWindowKey, type AgentKind, type AgyEffort, type AnswerStyle, type CodexEffort, type EffortLevel, type LaunchAgentSetting, type LimitsWindowMap, type ModelOption, type OptionalSkillName, type SettingsResponse, type SettingsUpdate } from '@shared/api';
+import { AGENT_KINDS, EFFORT_LEVELS, OPTIONAL_SKILLS, clampEffort, isAgentKind, isAnswerStyle, isLaunchAgentSetting, isLongPasteMode, isValidLimitWindowKey, type AgentKind, type AgyEffort, type AnswerStyle, type CodexEffort, type EffortLevel, type LaunchAgentSetting, type LimitsWindowMap, type LongPasteMode, type ModelOption, type OptionalSkillName, type SettingsResponse, type SettingsUpdate } from '@shared/api';
 import { ApiError, rest } from './api';
 import { validTimeZone } from '@shared/startat';
 import { linkAgentOf } from './lib/agent';
@@ -371,6 +371,30 @@ export function noDraftSync(s: SettingsResponse): boolean {
   return typeof s.settings.draft_sync !== 'boolean';
 }
 
+/** «Длинная вставка файлом» (T-406): turn long text pastes into TXT attachments with indivisible `[Файл N]` placeholders. */
+export function setLongPasteFile(on: boolean): void {
+  choose({ long_paste_file: on });
+}
+
+/** Character threshold above which pasted text in chat turns into a TXT file (T-406). */
+export function setLongPasteThreshold(chars: number): void {
+  choose({ long_paste_threshold: chars });
+}
+
+/** Delivery mode for pasted TXT attachments (T-406): `'file'` (saved TXT path) or `'inline'` (original text in prompt). */
+export function setLongPasteMode(mode: LongPasteMode): void {
+  choose({ long_paste_mode: mode });
+}
+
+/** A server from before T-406: its settings have no `long_paste_file` (composer stays plain paste and settings show old server). */
+export function noLongPaste(s: SettingsResponse): boolean {
+  return (
+    typeof s.settings.long_paste_file !== 'boolean' ||
+    typeof s.settings.long_paste_threshold !== 'number' ||
+    !isLongPasteMode(s.settings.long_paste_mode)
+  );
+}
+
 /**
  * «Ctrl+Q и «+» открывают чат» (T-200, T-214): on — «Без проекта», a chat that belongs to no project, and Ctrl+W opens one
  * in the project; off — the other way round. Applies to the next chat.
@@ -526,6 +550,7 @@ function whatFailed(u: SettingsUpdate): string {
   if ('discord_presence' in u || 'discord_app_id' in u || 'discord_project_whitelist' in u || 'discord_games_extra' in u || 'discord_games_ignore' in u)
     return 'Настройка статуса Discord не сохранена';
   if ('draft_sync' in u) return 'Черновик на всех устройствах не сохранён';
+  if ('long_paste_file' in u || 'long_paste_threshold' in u || 'long_paste_mode' in u) return 'Настройка длинной вставки не сохранена';
   if ('chat_loose' in u) return 'Чат по Ctrl+Q не сохранён';
   if ('claude_notify' in u) return 'Сообщения на телефон не сохранены';
   return 'Глубина размышлений сессий не сохранена';

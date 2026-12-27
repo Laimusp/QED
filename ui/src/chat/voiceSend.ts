@@ -6,12 +6,13 @@
  * session. On any failure or unsafe state (ended/crashed session, `needs_input`, multi-step question, changed `ask`,
  * picture read failure), text and pictures are restored to the session's draft without losing edits typed meanwhile.
  */
-import type { ChatItem, ChatUploadFile } from '@shared/api';
+import type { ChatItem, ChatPasteInput, ChatUploadFile, DraftPaste } from '@shared/api';
 import { blockBoardReload } from '../boardreload';
 import { addToast, getState, isLive, subscribe } from '../store';
 import { joinWords } from '../voice/audio';
 import type { VoiceThen } from '../voice/jobs';
 import { answerAsk, sendMessage, sessionLabel, sessionSendRefusal } from './actions';
+import { mergePutBackWithPastes } from './pastes';
 import { profileDrafts } from './profileDraft';
 import { stashes } from './stash';
 import { chatHub, drafts } from './store';
@@ -28,6 +29,7 @@ export interface LastSentEntry {
   text: string;
   files: File[];
   shots?: Array<{ file: File; kind: 'image' | 'file' }>;
+  pastes?: DraftPaste[];
 }
 
 /** Waiting question or plan snapshot captured when ↑ / «Повторить» was pressed or read from the session's chat. */
@@ -43,7 +45,8 @@ export type VoiceAskDecision =
 
 export interface VoiceSendDeps<S extends ComposerShot = ComposerShot> {
   getDraft(sid: string): string;
-  setDraft(sid: string, text: string): void;
+  setDraft(sid: string, text: string, pastes?: readonly DraftPaste[]): void;
+  getPastes?(sid: string): readonly DraftPaste[];
   markUserEdited(sid: string): void;
   markStarted(sid: string): void;
   getShots(sid: string): readonly S[];
@@ -51,7 +54,7 @@ export interface VoiceSendDeps<S extends ComposerShot = ComposerShot> {
   toBase64(file: Blob): Promise<string>;
   revokeUrl(url: string): void;
   setLastSent(sid: string, entry: LastSentEntry): void;
-  popStash(sid: string): { text: string; shots: readonly S[] } | undefined;
+  popStash(sid: string): { text: string; shots: readonly S[]; pastes?: readonly DraftPaste[] } | undefined;
   /** Latest known chat for `sid` (open or parked); undefined if never loaded or evicted from parked. */
   peekChat(sid: string): { items: readonly ChatItem[] } | undefined;
   /** Why `sid` cannot take input now; null — ready. */
@@ -59,7 +62,7 @@ export interface VoiceSendDeps<S extends ComposerShot = ComposerShot> {
   /** Human-readable name of `sid` for notices. */
   who(sid: string): string;
   toast(level: 'info' | 'warn' | 'error', message: string): void;
-  sendMessage(sid: string, text: string, pictures: readonly string[], files?: readonly ChatUploadFile[]): Promise<boolean>;
+  sendMessage(sid: string, text: string, pictures: readonly string[], files?: readonly ChatUploadFile[], pastes?: readonly ChatPasteInput[]): Promise<boolean>;
   rejectPlan(sid: string, ask: string, feedback: string): Promise<boolean>;
   answerQuestion(sid: string, ask: string, answers: Record<string, string>): Promise<boolean>;
 }
@@ -153,7 +156,7 @@ blockBoardReload(() => {
   for (const sess of s.sessions) live.add(sess.session_id);
   for (const sess of s.away) live.add(sess.session_id);
   for (const id of s.childSessions.keys()) live.add(id);
-  return [...shotDrafts.keys()].some((id) => live.has(id)) || stashes.hasShots(live);
+  return [...shotDrafts.keys()].some((id) => live.has(id)) || stashes.hasShots(live) || drafts.hasLargePastes(live);
 });
 
 drafts.onForget(clearComposerSession);
@@ -269,11 +272,14 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
     return;
   }
 
-  const putBack = (t: string, shots: readonly S[] = []) => {
-    if (t) {
-      const next = mergePutBackText(t, d.getDraft(sid));
+  const putBack = (t: string, shots: readonly S[] = [], pastes: readonly DraftPaste[] = []) => {
+    if (t || pastes.length) {
+      const curPastes = d.getPastes?.(sid) ?? [];
+      const merged = pastes.length || curPastes.length
+        ? mergePutBackWithPastes(t, pastes, d.getDraft(sid), curPastes)
+        : { text: mergePutBackText(t, d.getDraft(sid)), pastes: [] as DraftPaste[] };
       d.markUserEdited(sid);
-      d.setDraft(sid, next);
+      d.setDraft(sid, merged.text, merged.pastes);
     }
     if (shots.length) {
       d.setShots(sid, [...shots, ...d.getShots(sid)]);
@@ -285,9 +291,9 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
     if (!ignoreExistingShots && d.getShots(sid).length > 0) return;
     const back = d.popStash(sid);
     if (!back) return;
-    if (back.text) {
+    if (back.text || back.pastes?.length) {
       d.markUserEdited(sid);
-      d.setDraft(sid, back.text);
+      d.setDraft(sid, back.text, back.pastes ?? []);
     }
     if (back.shots.length) {
       d.setShots(sid, [...back.shots, ...d.getShots(sid)]);
@@ -321,8 +327,9 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
   }
 
   const sent = [...d.getShots(sid)];
+  const sentPastes = [...(d.getPastes?.(sid) ?? [])];
   d.markUserEdited(sid);
-  d.setDraft(sid, '');
+  d.setDraft(sid, '', []);
   if (sent.length) d.setShots(sid, []);
 
   const imageShots = sent.filter((s) => s.kind !== 'file');
@@ -339,14 +346,19 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
       })),
     );
   } catch {
-    putBack(text, sent);
+    putBack(text, sent, sentPastes);
     d.toast('error', `${d.who(sid)}: вложение не прочиталось — сообщение сохранено в черновике`);
     return;
   }
 
-  const ok = uploadFiles.length ? await d.sendMessage(sid, text, pictures, uploadFiles) : await d.sendMessage(sid, text, pictures);
+  const pasteInputs: ChatPasteInput[] = sentPastes.map((p) => ({ token: p.token, name: p.name, text: p.text }));
+  const ok = pasteInputs.length
+    ? await d.sendMessage(sid, text, pictures, uploadFiles.length ? uploadFiles : undefined, pasteInputs)
+    : uploadFiles.length
+      ? await d.sendMessage(sid, text, pictures, uploadFiles)
+      : await d.sendMessage(sid, text, pictures);
   if (!ok) {
-    putBack(text, sent);
+    putBack(text, sent, sentPastes);
     return;
   }
 
@@ -355,6 +367,7 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
     text,
     files: sent.map((s) => s.file),
     ...(fileShots.length ? { shots: sent.map((s) => ({ file: s.file, kind: s.kind === 'file' ? 'file' : 'image' })) } : {}),
+    ...(sentPastes.length ? { pastes: sentPastes } : {}),
   });
   for (const s of sent) d.revokeUrl(s.url);
   restoreStash(false);
@@ -377,10 +390,11 @@ export async function handleChatVoiceKeep(
   try {
     await deliverVoiceOutOfField<ComposerShot>(sid, words, then, ctx.startAsk, {
       getDraft: (id) => drafts.text(id),
-      setDraft: (id, text) => {
-        drafts.edit(id, text);
+      setDraft: (id, text, pastes) => {
+        drafts.edit(id, text, pastes);
         notifyComposerDraft(id);
       },
+      getPastes: (id) => drafts.pastes(id),
       markUserEdited: (id) => profileDrafts.userEdited(id),
       markStarted: (id) => profileDrafts.markStarted(id),
       getShots: (id) => getShotDrafts(id),
@@ -390,13 +404,19 @@ export async function handleChatVoiceKeep(
       setLastSent: (id, entry) => setLastSent(id, entry),
       popStash: (id) => {
         const back = stashes.pop(id);
-        return back ? { text: back.text, shots: back.shots as readonly ComposerShot[] } : undefined;
+        return back ? { text: back.text, shots: back.shots as readonly ComposerShot[], pastes: back.pastes } : undefined;
       },
       peekChat: (id) => chatHub.peek(id),
       refusal: (id) => sessionSendRefusal(id),
       who: (id) => sessionLabel(id, ctx.startLabel),
       toast: (level, message) => addToast(level, message),
-      sendMessage: (id, text, pictures, files) => sendMessage(id, text, pictures, { awaitDelivery: true, fallbackLabel: ctx.startLabel, ...(files?.length ? { files } : {}) }),
+      sendMessage: (id, text, pictures, files, pastes) =>
+        sendMessage(id, text, pictures, {
+          awaitDelivery: true,
+          fallbackLabel: ctx.startLabel,
+          ...(files?.length ? { files } : {}),
+          ...(pastes?.length ? { pastes } : {}),
+        }),
       rejectPlan: (id, ask, feedback) => answerAsk(id, { ask, approve: false, feedback }, 'план не возвращён', ctx.startLabel),
       answerQuestion: (id, ask, answers) => answerAsk(id, { ask, answers }, 'ответ не отправлен', ctx.startLabel),
     });

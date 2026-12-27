@@ -558,6 +558,16 @@
 .cu.local:not(.failed) :is(.cu-bubble, .cu-cmd, .cu-thumbs, .cu-files) {
   opacity: 0.55;
 }
+/* files attached by the person to a user message (T-406): compact viewer cards aligned with the right-hand bubble */
+.cu-files {
+  max-width: min(85%, 40em);
+  display: flex;
+  justify-content: flex-end;
+}
+.cu-files > .cf-row {
+  margin-top: 4px;
+  justify-content: flex-end;
+}
 .cu-more {
   margin: -4px 0;
 }
@@ -2149,6 +2159,126 @@ button.ct-row:hover .ct-title,
   color: var(--fg-1);
   font-size: var(--fs-13);
 }
+/* pasted long-text TXT cards above the chat field (T-406): same 56 px height and corner «×» as .cmp-shot */
+.cmp-pastes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px 0;
+}
+.cmp-shots + .cmp-pastes {
+  padding-top: 8px;
+}
+.cmp-paste {
+  position: relative;
+  flex: none;
+  height: 56px;
+  min-width: 152px;
+  max-width: min(100%, 248px);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-1);
+  transition: box-shadow var(--t-fast) var(--ease);
+}
+.cmp-paste:hover {
+  box-shadow: var(--raise-hover);
+}
+.cmp-paste:hover .cmp-shot-x,
+.cmp-paste .cmp-shot-x:focus-visible,
+.cmp-pastes.touch .cmp-shot-x {
+  opacity: 1;
+}
+.cmp-paste-open {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+  padding: 6px 12px 6px 8px;
+  border: 0;
+  border-radius: calc(var(--r-md) - 1px);
+  background: transparent;
+  color: var(--fg-0);
+  text-align: left;
+  cursor: pointer;
+}
+.cmp-paste-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.cmp-paste-face {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-sm);
+  background: var(--fill-1);
+  color: var(--kind-read);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.cmp-paste-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.cmp-paste-title {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  font-size: var(--fs-13);
+  font-weight: var(--fw-chat-label);
+  line-height: var(--lh-tight);
+}
+.cmp-paste-tok {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cmp-paste-ext {
+  flex: none;
+  margin-left: 4px;
+  color: var(--fg-2);
+  font-weight: var(--fw-chat);
+}
+.cmp-paste-meta {
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+  line-height: var(--lh-tight);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cmp-paste:hover .cmp-paste-meta {
+  color: var(--fg-1);
+}
+/* pre-send pasted TXT preview inside FileViewer modal dialog */
+.cmp-paste-viewer {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 16px 20px;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.cmp-paste-pre {
+  margin: 0;
+  padding: 16px 20px;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat-code);
+  color: var(--fg-0);
+  font-family: var(--mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 /* stashed draft (T-285, ui/design/chat-stash.md): quiet strip at the top of the composer card; concentric radius r-sm (16 - 8) */
 .cmp-stash {
   display: flex;
@@ -3724,6 +3854,13 @@ button.ct-row:hover .ct-title,
 .chat.phone .cf {
   flex: 1 1 100%;
   max-width: 100%;
+}
+.chat.phone .cu-files {
+  width: 100%;
+  max-width: 100%;
+}
+.chat.phone .cu-files > .cf-row {
+  width: 100%;
 }
 .chat.phone .cq-choice,
 .chat.phone .cq-actions-lite .btn,

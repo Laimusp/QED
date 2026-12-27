@@ -39,6 +39,9 @@ const BASE_SETTINGS: BoardSettings = {
   draft_sync: true,
   chat_loose: false,
   claude_notify: true,
+  long_paste_file: true,
+  long_paste_threshold: 1024,
+  long_paste_mode: 'file',
   answer_style: 'adhd',
   chat_agent: 'claude',
   task_agent: null,
@@ -316,5 +319,23 @@ describe('settings live search (T-385)', () => {
     expect(generic[0]?.key).not.toBe('shutdown');
     const explicit = searchSettings(index, 'выключить');
     expect(explicit[0]?.key).toBe('shutdown');
+  });
+
+  it('T-406: indexes long-paste settings and marks sub-controls inactive when master switch is off', () => {
+    const onIndex = buildSettingsSearchIndex(makeCtx());
+    expect(searchSettings(onIndex, 'длинная вставка')[0]).toMatchObject({ key: 'longPasteFile', themeId: 'chats' });
+    expect(searchSettings(onIndex, 'порог длины')[0]).toMatchObject({ key: 'longPasteThreshold', themeId: 'chats' });
+    expect(searchSettings(onIndex, 'заглушка')[0]?.themeId).toBe('chats');
+
+    const offSettings: SettingsResponse = {
+      settings: { ...BASE_SETTINGS, long_paste_file: false },
+      inherited_effort: 'high',
+      link_inherited: { model: 'opus', effort: 'medium' },
+    };
+    const offIndex = buildSettingsSearchIndex(makeCtx({ settings: offSettings }));
+    expect(searchSettings(offIndex, 'порог длины')[0]).toMatchObject({
+      key: 'longPasteThreshold',
+      parentKey: 'longPasteFile',
+    });
   });
 });

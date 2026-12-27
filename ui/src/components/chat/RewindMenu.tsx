@@ -10,7 +10,7 @@
  * outside closes it. The keys are the page's while it is open: the field keeps its focus.
  */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { AGENT_CAPS, type ChatItem } from '@shared/api';
+import { AGENT_CAPS, type ChatItem, type DraftPaste } from '@shared/api';
 import { IcSpinner } from '../../icons2';
 import { agentProgram } from '../../lib/agent';
 import { clock } from '../../lib/time';
@@ -29,7 +29,7 @@ export function RewindMenu({
   start?: ChatItem | null;
   available: boolean;
   onClose: () => void;
-  onDone: (text: string) => void;
+  onDone: (text: string, pastes?: DraftPaste[]) => void;
 }) {
   const { actions, agent } = useChatEnv();
   const who = useAgentWho();
@@ -63,7 +63,7 @@ export function RewindMenu({
     setBusy(withFiles ? 'files' : 'talk');
     const r = await actions.rewind(target.id, withFiles);
     setBusy(null);
-    if (r) onDone(r.text);
+    if (r) onDone(r.text, r.pastes);
     else onClose();
   };
 

@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { ChatItem, ChatUserItem } from '../../shared/api.js';
+import type { ChatFile, ChatItem, ChatUserItem } from '../../shared/api.js';
 import { qedHome } from '../../shared/settings.js';
 import { QED_DIR, SESSIONS_DIR, writeFileAtomic } from '../../shared/store.js';
 import { messageKey } from './input.js';
@@ -153,12 +153,26 @@ const CACHE_MAX = 500;
 /** Maximum DP matrix size per identical `sentKey` group before falling back to greedy matching. */
 const DP_MAX_CELLS = 10_000;
 
+/** Saved user-attached file (e.g. pasted TXT file, T-406) kept alongside a message's original text. */
+export interface StoredUserFile extends ChatFile {
+  /** Canonical realpath recorded when saved; re-verified on serve to defeat TOCTOU swaps. */
+  realPath: string;
+  /** Original placeholder token in `original` (e.g. `[Файл 1]`), used to restore attachments on rewind. */
+  token?: string;
+}
+
 export interface OriginalMessageRecord {
   id: string;
   sentKey: string;
   original: string;
   at: string;
   file?: string;
+  files?: StoredUserFile[];
+}
+
+export interface ResolvedUserDisplay {
+  text: string;
+  files?: ChatFile[];
 }
 
 export function originalsDir(boardDir: string = qedHome()): string {
@@ -182,14 +196,22 @@ export class MessageOriginals {
     return path.join(this.dir, `${safeSessionName(session)}.jsonl`);
   }
 
-  /** Appends a transformed message's original text to the session's sidecar file and returns the record. */
-  record(session: string, sentText: string, original: string, at: string = new Date().toISOString(), file?: string): OriginalMessageRecord {
+  /** Appends a transformed message's original text (and optional saved user files) to the session's sidecar file. */
+  record(
+    session: string,
+    sentText: string,
+    original: string,
+    at: string = new Date().toISOString(),
+    file?: string,
+    files?: readonly StoredUserFile[],
+  ): OriginalMessageRecord {
     const rec: OriginalMessageRecord = {
       id: randomBytes(6).toString('hex'),
       sentKey: messageKey(sentText),
       original,
       at,
       ...(file ? { file } : {}),
+      ...(files?.length ? { files: files.map((f) => ({ ...f })) } : {}),
     };
     const list = this.load(session);
     const next = [...list, rec];
@@ -272,10 +294,46 @@ export class MessageOriginals {
 
   /**
    * Matches `ChatUserItem`s of `session` (oldest first) 1-to-1 against stored original records and returns a map
+   * `item.id → { text, files? }` for items whose text was transformed or carried pasted TXT attachments.
+   */
+  resolveUserDisplay(session: string, items: readonly ChatItem[]): Map<string, ResolvedUserDisplay> {
+    const out = new Map<string, ResolvedUserDisplay>();
+    const matched = this.matchUserRecords(session, items);
+    for (const [id, rec] of matched) {
+      const files = rec.files?.length ? rec.files.map(({ path: p, name, size, kind }) => ({ path: p, name, size, kind })) : undefined;
+      out.set(id, { text: rec.original, ...(files ? { files } : {}) });
+    }
+    return out;
+  }
+
+  /**
+   * Matches `ChatUserItem`s of `session` (oldest first) 1-to-1 against stored original records and returns a map
    * `item.id → originalText` for items whose text was transformed.
    */
   resolveItems(session: string, items: readonly ChatItem[]): Map<string, string> {
     const out = new Map<string, string>();
+    for (const [id, rec] of this.matchUserRecords(session, items)) out.set(id, rec.original);
+    return out;
+  }
+
+  /** Looks up stored user-attached file metadata (including canonical `realPath`) by `(session, filePath)`. */
+  findUserFile(session: string, filePath: string): StoredUserFile | undefined {
+    const records = this.load(session);
+    for (let i = records.length - 1; i >= 0; i--) {
+      const f = records[i]!.files?.find((x) => x.path === filePath);
+      if (f) return f;
+    }
+    return undefined;
+  }
+
+  /** Returns stored user-attached files bound to a specific journal `ChatUserItem` (used to restore pastes on rewind). */
+  filesForItem(session: string, items: readonly ChatItem[], itemId: string): StoredUserFile[] | undefined {
+    const rec = this.matchUserRecords(session, items).get(itemId);
+    return rec?.files?.length ? rec.files.map((f) => ({ ...f })) : undefined;
+  }
+
+  private matchUserRecords(session: string, items: readonly ChatItem[]): Map<string, OriginalMessageRecord> {
+    const out = new Map<string, OriginalMessageRecord>();
     const records = this.load(session);
     if (!records.length) return out;
     const byKey = new Map<string, OriginalMessageRecord[]>();
@@ -325,7 +383,15 @@ export class MessageOriginals {
       try {
         const v = JSON.parse(line) as Partial<OriginalMessageRecord>;
         if (typeof v.id === 'string' && typeof v.sentKey === 'string' && typeof v.original === 'string' && typeof v.at === 'string') {
-          out.push({ id: v.id, sentKey: v.sentKey, original: v.original, at: v.at, ...(typeof v.file === 'string' ? { file: v.file } : {}) });
+          const files = parseStoredUserFiles(v.files);
+          out.push({
+            id: v.id,
+            sentKey: v.sentKey,
+            original: v.original,
+            at: v.at,
+            ...(typeof v.file === 'string' ? { file: v.file } : {}),
+            ...(files?.length ? { files } : {}),
+          });
         }
       } catch {
         /* skip a truncated/corrupt line */
@@ -345,12 +411,33 @@ export class MessageOriginals {
   }
 }
 
+function parseStoredUserFiles(raw: unknown): StoredUserFile[] | undefined {
+  if (!Array.isArray(raw) || !raw.length) return undefined;
+  const out: StoredUserFile[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const f = item as Partial<StoredUserFile>;
+    if (typeof f.path !== 'string' || typeof f.realPath !== 'string' || typeof f.name !== 'string' || typeof f.size !== 'number' || typeof f.kind !== 'string') {
+      continue;
+    }
+    out.push({
+      path: f.path,
+      realPath: f.realPath,
+      name: f.name,
+      size: f.size,
+      kind: f.kind,
+      ...(typeof f.token === 'string' && f.token ? { token: f.token } : {}),
+    });
+  }
+  return out.length ? out : undefined;
+}
+
 /**
  * Optimal order-preserving 1-to-1 matching between chronological `users` and `recs` sharing the same `sentKey`.
  * Maximizes matched pairs respecting `u.at >= r.at - ORIGINAL_CLOCK_SKEW_MS`, breaking ties by minimum total
  * timestamp distance so an earlier plain message or a rewound/orphaned record never steals a later transformed send.
  */
-function matchGroup(users: readonly ChatUserItem[], recs: readonly OriginalMessageRecord[], out: Map<string, string>): void {
+function matchGroup(users: readonly ChatUserItem[], recs: readonly OriginalMessageRecord[], out: Map<string, OriginalMessageRecord>): void {
   const n = users.length;
   const m = recs.length;
   if (!n || !m) return;
@@ -371,7 +458,7 @@ function matchGroup(users: readonly ChatUserItem[], recs: readonly OriginalMessa
     let j = 0;
     for (let i = 0; i < n && j < m; i++) {
       if (!compatible(i, j)) continue;
-      out.set(users[i]!.id, recs[j]!.original);
+      out.set(users[i]!.id, recs[j]!);
       j++;
     }
     return;
@@ -420,7 +507,7 @@ function matchGroup(users: readonly ChatUserItem[], recs: readonly OriginalMessa
   while (i < n && j < m) {
     const pick = choice[i * stride + j]!;
     if (pick === 2) {
-      out.set(users[i]!.id, recs[j]!.original);
+      out.set(users[i]!.id, recs[j]!);
       i++;
       j++;
     } else if (pick === 1) {

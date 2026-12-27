@@ -11,6 +11,7 @@ import {
   AGY_BOARD_SUBAGENT_DENY_REASON,
   BOARD_SUBAGENT_DEPTH_DENY_REASON,
   CHAT_HISTORY_MAX,
+  CHAT_PASTE_BYTES_MAX,
   CHAT_SEND_MAX,
   CLAUDE_BOARD_SUBAGENT_DENY_REASON,
   END_REASON_CHAT_CLOSED,
@@ -34,6 +35,7 @@ import {
   isCodexEffort,
   isDrivenAgent,
   isIdleAsleep,
+  isLongPasteMode,
   profileAgent,
   profileCodexEffort,
   profileLayoutSwitch,
@@ -53,6 +55,7 @@ import {
   type ChatFile,
   type ChatFileDbResponse,
   type ChatFileSaveResponse,
+  type ChatPasteInput,
   CHAT_DB_ROWS_MAX,
   chatFileEditable,
   type ChatRewindResponse,
@@ -64,12 +67,14 @@ import {
   type CreateTaskRequest,
   type CreateTaskResponse,
   type DeleteTaskResponse,
+  type DraftPaste,
   type ErrorResponse,
   type HealthResponse,
   type HookIngest,
   type LimitSleep,
   type LiveLimitsIngest,
   type LinkWaitResponse,
+  type LongPasteMode,
   type MergeWait,
   type NotifyRequest,
   type NotifyResponse,
@@ -176,7 +181,8 @@ import { AttachmentStore, MCP_ATTACH_FILE_TOOL, isAllowedUserUploadPath, verifyS
 import { readDb } from './chat/sqlite.js';
 import { ChatImages, decodeImages, imageExt } from './chat/images.js';
 import { ChatUploads, appendAttachedFiles, chatUploadsRoot, chatUploadsSessionDir, decodeUploadFiles, type DecodedUploadFile } from './chat/uploads.js';
-import { ChatMessageFiles, MessageOriginals, fileReferencePrompt, isChatCommand, messageFilesRoot, ruToEnLayout } from './chat/delivery.js';
+import { ChatMessageFiles, MessageOriginals, fileReferencePrompt, isChatCommand, messageFilesRoot, ruToEnLayout, type StoredUserFile } from './chat/delivery.js';
+import { ChatPasteFiles, PASTES_SUBDIR, decodePastes, expandPastePlaceholders, pasteFilesRoot, pasteFilesSessionDir, safePasteSessionName, type SavedPasteFile } from './chat/pastes.js';
 import { ChatInput, SEND_NOT_LIVE, SEND_WINDOW_OPEN, pasteText, type ChatDeliveryOutcome, type Pictures } from './chat/input.js';
 import { isKeptSubagent, SubagentManager, type KeptSubagent } from './subagent.js';
 import { canAutoAllowReadOnlyClaudePermission, isReadOnlyClaudeTool } from './readonly-policy.js';
@@ -407,9 +413,9 @@ export interface App {
   off(event: 'pty-restart', listener: (id: string) => void): this;
   emit(event: 'pty-restart', id: string): boolean;
   /** a board changed the draft of `session` (T-148, `setDraft`): every WS listener tells its other boards; `from` — the sender */
-  on(event: 'draft', listener: (session: string, text: string, from: unknown) => void): this;
-  off(event: 'draft', listener: (session: string, text: string, from: unknown) => void): this;
-  emit(event: 'draft', session: string, text: string, from: unknown): boolean;
+  on(event: 'draft', listener: (session: string, text: string, from: unknown, pastes?: readonly DraftPaste[]) => void): this;
+  off(event: 'draft', listener: (session: string, text: string, from: unknown, pastes?: readonly DraftPaste[]) => void): this;
+  emit(event: 'draft', session: string, text: string, from: unknown, pastes?: readonly DraftPaste[]): boolean;
 }
 
 /** The phone's notice of the sleep at the limit (T-101): its wake-up replaces it. */
@@ -746,6 +752,8 @@ export class App extends EventEmitter {
   readonly originals: MessageOriginals;
   /** temporary files for profile file-mode outgoing messages inside `<cwd>/.qed/sessions/messages/` (T-328) */
   readonly messageFiles: ChatMessageFiles;
+  /** temporary files for long pasted texts inside `<cwd>/.qed/sessions/pastes/` (T-406) */
+  readonly pasteFiles: ChatPasteFiles;
   /** persisted server-verified explicit `attach_file` grants per session (T-350) */
   readonly attachments: AttachmentStore;
   /** live-subagent «Ревью» (T-395) */
@@ -1035,6 +1043,7 @@ export class App extends EventEmitter {
     });
     this.originals = new MessageOriginals(path.dirname(this.settingsFile), this.log);
     this.messageFiles = new ChatMessageFiles(undefined, this.log);
+    this.pasteFiles = new ChatPasteFiles(undefined, this.log);
     this.attachments = new AttachmentStore(this.settingsFile, this.log);
     const journal = opts.createJournal ?? createJournalChat;
     // a session of a driven agent (T-229, T-249): its chat is told by its driver, not by a journal of Claude Code
@@ -1042,7 +1051,7 @@ export class App extends EventEmitter {
       createJournal: (o) => this.agents.chatFor(o, (id) => this.sessionInfoForChat(id)) ?? journal(o),
       log: this.log,
       onLiveAgentBind: (parent, childId, toolUse) => this.subagents.onAgentBound(parent, childId, toolUse),
-      resolveUserItems: (session, items) => this.originals.resolveItems(session, items),
+      resolveUserDisplay: (session, items) => this.originals.resolveUserDisplay(session, items),
       resolveOriginalText: (session, raw, atIso) => this.resolveOriginalText(session, raw, atIso),
       resolveToolFiles: (session, item) => this.attachments.resolveForToolItem(session, item),
     });
@@ -1283,10 +1292,11 @@ export class App extends EventEmitter {
    * (session, text, from): each WS listener sends it to its clients but `from`. Off, a session the server does not know,
    * a text too long or the same — nothing. True when taken.
    */
-  setDraft(session: string, text: string, from: unknown): boolean {
+  setDraft(session: string, text: string, from: unknown, pastes?: readonly DraftPaste[]): boolean {
     const id = this.sessions.resolve(session);
-    if (!this.sessions.get(id) || !this.drafts.set(id, text)) return false;
-    this.emit('draft', id, text, from);
+    const list = pastes?.length ? pastes : [];
+    if (!this.sessions.get(id) || !this.drafts.set(id, text, list)) return false;
+    this.emit('draft', id, text, from, list.length ? list : undefined);
     return true;
   }
 
@@ -4486,35 +4496,79 @@ export class App extends EventEmitter {
   }
 
   /**
-   * Applies the active profile's outgoing message transforms (T-328: layout switch and/or file delivery) and records
-   * the original text in `this.originals` before handing the message to the agent. Plain profiles, empty texts and
-   * chat commands (`/…`, `!…`) pass through unchanged.
+   * Applies long-paste expansion (T-406) and the active profile's outgoing message transforms (T-328: layout switch
+   * and/or file delivery), recording the compact original text (and any saved TXT files) in `this.originals` before
+   * handing the message to the agent. Plain profiles without pastes, empty texts and chat commands pass through unchanged.
    */
   async prepareOutgoing(
     owner: string,
     info: SessionInfo | undefined,
     originalText: string,
+    pastes: readonly ChatPasteInput[] = [],
+    opts: { pasteMode?: LongPasteMode; maxChars?: number } = {},
   ): Promise<{ text: string; rollback: () => Promise<void> }> {
     const noop = { text: originalText, rollback: async () => {} };
-    if (!originalText.trim() || isChatCommand(originalText) || isCodexQuestionReplyText(originalText)) return noop;
+    const hasPastes = pastes.length > 0;
+    if (!hasPastes && (!originalText.trim() || isChatCommand(originalText) || isCodexQuestionReplyText(originalText))) return noop;
     const prof = this.activeProfileOf(info);
-    if (!prof) return noop;
-    const layout = profileLayoutSwitch(prof);
-    const viaFile = profileSendMode(prof) === 'file';
-    if (!layout && !viaFile) return noop;
-    const body = layout ? ruToEnLayout(originalText) : originalText;
+    const layout = !!prof && profileLayoutSwitch(prof);
+    const viaFile = !!prof && profileSendMode(prof) === 'file';
+    if (!hasPastes && !layout && !viaFile) return noop;
+
+    let savedPastes: SavedPasteFile[] = [];
+    const writtenPastePaths: string[] = [];
+    let body = originalText;
+    let displayOriginal = originalText;
+    const mode: LongPasteMode = opts.pasteMode ?? readSettings(this.settingsFile).long_paste_mode;
+
+    if (hasPastes) {
+      // Ensure every supplied paste has a placeholder in the message (append missing tokens cleanly for API callers).
+      for (const p of pastes) {
+        if (!displayOriginal.includes(p.token)) {
+          displayOriginal = displayOriginal.trim() ? `${displayOriginal}\n${p.token}` : p.token;
+        }
+      }
+      try {
+        savedPastes = await this.pasteFiles.save(info?.cwd ?? '', owner, pastes, { layoutSwitch: layout });
+      } catch (e) {
+        throw new Error(`текстовая вставка не сохранена в файл: ${(e as Error).message}`);
+      }
+      for (const s of savedPastes) writtenPastePaths.push(...s.writtenPaths);
+      const replacements = new Map<string, string>();
+      for (const s of savedPastes) {
+        if (mode === 'file') {
+          replacements.set(s.token, `\`${s.agentPath}\``);
+        } else {
+          replacements.set(s.token, layout ? ruToEnLayout(s.text) : s.text);
+        }
+      }
+      body = expandPastePlaceholders(displayOriginal, replacements, layout ? ruToEnLayout : undefined);
+      const maxChars = opts.maxChars ?? (info?.parent_session ? SUBAGENT_PROMPT_MAX : CHAT_SEND_MAX);
+      if (mode === 'inline' && !viaFile && body.length > maxChars) {
+        await this.pasteFiles.remove(writtenPastePaths);
+        throw new ChatRefusal(
+          400,
+          `сообщение с развёрнутыми вставками длиннее ${groupDigits(maxChars)} символов — сократи текст или переключи отправку длинной вставки на «Файлом» в настройках`,
+        );
+      }
+    } else {
+      body = layout ? ruToEnLayout(originalText) : originalText;
+    }
+
     let filePath: string | undefined;
     let sent = body;
     if (viaFile) {
       try {
         filePath = await this.messageFiles.save(info?.cwd ?? '', owner, body);
       } catch (e) {
+        await this.pasteFiles.remove(writtenPastePaths);
         throw new Error(`сообщение не сохранено во временный файл: ${(e as Error).message}`);
       }
       sent = fileReferencePrompt(filePath);
     }
-    if (sent === originalText) return noop;
-    const rec = this.originals.record(owner, sent, originalText, new Date().toISOString(), filePath);
+    const storedFiles: StoredUserFile[] = savedPastes.map((s) => s.viewerFile);
+    if (sent === displayOriginal && !storedFiles.length) return noop;
+    const rec = this.originals.record(owner, sent, displayOriginal, new Date().toISOString(), filePath, storedFiles);
     let rolledBack = false;
     return {
       text: sent,
@@ -4523,6 +4577,7 @@ export class App extends EventEmitter {
         rolledBack = true;
         this.originals.drop(owner, rec.id);
         if (filePath) await this.messageFiles.remove(filePath);
+        if (writtenPastePaths.length) await this.pasteFiles.remove(writtenPastePaths);
       },
     };
   }
@@ -5242,7 +5297,7 @@ export class App extends EventEmitter {
     if (this.pendingChatCloses.get(owner)?.exiting) throw new HttpError(409, { error: 'чат уже закрывается' });
     this.cancelChatClose(owner);
     const req = chatSendRequest(body, info.parent_session ? SUBAGENT_PROMPT_MAX : CHAT_SEND_MAX);
-    const directive = !info.parent_session && 'text' in req && !req.images.length && !req.files.length ? chatRestart(req.text) : null;
+    const directive = !info.parent_session && 'text' in req && !req.images.length && !req.files.length && !req.pastes.length ? chatRestart(req.text) : null;
     if (directive) {
       const restart = this.serverRestart;
       if (!restart || !this.pty.keepsSessions) throw new HttpError(409, { error: 'Перезапуск из чата недоступен: сервер не может сохранить живые сессии' });
@@ -5275,7 +5330,7 @@ export class App extends EventEmitter {
       const cur = this.sessions.get(owner);
       if (cur && isIdleAsleep(cur)) await this.wakeIdleSession(owner, { waitReady: true });
     }
-    if (!info.parent_session && 'text' in req && !req.images.length && !req.files.length && CLOSE_CHAT.test(req.text.trim())) {
+    if (!info.parent_session && 'text' in req && !req.images.length && !req.files.length && !req.pastes.length && CLOSE_CHAT.test(req.text.trim())) {
       const root = this.sessions.rootOf(owner);
       const target = /\bT-\d{3,}\b/i.exec(req.text)?.[0].toUpperCase() ?? info.task;
       if (root && target) {
@@ -5422,7 +5477,9 @@ export class App extends EventEmitter {
       }
       let out: { text: string; rollback: () => Promise<void> };
       try {
-        out = await this.prepareOutgoing(owner, curInfo, req.text);
+        out = await this.prepareOutgoing(owner, curInfo, req.text, req.pastes, {
+          ...(req.pasteMode ? { pasteMode: req.pasteMode } : {}),
+        });
       } catch (e) {
         await this.uploads.remove(savedUploadPaths);
         throw e;
@@ -5507,7 +5564,9 @@ export class App extends EventEmitter {
           }
           let out: { text: string; rollback: () => Promise<void> };
           try {
-            out = await this.prepareOutgoing(owner, curInfo, req.text);
+            out = await this.prepareOutgoing(owner, curInfo, req.text, req.pastes, {
+              ...(req.pasteMode ? { pasteMode: req.pasteMode } : {}),
+            });
           } catch (e) {
             await this.uploads.remove(savedUploadPaths);
             throw e;
@@ -5601,7 +5660,9 @@ export class App extends EventEmitter {
         }
         let out: { text: string; rollback: () => Promise<void> };
         try {
-          out = await this.prepareOutgoing(owner, info, req.text);
+          out = await this.prepareOutgoing(owner, info, req.text, req.pastes, {
+            ...(req.pasteMode ? { pasteMode: req.pasteMode } : {}),
+          });
         } catch (e) {
           await this.uploads.remove(savedUploadPaths);
           throw e;
@@ -5976,6 +6037,7 @@ export class App extends EventEmitter {
     if (!point) throw new HttpError(409, { error: this.chat.items(owner).some((i) => i.id === to) ? REWIND_NOT_HERE : REWIND_GONE });
     if (files && !point.person) throw new HttpError(400, { error: `откат: ${REWIND_FILES_CLAUDE}` });
     const backText = point.person ? (this.chat.displayUserText?.(owner, to, point.person.text) ?? point.person.text) : '';
+    const backPastes = point.person ? this.recoverRewindPastes(owner, this.chat.items(owner), [to]) : [];
     const file = this.chat.transcriptOf(owner);
     if (!file) throw new HttpError(409, { error: REWIND_GONE });
     const mark = rewindMark(file, point.cut, point.leaf);
@@ -6043,7 +6105,7 @@ export class App extends EventEmitter {
     // the line of the rewind reaches the chat now: the boards drop the items before the answer comes
     await this.chat.readNow(owner);
     this.log(`чат: разговор откачен${point.person ? ' до сообщения человека' : ' до ответа Claude'}${how === 'keys' ? ' клавишами' : ' новым запуском'}${filesBack ? ', файлы возвращены' : ''}`);
-    return { text: backText, files: filesBack };
+    return { text: backText, files: filesBack, ...(backPastes.length ? { pastes: backPastes } : {}) };
   }
 
   /**
@@ -6094,6 +6156,7 @@ export class App extends EventEmitter {
     const d = this.agents.of(info);
     if (!d?.has(owner)) throw new HttpError(409, { error: SEND_NOT_LIVE });
     let text = '';
+    let backPastes: DraftPaste[] = [];
     if (item.kind === 'user') {
       // when whole turns go together, `turnOf` groups the turn's messages so nothing typed is lost; item-level steer
       // messages return their own id from `turnOf` so earlier surviving messages are never merged in
@@ -6104,6 +6167,7 @@ export class App extends EventEmitter {
           .map((i) => this.chat.displayUserText?.(owner, i.id, i.text) ?? i.text)
           .filter(Boolean)
           .join('\n\n') || (this.chat.displayUserText?.(owner, item.id, item.text) ?? item.text);
+      backPastes = this.recoverRewindPastes?.(owner, items, gone.map((i) => i.id)) ?? [];
     }
     let back = false;
     let warning: string | undefined;
@@ -6118,7 +6182,7 @@ export class App extends EventEmitter {
     this.log(`чат: разговор ${name} откачен${item.kind === 'user' ? ' до сообщения человека' : ` до ответа ${name}`}${back ? ', файлы возвращены' : ''}`);
     // Sync the chat channel before replying so boards drop the rewound rows before text returns to the composer.
     await this.chat.readNow(owner);
-    return { text, files: back, ...(warning ? { warning } : {}) };
+    return { text, files: back, ...(backPastes.length ? { pastes: backPastes } : {}), ...(warning ? { warning } : {}) };
   }
 
   /** Upload directories belonging strictly to `owner` (own cwd, loose chats root if moved, fallback tmpdir, T-405). */
@@ -6132,8 +6196,58 @@ export class App extends EventEmitter {
     return dirs;
   }
 
-  /** Security context for validating or serving chat attachments for session `id` (T-350, T-405). */
-  attachSecurityContext(id: string, opts?: { allowUserUploads?: boolean }): AttachSecurityContext {
+  /** Per-session directories allowed strictly when serving user-attached paste files of `owner` (T-406). */
+  private userPasteDirsFor(owner: string, storedRealPath?: string): string[] {
+    const info = this.sessions.get(owner) ?? this.subagents.historicalSession(owner);
+    const dirs: string[] = [pasteFilesSessionDir('', owner)];
+    if (info?.cwd) dirs.push(pasteFilesSessionDir(info.cwd, owner));
+    dirs.push(pasteFilesSessionDir(this.looseRoot, owner));
+    // Handle a loose chat moved to a project (or vice versa): allow the recorded session paste folder only if its leaf matches `owner`.
+    if (storedRealPath) {
+      const folder = path.dirname(storedRealPath);
+      const parent = path.dirname(folder);
+      if (path.basename(folder) === safePasteSessionName(owner) && path.basename(parent) === PASTES_SUBDIR) {
+        dirs.push(folder);
+      }
+    }
+    return dirs;
+  }
+
+  /** Best-effort recovery of pasted TXT attachments when rewinding a user message whose files still exist on disk (T-406). */
+  private recoverRewindPastes(owner: string, items: readonly import('../shared/api.js').ChatItem[], itemIds: readonly string[]): DraftPaste[] {
+    if (!this.originals) return [];
+    const out: DraftPaste[] = [];
+    const seenTokens = new Set<string>();
+    for (const id of itemIds) {
+      const files = this.originals.filesForItem(owner, items, id);
+      if (!files?.length) continue;
+      for (const f of files) {
+        if (!f.token || seenTokens.has(f.token)) continue;
+        const check = verifyServingPath(
+          f.path,
+          this.attachSecurityContext(owner, { extraAllowedUserUploadDirs: this.userPasteDirsFor(owner, f.realPath) }),
+          f.realPath,
+        );
+        if (!check.ok) continue;
+        try {
+          const st = fs.statSync(check.realPath);
+          if (!st.isFile() || st.size > CHAT_PASTE_BYTES_MAX) continue;
+          const content = fs.readFileSync(check.realPath, 'utf8');
+          if (!content) continue;
+          const m = /\[Файл\s+(\d+)\]/i.exec(f.token);
+          const index = m ? Number(m[1]) : out.length + 1;
+          seenTokens.add(f.token);
+          out.push({ id: `rewind:${out.length + 1}`, index, token: f.token, name: f.name, text: content });
+        } catch {
+          /* skip unreadable file */
+        }
+      }
+    }
+    return out;
+  }
+
+  /** Security context for validating or serving chat attachments for session `id` (T-350, T-405, T-406). */
+  attachSecurityContext(id: string, opts?: { allowUserUploads?: boolean; extraAllowedUserUploadDirs?: readonly string[] }): AttachSecurityContext {
     const owner = this.sessions.resolve(id);
     const info = this.sessions.get(owner) ?? this.subagents.historicalSession(owner);
     const cwd = info?.cwd ?? '';
@@ -6144,10 +6258,13 @@ export class App extends EventEmitter {
       messageFilesRoot(''),
       chatUploadsRoot(''),
       chatUploadsRoot(this.looseRoot),
+      pasteFilesRoot(''),
+      pasteFilesRoot(this.looseRoot),
     ];
     if (cwd) {
       extraBlockedDirs.push(messageFilesRoot(cwd));
       extraBlockedDirs.push(chatUploadsRoot(cwd));
+      extraBlockedDirs.push(pasteFilesRoot(cwd));
     }
     const allowedScratchDirs: string[] = [];
     if (info && agentOf(info) === 'antigravity' && info.agy_session) {
@@ -6157,7 +6274,10 @@ export class App extends EventEmitter {
       }
       allowedScratchDirs.push(path.join(agyMainHome(), '.gemini', 'antigravity-cli', 'brain', info.agy_session, 'scratch'));
     }
-    const allowedUserUploadDirs = opts?.allowUserUploads ? this.userUploadDirsFor(owner) : [];
+    const allowedUserUploadDirs = [
+      ...(opts?.allowUserUploads ? this.userUploadDirsFor(owner) : []),
+      ...(opts?.extraAllowedUserUploadDirs ?? []),
+    ];
     return {
       cwd,
       settingsFile: this.settingsFile,
@@ -6169,10 +6289,10 @@ export class App extends EventEmitter {
   }
 
   /**
-   * `GET /api/sessions/:id/file?path=[&item=]` (T-206, T-221, T-350, T-405): a file the chat named, uploaded by the
-   * user in their message, explicitly attached via `SendUserFile` / `mcp__qed__attach_file`, or surfaced from an
-   * allowed finished child subagent result — no other path is reachable from here. Re-verifies symlink, TOCTOU and
-   * service-path protections on every request.
+   * `GET /api/sessions/:id/file?path=[&item=]` (T-206, T-221, T-350, T-405, T-406): a file the chat named, uploaded
+   * or pasted by the user in their message, explicitly attached via `SendUserFile` / `mcp__qed__attach_file`, or
+   * surfaced from an allowed finished child subagent result — no other path is reachable from here. Re-verifies
+   * symlink, TOCTOU and service-path protections on every request.
    */
   async chatFile(id: string, file: string, itemId?: string, opts?: { requireExists?: boolean }): Promise<ChatFile> {
     if (!file) throw new HttpError(400, { error: 'какой файл — нужен ?path=' });
@@ -6184,9 +6304,15 @@ export class App extends EventEmitter {
 
     let expectedRealPath: string | undefined;
     let secOwner = owner;
-    const allowUserUploads = hit.item.kind === 'user';
-    if (allowUserUploads) {
-      if (!isAllowedUserUploadPath(hit.file.path, this.userUploadDirsFor(owner))) {
+    let secOpts: { allowUserUploads?: boolean; extraAllowedUserUploadDirs?: readonly string[] } | undefined;
+    if (hit.item.kind === 'user') {
+      const stored = this.originals.findUserFile(owner, hit.file.path);
+      if (stored) {
+        expectedRealPath = stored.realPath;
+        secOpts = { extraAllowedUserUploadDirs: this.userPasteDirsFor(owner, stored.realPath) };
+      } else if (isAllowedUserUploadPath(hit.file.path, this.userUploadDirsFor(owner))) {
+        secOpts = { allowUserUploads: true };
+      } else {
         throw new HttpError(404, { error: 'этого файла в чате нет' });
       }
     } else if (hit.item.kind === 'tool' && hit.item.name === MCP_ATTACH_FILE_TOOL) {
@@ -6202,7 +6328,7 @@ export class App extends EventEmitter {
       secOwner = hit.item.agent;
     }
 
-    const check = verifyServingPath(hit.file.path, this.attachSecurityContext(secOwner, { allowUserUploads }), expectedRealPath);
+    const check = verifyServingPath(hit.file.path, this.attachSecurityContext(secOwner, secOpts), expectedRealPath);
     if (!check.ok) {
       if (check.kind === 'denied') throw new HttpError(404, { error: 'этого файла в чате нет' });
       if (opts?.requireExists) throw new HttpError(404, { error: 'файла уже нет на диске' });
@@ -7613,29 +7739,35 @@ function claudeSessionOf(body: unknown): string {
 function chatSendRequest(
   b: Record<string, unknown>,
   maxChars: number = CHAT_SEND_MAX,
-): { key: 'esc' } | { text: string; images: Buffer[]; files: DecodedUploadFile[] } {
+): { key: 'esc' } | { text: string; images: Buffer[]; files: DecodedUploadFile[]; pastes: ChatPasteInput[]; pasteMode?: LongPasteMode } {
   if (b.key !== undefined) {
     if (b.key !== 'esc') throw new HttpError(400, { error: 'клавиша: бывает только esc' });
-    if (b.text !== undefined || b.images !== undefined || b.files !== undefined) {
+    if (b.text !== undefined || b.images !== undefined || b.files !== undefined || b.pastes !== undefined) {
       throw new HttpError(400, { error: 'сообщение: либо text и вложения, либо key — не вместе' });
     }
     return { key: 'esc' };
   }
   let images: Buffer[];
   let files: DecodedUploadFile[];
+  let pastes: ChatPasteInput[];
   try {
     images = decodeImages(b.images);
     const imagesBytes = images.reduce((n, buf) => n + buf.length, 0);
     files = decodeUploadFiles(b.files, images.length, imagesBytes);
+    pastes = decodePastes(b.pastes);
   } catch (e) {
     throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
   }
-  const hasAttachments = images.length > 0 || files.length > 0;
+  if (b.paste_mode !== undefined && !isLongPasteMode(b.paste_mode)) {
+    throw new HttpError(400, { error: 'режим длинной вставки: нужен file или inline (поле paste_mode)' });
+  }
+  const pasteMode = b.paste_mode;
+  const hasAttachments = images.length > 0 || files.length > 0 || pastes.length > 0;
   const text = b.text === undefined && hasAttachments ? '' : b.text;
   if (typeof text !== 'string') throw new HttpError(400, { error: 'сообщение: не указан текст (поле text)' });
   if (text.length > maxChars) throw new HttpError(400, { error: `сообщение длиннее ${groupDigits(maxChars)} символов` });
   if (!pasteText(text).trim() && !hasAttachments) throw new HttpError(400, { error: 'сообщение пустое' });
-  return { text, images, files };
+  return { text, images, files, pastes, ...(pasteMode ? { pasteMode } : {}) };
 }
 
 /** The record of a `builds_on` entry to drop (`unuse`): one line as the card holds it, else 400. */

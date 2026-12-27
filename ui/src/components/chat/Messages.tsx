@@ -15,6 +15,7 @@ import { clock } from '../../lib/time';
 import { PhotoViewer } from '../PhotoViewer';
 import { ChatMarkdown } from './ChatMarkdown';
 import { ChatFiles } from './Files';
+import { LocalPasteCards } from './PasteCards';
 import { useChatEnv, useQuickAnswers } from './env';
 import { duration, since } from './feed';
 import { isPickedOption, quickQuestionKey } from './quick';
@@ -170,9 +171,9 @@ function PicturesBubble({ n }: { n: number }) {
 
 /** A message of this board not in the journal yet: dimmed until its echo; refused — why, and «Повторить» / «Убрать». */
 export const LocalBubble = memo(function LocalBubble({ msg }: { msg: LocalMessage }) {
-  const { actions, agent, openModelPicker } = useChatEnv();
+  const { actions, agent, openModelPicker, touch } = useChatEnv();
   const hasFiles = !!msg.files?.length;
-  const command = !msg.questionReply && !hasFiles && /^\/\S/.test(msg.text.trim());
+  const command = !msg.questionReply && !hasFiles && !msg.pastes?.length && /^\/\S/.test(msg.text.trim());
   const urls = useMemo(() => (msg.pictures?.length ? msg.pictures.map(base64ImageDataUrl) : []), [msg.pictures]);
   const { resolved, onBroken } = useMessageImages(urls);
   const fallbackPics = !!msg.images && !resolved.showGrid;
@@ -185,11 +186,12 @@ export const LocalBubble = memo(function LocalBubble({ msg }: { msg: LocalMessag
         <div className="cu-cmd">{msg.text.trim()}</div>
       ) : msg.text ? (
         <Bubble text={msg.text} />
-      ) : !msg.images && !hasFiles ? (
+      ) : !msg.images && !hasFiles && !msg.pastes?.length ? (
         <Bubble text={msg.text} />
       ) : fallbackPics ? (
         <PicturesBubble n={msg.images!} />
       ) : null}
+      {msg.pastes?.length ? <LocalPasteCards pastes={msg.pastes} touch={touch} /> : null}
       {fallbackPics && !!msg.text && (
         <div className="cu-note">
           <Pictures n={msg.images!} />

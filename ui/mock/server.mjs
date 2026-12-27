@@ -207,6 +207,10 @@ const boardSettings = {
   chat_loose: process.argv.includes('--loose'),
   // T-201: Claude's messages to the phone — on by default
   claude_notify: true,
+  // T-406: long pasted text as a TXT attachment with an indivisible placeholder
+  long_paste_file: true,
+  long_paste_threshold: 1024,
+  long_paste_mode: 'file',
   // T-229: the main agent and Codex's model and level of new Codex conversations
   chat_agent: arg('--agent', 'claude') === 'codex' ? 'codex' : arg('--agent', 'claude') === 'antigravity' ? 'antigravity' : 'claude',
   codex_model: null,
@@ -4379,10 +4383,14 @@ const server = http.createServer(async (req, res) => {
             if (v !== null && (typeof v !== 'string' || !/^[A-Za-z0-9][\w.:@/[\]-]*$/.test(v))) return json(res, 400, { error: `настройки: модель ${JSON.stringify(v)} — нужно имя модели Claude Code одним словом (null — не выбрана)` });
             // like the real server: checked whenever the list was read
             if (v !== null && (MODELS === 'ok' || MODELS === 'slow') && !mockModels().some((x) => x.value === v)) return json(res, 400, { error: `настройки: модели ${v} нет в списке Claude Code — выбери из списка` });
-          } else if (k === 'limit_sleep' || k === 'idle_sleep' || k === 'draft_sync' || k === 'chat_loose' || k === 'claude_notify') {
+          } else if (k === 'limit_sleep' || k === 'idle_sleep' || k === 'draft_sync' || k === 'chat_loose' || k === 'claude_notify' || k === 'long_paste_file') {
             if (typeof v !== 'boolean') return json(res, 400, { error: `настройки: ${k} ${JSON.stringify(v)} — нужно true или false` });
           } else if (k === 'idle_sleep_minutes') {
             if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 10080) return json(res, 400, { error: `настройки: время простоя ${JSON.stringify(v)} — нужно целое число минут от 1 до 10080` });
+          } else if (k === 'long_paste_threshold') {
+            if (typeof v !== 'number' || !Number.isInteger(v) || v < 100 || v > 50000) return json(res, 400, { error: `настройки: порог длинной вставки ${JSON.stringify(v)} — нужно целое число символов от 100 до 50000` });
+          } else if (k === 'long_paste_mode') {
+            if (v !== 'file' && v !== 'inline') return json(res, 400, { error: `настройки: режим длинной вставки ${JSON.stringify(v)} — нужен file или inline` });
           } else if (k === 'chat_agent') {
             if (v !== 'claude' && v !== 'codex') return json(res, 400, { error: `настройки: агент ${JSON.stringify(v)} — нужен claude или codex` });
           } else if (k === 'codex_model') {
@@ -4400,7 +4408,7 @@ const server = http.createServer(async (req, res) => {
           } else return json(res, 400, { error: `настройки: неизвестная настройка ${k}` });
         }
         if (LATENCY_MS) await new Promise((r) => setTimeout(r, LATENCY_MS));
-        for (const k of ['chat_effort', 'link_model', 'link_effort', 'link_profile', 'chat_model', 'chat_profile', 'limit_sleep', 'idle_sleep', 'idle_sleep_minutes', 'chat_loose', 'claude_notify', 'chat_agent', 'codex_model', 'codex_effort', 'limits_dynamic', 'limits_agent', 'limits_hidden_agents', 'limits_hidden_windows', 'limits_header_windows']) if (k in body) boardSettings[k] = body[k];
+        for (const k of ['chat_effort', 'link_model', 'link_effort', 'link_profile', 'chat_model', 'chat_profile', 'limit_sleep', 'idle_sleep', 'idle_sleep_minutes', 'chat_loose', 'claude_notify', 'long_paste_file', 'long_paste_threshold', 'long_paste_mode', 'chat_agent', 'codex_model', 'codex_effort', 'limits_dynamic', 'limits_agent', 'limits_hidden_agents', 'limits_hidden_windows', 'limits_header_windows']) if (k in body) boardSettings[k] = body[k];
         // T-211: a model clears the profile of its pair and back, as the real server does
         for (const [m, pr] of [['link_model', 'link_profile'], ['chat_model', 'chat_profile']]) {
           if (body[m] != null && !(pr in body)) boardSettings[pr] = null;
@@ -4940,11 +4948,12 @@ wss.on('connection', (ws) => {
         break;
       case 'presence':
         break;
-      // T-148: a draft goes to the other boards, its own board gets the ack (src/server/ws.ts)
+      // T-148 + T-406: a draft (text + optional pasted text files) goes to the other boards, its own board gets the ack (src/server/ws.ts)
       case 'draft':
-        if (boardSettings.draft_sync && sess && typeof msg.text === 'string' && drafts.get(msg.session) !== msg.text) {
+        if (boardSettings.draft_sync && sess && typeof msg.text === 'string') {
+          const pastes = Array.isArray(msg.pastes) && msg.pastes.length > 0 ? msg.pastes : undefined;
           drafts.set(msg.session, msg.text);
-          const frame = JSON.stringify({ type: 'draft', session: msg.session, text: msg.text });
+          const frame = JSON.stringify({ type: 'draft', session: msg.session, text: msg.text, ...(pastes ? { pastes } : {}) });
           for (const c of clients) if (c !== ws && c.readyState === 1) c.send(frame);
         }
         ws.send(JSON.stringify({ type: 'draft-ack', session: msg.session }));

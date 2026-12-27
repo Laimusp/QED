@@ -35,6 +35,7 @@ interface Peer {
 function world() {
   const timers = manualTimers();
   const server = new Map<string, string>();
+  const serverPastes = new Map<string, import('@shared/api').DraftPaste[]>();
   let on = false;
   const peers: Peer[] = [];
   const peer = (): Peer => {
@@ -51,9 +52,19 @@ function world() {
   const take = (p: Peer): void => {
     const m = p.out.shift();
     if (!m) throw new Error('нечего брать');
-    if (on && server.get(m.session) !== m.text) {
+    const prevText = server.get(m.session);
+    const prevPastes = serverPastes.get(m.session) ?? [];
+    const nextPastes = m.pastes ? [...m.pastes] : [];
+    const changed = prevText !== m.text || JSON.stringify(prevPastes) !== JSON.stringify(nextPastes);
+    if (on && changed) {
       server.set(m.session, m.text);
-      for (const q of peers) if (q !== p && q.connected) q.in.push({ type: 'draft', session: m.session, text: m.text });
+      if (nextPastes.length) serverPastes.set(m.session, nextPastes);
+      else serverPastes.delete(m.session);
+      for (const q of peers) {
+        if (q !== p && q.connected) {
+          q.in.push({ type: 'draft', session: m.session, text: m.text, ...(nextPastes.length ? { pastes: nextPastes } : {}) });
+        }
+      }
     }
     p.in.push({ type: 'draft-ack', session: m.session });
   };
@@ -61,14 +72,20 @@ function world() {
   const deliver = (p: Peer): void => {
     while (p.in.length) p.sync.receive(p.in.shift()!);
   };
-  const snapshot = (): DraftMessage => ({ type: 'drafts', on, drafts: on ? Object.fromEntries(server) : {} });
+  const snapshot = (): DraftMessage => {
+    const dp = on && serverPastes.size ? Object.fromEntries(serverPastes) : undefined;
+    return { type: 'drafts', on, drafts: on ? Object.fromEntries(server) : {}, ...(dp ? { draftPastes: dp } : {}) };
+  };
   const connect = (p: Peer): void => {
     p.connected = true;
     p.in.push(snapshot());
   };
   const switchTo = (v: boolean): void => {
     on = v;
-    if (!v) server.clear();
+    if (!v) {
+      server.clear();
+      serverPastes.clear();
+    }
     for (const q of peers) if (q.connected) q.in.push(snapshot());
   };
   /** everything settles: timers fire, every message is taken and read */
@@ -339,5 +356,31 @@ describe('DraftSync (T-148)', () => {
     phone.sync.disconnected();
     expect(phone.sync.synced).toBe(false);
     off();
+  });
+
+  it('T-406: syncs pastes alongside text, survives reload, and reconciles legacy text-only peers', () => {
+    const w = world();
+    const pc = w.peer();
+    const phone = w.peer();
+    w.switchTo(true);
+    w.settle();
+
+    const p1 = { id: 'p1', index: 1, token: '[Файл 1]', name: 'файл-1.txt', text: 'длинная вставка' };
+    pc.sync.edit('s1', 'Разбери [Файл 1]', [p1]);
+    w.settle();
+    expect(phone.sync.text('s1')).toBe('Разбери [Файл 1]');
+    expect(phone.sync.pastes('s1')).toEqual([p1]);
+
+    // Reload preserves both text and pastes
+    const reloaded = w.peer();
+    reloaded.sync.restore(phone.sync.forReload());
+    expect(reloaded.sync.text('s1')).toBe('Разбери [Файл 1]');
+    expect(reloaded.sync.pastes('s1')).toEqual([p1]);
+
+    // Legacy text-only draft removing placeholder prunes local paste
+    phone.in.push({ type: 'draft', session: 's1', text: 'Стерли всё' });
+    w.deliver(phone);
+    expect(phone.sync.text('s1')).toBe('Стерли всё');
+    expect(phone.sync.pastes('s1')).toEqual([]);
   });
 });

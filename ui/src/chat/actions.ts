@@ -4,7 +4,8 @@
  * notices with its words, as other actions of the board (ui/src/actions.ts); a message that did not go stays in the
  * chat with the reason (send it again / drop it).
  */
-import { CHAT_ATTACHMENTS_BYTES_MAX, CHAT_ATTACHMENTS_MAX, CHAT_IMAGES_BYTES_MAX, CHAT_IMAGES_MAX, CHAT_SEND_MAX, agentOf, chatFileUrl, chatImageUrl, isIdleAsleep, type AnswerStyle, type ChatAnswerRequest, type ChatQuestionReply, type ChatRewindResponse, type ChatSendRequest, type ChatUploadFile, type SessionAgyRequest, type SessionCodexRequest, type SessionInfo } from '@shared/api';
+import { CHAT_ATTACHMENTS_BYTES_MAX, CHAT_ATTACHMENTS_MAX, CHAT_IMAGES_BYTES_MAX, CHAT_IMAGES_MAX, CHAT_PASTES_BYTES_MAX, CHAT_PASTES_MAX, CHAT_PASTE_BYTES_MAX, CHAT_SEND_MAX, agentOf, chatFileUrl, chatImageUrl, isIdleAsleep, type AnswerStyle, type ChatAnswerRequest, type ChatPasteInput, type ChatQuestionReply, type ChatRewindResponse, type ChatSendRequest, type ChatUploadFile, type SessionAgyRequest, type SessionCodexRequest, type SessionInfo } from '@shared/api';
+import { utf8Bytes } from './pastes';
 import { CHAT_REF, taskRef } from '@shared/labels';
 import { formatCodexQuestionReply, formatQuickRepliesDisplay } from '@shared/quick-reply';
 import { closeTabAsking, exclusive, openSession, resumeBusy, resumeChat, wakeSession } from '../actions';
@@ -77,13 +78,33 @@ function awaitEcho(sessionId: string, localId: string): void {
   }, LOCAL_ECHO_MS);
 }
 
-/** The body of a message: its pictures and/or files only when present. */
-function sendBody(text: string, pictures: readonly string[] | undefined, files: readonly ChatUploadFile[] | undefined): ChatSendRequest {
+/** The body of a message: its pictures, uploaded files and pasted TXT attachments only when present. */
+function sendBody(
+  text: string,
+  pictures: readonly string[] | undefined,
+  files: readonly ChatUploadFile[] | undefined,
+  pastes?: readonly ChatPasteInput[],
+): ChatSendRequest {
   return {
     text,
     ...(pictures?.length ? { images: [...pictures] } : {}),
     ...(files?.length ? { files: files.map((f) => ({ name: f.name, ...(f.mime ? { mime: f.mime } : {}), data: f.data })) } : {}),
+    ...(pastes?.length ? { pastes: pastes.map((p) => ({ token: p.token, name: p.name, text: p.text })) } : {}),
   };
+}
+
+/** Why the pasted TXT attachments do not go (the server's limits, src/server/chat/pastes.ts); null — they do. */
+export function pastesRefusal(pastes: readonly ChatPasteInput[]): string | null {
+  if (!pastes.length) return null;
+  if (pastes.length > CHAT_PASTES_MAX) return `текстовых вставок больше ${CHAT_PASTES_MAX} — уменьши их число`;
+  let total = 0;
+  for (let i = 0; i < pastes.length; i++) {
+    const bytes = utf8Bytes(pastes[i]!.text);
+    if (bytes > CHAT_PASTE_BYTES_MAX) return `вставка ${i + 1} больше ${CHAT_PASTE_BYTES_MAX / (1024 * 1024)} МБ — сократи её`;
+    total += bytes;
+    if (total > CHAT_PASTES_BYTES_MAX) return `текстовые вставки вместе больше ${CHAT_PASTES_BYTES_MAX / (1024 * 1024)} МБ — отправь их частями`;
+  }
+  return null;
 }
 
 /** The bytes a base64 string carries. */
@@ -119,7 +140,7 @@ function errorCode(e: unknown): string | undefined {
 
 async function post(sessionId: string, local: PendingMessage): Promise<void> {
   try {
-    await rest.chat(sessionId, sendBody(local.sendText ?? local.text, local.pictures, local.uploadFiles));
+    await rest.chat(sessionId, sendBody(local.sendText ?? local.text, local.pictures, local.uploadFiles, local.pastes));
     awaitEcho(sessionId, local.id);
   } catch (e) {
     const code = errorCode(e);
@@ -136,23 +157,27 @@ export interface SendMessageOptions {
   fallbackLabel?: string;
   /** Non-image files attached to the message (T-405). */
   files?: readonly ChatUploadFile[];
+  /** Long pasted texts referenced by `[Файл N]` placeholders (T-406). */
+  pastes?: readonly ChatPasteInput[];
 }
 
 /**
- * A message or a slash command, as typed (spaces at the ends dropped), with its pictures (base64) and/or non-image
- * files. true — taken: it shows at once as the board's own message, and whether it went shows on it; false — not taken
- * (empty, too long, the session takes no input), a notice says why and the text and attachments stay where they were.
+ * A message or a slash command, as typed (spaces at the ends dropped), with its pictures (base64), non-image files
+ * and/or pasted TXT attachments. true — taken: it shows at once as the board's own message, and whether it went shows
+ * on it; false — not taken (empty, too long, the session takes no input), a notice says why and everything stays.
  */
 export async function sendMessage(
   sessionId: string,
   typed: string,
   pictures: readonly string[] = [],
   opts: SendMessageOptions = {},
+  pastesArg?: readonly ChatPasteInput[],
 ): Promise<boolean> {
   const label = () => who(sessionId, opts.fallbackLabel);
   const files = opts.files ?? [];
+  const pastes = pastesArg ?? opts.pastes ?? [];
   const text = typed.trim();
-  if (!text && !pictures.length && !files.length) return false;
+  if (!text && !pictures.length && !files.length && !pastes.length) return false;
   if (text.length > CHAT_SEND_MAX) {
     addToast('error', `${label()}: сообщение длиннее ${CHAT_SEND_MAX.toLocaleString('ru-RU')} знаков — сократи его`);
     return false;
@@ -167,6 +192,11 @@ export async function sendMessage(
     addToast('error', `${label()}: ${tooMany}`);
     return false;
   }
+  const pasteErr = pastesRefusal(pastes);
+  if (pasteErr) {
+    addToast('error', `${label()}: ${pasteErr}`);
+    return false;
+  }
   const no = sendRefusal(sessionOf(sessionId));
   if (no) {
     addToast('info', `${label()}: ${no}`);
@@ -174,14 +204,18 @@ export async function sendMessage(
   }
   clearAttention(sessionId);
   // Enter and a press of «send» together: one message
-  if (chatHub.justSent(sessionId, text, pictures.length, files.length)) return true;
-  const local = chatHub.addLocal(sessionId, text, pictures, files.length ? { files } : undefined);
+  if (chatHub.justSent(sessionId, text, pictures.length, files.length, pastes.length)) return true;
+  const localOpts = {
+    ...(files.length ? { files } : {}),
+    ...(pastes.length ? { pastes } : {}),
+  };
+  const local = chatHub.addLocal(sessionId, text, pictures, files.length || pastes.length ? localOpts : undefined);
   if (local && !opts.awaitDelivery) {
     void post(sessionId, local);
     return true;
   }
   try {
-    await rest.chat(sessionId, sendBody(text, pictures, files));
+    await rest.chat(sessionId, sendBody(text, pictures, files, pastes));
     if (local) awaitEcho(sessionId, local.id);
     return true;
   } catch (e) {
@@ -484,7 +518,13 @@ export function chatActions(sessionId: string): ChatActions {
   let a = cache.get(sessionId);
   if (a) return a;
   a = {
-    send: (text, pictures, files) => sendMessage(sessionId, text, pictures, files?.length ? { files } : undefined),
+    send: (text, pictures, files, pastes) =>
+      sendMessage(
+        sessionId,
+        text,
+        pictures,
+        { ...(files?.length ? { files } : {}), ...(pastes?.length ? { pastes } : {}) },
+      ),
     replyQuestion: (reply) => sendQuestionReply(sessionId, reply),
     stop: () => void stopClaude(sessionId),
     takeReturned: (id) => chatHub.takeReturned(sessionId, id),

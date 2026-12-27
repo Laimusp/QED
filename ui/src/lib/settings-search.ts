@@ -506,6 +506,29 @@ export function buildSettingsSearchIndex(ctx: SettingsSearchContext): SettingsSe
       syn: 'уведомления push notify телефон',
     });
     push({
+      key: 'longPasteFile',
+      themeId: 'chats',
+      label: 'Длинная вставка файлом',
+      hint: 'Длинный текст из буфера становится [Файл 1] и карточкой TXT',
+      syn: 'вставка длинный текст файл заглушка txt буфер paste',
+    });
+    const longPasteOn = s?.long_paste_file !== false;
+    push({
+      key: 'longPasteThreshold',
+      themeId: 'chats',
+      label: 'Порог длины',
+      hint: 'Вставка длиннее этого числа символов превращается в файл',
+      syn: 'порог символов 1024 длинная вставка файл txt',
+      ...(longPasteOn ? {} : { parentKey: 'longPasteFile', reason: 'Включите длинную вставку файлом' }),
+    });
+    push({
+      key: 'longPasteMode',
+      themeId: 'chats',
+      label: 'Отправлять агенту',
+      syn: 'режим отправки файлом текстом промпт заглушка длинная вставка',
+      ...(longPasteOn ? {} : { parentKey: 'longPasteFile', reason: 'Включите длинную вставку файлом' }),
+    });
+    push({
       key: 'limitsMode',
       themeId: 'chats',
       label: 'Лимиты в шапке',

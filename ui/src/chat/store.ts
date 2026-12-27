@@ -5,7 +5,7 @@
  * connection, and tells the view (useChat.ts) when a chat changed. The view draws a `ChatModel` and never talks to the
  * server itself.
  */
-import { chatFileKind, isIdleAsleep, type ChatAgent, type ChatItem, type ChatJournalState, type ChatOp, type ChatQuestionReply, type ChatSnapshot, type ChatUploadFile, type ChatUsage, type ClientMessage, type SessionInfo, type TokenCount } from '@shared/api';
+import { chatFileKind, isIdleAsleep, type ChatAgent, type ChatItem, type ChatJournalState, type ChatOp, type ChatPasteInput, type ChatQuestionReply, type ChatSnapshot, type ChatUploadFile, type ChatUsage, type ClientMessage, type SessionInfo, type TokenCount } from '@shared/api';
 import { promptKey } from '@shared/prompt';
 import { ws, type ChatServerMessage } from '../api';
 import { PHONE_QUERY, matches } from '../lib/mobile';
@@ -239,7 +239,7 @@ function matchesLocalEcho(m: PendingMessage, x: ChatItem): boolean {
   if (normalizeText(x.text) !== mx) return false;
   if (mx === '') {
     if ((m.images ?? 0) !== (x.images ?? 0)) return false;
-    if ((m.files?.length ?? 0) !== (x.files?.length ?? 0)) return false;
+    if ((m.files?.length ?? 0) + (m.pastes?.length ?? 0) !== (x.files?.length ?? 0)) return false;
   }
   return true;
 }
@@ -276,6 +276,7 @@ export interface LocalMessageOptions {
   sendText?: string;
   questionReply?: ChatQuestionReply;
   files?: readonly ChatUploadFile[];
+  pastes?: readonly ChatPasteInput[];
 }
 
 /** A message being sent, shown at once (its echo replaces it, `reconcile`); `pictures` — in base64, `opts.files` — non-image uploads. */
@@ -293,6 +294,7 @@ export function withLocal(
     before: [],
     ...(opts?.sendText !== undefined ? { sendText: opts.sendText } : {}),
     ...(opts?.questionReply ? { questionReply: opts.questionReply } : {}),
+    ...(opts?.pastes?.length ? { pastes: opts.pastes } : {}),
   };
   if (pictures.length) {
     local.images = pictures.length;
@@ -706,8 +708,8 @@ export class ChatHub {
     if (next.length !== chat.local.length) this.set(session, { ...chat, local: next });
   }
 
-  /** The same text (and as many attachments) sent a moment ago and still on its way: a double press, not a second message. */
-  justSent(session: string, text: string, pictures = 0, files = 0): boolean {
+  /** The same text (and as many attachments/pastes) sent a moment ago and still on its way: a double press, not a second message. */
+  justSent(session: string, text: string, pictures = 0, files = 0, pastes = 0): boolean {
     const last = this.chats.get(session)?.local.at(-1);
     return (
       !!last &&
@@ -715,6 +717,7 @@ export class ChatHub {
       (last.sendText ?? last.text) === text &&
       (last.images ?? 0) === pictures &&
       (last.files?.length ?? 0) === files &&
+      (last.pastes?.length ?? 0) === pastes &&
       this.now() - Date.parse(last.at) < DOUBLE_SEND_MS
     );
   }
@@ -734,6 +737,7 @@ export class ChatHub {
       ...(m.sendText !== undefined ? { sendText: m.sendText } : {}),
       ...(m.questionReply ? { questionReply: m.questionReply } : {}),
       ...(m.uploadFiles?.length ? { files: m.uploadFiles } : {}),
+      ...(m.pastes?.length ? { pastes: m.pastes } : {}),
     });
     this.set(session, r.chat);
     return r.local;

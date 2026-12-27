@@ -28,6 +28,9 @@ import {
   EFFORT_LEVELS,
   IDLE_SLEEP_PRESETS,
   LAUNCH_AGENT_SETTINGS,
+  LONG_PASTE_MODES,
+  LONG_PASTE_THRESHOLD_MAX,
+  LONG_PASTE_THRESHOLD_MIN,
   isAgentKind,
   isAgyEffort,
   isCodexEffort,
@@ -41,6 +44,7 @@ import {
   type CodexModel,
   type CodexModelsResponse,
   type EffortLevel,
+  type LongPasteMode,
   type ModelOption,
   type ModelProfile,
   type ModelsResponse,
@@ -56,6 +60,7 @@ import {
   EFFORT_LABEL,
   LAUNCH_AGENT_LABEL,
   LINK_AGENT_LABEL,
+  LONG_PASTE_MODE_LABEL,
   MODELS_PROBLEM_LABEL,
   MODEL_UNSET_LABEL,
   idleSleepDuration,
@@ -145,6 +150,7 @@ import {
   noLimitsVisibility,
   noLinkAgent,
   noLinkProfile,
+  noLongPaste,
   oldServer,
   setAnswerStyle,
   setChatAgent,
@@ -168,6 +174,9 @@ import {
   setLinkCodexModel,
   setLinkEffort,
   setLinkPick,
+  setLongPasteFile,
+  setLongPasteMode,
+  setLongPasteThreshold,
 } from '../settings';
 import { liveToClose, stopQuestion, stopServer } from '../shutdown';
 import { PHONE_QUERY } from '../lib/mobile';
@@ -992,6 +1001,151 @@ function IdleSleepSetting() {
   );
 }
 
+export interface LongPasteRowProps {
+  on: boolean | null;
+  threshold: number | null;
+  mode: LongPasteMode | null;
+  problem: string | null;
+  thresholdProblem?: string | null;
+  modeProblem?: string | null;
+  onToggle: (on: boolean) => void;
+  onThreshold: (chars: number) => void;
+  onMode: (mode: LongPasteMode) => void;
+}
+
+export function LongPasteRow({
+  on,
+  threshold,
+  mode,
+  problem,
+  thresholdProblem = null,
+  modeProblem = null,
+  onToggle,
+  onThreshold,
+  onMode,
+}: LongPasteRowProps) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const savedText = threshold !== null ? String(threshold) : '';
+  const shown = draft ?? savedText;
+  const parsed = /^\d+$/.test(shown.trim()) ? Number(shown.trim()) : NaN;
+  const invalid =
+    draft !== null &&
+    (!Number.isInteger(parsed) || parsed < LONG_PASTE_THRESHOLD_MIN || parsed > LONG_PASTE_THRESHOLD_MAX);
+  const rangeErr = invalid
+    ? `Укажи целое число от ${LONG_PASTE_THRESHOLD_MIN} до ${LONG_PASTE_THRESHOLD_MAX.toLocaleString('ru-RU')}`
+    : null;
+  const canSave = draft !== null && !invalid && threshold !== null && parsed !== threshold;
+  const modeHint = modeProblem ? (
+    <span className="set-err">{modeProblem}</span>
+  ) : mode === 'inline' ? (
+    'Исходный текст подставляется в сообщение на место заглушки'
+  ) : (
+    'Путь к сохранённому TXT-файлу подставляется на место заглушки'
+  );
+  return (
+    <>
+      <SettingRow
+        label="Длинная вставка файлом"
+        rowKey="longPasteFile"
+        hint={problem ? <span className="set-err">{problem}</span> : 'Длинный текст из буфера становится [Файл 1] и карточкой TXT'}
+        className="has-switch"
+        onToggle={on !== null ? () => onToggle(!on) : undefined}
+      >
+        <Switch checked={on} label="Длинная вставка файлом" onChange={onToggle} />
+      </SettingRow>
+      {on && (
+        <>
+          <SettingRow
+            label="Порог длины"
+            rowKey="longPasteThreshold"
+            hint={
+              rangeErr || thresholdProblem ? (
+                <span className="set-err">{rangeErr ?? thresholdProblem}</span>
+              ) : (
+                'Вставка длиннее этого числа символов превращается в файл'
+              )
+            }
+          >
+            <form
+              className="set-num"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!canSave) return;
+                onThreshold(parsed);
+                setDraft(null);
+              }}
+            >
+              <input
+                type="number"
+                inputMode="numeric"
+                min={LONG_PASTE_THRESHOLD_MIN}
+                max={LONG_PASTE_THRESHOLD_MAX}
+                step={1}
+                aria-label="Порог длины в символах"
+                className="input"
+                disabled={threshold === null}
+                value={shown}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && draft !== null) {
+                    e.stopPropagation();
+                    setDraft(null);
+                  }
+                }}
+              />
+              <span className="set-num-unit">симв.</span>
+              <button className="btn" type="submit" disabled={!canSave}>
+                Сохранить
+              </button>
+            </form>
+          </SettingRow>
+          <SettingRow label="Отправлять агенту" rowKey="longPasteMode" hint={modeHint}>
+            <div className="seg" role="radiogroup" aria-label="Отправлять агенту">
+              {LONG_PASTE_MODES.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === m}
+                  className={mode === m ? 'on' : ''}
+                  disabled={mode === null}
+                  onClick={() => onMode(m)}
+                >
+                  {LONG_PASTE_MODE_LABEL[m]}
+                </button>
+              ))}
+            </div>
+          </SettingRow>
+        </>
+      )}
+    </>
+  );
+}
+
+function LongPasteSetting() {
+  const settings = useStore((s) => s.settings);
+  const error = useStore((s) => s.settingsError);
+  const saveErr = useStore((s) => s.settingsSaveError);
+  const toggleRefused = saveError(saveErr, ['long_paste_file']);
+  const thresholdRefused = saveError(saveErr, ['long_paste_threshold']);
+  const modeRefused = saveError(saveErr, ['long_paste_mode']);
+  const old = !!settings && noLongPaste(settings);
+  const ready = !!settings && !error && !old;
+  return (
+    <LongPasteRow
+      on={ready ? settings.settings.long_paste_file : null}
+      threshold={ready ? settings.settings.long_paste_threshold : null}
+      mode={ready ? settings.settings.long_paste_mode : null}
+      problem={error ?? (old ? OLD_SERVER : toggleRefused)}
+      thresholdProblem={thresholdRefused}
+      modeProblem={modeRefused}
+      onToggle={setLongPasteFile}
+      onThreshold={setLongPasteThreshold}
+      onMode={setLongPasteMode}
+    />
+  );
+}
+
 export function DraftSyncRow({ on, problem, onChange }: LimitSleepRowProps) {
   return (
     <SettingRow
@@ -1742,6 +1896,7 @@ export const SETTINGS_THEMES: SettingsTheme[] = [
     icon: IcChat,
     sections: [
       { id: 'chats', Body: ChatRows },
+      { id: 'long-paste', Body: LongPasteSetting },
       { id: 'limits', Body: HeaderLimitsSetting },
       { id: 'sleep', Body: SleepRows },
     ],
