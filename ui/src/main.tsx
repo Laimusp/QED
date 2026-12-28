@@ -9,6 +9,7 @@ import { RemoteOverlay } from './remote/Overlay';
 import { startRemote } from './remote/start';
 import './styles/tokens.css';
 import './styles/app.css';
+import './styles/voice-local.css';
 import './styles/chat.css';
 import './styles/stats.css';
 import './styles/winter.css';

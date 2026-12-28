@@ -36,7 +36,7 @@ describe('the voice input service', () => {
   const saved = () => JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
 
   it('keeps the key, the model and the proxy beside the other settings; the board sees no secret, the log none either', () => {
-    const none = { engine: 'openrouter', openai: { url: '', model: 'whisper-1', has_key: false }, codex: { login: 'none', plan: '', email: '' }, hotkey: DEFAULT_VOICE_HOTKEY, chunking: DEFAULT_VOICE_CHUNKING };
+    const none = { voice_target: expect.stringMatching(/^[a-f0-9]{24}$/), engine: 'openrouter', openai: { url: '', model: 'whisper-1', has_key: false }, codex: { login: 'none', plan: '', email: '' }, hotkey: DEFAULT_VOICE_HOTKEY, chunking: DEFAULT_VOICE_CHUNKING };
     expect(voice.status()).toEqual({
       network_mode: 'direct',
       network_scope: 'shared',

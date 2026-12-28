@@ -1,9 +1,13 @@
 /**
  * Voice recordings go only to the chosen service. Credentials remain separate across engines.
- * All engines follow the same network settings as model providers. Requests sharing an id share
+ * Online engines follow the same network settings as model providers. Requests sharing an id share
  * one recognition and can recover the transcript for VOICE_KEEP_MS after a dropped connection.
  */
+import { createHash } from 'node:crypto';
+import { LocalVoice, selection } from './local.js';
+import { type Bridge } from './asr-bridge.js';
 import {
+  type LocalSelection,
   AGENT_KINDS,
   DEFAULT_VOICE_HOTKEY,
   MODELS_RETRY_MS,
@@ -101,6 +105,7 @@ export class VoiceRefusal extends Error {
 }
 
 export interface VoiceOptions {
+  asr?: { connect?(): Promise<Bridge>; legacy?(): Promise<boolean> };
   settingsFile: string;
   log: (line: string) => void;
   /** OpenRouter's address; tests pass a local server */
@@ -120,6 +125,7 @@ export interface VoiceOptions {
 }
 
 interface Saved extends Network {
+  local: LocalSelection;
   key: string | null;
   openai: OpenAiSpeech;
   model: string | null;
@@ -128,7 +134,7 @@ interface Saved extends Network {
   chunking: VoiceChunking;
 }
 
-type Patch = Omit<VoiceUpdate, 'openai' | 'chunking'> & { openai?: OpenAiSpeech; chunking?: VoiceChunking };
+type Patch = { local?: LocalSelection } & Omit<VoiceUpdate, 'openai' | 'chunking'> & { openai?: OpenAiSpeech; chunking?: VoiceChunking };
 
 interface ChunkDispatchMode {
   kind: 'chunk' | 'fallback';
@@ -297,8 +303,12 @@ export class VoiceService {
   /** shared concurrency cap for chunked Codex HTTP requests (T-359) */
   private readonly chunkLimiter = new UpstreamLimiter(VOICE_CHUNK_MAX_INFLIGHT);
 
+  readonly local: LocalVoice;
+  private runningLocal = new Map<string, AbortController>();
+
   constructor(o: VoiceOptions) {
     this.o = o;
+    this.local = new LocalVoice({ ...o.asr, read: () => this.read(), write: local => this.write({ local }) });
   }
 
   private now(): number {
@@ -320,7 +330,10 @@ export class VoiceService {
     const key = typeof or.key === 'string' && KEY_RE.test(or.key) ? or.key : null;
     const openai = speechSettings(obj(voice.openai));
     const model = typeof voice.model === 'string' && MODEL_RE.test(voice.model) ? voice.model : null;
-    const engine = isVoiceEngine(voice.engine) ? voice.engine : 'openrouter';
+    if (voice.engine !== undefined && !isVoiceEngine(voice.engine)) {
+      throw new VoiceRefusal(409, 'Неизвестный способ распознавания → обнови QED или выбери другой способ');
+    }
+    const engine = voice.engine ?? 'openrouter';
     let hotkey: string | null = DEFAULT_VOICE_HOTKEY;
     if (voice.hotkey === VOICE_HOTKEY_OFF || voice.hotkey === null) {
       hotkey = null;
@@ -329,7 +342,7 @@ export class VoiceService {
       hotkey = checked.ok ? checked.value : DEFAULT_VOICE_HOTKEY;
     }
     const chunking = normalizeVoiceChunking(voice.chunking);
-    return { key, ...networkFromRaw(raw), model, engine, openai, hotkey, chunking };
+    return { local: selection(voice.local), key, ...networkFromRaw(raw), model, engine, openai, hotkey, chunking };
   }
 
   /** Merge a validated patch without changing unrelated settings or dropping another engine's key. */
@@ -342,7 +355,18 @@ export class VoiceService {
       if (v === null) delete o[k];
       else o[k] = v;
     };
-    put(or, 'key', patch.key);
+    // Older builds interpret an unrecognised engine as OpenRouter. Keep its credentials
+    // out of that legacy route until the user explicitly re-enables an online engine.
+    if (patch.local) voice.local = patch.local;
+    if ((patch.engine ?? voice.engine) === 'local') {
+      if (or.key !== undefined) voice.saved_router_key = or.key;
+      delete or.key;
+      put(voice, 'saved_router_key', patch.key);
+    } else {
+      if (voice.saved_router_key !== undefined && or.key === undefined) or.key = voice.saved_router_key;
+      delete voice.saved_router_key;
+      put(or, 'key', patch.key);
+    }
     if (patch.network_mode !== undefined || patch.network_scope !== undefined || patch.network_agents !== undefined || patch.proxy !== undefined) {
       const current = networkFromRaw(raw);
       const network = obj(raw.network);
@@ -405,9 +429,23 @@ export class VoiceService {
     return DEFAULT_VOICE_MODELS.find((id) => ids.includes(id)) ?? (ids.length ? ids[0] : DEFAULT_VOICE_MODELS[0]);
   }
 
+  private target(s: Saved): string {
+    let destination: unknown;
+    if (s.engine === 'local') {
+      const { model, device, language } = s.local;
+      destination = [model, device, language];
+    } else if (s.engine === 'codex') {
+      const login = readCodexAuth(this.codexFile());
+      destination = login.login === 'ready' ? codexChunkTarget(login, s) : null;
+    } else {
+      destination = s.engine === 'openai' ? s.openai : [s.key, s.model ?? this.defaultModel()];
+    }
+    return createHash('sha256').update(JSON.stringify([s.engine, destination])).digest('hex').slice(0, 24);
+  }
+
   status(): VoiceStatus {
     const s = this.read();
-    const login = readCodexAuth(this.codexFile());
+    const login = s.engine === 'local' ? { login: 'none' as const } : readCodexAuth(this.codexFile());
     let chunkTarget: string | undefined;
     if (s.chunking.enabled && s.engine === 'codex' && login.login === 'ready') {
       try {
@@ -427,6 +465,8 @@ export class VoiceService {
       openai: { url: s.openai.url, model: s.openai.model, has_key: !!s.openai.key },
       proxy: s.proxy ? proxyView(s.proxy) : null,
       engine: s.engine,
+      ...(s.engine === 'local' ? { local: s.local } : {}),
+      voice_target: this.target(s),
       codex: codexView(login),
       hotkey: s.hotkey,
       chunking: { ...s.chunking },
@@ -439,7 +479,7 @@ export class VoiceService {
     const patch: Patch = {};
     const log: string[] = [];
     if (u.engine !== undefined) {
-      if (!isVoiceEngine(u.engine)) throw new VoiceRefusal(400, `распознавание ${JSON.stringify(u.engine)} — нужно одно из: openrouter, codex, openai`);
+      if (!isVoiceEngine(u.engine)) throw new VoiceRefusal(400, `распознавание ${JSON.stringify(u.engine)} — нужно одно из: openrouter, codex, openai, local`);
       patch.engine = u.engine;
       log.push(`голосовой ввод: распознаёт ${VOICE_ENGINE_LABEL[u.engine]}`);
     }
@@ -532,6 +572,7 @@ export class VoiceService {
     if (Object.keys(patch).length) {
       try {
         this.write(patch);
+        if (patch.engine && patch.engine !== 'local') this.local.close();
       } catch (e) {
         if (e instanceof VoiceRefusal) throw e;
         throw new VoiceRefusal(500, `настройки не сохранены: ${(e as Error).message}`);
@@ -599,8 +640,12 @@ export class VoiceService {
 
   /** POST /api/voice/check. Never throws for the network: what failed is in the answer. */
   async check(r: VoiceCheckRequest): Promise<VoiceCheckResponse> {
-    if (r.engine !== undefined && !isVoiceEngine(r.engine)) throw new VoiceRefusal(400, `распознавание ${JSON.stringify(r.engine)} — нужно одно из: openrouter, codex, openai`);
+    if (r.engine !== undefined && !isVoiceEngine(r.engine)) throw new VoiceRefusal(400, `распознавание ${JSON.stringify(r.engine)} — нужно одно из: openrouter, codex, openai, local`);
     const saved = this.read();
+    if (r.engine === 'local') {
+      const result = await this.local.settings({ op: 'check' });
+      return { ok: true, proxy: null, latency_ms: result.checkMs ?? null };
+    }
     let proxy: Proxy | null;
     if (r.engine === 'openai' || r.engine === 'codex') {
       const started = performance.now();
@@ -659,6 +704,7 @@ export class VoiceService {
 
   /** GET /api/voice/models: OpenRouter's speech-to-text models, kept MODELS_TTL_MS; a failed read is retried after MODELS_RETRY_MS. */
   async models(): Promise<VoiceModelsResponse> {
+    if (this.read().engine === 'local') return { models: [] };
     const fresh = this.list && this.now() - this.listAt < MODELS_TTL_MS;
     const mayTry = this.now() - this.listTriedAt >= MODELS_RETRY_MS;
     if (!fresh && mayTry) {
@@ -708,11 +754,16 @@ export class VoiceService {
    * (`?fallback=1&target=…`, T-388): verifies engine, setting, network and account match `target` before joining or
    * sending, and caps concurrent upstream Codex sends at 2.
    */
+  cancelLocal(client: string, id: string) {
+    this.runningLocal.get(JSON.stringify([client, id]))?.abort();
+  }
+
   transcribe(
     audio: Buffer,
     type: string | undefined,
     id?: string | null,
     chunk?: { target?: string | null; fallback?: boolean },
+    request: { client: string; local?: boolean; target?: string | null } = { client: 'pc' },
   ): Promise<TranscribeResponse> {
     let mode: ChunkDispatchMode | undefined;
     if (chunk) {
@@ -728,16 +779,29 @@ export class VoiceService {
         return Promise.reject(e);
       }
     }
-    if (!id) return this.recognize(audio, type, mode);
+    let saved: Saved;
+    let target: string;
+    try {
+      saved = this.read();
+      target = this.target(saved);
+      if ((saved.engine === 'local') !== !!request.local || (request.local && (!request.target || !id || chunk)) ||
+          (request.target != null && target !== request.target)) {
+        throw new VoiceRefusal(409, 'Способ распознавания изменился → верни прежние настройки и повтори');
+      }
+    } catch (e) { return Promise.reject(e); }
+    if (!id) return this.recognize(saved, audio, type, mode);
+    const key = JSON.stringify([request.client, id, mode?.kind ?? 'whole', target]);
     const now = this.now();
     for (const [k, v] of this.asked) if (now - v.at >= VOICE_KEEP_MS) this.asked.delete(k);
-    const had = this.asked.get(id);
+    const had = this.asked.get(key);
     if (had) return had.answer;
     while (this.asked.size >= VOICE_KEEP_MAX) this.asked.delete(this.asked.keys().next().value as string);
-    const job = { at: now, answer: this.recognize(audio, type, mode) };
-    this.asked.set(id, job);
+    const job = { at: now, answer: request.local
+      ? this.recognizeLocal(audio, type, JSON.stringify([request.client, id]))
+      : this.recognize(saved, audio, type, mode) };
+    this.asked.set(key, job);
     job.answer.catch(() => {
-      if (this.asked.get(id) === job) this.asked.delete(id);
+      if (this.asked.get(key) === job) this.asked.delete(key);
     });
     return job.answer;
   }
@@ -770,8 +834,22 @@ export class VoiceService {
     return saved;
   }
 
-  private async recognize(audio: Buffer, type: string | undefined, mode?: ChunkDispatchMode): Promise<TranscribeResponse> {
-    const saved = this.read();
+  private async recognizeLocal(audio: Buffer, type: string | undefined, key: string) {
+    if (audioFormat(type) !== 'wav' || audio.length <= 44 || audio.toString('ascii', 0, 4) !== 'RIFF' ||
+        audio.toString('ascii', 8, 12) !== 'WAVE' || audio.readUInt32LE(4) !== audio.length - 8 ||
+        audio.readUInt16LE(20) !== 1 || audio.readUInt16LE(22) !== 1 || audio.readUInt32LE(24) !== 16000 ||
+        audio.readUInt16LE(34) !== 16) {
+      throw new VoiceRefusal(415, 'Не удалось подготовить WAV 16 кГц на этом устройстве → повтори или обнови браузер');
+    }
+    if (this.runningLocal.has(key)) throw new VoiceRefusal(429, 'Запись уже обрабатывается');
+    const controller = new AbortController();
+    this.runningLocal.set(key, controller);
+    try { return await this.local.recognize(audio, controller.signal); }
+    finally { this.runningLocal.delete(key); }
+  }
+
+  private async recognize(saved: Saved, audio: Buffer, type: string | undefined, mode?: ChunkDispatchMode): Promise<TranscribeResponse> {
+    if (saved.engine === 'local') throw new VoiceRefusal(409, 'Для локальной диктовки обнови страницу');
     if (mode) {
       if (saved.engine !== 'codex') throw new VoiceRefusal(409, 'служба распознавания изменилась → ранняя отправка остановлена', { code: 'chunk_engine_changed' });
       if (!saved.chunking.enabled) throw new VoiceRefusal(409, 'распознавание по частям выключено → ранняя отправка остановлена', { code: 'chunk_disabled' });

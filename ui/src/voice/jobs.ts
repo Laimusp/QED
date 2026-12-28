@@ -67,7 +67,10 @@ export interface ChunkedSource extends PcmReader {
   sliceWav(startSample: number, endSample: number): ArrayBuffer;
 }
 
+export type WholeTarget = { local: boolean; target: string };
+
 export interface ChunkedConfig {
+  whole?: WholeTarget;
   seconds: number;
   pauseSplit: boolean;
   target: string;
@@ -81,12 +84,13 @@ export interface ChunkedHandle {
 }
 
 export interface VoiceJobsDeps {
+  cancelLocal?(id: string): void;
   /** the request: a refusal throws an error with the HTTP `status`; a broken connection — status 0 or none */
   transcribe(
     audio: Blob,
     signal: AbortSignal,
     id: string,
-    chunk?: { target: string; fallback?: boolean },
+    chunk?: { target: string; fallback?: boolean; local?: boolean },
   ): Promise<{ text: string }>;
   /** the recording → WAV (never throws: what it cannot decode goes as it is) */
   toWav(audio: Blob): Promise<Blob>;
@@ -133,6 +137,7 @@ interface WholeFallbackMeta {
 }
 
 interface WholeJob {
+  whole?: WholeTarget;
   kind: 'whole';
   /** the recording's name for the server: asked again with it, the server does not recognize it twice */
   id: string;
@@ -167,6 +172,7 @@ interface ChunkEntry {
 }
 
 interface ChunkedJob {
+  whole?: WholeTarget;
   kind: 'chunked';
   /** Attempt generation bumped on halt, abortOthers and retry so stale deferred loops never fire into a new attempt. */
   gen: number;
@@ -218,11 +224,11 @@ interface Slot {
   view: VoiceSlot;
   job: AnyJob | null;
   /** the last whole recording that did not go: «Повторить» sends it, with its id */
-  kept: { audio: Blob; then: VoiceThen; id: string; keep: OnWords | undefined } | null;
+  kept: { whole?: WholeTarget; audio: Blob; then: VoiceThen; id: string; keep: OnWords | undefined } | null;
   /** the last chunked recording whose failed/pending chunks can be retried under their original ids */
   keptChunked: ChunkedJob | null;
   /** the full WAV preserved from a chunked recording for an explicit «Распознать целиком» under a brand new id */
-  keptWhole: { audio: Blob; then: VoiceThen; keep: OnWords | undefined } | null;
+  keptWhole: { whole?: WholeTarget; audio: Blob; then: VoiceThen; keep: OnWords | undefined } | null;
   /** the fields on screen with this key, the newest last: it takes the words */
   fields: OnWords[];
   listeners: Set<() => void>;
@@ -464,7 +470,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       return;
     }
     if (s.job !== j) return;
-    s.kept = { audio: body, then: j.then, id: j.id, keep: j.keep };
+    s.kept = { whole: j.whole, audio: body, then: j.then, id: j.id, keep: j.keep };
     const fb = j.fallback;
     let tries = 0;
     for (;;) {
@@ -472,7 +478,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       j.attempt = attempt;
       j.hidden = d.hidden();
       try {
-        const { text } = await d.transcribe(body, attempt.signal, j.id, fb ? { target: fb.target, fallback: true } : undefined);
+        const { text } = await d.transcribe(body, attempt.signal, j.id, fb ? { target: fb.target, fallback: true } : j.whole);
         if (s.job !== j) return;
         s.kept = null;
         const trimmed = text.trim();
@@ -491,7 +497,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
           });
           emitFallbackSummary(fb, outcome, body.size);
           if (!trimmed) {
-            s.keptWhole = { audio: body, then: j.then, keep: j.keep };
+            s.keptWhole = { whole: j.whole, audio: body, then: j.then, keep: j.keep };
             s.job = null;
             show(key, s, { text: EMPTY_FALLBACK_WORDS, retry: false, retryWhole: true, settings: false });
             return;
@@ -538,12 +544,12 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         if (targetRefused) {
           // Settings, engine, account or route changed before fallback went out: require explicit user «Распознать целиком».
           s.kept = null;
-          s.keptWhole = { audio: body, then: j.then, keep: j.keep };
+          s.keptWhole = { whole: j.whole, audio: body, then: j.then, keep: j.keep };
           show(key, s, { text: sentence((e as Error).message), retry: false, retryWhole: true, settings: false });
           return;
         }
         // 409 — no key or it is refused: the settings; 413/415 — this recording will not go however often it is sent
-        show(key, s, { text: sentence((e as Error).message), retry: status !== 409 && status !== 413 && status !== 415, settings: status === 409 });
+        show(key, s, { text: sentence((e as Error).message), retry: !!j.whole?.local || (status !== 409 && status !== 413 && status !== 415), settings: status === 409 });
         return;
       }
     }
@@ -648,12 +654,12 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
           chunksSkipped: j.skippedChunks,
           tailSkipped: j.tailSkipped,
           stoppedAt,
-        });
+        }, j.whole);
         return;
       }
       // Always keep full WAV for explicit «Распознать целиком» even when a single chunk returned empty speech.
       emitChunkedSummary(j, j.stopOutcome, j.autoFallbackDone);
-      s.keptWhole = j.fullWav ? { audio: j.fullWav, then: j.then, keep: j.keep } : null;
+      s.keptWhole = j.fullWav ? { whole: j.whole, audio: j.fullWav, then: j.then, keep: j.keep } : null;
       s.keptChunked = j.stopRetry ? j : null;
       s.job = null;
       show(key, s, {
@@ -668,7 +674,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     if (failed) {
       emitChunkedSummary(j, 'error', j.autoFallbackDone);
       s.keptChunked = j;
-      s.keptWhole = j.fullWav ? { audio: j.fullWav, then: j.then, keep: j.keep } : null;
+      s.keptWhole = j.fullWav ? { whole: j.whole, audio: j.fullWav, then: j.then, keep: j.keep } : null;
       s.job = null;
       show(key, s, {
         text: j.lastFailReason || 'Часть записи не распозналась → повтори или распознай целиком',
@@ -690,7 +696,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     if (j.finalSamples === null || j.cursor < j.finalSamples) {
       emitChunkedSummary(j, 'error', false);
       s.keptChunked = null;
-      s.keptWhole = j.fullWav ? { audio: j.fullWav, then: j.then, keep: j.keep } : null;
+      s.keptWhole = j.fullWav ? { whole: j.whole, audio: j.fullWav, then: j.then, keep: j.keep } : null;
       s.job = null;
       show(key, s, {
         text: 'Часть записи не вошла в распознавание — текст не отправлен → распознай запись целиком',
@@ -884,9 +890,10 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     id: string,
     keep: OnWords | undefined,
     fallback?: WholeFallbackMeta,
+    whole?: WholeTarget,
   ) => {
     if (s.job) halt(s.job);
-    const j: WholeJob = { kind: 'whole', id, then, keep, ...(fallback ? { fallback } : {}), attempt: null, hidden: d.hidden(), away: d.hidden(), shown: null };
+    const j: WholeJob = { kind: 'whole', id, then, keep, whole, ...(fallback ? { fallback } : {}), attempt: null, hidden: d.hidden(), away: d.hidden(), shown: null };
     s.job = j;
     ensureVisibility();
     show(key, s, null);
@@ -926,12 +933,12 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       };
     },
     /** A recording ended (■, ↑, or its field went away): recognize it; `keep` — where its words go with no field. */
-    begin(key: string, audio: Promise<Blob> | Blob, then: VoiceThen, keep?: OnWords): void {
+    begin(key: string, audio: Promise<Blob> | Blob, then: VoiceThen, keep?: OnWords, whole?: WholeTarget): void {
       const s = slotOf(key);
       s.kept = null;
       s.keptChunked = null;
       s.keptWhole = null;
-      goWhole(key, s, audio, then, d.newId(), keep);
+      goWhole(key, s, audio, then, d.newId(), keep, undefined, whole);
     },
     /** Starts a confirmed chunked recording (T-359): early chunks dispatch during speech, capped at 2 in flight. */
     beginChunked(key: string, config: ChunkedConfig, keep?: OnWords): ChunkedHandle {
@@ -946,6 +953,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         gen: 0,
         baseId: d.newId(),
         target: config.target,
+        whole: config.whole,
         sampleRate,
         pauseSplit: config.pauseSplit,
         chunker: createVoiceChunker({ seconds: config.seconds, pauseSplit: config.pauseSplit, sampleRate }),
@@ -1065,7 +1073,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
               emitChunkedSummary(j, 'error', j.autoFallbackDone);
               haltChunked(j);
               s.keptChunked = null;
-              s.keptWhole = fullBlob ? { audio: fullBlob, then: j.then, keep: j.keep } : null;
+              s.keptWhole = fullBlob ? { whole: j.whole, audio: fullBlob, then: j.then, keep: j.keep } : null;
               s.job = null;
               show(key, s, {
                 text: sentence((e as Error)?.message || 'Не удалось прочитать запись'),
@@ -1117,7 +1125,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       }
       const k = s.kept;
       if (!k) return;
-      goWhole(key, s, k.audio, k.then, k.id, k.keep ?? keep);
+      goWhole(key, s, k.audio, k.then, k.id, k.keep ?? keep, undefined, k.whole);
     },
     /** «Распознать целиком»: sends the preserved full WAV of a chunked recording once as a normal request under a new id. */
     retryWhole(key: string, keep?: OnWords): void {
@@ -1127,7 +1135,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       s.kept = null;
       s.keptChunked = null;
       s.keptWhole = null;
-      goWhole(key, s, whole.audio, whole.then, d.newId(), whole.keep ?? keep);
+      goWhole(key, s, whole.audio, whole.then, d.newId(), whole.keep ?? keep, undefined, whole.whole);
     },
     /** × or Esc: the recognition is dropped, and its recording with it. */
     cancel(key: string): void {
@@ -1150,6 +1158,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       } else if (s.job.kind === 'chunked' && s.job.stopped) {
         emitChunkedSummary(s.job, 'cancelled', s.job.autoFallbackDone);
       }
+      if (s.job.kind === 'whole' && s.job.whole?.local) d.cancelLocal?.(s.job.id);
       halt(s.job);
       s.job = null;
       s.kept = null;

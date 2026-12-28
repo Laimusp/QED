@@ -64,6 +64,28 @@ const wav = () => new Blob(['RIFF'], { type: 'audio/wav' });
 const broken = (c: Call) => c.refuse(0, 'сервер недоступен (Failed to fetch)');
 
 describe('the recognitions of the voice input by field (T-166)', () => {
+  it('pins local destination on 409, manual and visibility retries including background delivery', async () => {
+    const b = bench();
+    const route = { local: true, target: 'pinned' };
+    b.jobs.begin('chat:demo', wav(), 'send', b.keep, route);
+    await tick();
+    b.calls[0].refuse(409, 'Настройки изменились');
+    await tick();
+    expect(b.jobs.slot('chat:demo').problem?.retry).toBe(true);
+    b.jobs.retry('chat:demo');
+    await tick();
+    b.setHidden(true);
+    broken(b.calls[1]);
+    await tick();
+    b.setHidden(false);
+    await tick();
+    expect(b.calls.map(c => c.chunk)).toEqual([route, route, route]);
+    expect(new Set(b.calls.map(c => c.id)).size).toBe(1);
+    b.calls[2].answer('ответ');
+    await tick();
+    expect(b.kept).toEqual([['ответ', 'send']]);
+  });
+
   it('the field on screen gets the words and where they go; the slot is busy while OpenRouter listens', async () => {
     const b = bench();
     b.jobs.attach('chat:s1', b.field);

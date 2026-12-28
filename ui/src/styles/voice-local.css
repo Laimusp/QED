@@ -1,0 +1,147 @@
+/* НАЧАЛО ПЕРЕИСПОЛЬЗУЕМЫХ СТИЛЕЙ.
+   Корень .voice-local на секции с SettingRow и на диалоге. Без переопределения темы.
+   .vl-engine — EngineRow, .vl-pair — обычный SettingRow с коротким select.
+   .vl-check — состояние и проверка, .vl-share — строка-сводка (.set-row.summary).
+   В .vl-model применить класс к ряду с выбором и «Добавить с ПК».
+   В приложении использовать IcMic, IcPlay, IcLink и др. из icons2, size={16} внутри строк. */
+.voice-local {
+  --vl-hit: max(44px, var(--ctl-xl));
+  --vl-field: 222px;
+  --vl-gap: 12px;
+}
+.voice-local :is(.btn,.select select) {min-height:var(--vl-hit); height:auto}
+.voice-local :is(.btn,.select select):focus-visible {outline:2px solid var(--ring);outline-offset:2px}
+.voice-local :is(.vl-engine,.vl-pair,.vl-model) {column-gap:var(--vl-gap)}
+.voice-local :is(.vl-engine,.vl-pair,.vl-model) .set-text {flex:1 1 0}
+.voice-local :is(.vl-engine,.vl-pair,.vl-model) .set-control {
+  width:var(--vl-field);min-width:0;max-width:100%;
+}
+.voice-local :is(.vl-engine,.vl-pair) .select {width:100%;min-width:0}
+.voice-local .vl-engine .set-text {gap:4px}
+.voice-local .vl-engine .select select {max-width:100%}
+.voice-local .vl-pair .select select {padding-left:11px; border-right-width:32px}
+.voice-local .vl-pair .select > .ic {right:10px}
+.voice-local .vl-pair .set-text {overflow-wrap:anywhere}
+.voice-local .vl-pair .set-hint {margin-top:2px}
+.voice-local .vl-check {display:grid;grid-template-columns:auto minmax(0,1fr) auto; gap:8px 18px; align-items:center}
+.voice-local .vl-check .voice-ok {color:var(--fg-0); font-size:var(--fs-15); font-weight:500; line-height:var(--lh-tight)}
+.voice-local .vl-check .btn {padding:0 12px}
+.voice-local .vl-check .btn .ic {color:var(--accent)}
+.voice-local .vl-check .primary .ic {color:inherit}
+.voice-local .vl-check .set-hint {grid-column:1/-1; overflow-wrap:anywhere}
+.voice-local .vl-wave {
+  width:100%; min-width:0; height:32px; color:var(--fg-1); display:block;
+  mask-image:linear-gradient(to right,transparent,currentColor 8% 92%,transparent);
+}
+.voice-local .vl-wave path {fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; opacity:.72}
+.voice-local .vl-check[data-state="ok"] .vl-wave {color:var(--ok)}
+.voice-local .vl-check[data-state="error"] .vl-wave {color:var(--err)}
+.voice-local .vl-check[data-state="busy"] .vl-wave {color:var(--accent)}
+.voice-local .vl-check[data-state="busy"] .vl-wave path {
+  transform-origin:center; animation:vl-sample .48s ease-in-out infinite alternate;
+}
+.voice-local .vl-check[data-state="busy"] .vl-wave path:nth-child(3n) {animation-delay:-.22s}
+.voice-local .vl-check[data-state="busy"] .vl-wave path:nth-child(3n+1) {animation-delay:-.39s}
+@keyframes vl-sample {from{transform:scaleY(.28)}to{transform:scaleY(1.05)}}
+.voice-local .vl-share.set-row {
+  display:flex; align-items:center; flex-wrap:nowrap; width:100%; min-height:48px;
+  text-align:left; color:var(--fg-1); gap:9px; font-size:var(--fs-14);
+  border-bottom-left-radius:var(--r-lg);border-bottom-right-radius:var(--r-lg);
+}
+.voice-local .vl-share > span {flex:auto;min-width:0}
+.voice-local .vl-share[data-shared="true"] > .ic:first-child {color:var(--ok)}
+.voice-local .vl-model .set-text {flex-direction:row;align-items:center;justify-content:space-between;gap:8px}
+.voice-local .vl-add {
+  display:inline-flex; align-items:center;justify-content:center; gap:6px; color:var(--accent);
+  min-height:var(--vl-hit); padding-inline:8px; border-radius:var(--r-sm); font-weight:500;
+}
+.voice-local .vl-picker {
+  display:flex; width:100%; padding-inline:12px; min-height:var(--vl-hit); gap:9px; text-align:left;
+}
+.voice-local .vl-picker .ic {color:var(--fg-1)}
+.voice-local .vl-picker span {flex:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.voice-local .vl-value {font-weight:500;padding-inline:12px; color:var(--fg-1)}
+.voice-local .vl-share:active,.voice-local .vl-choice:active {background:var(--fill-2)}
+.voice-local .vl-add:active {background:var(--accent-dim)}
+/* Выбор на всплывающей поверхности. dialog и его содержимое работают и в верхнем слое.
+   .vl-choice — кнопка по образцу .set-row.summary, .vl-feedback — подсказка .set-hint/.set-err. */
+.voice-local.vl-dialog {
+  --bg-ctl:var(--bg-float-ctl); --bg-ctl-hover:var(--bg-float-ctl-hover);
+  color:var(--fg-0); background:var(--bg-float); border:1px solid transparent;
+  border-radius:var(--r-xl); box-shadow:var(--shadow-float);
+  width:min(440px,calc(100% - 24px)); max-width:none; padding:0;
+  max-height:calc(100vh - 40px); max-height:calc(100dvh - 40px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  overflow:hidden; margin:auto;
+}
+.voice-local.vl-dialog[open] {display:flex;flex-direction:column;animation:vl-enter var(--t-base) var(--ease)}
+.voice-local.vl-dialog::backdrop {background:var(--scrim)}
+@keyframes vl-enter {from{opacity:0;transform:translateY(6px)}}
+.voice-local .vl-head {
+  display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 8px 6px 18px;
+  border-bottom:1px solid var(--line); box-shadow:var(--seam-hi);
+}
+.voice-local .vl-head h2 {margin:0;font:600 var(--fs-17)/var(--lh-tight) var(--font-display)}
+.voice-local .vl-head .btn.icon {width:var(--vl-hit)}
+.voice-local .vl-body {
+  padding:8px; min-height:0; overflow-y:auto; overscroll-behavior:contain;
+  scrollbar-width:thin; scrollbar-color:var(--scroll-thumb) transparent;
+}
+.voice-local .vl-choice,.voice-local .vl-app {
+  display:flex; align-items:center; width:100%; gap:12px; text-align:left; padding:10px;
+  border-radius:var(--r-md); min-height:var(--vl-hit); color:var(--fg-0);
+}
+.voice-local .vl-choice .set-text,.voice-local .vl-app .set-text {flex:1 1 0; gap:3px; overflow-wrap:anywhere}
+.voice-local .vl-choice > .ic,.voice-local .vl-app > .ic {color:var(--fg-1)}
+.voice-local .vl-choice .vl-tick,.voice-local .vl-choice.vl-link,.voice-local .vl-choice.vl-link .ic {color:var(--accent)}
+.voice-local .vl-choice[aria-pressed=true] {background:var(--accent-faint)}
+.voice-local .vl-divider {margin:6px 0;border:0;border-top:1px solid var(--line);box-shadow:var(--seam-hi)}
+.voice-local .vl-copy,.voice-local .vl-feedback {
+  padding:8px 10px 12px;line-height:var(--lh);overflow-wrap:anywhere;
+}
+.voice-local .vl-feedback {background:var(--bg-sunk); border-radius:var(--r-md); padding:12px; margin:6px 2px 2px}
+.voice-local .vl-feedback .set-label {display:flex; align-items:center; gap:8px; margin-bottom:4px}
+.voice-local .vl-feedback .btn {width:100%; margin-top:12px}
+.voice-local .vl-feedback .vl-success {color:var(--ok)}
+.voice-local .vl-feedback .set-err {color:var(--err)}
+@media(hover:hover) {
+  .voice-local :is(.vl-share,.vl-choice):hover {background:var(--fill-1); color:var(--fg-0)}
+  .voice-local .vl-add:hover {color:var(--accent-hover);background:var(--accent-faint)}
+}
+@media(max-width:640px) {
+  .voice-local {--vl-field:clamp(178px,49vw,215px); --vl-gap:8px}
+  .voice-local .vl-engine,.voice-local .vl-model {display:grid;grid-template-columns:minmax(0,1fr)}
+  .voice-local .vl-engine .set-text {display:contents}
+  .voice-local .vl-engine .select select {max-width:none}
+  .voice-local .vl-engine .set-hint {grid-row:3}
+  .voice-local :is(.vl-engine,.vl-model) .set-control {width:100%}
+  .voice-local .vl-model.set-row {padding-top:2px;row-gap:0}
+  .voice-local .vl-add {margin-right:-6px}
+  .voice-local .vl-check.set-row {gap:8px 12px}
+  .voice-local .vl-check .btn {padding-inline:10px;gap:6px}
+  .voice-local .vl-share.set-row {font-size:var(--fs-13)}
+  .voice-local.vl-dialog {
+    margin:auto auto max(10px,env(safe-area-inset-bottom));
+    width:min(460px,calc(100% - 16px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+  }
+}
+@media(max-width:354px) {
+  .voice-local .vl-check.set-row {gap:8px}
+  .voice-local .vl-check .btn {padding-inline:8px}
+}
+@media(max-width:319px) {
+  .voice-local .vl-pair {flex-direction:column; align-items:stretch}
+  .voice-local .vl-pair .set-control {width:100%}
+  .voice-local .vl-check {display:flex;flex-wrap:wrap}
+  .voice-local .vl-wave {display:none}
+}
+@media(prefers-reduced-motion:reduce) {
+  .voice-local.vl-dialog[open],.voice-local .vl-check[data-state="busy"] .vl-wave path {animation:none}
+}
+/* КОНЕЦ ПЕРЕИСПОЛЬЗУЕМЫХ СТИЛЕЙ */
+
+/* The board's modal has wider gutters than the standalone preview. */
+.set-list.voice-local {container-type:inline-size}
+@container (max-width:310px) {
+  .voice-local .vl-pair {flex-direction:column;align-items:stretch}
+  .voice-local .vl-pair .set-control {width:100%}
+}

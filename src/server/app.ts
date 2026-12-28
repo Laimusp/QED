@@ -7570,6 +7570,7 @@ export class App extends EventEmitter {
     this.helpers.dispose();
     this.codexModels.dispose();
     this.providers.shutdown();
+    this.voice.local.close();
     this.agentRows.stop();
     this.windows.stop();
     for (const t of this.titleTimers.values()) clearTimeout(t);

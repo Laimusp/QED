@@ -160,6 +160,10 @@ export const ROUTES = {
   voice: '/api/voice', // GET → VoiceStatus; PATCH VoiceUpdate → VoiceStatus (~/.qed/settings.json)
   voiceCheck: '/api/voice/check', // POST VoiceCheckRequest → VoiceCheckResponse: the route, latency and recognition service
   voiceModels: '/api/voice/models', // GET → VoiceModelsResponse: OpenRouter's models of speech to text
+  voiceLocal: '/api/voice/local', // GET snapshot, POST install/check/select
+  voiceImport: '/api/voice/local/import', // PC only, streamed GGUF
+  voiceLocalTranscribe: '/api/voice/local/transcribe', // deliberately unknown to older servers
+  voiceLocalCancel: '/api/voice/local/cancel',
   voiceTranscribe: '/api/voice/transcribe', // POST the recording (audio/*) [?id=] → TranscribeResponse
   voiceChunkEvent: '/api/voice/chunk-event', // POST VoiceChunkLogEvent → { ok: true }: chunking diagnostics to server.log without text/audio (T-388)
   // /api/tasks/:id/review POST ReviewRequest → 202 ReviewStartResponse («Ревью» on live subagents: queued automatically if task session is busy, else running); DELETE → { ok: true } («Отменить» / «Остановить»)
@@ -2564,6 +2568,33 @@ export interface ProxyView {
   login: boolean;
 }
 
+export const LOCAL_IDLE_MINUTES = [0, 5, 15, 30, -1] as const;
+export type LocalSelection = {
+  model: string | null;
+  device: string | null;
+  language: string | null;
+  idle: typeof LOCAL_IDLE_MINUTES[number];
+};
+export interface LocalVoiceStatus {
+  recommended: string;
+  selection: LocalSelection;
+  installed: boolean;
+  models: { id: string; name: string; languages: string[] }[];
+  devices: { id: string; name: string }[];
+  device?: string;
+  loaded: boolean;
+  shared: boolean;
+  legacy: boolean;
+  paused: boolean;
+  verbaConnected: boolean;
+  verbaModel?: string;
+  verbaDevice?: string;
+  checkMs?: number;
+}
+export type LocalVoiceAction =
+  | { op: 'install' | 'check' | 'continue' }
+  | { op: 'select'; selection: LocalSelection };
+
 /**
  * Who turns the recording into words (`voice.engine` of `~/.qed/settings.json`, absent — `openrouter`):
  * `openrouter` — OpenRouter's speech to text by the person's key (T-105);
@@ -2571,7 +2602,7 @@ export interface ProxyView {
  * `codex` — experimental ChatGPT's dictation (`chatgpt.com/backend-api/transcribe`) by the login of Codex (`~/.codex/auth.json`),
  * the mechanism of codex-asr (T-169): no key, no model to choose.
  */
-export const VOICE_ENGINES = ['openrouter', 'openai', 'codex'] as const;
+export const VOICE_ENGINES = ['openrouter', 'openai', 'codex', 'local'] as const;
 export type VoiceEngine = (typeof VOICE_ENGINES)[number];
 export const isVoiceEngine = (v: unknown): v is VoiceEngine => typeof v === 'string' && (VOICE_ENGINES as readonly string[]).includes(v);
 
@@ -2598,6 +2629,9 @@ export interface VoiceCodex {
  * recording shortcut (`Alt+KeyQ`, `Ctrl+Shift+Space`, …), null when explicitly disabled, absent on older servers.
  */
 export interface VoiceStatus {
+  /** Pinned at microphone press. Local recordings always use their own HTTP route. */
+  voice_target?: string;
+  local?: LocalSelection;
   network_mode?: NetworkMode;
   network_scope?: NetworkScope;
   network_agents?: NetworkAgents;

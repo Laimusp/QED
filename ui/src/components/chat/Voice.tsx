@@ -26,7 +26,7 @@ import {
   waveSlotValue,
   type WaveState,
 } from '../../voice/audio';
-import { createVoiceJobs, type ChunkedHandle, type OnWords, type VoiceChunkProgress, type VoiceProblem, type VoiceThen } from '../../voice/jobs';
+import { createVoiceJobs, type WholeTarget, type ChunkedHandle, type OnWords, type VoiceChunkProgress, type VoiceProblem, type VoiceThen } from '../../voice/jobs';
 import { startRecording, toWav, type Recording } from '../../voice/recorder';
 import { fetchFreshVoiceStatus, freshVoiceStatus, notReadyWords, voiceReady, voiceStatus, warmVoice } from '../../voice/settings';
 import type { VoiceChunkLogEvent, VoiceStatus } from '@shared/api';
@@ -51,6 +51,7 @@ const newId = (): string => {
 
 /** The recognitions of every field of the page, by key. */
 const jobs = createVoiceJobs({
+  cancelLocal: (id) => void rest.cancelLocalVoice(id).catch(() => undefined),
   transcribe: (audio, signal, id, chunk) => rest.transcribe(audio, signal, id, chunk),
   toWav,
   hidden: () => document.hidden,
@@ -65,8 +66,8 @@ const jobs = createVoiceJobs({
 });
 blockBoardReload(jobs.blocksReload);
 
-type Local = { kind: 'idle' } | { kind: 'starting' } | { kind: 'recording'; rec: Recording; chunkHandle?: ChunkedHandle; offPcm?: () => void };
-type Phase = Local | { kind: 'busy'; then: VoiceThen };
+type Local = { kind: 'idle' } | { kind: 'starting' } | { kind: 'recording'; rec: Recording; whole: WholeTarget; chunkHandle?: ChunkedHandle; offPcm?: () => void };
+type Phase = Exclude<Local, { kind: 'recording' }> | { kind: 'recording'; rec: Recording } | { kind: 'busy'; then: VoiceThen };
 
 /** Which field records. */
 export interface VoiceField {
@@ -138,7 +139,7 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
         p.offPcm?.();
         if (k) {
           if (p.chunkHandle?.isActive()) p.chunkHandle.finish(p.rec.stop(), 'field', k);
-          else jobs.begin(key, p.rec.stop(), 'field', k);
+          else jobs.begin(key, p.rec.stop(), 'field', k, p.whole);
         } else {
           p.rec.cancel();
         }
@@ -162,6 +163,13 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
       notSet(known);
       return;
     }
+    // Never infer the recipient from a later status response, even if it beats getUserMedia.
+    if (!known?.voice_target) {
+      void fetchFreshVoiceStatus();
+      jobs.fail(key, { text: 'Не удалось подтвердить способ распознавания → обнови QED и повтори', retry: false, settings: true });
+      return;
+    }
+    const whole = { local: known.engine === 'local', target: known.voice_target };
     const mine = ++run.current;
     const ac = new AbortController();
     opening.current = ac;
@@ -171,7 +179,7 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
     const rec = startRecording({ signal: ac.signal });
     rec.catch(() => {});
     // Chat composer fetches fresh server status to confirm optional chunked Codex dictation without delaying the mic.
-    const wantChunkConfirm = !!field.chunked;
+    const wantChunkConfirm = !!field.chunked && known.engine === 'codex';
     const confirmedPromise = wantChunkConfirm ? fetchFreshVoiceStatus(known?.engine === 'codex') : null;
     if (!wantChunkConfirm && known?.engine === 'codex') warmVoice();
 
@@ -184,6 +192,7 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
         p.kind === 'recording' &&
         !p.chunkHandle &&
         confirmed?.engine === 'codex' &&
+        confirmed.voice_target === whole.target &&
         confirmed.codex?.login === 'ready' &&
         confirmed.chunking?.enabled &&
         confirmed.chunk_target &&
@@ -195,6 +204,7 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
             seconds: confirmed.chunking.seconds,
             pauseSplit: confirmed.chunking.pause_split,
             target: confirmed.chunk_target,
+            whole,
             sampleRate: p.rec.pcm.sampleRate,
           },
           keep.current,
@@ -202,7 +212,7 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
         const pcm = p.rec.pcm;
         const offPcm = pcm.onData(() => chunkHandle.feed(pcm));
         chunkHandle.feed(pcm);
-        go({ kind: 'recording', rec: p.rec, chunkHandle, offPcm });
+        go({ kind: 'recording', rec: p.rec, whole, chunkHandle, offPcm });
       }
     };
 
@@ -224,7 +234,7 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
         return;
       }
       setSecs(0);
-      go({ kind: 'recording', rec: r });
+      go({ kind: 'recording', rec: r, whole });
       // Attach chunking if the server confirmation resolved before the microphone finished opening.
       tryAttachChunking();
     })();
@@ -269,7 +279,7 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
     p.offPcm?.();
     go({ kind: 'idle' });
     if (p.chunkHandle?.isActive()) p.chunkHandle.finish(p.rec.stop(), then, keep.current);
-    else jobs.begin(key, p.rec.stop(), then, keep.current);
+    else jobs.begin(key, p.rec.stop(), then, keep.current, p.whole);
   };
 
   const cancel = () => {

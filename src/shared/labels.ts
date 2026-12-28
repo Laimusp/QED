@@ -723,7 +723,7 @@ export const LIMITS_PROBLEM_LABEL: Record<LimitsProblem, string> = {
 export const PROXY_KIND_LABEL: Record<ProxyKind, string> = { http: 'HTTP', https: 'HTTPS', socks4: 'SOCKS4', socks5: 'SOCKS5' };
 
 /** Кто распознаёт запись (T-169) — сегмент «Распознаёт» в настройках. */
-export const VOICE_ENGINE_LABEL: Record<VoiceEngine, string> = { openrouter: 'OpenRouter', openai: 'OpenAI и совместимые', codex: 'ChatGPT через Codex (экспериментально)' };
+export const VOICE_ENGINE_LABEL: Record<VoiceEngine, string> = { local: 'Локально на ПК', openrouter: 'OpenRouter', openai: 'OpenAI и совместимые', codex: 'ChatGPT через Codex (экспериментально)' };
 
 export const NETWORK_MODE_LABEL: Record<NetworkMode, string> = {
   direct: 'Напрямую',

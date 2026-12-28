@@ -6,9 +6,13 @@
  */
 import { ROUTES, VOICE_CHUNK_TARGET_RE, VOICE_ID_RE, type VoiceCheckRequest, type VoiceUpdate } from '../../shared/api.js';
 import { HttpError } from '../app.js';
+import { AsrError } from './asr-bridge.js';
+import type { Upload } from './asr-install.js';
 import { VoiceRefusal, type VoiceService } from './service.js';
 
 export interface VoiceRequest {
+  client?: string;
+  upload?: Upload;
   method: string;
   path: string;
   /** the JSON body of PATCH / POST ({} when empty); the bytes of the recording for `transcribe` */
@@ -42,12 +46,14 @@ export async function voiceRoute(voice: VoiceService, r: VoiceRequest): Promise<
   try {
     return await route(voice, r);
   } catch (e) {
+    if (e instanceof AsrError) throw new HttpError(e.status, { error: e.message });
     if (e instanceof VoiceRefusal) throw new HttpError(e.status, { error: e.message, ...e.extra });
+    if (r.path.startsWith(ROUTES.voiceLocal) && !(e instanceof HttpError)) throw new HttpError(503, { error: 'Ошибка локальной диктовки → проверь доступ к диску и повтори' });
     throw e;
   }
 }
 
-async function route(voice: VoiceService, { method, path: p, body, type, id, warm, chunk, fallback, target }: VoiceRequest): Promise<{ status: number; body: unknown }> {
+async function route(voice: VoiceService, { method, path: p, body, type, id, warm, chunk, fallback, target, client = 'pc', upload }: VoiceRequest): Promise<{ status: number; body: unknown }> {
   if (p === ROUTES.voice) {
     if (method === 'GET') {
       if (warm) void voice.warm();
@@ -69,7 +75,24 @@ async function route(voice: VoiceService, { method, path: p, body, type, id, war
     voice.logChunkEvent(asObject(body));
     return { status: 200, body: { ok: true } };
   }
-  if (p === ROUTES.voiceTranscribe) {
+  if (p === ROUTES.voiceLocal) {
+    if (method === 'GET') return { status: 200, body: await voice.local.settings() };
+    if (method !== 'POST') throw new HttpError(405, { error: 'только GET или POST' });
+    return { status: 200, body: await voice.local.settings(asObject(body)) };
+  }
+  if (p === ROUTES.voiceImport) {
+    if (client !== 'pc' || !upload || method !== 'POST') throw new HttpError(403, { error: 'Добавляй модели на ПК с QED' });
+    return { status: 200, body: await voice.local.settings(undefined, upload) };
+  }
+  if (p === ROUTES.voiceLocalCancel) {
+    const key = asObject(body).id;
+    if (method !== 'POST' || typeof key !== 'string' || !VOICE_ID_RE.test(key)) throw new HttpError(400, { error: 'Нужен номер записи' });
+    voice.cancelLocal(client, key);
+    return { status: 200, body: { ok: true } };
+  }
+  if (p === ROUTES.voiceTranscribe || p === ROUTES.voiceLocalTranscribe) {
+    const local = p === ROUTES.voiceLocalTranscribe;
+    if (local && (chunk || fallback)) throw new HttpError(400, { error: 'Локальная запись передаётся целиком' });
     if (method !== 'POST') throw new HttpError(405, { error: 'только POST' });
     if (!Buffer.isBuffer(body)) throw new HttpError(400, { error: 'тело — сама запись' });
     if (id != null && !VOICE_ID_RE.test(id)) throw new HttpError(400, { error: 'id записи: 8–64 латинских букв, цифр, «-» или «_»' });
@@ -79,9 +102,9 @@ async function route(voice: VoiceService, { method, path: p, body, type, id, war
       if (!target || !VOICE_CHUNK_TARGET_RE.test(target)) {
         throw new HttpError(400, { error: fallback ? 'для автоотката записи не указана цель распознавания' : 'для части записи не указана цель распознавания' });
       }
-      return { status: 200, body: await voice.transcribe(body, type, id, { target, ...(fallback ? { fallback: true } : {}) }) };
+      return { status: 200, body: await voice.transcribe(body, type, id, { target, ...(fallback ? { fallback: true } : {}) }, { client }) };
     }
-    return { status: 200, body: await voice.transcribe(body, type, id) };
+    return { status: 200, body: await voice.transcribe(body, type, id, undefined, { client, local, target }) };
   }
   throw new HttpError(404, { error: `маршрут ${method} ${p} не найден` });
 }

@@ -2005,7 +2005,7 @@ export const SETTINGS_THEMES: SettingsTheme[] = [
     scope: 'app',
     icon: IcMic,
     sections: [
-      { id: 'recognition', Body: VoiceRecognitionRows },
+      { id: 'recognition', Body: VoiceRecognitionRows, bare: true },
       { id: 'hotkey', Body: HotkeyRow },
     ],
     useShown: useVoiceShown,

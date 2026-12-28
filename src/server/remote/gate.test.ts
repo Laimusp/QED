@@ -649,6 +649,8 @@ describe('the device listener', () => {
       ['PATCH', '/api/helpers/codex'],
       ['PATCH', '/api/voice'],
       ['POST', '/api/voice/check'],
+      ['POST', '/api/voice/local'],
+      ['POST', '/api/voice/local/import'],
       ['POST', '/api/update'],
       ['POST', '/api/providers'],
       ['POST', '/api/roles'],
@@ -670,6 +672,12 @@ describe('the device listener', () => {
     for (const p of ['/api/sessions/ffffffff-0000-4000-8000-000000000000/chat', '/api/sessions/ffffffff-0000-4000-8000-000000000000/answer']) {
       expect((await dreq(r.port, 'POST', p, { cookie, body: { text: 'да', ask: 'x' } })).status, p).toBe(404);
       expect((await dreq(r.port, 'POST', p, { body: { text: 'да', ask: 'x' } })).status, p).toBe(401);
+    }
+    for (const action of ['transcribe', 'cancel']) {
+      const url = '/api/voice/local/' + action;
+      expect((await dreq(r.port, 'POST', url, { body: {} })).status).toBe(401);
+      const paired = await dreq(r.port, 'POST', url, { cookie, body: { id: 'voice-123' } });
+      expect(paired.status).toBe(action === 'cancel' ? 200 : 409);
     }
     // Chunked voice diagnostics are allowed from paired devices without the settings right (T-388); unpaired → 401
     const chunkEv = { kind: 'tail_skipped', chunk_index: 1, duration_ms: 250, pause_split: true, reason: 'noise' };
@@ -748,6 +756,7 @@ describe('the device listener', () => {
       }
       expect(phoneWs.all.slice(markPhone).some((m) => m.type === 'me')).toBe(false);
 
+      expect((await dreq(r.port, 'POST', '/api/voice/local/import', { cookie: mac.cookie, origin: ORIGIN, body: {} })).status).toBe(403);
       // Strictly PC-only routes stay 403 pc-only even for MacBook with settings: true
       for (const [method, p] of [
         ['GET', '/api/remote'],

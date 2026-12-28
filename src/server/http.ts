@@ -963,11 +963,18 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
   // no repo needed: the voice input's key and model belong to the person (T-105, voice/routes.ts); the PC board and the
   // devices alike — the recording comes as it is, not in JSON
   if (isVoicePath(p)) {
-    const isVoiceAction = (p === ROUTES.voiceTranscribe && method === 'POST') || (p === ROUTES.voice && method === 'GET' && url.searchParams.get('warm') === '1');
+    if (device && p === ROUTES.voiceImport) throw pcOnly();
+    const recording = (p === ROUTES.voiceTranscribe || p === ROUTES.voiceLocalTranscribe) && method === 'POST';
+    const importing = p === ROUTES.voiceImport && method === 'POST';
+    const cancel = new AbortController();
+    if (importing) res.once('close', () => cancel.abort());
+    const isVoiceAction = recording || (p === ROUTES.voice && method === 'GET' && url.searchParams.get('warm') === '1');
     if (isVoiceAction) noteBoard('voice');
     const body =
-      p === ROUTES.voiceTranscribe && method === 'POST' ? await readBytes(req, VOICE_AUDIO_BYTES_MAX) : method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
+      importing ? undefined : recording ? await readBytes(req, VOICE_AUDIO_BYTES_MAX) : method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
     const r = await voiceRoute(app.voice, {
+      client: device ? 'device:' + originId() : 'pc',
+      upload: importing ? { stream: req, signal: cancel.signal, name: String(req.headers['x-gguf-name'] ?? '') } : undefined,
       method,
       path: p,
       body,
@@ -1382,13 +1389,14 @@ function pcOnlyRoute(p: string): boolean {
 
 /** Routes that change program settings or start an update: allowed on a device only with the «Настройки» right (T-341). */
 function settingsRoute(p: string, method: string): boolean {
+  if (p === ROUTES.voiceLocal) return true; // catalog may include user-supplied filenames
   if (method === 'GET' || method === 'HEAD') return false;
   return (
     p === ROUTES.settings ||
     p === ROUTES.update ||
     isHelpersPath(p) ||
     isProvidersPath(p) ||
-    (isVoicePath(p) && p !== ROUTES.voiceTranscribe && p !== ROUTES.voiceChunkEvent) ||
+    (isVoicePath(p) && p !== ROUTES.voiceTranscribe && p !== ROUTES.voiceLocalTranscribe && p !== ROUTES.voiceLocalCancel && p !== ROUTES.voiceChunkEvent) ||
     p === ROUTES.roles ||
     p.startsWith(`${ROUTES.roles}/`) ||
     p === ROUTES.profiles ||

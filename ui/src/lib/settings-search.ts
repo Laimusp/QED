@@ -705,7 +705,7 @@ export function buildSettingsSearchIndex(ctx: SettingsSearchContext): SettingsSe
   if (hasApp('voice') && ctx.voice) {
     const v = ctx.voice;
     const eng = v.engine ?? 'openrouter';
-    const needEngine = (id: 'openrouter' | 'openai' | 'codex', name: string) =>
+    const needEngine = (id: 'openrouter' | 'openai' | 'codex' | 'local', name: string) =>
       eng === id ? {} : { parentKey: 'voiceEngine', reason: `Выберите «${name}»` };
 
     push({
@@ -730,6 +730,9 @@ export function buildSettingsSearchIndex(ctx: SettingsSearchContext): SettingsSe
       syn: `openrouter модель голос ${v.model ?? v.default_model}`,
       ...needEngine('openrouter', 'OpenRouter'),
     });
+    for (const [key, label] of [['voiceLocalModel', 'Модель на ПК'], ['voiceDevice', 'Видеокарта'], ['voiceIdle', 'Выгрузка']]) {
+      push({ key, themeId: 'voice', label, syn: 'локально на ПК GGUF GigaAM Верба диктовка простой', ...needEngine('local', 'Локально на ПК') });
+    }
     if (v.openai) {
       const spCond = needEngine('openai', 'OpenAI и совместимые');
       const spCtx = eng === 'openai' ? 'OpenAI и совместимые' : undefined;

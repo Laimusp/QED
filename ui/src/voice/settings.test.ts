@@ -4,9 +4,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { DEFAULT_VOICE_CHUNKING, DEFAULT_VOICE_HOTKEY, parseVoiceChunkSecondsInput, type VoiceStatus } from '@shared/api';
 import { ChunkingRows, HotkeyRow, ProxyRow, VoiceSettings } from '../components/VoiceSettings';
 import { VoiceBar } from '../components/chat/Voice';
-import { resetStore, setState } from '../store';
+import { getState, resetStore, setState } from '../store';
 import { rest } from '../api';
-import { loadVoiceModels, notReadyWords, voiceReady } from './settings';
+import { fetchFreshVoiceStatus, saveVoice, loadVoiceModels, notReadyWords, voiceReady } from './settings';
 
 const status: VoiceStatus = {
   key: null, model: null, default_model: 'whisper', engine: 'openai',
@@ -20,6 +20,29 @@ describe('speech settings', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     resetStore();
+  });
+
+  it('does not replace a local selection with a delayed online warm-up', async () => {
+    let finish!: (v: VoiceStatus) => void;
+    vi.spyOn(rest, 'voice').mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    vi.spyOn(rest, 'patchVoice').mockResolvedValueOnce({ ...status, engine: 'local' });
+    const earlier = fetchFreshVoiceStatus(true);
+    await saveVoice({ engine: 'local' });
+    finish(status);
+    expect(await earlier).toBeNull();
+    expect(getState().voice?.engine).toBe('local');
+  });
+
+  it('shows local controls without exposing online settings or assuming an installed model', () => {
+    const local: VoiceStatus = { ...status, engine: 'local', voice_target: 'pinned', key: 'masked' };
+    setState({ voice: local });
+    const markup = renderToStaticMarkup(createElement(VoiceSettings));
+    for (const word of ['Локально на ПК', 'Добавить с ПК', 'Видеокарта', 'Выгрузка', 'Клавиши записи']) expect(markup).toContain(word);
+    expect(markup).not.toContain('Ключ OpenRouter');
+    expect(markup).not.toContain('Адрес распознавания');
+    expect(voiceReady(local)).toBe(false);
+    expect(voiceReady({ ...local, local: { model: 'a'.repeat(64), device: null, idle: 5, language: null } })).toBe(true);
+    expect(voiceReady({ ...local, engine: 'other' as never })).toBe(false);
   });
 
   it('only fetches the OpenRouter speech catalog with the OpenRouter engine', async () => {

@@ -1,5 +1,5 @@
 /**
- * The voice input's settings on the board's side (OpenRouter, OpenAI-compatible services and experimental Codex): GET /api/voice
+ * The voice input's settings on the board's side (local on PC, OpenRouter, OpenAI-compatible services and experimental Codex): GET /api/voice
  * when a chat field or the settings window first needs them, PATCH on a change; the check (POST /api/voice/check) and the model list (GET /api/voice/models) are asked
  * by the settings rows themselves. The status lives in the store: the microphone of every chat field reads it.
  */
@@ -8,16 +8,11 @@ import { ApiError, rest } from '../api';
 import { getState, setState } from '../store';
 
 let inflight: Promise<void> | null = null;
+let revision = 0;
 
 /** Reads the status once per call in flight; a server without the route (404) leaves it null — no microphone. */
 export function loadVoice(): Promise<void> {
-  inflight ??= rest
-    .voice()
-    .then((v) => setState({ voice: v }))
-    .catch(() => {
-      // down or too old: the microphone stays hidden until a read succeeds
-    })
-    .finally(() => (inflight = null));
+  inflight ??= fetchFreshVoiceStatus().then(() => {}).finally(() => (inflight = null));
   return inflight;
 }
 
@@ -32,12 +27,7 @@ export async function voiceStatus(): Promise<VoiceStatus | null> {
  * when direct connections are enabled; the fresh status comes along. Not waited for, never throws.
  */
 export function warmVoice(): void {
-  rest
-    .voice(true)
-    .then((v) => setState({ voice: v }))
-    .catch(() => {
-      // the recording goes anyway, over a new connection
-    });
+  void fetchFreshVoiceStatus(true);
 }
 
 /** The status read again now (the login of Codex may have come since the board read it). */
@@ -52,7 +42,10 @@ export async function freshVoiceStatus(): Promise<VoiceStatus | null> {
  */
 export async function fetchFreshVoiceStatus(warm = false): Promise<VoiceStatus | null> {
   try {
+    // A delayed warm-up or settings read must never undo a newer selection.
+    const request = ++revision;
     const v = await rest.voice(warm);
+    if (request !== revision) return null;
     setState({ voice: v });
     return v;
   } catch {
@@ -62,6 +55,7 @@ export async function fetchFreshVoiceStatus(warm = false): Promise<VoiceStatus |
 
 /** The selected engine alone determines whether the microphone can record. An old server means OpenRouter. */
 export function voiceReady(v: VoiceStatus): boolean {
+  if (v.engine === 'local') return !!v.local?.model && !!v.voice_target;
   if (v.engine === 'openai') {
     if (!v.openai?.url || !v.openai.model) return false;
     try {
@@ -71,11 +65,12 @@ export function voiceReady(v: VoiceStatus): boolean {
       return false;
     }
   }
-  return v.engine === 'codex' ? v.codex?.login === 'ready' : !!v.key;
+  return v.engine === 'codex' ? v.codex?.login === 'ready' : (v.engine === undefined || v.engine === 'openrouter') && !!v.key;
 }
 
 /** Why the microphone may not record: «что не так → что сделать». */
 export function notReadyWords(v: VoiceStatus): string {
+  if (v.engine === 'local') return 'Выбери и проверь локальную модель в настройках голосового ввода';
   if (v.engine === 'openai') return 'Проверь адрес, модель и ключ сервиса в настройках голосового ввода';
   if (v.engine !== 'codex') return 'Голосовой ввод не настроен → вставь ключ OpenRouter в настройках';
   return v.codex?.login === 'api-key'
@@ -97,7 +92,9 @@ export async function loadVoiceModels(): Promise<void> {
 /** Saves a change; '' — saved, otherwise why not (the server's words). */
 export async function saveVoice(update: VoiceUpdate): Promise<string> {
   try {
-    setState({ voice: await rest.patchVoice(update) });
+    const voice = await rest.patchVoice(update);
+    revision++;
+    setState({ voice });
     return '';
   } catch (e) {
     return e instanceof ApiError && e.status === 404 ? 'Сервер старой версии не знает голосового ввода → перезапусти QED.' : (e as Error).message;

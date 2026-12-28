@@ -89,6 +89,8 @@ import {
   type TranscribeResponse,
   type UpdateRequest,
   type UpdateState,
+  type LocalVoiceAction,
+  type LocalVoiceStatus,
   type VoiceCheckRequest,
   type VoiceCheckResponse,
   type VoiceChunkLogEvent,
@@ -323,6 +325,16 @@ export const rest = {
   /** The key (masked), the model and the proxy (no password) as the server keeps them. */
   /** `warm` — the microphone is pressed: the server opens the way to the recognition meanwhile (T-195) */
   voice: (warm = false) => request<VoiceStatus>('GET', warm ? `${ROUTES.voice}?warm=1` : ROUTES.voice),
+  localVoice: (action?: LocalVoiceAction) => request<LocalVoiceStatus>(action ? 'POST' : 'GET', ROUTES.voiceLocal, action),
+  importVoice: async (file: File, signal: AbortSignal): Promise<LocalVoiceStatus> => {
+    const res = await fetch(ROUTES.voiceImport, {
+      method: 'POST', headers: { 'x-gguf-name': encodeURIComponent(file.name) }, body: file, signal, redirect: 'error',
+    });
+    const data = await res.json();
+    if (!res.ok) throw new ApiError(res.status, data.error || 'Не удалось добавить модель');
+    return data;
+  },
+  cancelLocalVoice: (id: string) => request('POST', ROUTES.voiceLocalCancel, { id }),
   patchVoice: (body: VoiceUpdate) => request<VoiceStatus>('PATCH', ROUTES.voice, body),
   /** OpenRouter through the proxy: reached or why not, the latency, the key taken or not (never a refusal for the network). */
   checkVoice: (body: VoiceCheckRequest) => request<VoiceCheckResponse>('POST', ROUTES.voiceCheck, body),
@@ -334,7 +346,7 @@ export const rest = {
    * (the dev server, the remote access) that lost the server: the server's own refusals are JSON with `error`.
    */
   voiceChunkEvent: (event: VoiceChunkLogEvent) => request<{ ok: boolean }>('POST', ROUTES.voiceChunkEvent, event),
-  transcribe: async (audio: Blob, signal?: AbortSignal, id?: string, chunk?: { target: string; fallback?: boolean }): Promise<TranscribeResponse> => {
+  transcribe: async (audio: Blob, signal?: AbortSignal, id?: string, chunk?: { target: string; fallback?: boolean; local?: boolean }): Promise<TranscribeResponse> => {
     let res: Response;
     let text: string;
     try {
@@ -342,12 +354,13 @@ export const rest = {
       if (id) params.set('id', id);
       if (chunk) {
         if (chunk.fallback) params.set('fallback', '1');
-        else params.set('chunk', '1');
+        else if (chunk.local === undefined) params.set('chunk', '1');
         params.set('target', chunk.target);
       }
       const qs = params.toString();
-      const url = qs ? `${ROUTES.voiceTranscribe}?${qs}` : ROUTES.voiceTranscribe;
-      res = await fetch(url, { method: 'POST', headers: { 'content-type': audio.type || 'application/octet-stream' }, body: audio, signal });
+      const path = chunk?.local ? ROUTES.voiceLocalTranscribe : ROUTES.voiceTranscribe;
+      const url = qs ? path + '?' + qs : path;
+      res = await fetch(url, { method: 'POST', headers: { 'content-type': audio.type || 'application/octet-stream' }, body: audio, signal, redirect: 'error' });
       text = await res.text();
     } catch (e) {
       if ((e as Error).name === 'AbortError') throw e;

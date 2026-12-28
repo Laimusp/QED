@@ -42,6 +42,7 @@ import { OLD_SERVER } from '../settings';
 import { useStore } from '../store';
 import { setVoiceHotkeyCapturing } from '../voice/hotkey';
 import { voiceReady, checkVoice, loadVoice, loadVoiceModels, notReadyWords, saveVoice } from '../voice/settings';
+import { LocalVoice } from './LocalVoice';
 import { SettingRow } from './Settings';
 import { Switch } from './Switch';
 
@@ -481,6 +482,8 @@ function EngineRow() {
   };
   const hint = error ? (
     <Err text={`Не сохранено: ${error}`} />
+  ) : engine === 'local' ? (
+    'Записи с компьютера и телефона распознаются на ПК с QED.'
   ) : engine === 'codex' ? (
     'Запись отправится в ChatGPT по входу Codex. Это экспериментальная функция, сервис может хранить запись'
   ) : engine === 'openai' ? (
@@ -489,10 +492,10 @@ function EngineRow() {
     'Запись отправится в OpenRouter. Расходы спишутся с его счёта'
   );
   return (
-    <SettingRow label="Распознавание речи" rowKey="voiceEngine" hint={hint}>
+    <SettingRow className={engine === 'local' ? 'vl-engine' : undefined} label="Распознавание речи" rowKey="voiceEngine" hint={hint}>
       <span className="select">
         <select aria-label="Кто распознаёт речь" value={engine} disabled={busy} onChange={(e) => void choose(e.target.value as VoiceEngine)}>
-          {VOICE_ENGINES.filter((e) => e !== 'openai' || status.openai).map((e) => (
+          {VOICE_ENGINES.filter((e) => (e !== 'openai' || status.openai) && (e !== 'local' || status.voice_target)).map((e) => (
             <option key={e} value={e}>{VOICE_ENGINE_LABEL[e]}</option>
           ))}
         </select>
@@ -913,8 +916,9 @@ export function ChunkingRows() {
 /** Speech recognition provider & engine-specific rows (first card of «Голосовой ввод»). */
 export function VoiceRecognitionRows() {
   const engine = useStore((s) => s.voice?.engine);
+  if (engine === 'local') return <LocalVoice engine={<EngineRow />} />;
   return (
-    <>
+    <section className="set-list">
       <EngineRow />
       {engine === 'codex' ? (
         <>
@@ -929,7 +933,7 @@ export function VoiceRecognitionRows() {
           <ModelRow />
         </>
       )}
-    </>
+    </section>
   );
 }
 
