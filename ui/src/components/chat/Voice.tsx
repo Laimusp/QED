@@ -29,9 +29,20 @@ import {
 import { createVoiceJobs, type ChunkedHandle, type OnWords, type VoiceChunkProgress, type VoiceProblem, type VoiceThen } from '../../voice/jobs';
 import { startRecording, toWav, type Recording } from '../../voice/recorder';
 import { fetchFreshVoiceStatus, freshVoiceStatus, notReadyWords, voiceReady, voiceStatus, warmVoice } from '../../voice/settings';
-import type { VoiceStatus } from '@shared/api';
+import type { VoiceChunkLogEvent, VoiceStatus } from '@shared/api';
 
 export type { VoiceProblem, VoiceThen } from '../../voice/jobs';
+
+/** Decides which chunking diagnostic events are forwarded to `POST /api/voice/chunk-event` without duplicating server-logged outcomes (T-388, T-411). */
+export function shouldForwardVoiceChunkEvent(ev: VoiceChunkLogEvent): boolean {
+  return (
+    ev.kind === 'tail_skipped' ||
+    ev.kind === 'chunk_skipped' ||
+    ev.kind === 'empty_chunk' ||
+    ev.kind === 'dictation_summary' ||
+    (ev.kind === 'auto_fallback_whole' && (ev.outcome === 'started' || ev.outcome === 'cancelled'))
+  );
+}
 
 const newId = (): string => {
   if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
@@ -47,13 +58,7 @@ const jobs = createVoiceJobs({
   wait: (ms) => new Promise((r) => setTimeout(r, ms)),
   newId,
   onChunkEvent: (ev) => {
-    // Server already logs `?chunk=1` empty responses and `?fallback=1` upstream outcomes with latency; forward
-    // browser-only events (skipped tails, non-speech empty chunks, fallback start/cancel) without duplicating lines.
-    if (
-      ev.kind === 'tail_skipped' ||
-      (ev.kind === 'empty_chunk' && ev.may_speak === false) ||
-      (ev.kind === 'auto_fallback_whole' && (ev.outcome === 'started' || ev.outcome === 'cancelled'))
-    ) {
+    if (shouldForwardVoiceChunkEvent(ev)) {
       void rest.voiceChunkEvent(ev).catch(() => undefined);
     }
   },

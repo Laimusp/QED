@@ -367,7 +367,9 @@ describe('the voice input through Codex', () => {
     expect(await quick.transcribe(WAV, 'audio/wav')).toEqual({ text: 'привет из ChatGPT' });
     expect(gpt.sent).toHaveLength(2);
     expect(logs.filter((l) => l.includes('ответил за'))).toEqual([
-      expect.stringMatching(/^голосовой ввод: ChatGPT ответил за \d+,\d с; запись ушла 2 раза, ответил запрос через \d+,\d с; соединение \d+,\d с, отправка \d+,\d с, ответ \d+,\d с$/),
+      expect.stringMatching(
+        /^голосовой ввод: ChatGPT ответил за \d+,\d с; запись ушла 2 раза, ответил запрос через \d+,\d с; соединение \d+,\d с, отправка \d+,\d с, ответ \d+,\d с \(целиком, .+\)$/,
+      ),
     ]);
     // a quick one on the first send leaves no line
     await quick.transcribe(WAV, 'audio/wav');

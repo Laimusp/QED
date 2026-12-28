@@ -172,30 +172,66 @@ function fmtSplitMode(pauseSplit: boolean | undefined): string | null {
   return pauseSplit ? 'паузы вкл' : 'строго по времени';
 }
 
+function fmtRequestKind(mode?: ChunkDispatchMode): string {
+  if (!mode) return 'целиком';
+  if (mode.kind === 'fallback') return 'автооткат';
+  const idx = chunkIndexFromId(mode.id);
+  return idx !== null ? `часть #${idx}` : 'часть';
+}
+
+function fmtAcoustics(e: VoiceChunkLogEvent, includeZeroRun: boolean): string[] {
+  const parts: string[] = [];
+  if (e.active_ms !== undefined) parts.push(`активно ${fmtDuration(e.active_ms)}`);
+  if (e.max_run_ms !== undefined && (includeZeroRun || e.max_run_ms > 0)) parts.push(`подряд ${fmtDuration(e.max_run_ms)}`);
+  if (e.peak_db !== undefined && e.threshold_db !== undefined) {
+    parts.push(`пик ${e.peak_db} дБ / порог ${e.threshold_db} дБ`);
+  }
+  return parts;
+}
+
 function formatChunkEventLog(e: VoiceChunkLogEvent): string {
   const mode = fmtSplitMode(e.pause_split);
   const partMeta = [fmtDuration(e.duration_ms), ...(e.bytes !== undefined ? [fmtBytes(e.bytes)] : [])].join(', ');
-  if (e.kind === 'tail_skipped') {
+  if (e.kind === 'tail_skipped' || e.kind === 'chunk_skipped') {
     const reason = e.reason ? TAIL_SKIP_REASON_LABEL[e.reason] : 'шум';
-    const parts = [reason, partMeta];
-    if (e.max_run_ms !== undefined && e.max_run_ms > 0) parts.push(`подряд ${fmtDuration(e.max_run_ms)}`);
-    if (e.peak_db !== undefined && e.threshold_db !== undefined) {
-      parts.push(`пик ${e.peak_db} дБ / порог ${e.threshold_db} дБ`);
-    }
+    const parts = [reason, partMeta, ...fmtAcoustics(e, false)];
     if (mode) parts.push(mode);
-    return `голосовой ввод (по частям): хвост #${e.chunk_index} пропущен (${parts.join(', ')})`;
+    const label = e.kind === 'tail_skipped' ? `хвост #${e.chunk_index} пропущен` : `часть #${e.chunk_index} пропущена`;
+    return `голосовой ввод (по частям): ${label} (${parts.join(', ')})`;
   }
   if (e.kind === 'empty_chunk') {
-    const parts = [e.may_speak === false ? 'без речи — принята' : 'возможная речь', partMeta];
+    const parts = [e.may_speak === false ? 'без речи — принята' : 'возможная речь', partMeta, ...fmtAcoustics(e, true)];
     if (mode) parts.push(mode);
     return `голосовой ввод (по частям): пустая часть #${e.chunk_index} (${parts.join(', ')})`;
+  }
+  if (e.kind === 'dictation_summary') {
+    const outcomeText =
+      e.outcome === 'ok'
+        ? 'слова получены'
+        : e.outcome === 'empty'
+          ? 'без слов'
+          : e.outcome === 'refused'
+            ? 'остановлена'
+            : e.outcome === 'cancelled'
+              ? 'отменена'
+              : 'ошибка';
+    const parts: string[] = [];
+    if (e.chunks_sent !== undefined) parts.push(`частей ${e.chunks_sent}`);
+    if (e.chunks_skipped !== undefined && e.chunks_skipped > 0) parts.push(`пропущено ${e.chunks_skipped}`);
+    parts.push(`запись ${partMeta}`);
+    if (e.wait_ms !== undefined) parts.push(`ожидание ${fmtDuration(e.wait_ms)}`);
+    if (e.tail_skipped) parts.push('хвост пропущен');
+    if (e.fallback_used) parts.push('автооткат');
+    if (mode) parts.push(mode);
+    return `голосовой ввод (по частям): итог — ${outcomeText} (${parts.join(', ')})`;
   }
   // auto_fallback_whole
   const fullMeta = [
     ...(e.full_duration_ms !== undefined ? [fmtDuration(e.full_duration_ms)] : []),
     ...(e.full_bytes !== undefined ? [fmtBytes(e.full_bytes)] : []),
   ].join(' / ');
-  const detail: string[] = [`часть #${e.chunk_index} (${partMeta})`];
+  const partDetail = [partMeta, ...fmtAcoustics(e, true)].join(', ');
+  const detail: string[] = [`часть #${e.chunk_index} (${partDetail})`];
   if (fullMeta) detail.push(`вся запись ${fullMeta}`);
   if (mode) detail.push(mode);
   if (e.status !== undefined) detail.push(`код ${e.status}`);
@@ -906,7 +942,9 @@ export class VoiceService {
         this.o.log(`голосовой ввод: ChatGPT недоступен — ${why}`);
         throw new VoiceRefusal(502, `${why} → проверь, что Codex работает на этом ПК`);
       }
-      if (answer.tries > 1 || answer.ms >= CODEX_SLOW_MS) this.o.log(`голосовой ввод: ${codexTimingWords(answer)}`);
+      if (answer.tries > 1 || answer.ms >= CODEX_SLOW_MS) {
+        this.o.log(`голосовой ввод: ${codexTimingWords(answer)} (${fmtRequestKind(mode)}, ${fmtAudioMeta(audio)})`);
+      }
       return answer;
     };
     const answer = await send(auth);

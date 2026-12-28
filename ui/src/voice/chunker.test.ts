@@ -341,4 +341,108 @@ describe('streaming voice chunker and pause detector (T-359)', () => {
     // Second interval (5.45–12.0 s) has only noise + 20 ms click → must NOT cut
     expect(chunker.nextCuts(reader, cut1[0], 2)).toEqual([]);
   });
+
+  it('findPauseCut uses speechThresholdDb and never cuts silent room-noise pauses at −44 dB floor with −26 dB speech (T-411)', () => {
+    // Live T-389 failure case: speech at −26 dBFS, room noise at −44 dBFS → old formula gave speechMin = −44 <= threshold (−40)
+    const signal = new Float32Array(Math.round(25.0 * RATE));
+    addNoise(signal, -44, 41);
+    writeTone(signal, RATE, 0, 10.0, -26, 220);
+    // 10.0–23.0 s is pure −44 dB room noise (> 12 s thinking pause), then real speech 23.0–24.0 s + 400 ms pause
+    writeTone(signal, RATE, 23.0, 24.0, -26, 240);
+
+    const pcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    const reader = { samples: () => pcm.samples, readPcm: pcm.readPcm };
+    const chunker = createVoiceChunker({ seconds: 10, pauseSplit: true, sampleRate: RATE });
+
+    // First cut after 10 s speech inside the pause around 10.15 s
+    pcm.push(signal.subarray(0, Math.round(10.5 * RATE)));
+    const cut1 = chunker.nextCuts(reader, 0, 2);
+    expect(cut1).toHaveLength(1);
+    expect(cut1[0] / RATE).toBeGreaterThanOrEqual(10.0);
+    expect(cut1[0] / RATE).toBeLessThanOrEqual(10.5);
+
+    // Feed 12.5 s of pure −44 dB room noise (10.5–23.0 s): must NOT emit any cut (neither live nor pickLatest)
+    for (let sec = 11.0; sec <= 23.0; sec += 0.5) {
+      const end = Math.round(sec * RATE);
+      pcm.push(signal.subarray(pcm.samples, end));
+      expect(chunker.nextCuts(reader, cut1[0], 2, false)).toEqual([]);
+      expect(chunker.nextCuts(reader, cut1[0], 2, true)).toEqual([]);
+    }
+
+    // Once real speech resumes (23.0–24.0 s) and pauses (24.0–24.5 s), cuts cleanly inside the pause
+    pcm.push(signal.subarray(pcm.samples, Math.round(24.5 * RATE)));
+    const cut2 = chunker.nextCuts(reader, cut1[0], 2);
+    expect(cut2).toHaveLength(1);
+    expect(cut2[0] / RATE).toBeGreaterThanOrEqual(24.0);
+    expect(cut2[0] / RATE).toBeLessThanOrEqual(24.5);
+    expect(chunker.analyzeSpeech(cut1[0], cut2[0]).hasSpeech).toBe(true);
+  });
+
+  it('findPauseCut rejects 80–100 ms breaths/rustles and scattered clicks in pauses while keeping 60 ms final tail threshold (T-411)', () => {
+    // 90 ms breath alone during an 11.5 s pause (10.15–21.8 s) must NOT trigger an intermediate cut
+    const breathOnly = new Float32Array(Math.round(22.0 * RATE));
+    addNoise(breathOnly, -44, 52);
+    writeTone(breathOnly, RATE, 0, 10.0, -26, 220);
+    writeTone(breathOnly, RATE, 15.0, 15.09, -28, 350); // 90 ms breath
+    const bPcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    bPcm.push(breathOnly);
+    const bReader = { samples: () => bPcm.samples, readPcm: bPcm.readPcm };
+    const bChunker = createVoiceChunker({ seconds: 10, pauseSplit: true, sampleRate: RATE });
+    const bCut1 = bChunker.nextCuts(bReader, 0, 2);
+    expect(bCut1).toHaveLength(1);
+    expect(bChunker.nextCuts(bReader, bCut1[0], 2, false)).toEqual([]);
+    expect(bChunker.nextCuts(bReader, bCut1[0], 2, true)).toEqual([]);
+
+    // Same 90 ms voice burst as a FINAL tail IS still preserved by analyzeSpeech (60 ms threshold untouched)
+    expect(bChunker.analyzeSpeech(bCut1[0], bPcm.samples).hasSpeech).toBe(true);
+
+    // 25 scattered 10 ms clicks (250 ms active, maxRun 10 ms < 60 ms) must NOT trigger an intermediate cut
+    const clicksOnly = new Float32Array(Math.round(22.0 * RATE));
+    addNoise(clicksOnly, -44, 53);
+    writeTone(clicksOnly, RATE, 0, 10.0, -26, 220);
+    for (let k = 0; k < 25; k++) {
+      const t = 11.0 + k * 0.3;
+      writeTone(clicksOnly, RATE, t, t + 0.01, -18, 900);
+    }
+    const cPcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    cPcm.push(clicksOnly);
+    const cReader = { samples: () => cPcm.samples, readPcm: cPcm.readPcm };
+    const cChunker = createVoiceChunker({ seconds: 10, pauseSplit: true, sampleRate: RATE });
+    const cCut1 = cChunker.nextCuts(cReader, 0, 2);
+    expect(cCut1).toHaveLength(1);
+    expect(cChunker.nextCuts(cReader, cCut1[0], 2, false)).toEqual([]);
+    expect(cChunker.nextCuts(cReader, cCut1[0], 2, true)).toEqual([]);
+
+    // A real 150 ms word (≥ 120 ms contiguous) DOES allow an intermediate pause cut
+    const shortWord = new Float32Array(Math.round(22.0 * RATE));
+    addNoise(shortWord, -44, 54);
+    writeTone(shortWord, RATE, 0, 10.0, -26, 220);
+    writeTone(shortWord, RATE, 15.0, 15.15, -26, 240);
+    const wPcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    wPcm.push(shortWord);
+    const wReader = { samples: () => wPcm.samples, readPcm: wPcm.readPcm };
+    const wChunker = createVoiceChunker({ seconds: 10, pauseSplit: true, sampleRate: RATE });
+    const wCut1 = wChunker.nextCuts(wReader, 0, 2);
+    expect(wCut1).toHaveLength(1);
+    const wCut2 = wChunker.nextCuts(wReader, wCut1[0], 2);
+    expect(wCut2).toHaveLength(1);
+    expect(wCut2[0] / RATE).toBeGreaterThanOrEqual(20.0);
+
+    // Speech starting right AFTER a long pause must never retroactively qualify the preceding pause (pickLatest=true)
+    const afterPause = new Float32Array(Math.round(24.0 * RATE));
+    addNoise(afterPause, -44, 55);
+    writeTone(afterPause, RATE, 0, 10.0, -26, 220);
+    // Two 90 ms bursts (180 ms active < 200 ms, maxRun 90 ms < 120 ms) before a long pause 12.0–22.0 s
+    writeTone(afterPause, RATE, 11.0, 11.09, -26, 230);
+    writeTone(afterPause, RATE, 11.5, 11.59, -26, 230);
+    // Real speech starts at 22.0–24.0 s with NO pause after it
+    writeTone(afterPause, RATE, 22.0, 24.0, -26, 230);
+    const apPcm = createPcmStream({ inputRate: RATE, targetRate: RATE });
+    apPcm.push(afterPause);
+    const apReader = { samples: () => apPcm.samples, readPcm: apPcm.readPcm };
+    const apChunker = createVoiceChunker({ seconds: 10, pauseSplit: true, sampleRate: RATE });
+    const apCut1 = apChunker.nextCuts(apReader, 0, 2);
+    expect(apCut1).toHaveLength(1);
+    expect(apChunker.nextCuts(apReader, apCut1[0], 2, true)).toEqual([]);
+  });
 });

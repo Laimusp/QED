@@ -39,8 +39,14 @@ export const VOICE_CHUNK_ERROR_CODES = [
 
 export type VoiceChunkErrorCode = (typeof VOICE_CHUNK_ERROR_CODES)[number];
 
-/** Diagnostic event kinds for chunked dictation written to server.log (T-388; no speech text or audio). */
-export const VOICE_CHUNK_EVENT_KINDS = ['tail_skipped', 'empty_chunk', 'auto_fallback_whole'] as const;
+/** Diagnostic event kinds for chunked dictation written to server.log (T-388, T-411; no speech text or audio). */
+export const VOICE_CHUNK_EVENT_KINDS = [
+  'tail_skipped',
+  'chunk_skipped',
+  'empty_chunk',
+  'auto_fallback_whole',
+  'dictation_summary',
+] as const;
 export type VoiceChunkEventKind = (typeof VOICE_CHUNK_EVENT_KINDS)[number];
 
 /** Why a final chunk tail was classified as non-speech and skipped (T-388). */
@@ -87,6 +93,16 @@ export interface VoiceChunkLogEvent {
   peak_db?: number;
   /** Acoustic summary: adaptive speech RMS threshold applied (dBFS). */
   threshold_db?: number;
+  /** Summary metric (`dictation_summary`): number of chunks dispatched to upstream transcription (T-411). */
+  chunks_sent?: number;
+  /** Summary metric (`dictation_summary`): number of non-speech intermediate chunks skipped locally (T-411). */
+  chunks_skipped?: number;
+  /** Summary metric (`dictation_summary`): elapsed wait from stop press until dictation settled (ms; T-411). */
+  wait_ms?: number;
+  /** Summary metric (`dictation_summary`): whether the final non-speech tail was skipped locally (T-411). */
+  tail_skipped?: boolean;
+  /** Summary metric (`dictation_summary`): whether automatic whole-recording fallback ran (T-411). */
+  fallback_used?: boolean;
 }
 
 export const DEFAULT_VOICE_CHUNKING: Readonly<VoiceChunking> = {
@@ -310,6 +326,26 @@ export function validateVoiceChunkLogEvent(
   if (o.threshold_db !== undefined) {
     if (!isIntIn(o.threshold_db, -120, 0)) return { ok: false, error: 'пороговый уровень вне диапазона' };
     out.threshold_db = o.threshold_db;
+  }
+  if (o.chunks_sent !== undefined) {
+    if (!isIntIn(o.chunks_sent, 0, 10_000)) return { ok: false, error: 'число отправленных частей вне диапазона' };
+    out.chunks_sent = o.chunks_sent;
+  }
+  if (o.chunks_skipped !== undefined) {
+    if (!isIntIn(o.chunks_skipped, 0, 10_000)) return { ok: false, error: 'число пропущенных частей вне диапазона' };
+    out.chunks_skipped = o.chunks_skipped;
+  }
+  if (o.wait_ms !== undefined) {
+    if (!isIntIn(o.wait_ms, 0, MAX_DIAG_DURATION_MS)) return { ok: false, error: 'время ожидания после остановки вне диапазона' };
+    out.wait_ms = o.wait_ms;
+  }
+  if (o.tail_skipped !== undefined) {
+    if (typeof o.tail_skipped !== 'boolean') return { ok: false, error: 'признак пропуска хвоста должен быть логическим' };
+    out.tail_skipped = o.tail_skipped;
+  }
+  if (o.fallback_used !== undefined) {
+    if (typeof o.fallback_used !== 'boolean') return { ok: false, error: 'признак автоотката должен быть логическим' };
+    out.fallback_used = o.fallback_used;
   }
 
   return { ok: true, value: out };

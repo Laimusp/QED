@@ -19,9 +19,15 @@
  *
  * No DOM and no fetch here: the board wires them in (chat/Voice.tsx), the tests pass their own.
  */
-import { VOICE_CHUNK_MAX_INFLIGHT, chunkIdOf, type VoiceChunkErrorCode, type VoiceChunkLogEvent } from '@shared/api';
+import {
+  VOICE_CHUNK_MAX_INFLIGHT,
+  chunkIdOf,
+  type VoiceChunkErrorCode,
+  type VoiceChunkLogEvent,
+  type VoiceFallbackOutcome,
+} from '@shared/api';
 import { WAV_HEADER_BYTES, sliceWavBuffer, wavPcm16, wavSampleCount } from './audio';
-import { createVoiceChunker, type PcmReader } from './chunker';
+import { createVoiceChunker, type PcmReader, type VoiceSpeechCheck } from './chunker';
 
 /** Where the words go: into the field (■), or into the field and sent at once (↑). */
 export type VoiceThen = 'field' | 'send';
@@ -90,6 +96,8 @@ export interface VoiceJobsDeps {
   onVisibility(fn: () => void): void;
   wait(ms: number): Promise<void>;
   newId(): string;
+  /** Optional clock in ms for post-stop wait diagnostics (defaults to `Date.now`). */
+  now?(): number;
   /** Optional privacy-safe chunking diagnostics hook (no speech text or audio; T-388). */
   onChunkEvent?(event: VoiceChunkLogEvent): void;
 }
@@ -103,13 +111,25 @@ export const NOT_HEARD = 'Слов не расслышал → скажи ещё
 export const EMPTY_CHUNK_WORDS = 'Часть записи с возможной речью вернулась пустой — текст не отправлен → распознай запись целиком';
 export const EMPTY_FALLBACK_WORDS = 'Запись не распозналась даже целиком — текст не отправлен → скажи ещё раз или попробуй целиком';
 
+interface ChunkAcoustics {
+  activeMs: number;
+  maxRunMs: number;
+  peakDb: number;
+  thresholdDb: number;
+}
+
 interface WholeFallbackMeta {
   target: string;
   triggerChunkIndex: number;
   triggerDurationMs: number;
   triggerBytes: number;
+  triggerAcoustics: ChunkAcoustics;
   fullDurationMs: number;
   pauseSplit: boolean;
+  chunksSent: number;
+  chunksSkipped: number;
+  tailSkipped: boolean;
+  stoppedAt: number;
 }
 
 interface WholeJob {
@@ -136,6 +156,7 @@ interface ChunkEntry {
   blob: Blob;
   durationMs: number;
   maySpeak: boolean;
+  acoustics: ChunkAcoustics;
   status: 'pending' | 'inflight' | 'done' | 'failed';
   text: string;
   tries: number;
@@ -156,6 +177,12 @@ interface ChunkedJob {
   chunker: ReturnType<typeof createVoiceChunker>;
   cursor: number;
   finalSamples: number | null;
+  /** Monotonic chronological index across both dispatched and skipped chunks/tails. */
+  nextChunkIndex: number;
+  skippedChunks: number;
+  tailSkipped: boolean;
+  stoppedAt: number | null;
+  summarySent: boolean;
   then: VoiceThen;
   keep: OnWords | undefined;
   chunks: ChunkEntry[];
@@ -174,8 +201,9 @@ interface ChunkedJob {
   autoFallbackPending: boolean;
   /** Ensures at most one automatic whole-recording fallback per recording (T-388). */
   autoFallbackDone: boolean;
-  autoFallbackTrigger: { chunkIndex: number; durationMs: number; bytes: number } | null;
+  autoFallbackTrigger: { chunkIndex: number; durationMs: number; bytes: number; acoustics: ChunkAcoustics } | null;
   stopReason: string;
+  stopOutcome: 'error' | 'refused';
   stopRetry: boolean;
   stopRetryWhole: boolean;
   stopSettings: boolean;
@@ -371,6 +399,58 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     }
   };
 
+  const nowMs = (): number => (d.now ? d.now() : Date.now());
+  const clampMs = (ms: number): number => Math.min(600_000, Math.max(0, Math.round(ms)));
+  const acousticsOf = (speech: VoiceSpeechCheck): ChunkAcoustics => ({
+    activeMs: speech.activeMs,
+    maxRunMs: speech.maxRunMs,
+    peakDb: Math.round(speech.peakDb),
+    thresholdDb: Math.round(speech.thresholdDb),
+  });
+  const acousticPayload = (a: ChunkAcoustics) => ({
+    active_ms: clampMs(a.activeMs),
+    max_run_ms: clampMs(a.maxRunMs),
+    peak_db: Math.max(-120, Math.min(0, Math.round(a.peakDb))),
+    threshold_db: Math.max(-120, Math.min(0, Math.round(a.thresholdDb))),
+  });
+  const sentChunksCount = (j: ChunkedJob): number => j.chunks.filter((c) => c.status !== 'pending').length;
+  const fullDurationOf = (j: ChunkedJob): number => {
+    const samples = j.finalSamples ?? j.cursor;
+    return clampMs((samples / j.sampleRate) * 1000);
+  };
+  const emitChunkedSummary = (j: ChunkedJob, outcome: VoiceFallbackOutcome, fallbackUsed = false) => {
+    if (j.summarySent || j.stoppedAt === null) return;
+    j.summarySent = true;
+    emitChunkEvent({
+      kind: 'dictation_summary',
+      chunk_index: 0,
+      duration_ms: fullDurationOf(j),
+      ...(j.fullWav ? { bytes: j.fullWav.size } : {}),
+      pause_split: j.pauseSplit,
+      chunks_sent: sentChunksCount(j),
+      chunks_skipped: j.skippedChunks,
+      wait_ms: clampMs(nowMs() - j.stoppedAt),
+      tail_skipped: j.tailSkipped,
+      fallback_used: fallbackUsed,
+      outcome,
+    });
+  };
+  const emitFallbackSummary = (fb: WholeFallbackMeta, outcome: VoiceFallbackOutcome, fullBytes?: number) => {
+    emitChunkEvent({
+      kind: 'dictation_summary',
+      chunk_index: 0,
+      duration_ms: clampMs(fb.fullDurationMs),
+      ...(fullBytes !== undefined ? { bytes: fullBytes } : {}),
+      pause_split: fb.pauseSplit,
+      chunks_sent: fb.chunksSent,
+      chunks_skipped: fb.chunksSkipped,
+      wait_ms: clampMs(nowMs() - fb.stoppedAt),
+      tail_skipped: fb.tailSkipped,
+      fallback_used: true,
+      outcome,
+    });
+  };
+
   const runWhole = async (key: string, s: Slot, j: WholeJob, audio: Promise<Blob> | Blob) => {
     let body: Blob;
     try {
@@ -397,6 +477,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         s.kept = null;
         const trimmed = text.trim();
         if (fb) {
+          const outcome: VoiceFallbackOutcome = trimmed ? 'ok' : 'empty';
           emitChunkEvent({
             kind: 'auto_fallback_whole',
             chunk_index: fb.triggerChunkIndex,
@@ -405,8 +486,10 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
             full_duration_ms: fb.fullDurationMs,
             full_bytes: body.size,
             pause_split: fb.pauseSplit,
-            outcome: trimmed ? 'ok' : 'empty',
+            outcome,
+            ...acousticPayload(fb.triggerAcoustics),
           });
+          emitFallbackSummary(fb, outcome, body.size);
           if (!trimmed) {
             s.keptWhole = { audio: body, then: j.then, keep: j.keep };
             s.job = null;
@@ -435,6 +518,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
           !!fb &&
           (code === 'chunk_disabled' || code === 'chunk_engine_changed' || code === 'chunk_target_changed' || code === 'chunk_proxy_error');
         if (fb) {
+          const outcome: VoiceFallbackOutcome = targetRefused ? 'refused' : 'error';
           emitChunkEvent({
             kind: 'auto_fallback_whole',
             chunk_index: fb.triggerChunkIndex,
@@ -443,10 +527,12 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
             full_duration_ms: fb.fullDurationMs,
             full_bytes: body.size,
             pause_split: fb.pauseSplit,
-            outcome: targetRefused ? 'refused' : 'error',
+            outcome,
             status,
             ...(code ? { code } : {}),
+            ...acousticPayload(fb.triggerAcoustics),
           });
+          emitFallbackSummary(fb, outcome, body.size);
         }
         s.job = null;
         if (targetRefused) {
@@ -463,14 +549,15 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     }
   };
 
-  const enqueueChunk = (j: ChunkedJob, wav: ArrayBuffer, maySpeak: boolean, durationMs: number) => {
-    const index = j.chunks.length;
+  const enqueueChunk = (j: ChunkedJob, wav: ArrayBuffer, speech: VoiceSpeechCheck) => {
+    const index = j.nextChunkIndex++;
     j.chunks.push({
       index,
       id: chunkIdOf(j.baseId, index),
       blob: new Blob([wav], { type: 'audio/wav' }),
-      durationMs,
-      maySpeak,
+      durationMs: speech.durationMs,
+      maySpeak: speech.hasSpeech,
+      acoustics: acousticsOf(speech),
       status: 'pending',
       text: '',
       tries: 0,
@@ -481,10 +568,29 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     });
   };
 
-  const stopChunkedEarly = (j: ChunkedJob, reason: string, opts: { retry: boolean; retryWhole: boolean; settings: boolean; abortOthers?: boolean }) => {
+  const skipIntermediateChunk = (j: ChunkedJob, startSample: number, endSample: number, speech: VoiceSpeechCheck) => {
+    const index = j.nextChunkIndex++;
+    j.skippedChunks++;
+    emitChunkEvent({
+      kind: 'chunk_skipped',
+      chunk_index: index,
+      duration_ms: speech.durationMs,
+      bytes: WAV_HEADER_BYTES + Math.max(0, endSample - startSample) * 2,
+      pause_split: j.pauseSplit,
+      reason: speech.reason ?? 'noise',
+      ...acousticPayload(acousticsOf(speech)),
+    });
+  };
+
+  const stopChunkedEarly = (
+    j: ChunkedJob,
+    reason: string,
+    opts: { retry: boolean; retryWhole: boolean; settings: boolean; abortOthers?: boolean; outcome?: 'error' | 'refused' },
+  ) => {
     if (!j.earlyStopped) {
       j.earlyStopped = true;
       j.stopReason = reason;
+      j.stopOutcome = opts.outcome ?? 'error';
       j.stopRetry = opts.retry;
       j.stopRetryWhole = opts.retryWhole;
       j.stopSettings = opts.settings;
@@ -510,8 +616,15 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       if (j.autoFallbackPending && !j.autoFallbackDone && j.fullWav) {
         j.autoFallbackDone = true;
         j.autoFallbackPending = false;
-        const trig = j.autoFallbackTrigger ?? { chunkIndex: 0, durationMs: 0, bytes: 0 };
+        j.summarySent = true;
+        const trig = j.autoFallbackTrigger ?? {
+          chunkIndex: 0,
+          durationMs: 0,
+          bytes: 0,
+          acoustics: { activeMs: 0, maxRunMs: 0, peakDb: -90, thresholdDb: -50 },
+        };
         const fullDurationMs = j.finalSamples !== null ? Math.max(0, Math.round((j.finalSamples / j.sampleRate) * 1000)) : 0;
+        const stoppedAt = j.stoppedAt ?? nowMs();
         emitChunkEvent({
           kind: 'auto_fallback_whole',
           chunk_index: trig.chunkIndex,
@@ -521,18 +634,25 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
           full_bytes: j.fullWav.size,
           pause_split: j.pauseSplit,
           outcome: 'started',
+          ...acousticPayload(trig.acoustics),
         });
         goWhole(key, s, j.fullWav, j.then, d.newId(), j.keep, {
           target: j.target,
           triggerChunkIndex: trig.chunkIndex,
           triggerDurationMs: trig.durationMs,
           triggerBytes: trig.bytes,
+          triggerAcoustics: trig.acoustics,
           fullDurationMs,
           pauseSplit: j.pauseSplit,
+          chunksSent: sentChunksCount(j),
+          chunksSkipped: j.skippedChunks,
+          tailSkipped: j.tailSkipped,
+          stoppedAt,
         });
         return;
       }
       // Always keep full WAV for explicit «Распознать целиком» even when a single chunk returned empty speech.
+      emitChunkedSummary(j, j.stopOutcome, j.autoFallbackDone);
       s.keptWhole = j.fullWav ? { audio: j.fullWav, then: j.then, keep: j.keep } : null;
       s.keptChunked = j.stopRetry ? j : null;
       s.job = null;
@@ -546,6 +666,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     }
     const failed = j.chunks.find((c) => c.status === 'failed');
     if (failed) {
+      emitChunkedSummary(j, 'error', j.autoFallbackDone);
       s.keptChunked = j;
       s.keptWhole = j.fullWav ? { audio: j.fullWav, then: j.then, keep: j.keep } : null;
       s.job = null;
@@ -558,6 +679,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       return;
     }
     if (j.chunks.length === 0) {
+      emitChunkedSummary(j, 'empty', false);
       s.keptChunked = null;
       s.keptWhole = null;
       s.job = null;
@@ -566,6 +688,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     }
     // Never deliver unless the entire recorded PCM range has been partitioned and completed.
     if (j.finalSamples === null || j.cursor < j.finalSamples) {
+      emitChunkedSummary(j, 'error', false);
       s.keptChunked = null;
       s.keptWhole = j.fullWav ? { audio: j.fullWav, then: j.then, keep: j.keep } : null;
       s.job = null;
@@ -583,6 +706,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       .map((c) => c.text)
       .filter(Boolean)
       .join(' ');
+    emitChunkedSummary(j, assembled ? 'ok' : 'empty', false);
     s.keptChunked = null;
     s.keptWhole = null;
     deliverWords(key, s, j, assembled);
@@ -590,6 +714,10 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
 
   const scheduleFromSource = (j: ChunkedJob, source: ChunkedSource) => {
     if (j.cancelled || j.stopped) return;
+    if (j.autoFallbackPending) {
+      j.chunker.analyze(source);
+      return;
+    }
     const freeSlots = VOICE_CHUNK_MAX_INFLIGHT - j.inflight.size;
     // Pause mode waits for a free slot (or stops cutting when early sending paused/stopped) so it can pick the latest pause.
     // Strict mode always keeps partitioning fixed intervals into pending chunks without triggering extra network sends.
@@ -603,10 +731,14 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     for (const endSample of cuts) {
       if (endSample <= j.cursor) continue;
       const start = j.cursor;
-      const wav = source.sliceWav(start, endSample);
       const speech = j.chunker.analyzeSpeech(start, endSample);
       j.cursor = endSample;
-      enqueueChunk(j, wav, speech.hasSpeech, speech.durationMs);
+      if (!speech.hasSpeech) {
+        skipIntermediateChunk(j, start, endSample, speech);
+        continue;
+      }
+      const wav = source.sliceWav(start, endSample);
+      enqueueChunk(j, wav, speech);
     }
   };
 
@@ -638,6 +770,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
             bytes: chunk.blob.size,
             pause_split: j.pauseSplit,
             may_speak: chunk.maySpeak,
+            ...acousticPayload(chunk.acoustics),
           });
           if (chunk.maySpeak) {
             chunk.status = 'failed';
@@ -645,13 +778,19 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
             const canAutoFallback = !j.earlyStopped && !j.autoFallbackDone;
             if (canAutoFallback) {
               j.autoFallbackPending = true;
-              j.autoFallbackTrigger = { chunkIndex: chunk.index, durationMs: chunk.durationMs, bytes: chunk.blob.size };
+              j.autoFallbackTrigger = {
+                chunkIndex: chunk.index,
+                durationMs: chunk.durationMs,
+                bytes: chunk.blob.size,
+                acoustics: chunk.acoustics,
+              };
             }
             stopChunkedEarly(j, EMPTY_CHUNK_WORDS, {
               retry: false,
               retryWhole: true,
               settings: false,
               abortOthers: canAutoFallback,
+              outcome: 'error',
             });
             show(key, s, null);
             maybeSettleChunked(key, s, j);
@@ -707,13 +846,13 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         const reason = sentence((e as Error).message);
         if (code === 'chunk_disabled' || code === 'chunk_engine_changed' || code === 'chunk_target_changed' || code === 'chunk_proxy_error') {
           j.autoFallbackPending = false;
-          stopChunkedEarly(j, reason, { retry: false, retryWhole: true, settings: false, abortOthers: true });
+          stopChunkedEarly(j, reason, { retry: false, retryWhole: true, settings: false, abortOthers: true, outcome: 'refused' });
         } else if (status === 429 || code === 'chunk_rate_limited') {
           j.autoFallbackPending = false;
-          stopChunkedEarly(j, reason, { retry: true, retryWhole: true, settings: false });
+          stopChunkedEarly(j, reason, { retry: true, retryWhole: true, settings: false, outcome: 'error' });
         } else if (status === 409) {
           j.autoFallbackPending = false;
-          stopChunkedEarly(j, reason, { retry: true, retryWhole: false, settings: true, abortOthers: true });
+          stopChunkedEarly(j, reason, { retry: true, retryWhole: false, settings: true, abortOthers: true, outcome: 'refused' });
         } else {
           j.earlyPaused = true;
           j.lastFailReason = reason;
@@ -812,6 +951,11 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         chunker: createVoiceChunker({ seconds: config.seconds, pauseSplit: config.pauseSplit, sampleRate }),
         cursor: 0,
         finalSamples: null,
+        nextChunkIndex: 0,
+        skippedChunks: 0,
+        tailSkipped: false,
+        stoppedAt: null,
+        summarySent: false,
         then: 'field',
         keep,
         chunks: [],
@@ -828,6 +972,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         autoFallbackDone: false,
         autoFallbackTrigger: null,
         stopReason: '',
+        stopOutcome: 'error',
         stopRetry: false,
         stopRetryWhole: false,
         stopSettings: false,
@@ -849,6 +994,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         finish(fullAudio: Promise<Blob> | Blob, then: VoiceThen, finalKeep?: OnWords) {
           if (s.job !== j || j.cancelled || j.stopped) return;
           j.stopped = true;
+          j.stoppedAt = nowMs();
           j.then = then;
           j.keep = finalKeep ?? j.keep;
           j.lastSource = null;
@@ -873,16 +1019,20 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
                 j.cursor = finalSamples;
               } else {
                 // Always partition and keep the remaining non-empty audio regardless of earlyStopped/earlyPaused,
-                // preserving strict fixed intervals (e.g. 5+5+4 s) so a retry never drops or merges tail audio.
+                // preserving strict fixed intervals (e.g. 5+5+4 s) while skipping silent intermediate slices (T-411).
                 if (!j.pauseSplit) {
                   const targetSamples = j.chunker.targetSamples;
                   while (finalSamples - j.cursor >= targetSamples) {
                     const start = j.cursor;
                     const nextEnd = start + targetSamples;
-                    const sliceWav = sliceWavBuffer(buf, start, nextEnd, j.sampleRate);
                     const speech = j.chunker.analyzeSpeech(start, nextEnd);
                     j.cursor = nextEnd;
-                    enqueueChunk(j, sliceWav, speech.hasSpeech, speech.durationMs);
+                    if (!speech.hasSpeech) {
+                      skipIntermediateChunk(j, start, nextEnd, speech);
+                      continue;
+                    }
+                    const sliceWav = sliceWavBuffer(buf, start, nextEnd, j.sampleRate);
+                    enqueueChunk(j, sliceWav, speech);
                   }
                 }
                 if (finalSamples > j.cursor) {
@@ -891,19 +1041,18 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
                   j.cursor = finalSamples;
                   if (tailSpeech.hasSpeech) {
                     const tailWav = sliceWavBuffer(buf, start, finalSamples, j.sampleRate);
-                    enqueueChunk(j, tailWav, true, tailSpeech.durationMs);
+                    enqueueChunk(j, tailWav, tailSpeech);
                   } else if (j.chunks.length > 0) {
+                    j.tailSkipped = true;
+                    const tailIndex = j.nextChunkIndex++;
                     emitChunkEvent({
                       kind: 'tail_skipped',
-                      chunk_index: j.chunks.length,
+                      chunk_index: tailIndex,
                       duration_ms: tailSpeech.durationMs,
                       bytes: WAV_HEADER_BYTES + (finalSamples - start) * 2,
                       pause_split: j.pauseSplit,
                       reason: tailSpeech.reason ?? 'noise',
-                      active_ms: tailSpeech.activeMs,
-                      max_run_ms: tailSpeech.maxRunMs,
-                      peak_db: Math.round(tailSpeech.peakDb),
-                      threshold_db: Math.round(tailSpeech.thresholdDb),
+                      ...acousticPayload(acousticsOf(tailSpeech)),
                     });
                   }
                 }
@@ -913,6 +1062,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
               maybeSettleChunked(key, s, j);
             } catch (e) {
               if (s.job !== j || j.cancelled) return;
+              emitChunkedSummary(j, 'error', j.autoFallbackDone);
               haltChunked(j);
               s.keptChunked = null;
               s.keptWhole = fullBlob ? { audio: fullBlob, then: j.then, keep: j.keep } : null;
@@ -944,7 +1094,10 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         j.autoFallbackPending = false;
         j.autoFallbackTrigger = null;
         j.stopReason = '';
+        j.stopOutcome = 'error';
         j.lastFailReason = '';
+        j.summarySent = false;
+        j.stoppedAt = nowMs();
         // Preserve the original delivery handler captured when ↑ was pressed.
         j.keep = j.keep ?? keep;
         j.away = d.hidden();
@@ -991,7 +1144,11 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
           ...(s.kept ? { full_bytes: s.kept.audio.size } : {}),
           pause_split: fb.pauseSplit,
           outcome: 'cancelled',
+          ...acousticPayload(fb.triggerAcoustics),
         });
+        emitFallbackSummary(fb, 'cancelled', s.kept?.audio.size);
+      } else if (s.job.kind === 'chunked' && s.job.stopped) {
+        emitChunkedSummary(s.job, 'cancelled', s.job.autoFallbackDone);
       }
       halt(s.job);
       s.job = null;

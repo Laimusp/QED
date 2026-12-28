@@ -6,6 +6,7 @@ import {
   STARTING_LABEL_DELAY_MS,
   VoiceBar,
   createMicPressController,
+  shouldForwardVoiceChunkEvent,
   voiceBarLabel,
   type VoiceInput,
 } from '../components/chat/Voice';
@@ -170,5 +171,19 @@ describe('VoiceBar delayed «Включаю микрофон…» label (T-366)'
     expect(html).not.toContain('0:00');
     // Stop and send buttons remain aria-disabled until live recording starts (T-315 protection intact).
     expect(html).toContain('aria-disabled="true"');
+  });
+
+  it('forwards browser-side chunk diagnostics (including empty_chunk acoustics, chunk_skipped and dictation_summary) without duplicating server fallback outcomes (T-411)', () => {
+    expect(shouldForwardVoiceChunkEvent({ kind: 'tail_skipped', chunk_index: 1, duration_ms: 400 })).toBe(true);
+    expect(shouldForwardVoiceChunkEvent({ kind: 'chunk_skipped', chunk_index: 1, duration_ms: 5000 })).toBe(true);
+    expect(shouldForwardVoiceChunkEvent({ kind: 'empty_chunk', chunk_index: 2, duration_ms: 10200, may_speak: true })).toBe(true);
+    expect(shouldForwardVoiceChunkEvent({ kind: 'empty_chunk', chunk_index: 2, duration_ms: 10200, may_speak: false })).toBe(true);
+    expect(shouldForwardVoiceChunkEvent({ kind: 'dictation_summary', chunk_index: 0, duration_ms: 25000, outcome: 'ok' })).toBe(true);
+    expect(shouldForwardVoiceChunkEvent({ kind: 'auto_fallback_whole', chunk_index: 1, duration_ms: 5000, outcome: 'started' })).toBe(true);
+    expect(shouldForwardVoiceChunkEvent({ kind: 'auto_fallback_whole', chunk_index: 1, duration_ms: 5000, outcome: 'cancelled' })).toBe(true);
+    expect(shouldForwardVoiceChunkEvent({ kind: 'auto_fallback_whole', chunk_index: 1, duration_ms: 5000, outcome: 'ok' })).toBe(false);
+    expect(shouldForwardVoiceChunkEvent({ kind: 'auto_fallback_whole', chunk_index: 1, duration_ms: 5000, outcome: 'empty' })).toBe(false);
+    expect(shouldForwardVoiceChunkEvent({ kind: 'auto_fallback_whole', chunk_index: 1, duration_ms: 5000, outcome: 'error' })).toBe(false);
+    expect(shouldForwardVoiceChunkEvent({ kind: 'auto_fallback_whole', chunk_index: 1, duration_ms: 5000, outcome: 'refused' })).toBe(false);
   });
 });

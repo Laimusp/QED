@@ -476,4 +476,200 @@ describe('chunked voice dictation settings and server guards (T-359)', () => {
     });
     expect(badEv.status).toBe(400);
   });
+
+  it('logs active_ms in tail_skipped, chunk_skipped, acoustics on empty_chunk/auto_fallback_whole, dictation_summary, and request kind/size on slow ChatGPT replies (T-411)', async () => {
+    const patch = await fetch(`${base}${ROUTES.voice}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ engine: 'codex', chunking: { enabled: true, seconds: 10, pause_split: true } }),
+    });
+    const st = (await patch.json()) as { chunk_target: string };
+
+    const postEv = (payload: Record<string, unknown>) =>
+      fetch(`${base}${ROUTES.voiceChunkEvent}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+    // 1. tail_skipped prints active_ms alongside max_run_ms and peak/threshold
+    logs.length = 0;
+    expect(
+      (
+        await postEv({
+          kind: 'tail_skipped',
+          chunk_index: 2,
+          duration_ms: 780,
+          bytes: 25_004,
+          pause_split: true,
+          reason: 'click',
+          active_ms: 40,
+          max_run_ms: 20,
+          peak_db: -34,
+          threshold_db: -38,
+        })
+      ).status,
+    ).toBe(200);
+    expect(logs.at(-1)).toBe(
+      'голосовой ввод (по частям): хвост #2 пропущен (щелчок, 780 мс, 24 КБ, активно 40 мс, подряд 20 мс, пик -34 дБ / порог -38 дБ, паузы вкл)',
+    );
+
+    // 2. chunk_skipped logs skipped non-speech intermediate chunk with acoustics
+    expect(
+      (
+        await postEv({
+          kind: 'chunk_skipped',
+          chunk_index: 1,
+          duration_ms: 5000,
+          bytes: 160_044,
+          pause_split: false,
+          reason: 'noise',
+          active_ms: 0,
+          max_run_ms: 0,
+          peak_db: -44,
+          threshold_db: -36,
+        })
+      ).status,
+    ).toBe(200);
+    expect(logs.at(-1)).toBe(
+      'голосовой ввод (по частям): часть #1 пропущена (шум, 5,0 с, 156 КБ, активно 0 мс, пик -44 дБ / порог -36 дБ, строго по времени)',
+    );
+
+    // 3. empty_chunk logs acoustics (active_ms, max_run_ms, peak_db, threshold_db) without text/audio
+    expect(
+      (
+        await postEv({
+          kind: 'empty_chunk',
+          chunk_index: 5,
+          duration_ms: 10_200,
+          bytes: 326_444,
+          pause_split: true,
+          may_speak: true,
+          active_ms: 240,
+          max_run_ms: 120,
+          peak_db: -34,
+          threshold_db: -38,
+          transcript: 'СЕКРЕТ_НЕ_В_ЛОГ',
+        })
+      ).status,
+    ).toBe(200);
+    expect(logs.at(-1)).toBe(
+      'голосовой ввод (по частям): пустая часть #5 (возможная речь, 10,2 с, 319 КБ, активно 240 мс, подряд 120 мс, пик -34 дБ / порог -38 дБ, паузы вкл)',
+    );
+    expect(logs.join('\n')).not.toContain('СЕКРЕТ_НЕ_В_ЛОГ');
+
+    // 4. auto_fallback_whole logs triggering chunk acoustics
+    expect(
+      (
+        await postEv({
+          kind: 'auto_fallback_whole',
+          chunk_index: 5,
+          duration_ms: 10_200,
+          bytes: 326_444,
+          full_duration_ms: 48_300,
+          full_bytes: 1_545_644,
+          pause_split: true,
+          outcome: 'started',
+          active_ms: 240,
+          max_run_ms: 120,
+          peak_db: -34,
+          threshold_db: -38,
+        })
+      ).status,
+    ).toBe(200);
+    expect(logs.at(-1)).toBe(
+      'голосовой ввод (по частям): автооткат целиком запущен (часть #5 (10,2 с, 319 КБ, активно 240 мс, подряд 120 мс, пик -34 дБ / порог -38 дБ), вся запись 48,3 с / 1509 КБ, паузы вкл)',
+    );
+
+    // 5. dictation_summary logs concise numeric summary without text or audio
+    expect(
+      (
+        await postEv({
+          kind: 'dictation_summary',
+          chunk_index: 0,
+          duration_ms: 95_400,
+          bytes: 3_052_844,
+          pause_split: true,
+          chunks_sent: 7,
+          chunks_skipped: 1,
+          wait_ms: 1400,
+          tail_skipped: true,
+          fallback_used: false,
+          outcome: 'ok',
+          text: 'ЛИШНЕЕ_ПОЛЕ',
+        })
+      ).status,
+    ).toBe(200);
+    expect(logs.at(-1)).toBe(
+      'голосовой ввод (по частям): итог — слова получены (частей 7, пропущено 1, запись 95,4 с, 2981 КБ, ожидание 1,4 с, хвост пропущен, паузы вкл)',
+    );
+    expect(logs.join('\n')).not.toContain('ЛИШНЕЕ_ПОЛЕ');
+
+    expect(
+      (
+        await postEv({
+          kind: 'dictation_summary',
+          chunk_index: 0,
+          duration_ms: 48_300,
+          bytes: 1_545_644,
+          pause_split: true,
+          chunks_sent: 4,
+          chunks_skipped: 0,
+          wait_ms: 4900,
+          tail_skipped: false,
+          fallback_used: true,
+          outcome: 'ok',
+        })
+      ).status,
+    ).toBe(200);
+    expect(logs.at(-1)).toBe(
+      'голосовой ввод (по частям): итог — слова получены (частей 4, запись 48,3 с, 1509 КБ, ожидание 4,9 с, автооткат, паузы вкл)',
+    );
+
+    // Validation rejects out-of-range summary metrics
+    expect((await postEv({ kind: 'dictation_summary', chunk_index: 0, duration_ms: 1000, wait_ms: -1 })).status).toBe(400);
+    expect((await postEv({ kind: 'dictation_summary', chunk_index: 0, duration_ms: 1000, chunks_sent: 99_999 })).status).toBe(400);
+    expect((await postEv({ kind: 'dictation_summary', chunk_index: 0, duration_ms: 1000, tail_skipped: 'yes' })).status).toBe(400);
+
+    // 6. Slow/retried ChatGPT replies include request kind (целиком / часть #N / автооткат) and audio duration/size
+    const slowLogs: string[] = [];
+    const slowVoice = new VoiceService({
+      settingsFile: file,
+      log: (l) => void slowLogs.push(l),
+      base: or.base,
+      codexFile,
+      codexUrl: cg.url,
+      codexHedgeMs: 60,
+    });
+    const dataBytes = 12_800; // 400 ms at 16 kHz mono 16-bit
+    const realWav = Buffer.alloc(44 + dataBytes);
+    realWav.write('RIFF', 0, 'ascii');
+    realWav.writeUInt32LE(36 + dataBytes, 4);
+    realWav.write('WAVE', 8, 'ascii');
+    realWav.write('fmt ', 12, 'ascii');
+    realWav.writeUInt32LE(16, 16);
+    realWav.writeUInt16LE(1, 20);
+    realWav.writeUInt16LE(1, 22);
+    realWav.writeUInt32LE(16_000, 24);
+    realWav.writeUInt32LE(32_000, 28);
+    realWav.writeUInt16LE(2, 32);
+    realWav.writeUInt16LE(16, 34);
+    realWav.write('data', 36, 'ascii');
+    realWav.writeUInt32LE(dataBytes, 40);
+
+    cg.answer = { status: 200, body: { text: 'ок' } };
+    cg.hang = 1;
+    await slowVoice.transcribe(realWav, 'audio/wav');
+    expect(slowLogs.some((l) => l.includes('ChatGPT ответил за') && l.endsWith('(целиком, 400 мс, 13 КБ)'))).toBe(true);
+
+    slowLogs.length = 0;
+    cg.hang = 1;
+    await slowVoice.transcribe(realWav, 'audio/wav', 'dictslow_c002', { target: st.chunk_target });
+    expect(slowLogs.some((l) => l.includes('ChatGPT ответил за') && l.endsWith('(часть #2, 400 мс, 13 КБ)'))).toBe(true);
+
+    slowLogs.length = 0;
+    cg.hang = 1;
+    await slowVoice.transcribe(realWav, 'audio/wav', 'dictslow_fb1', { target: st.chunk_target, fallback: true });
+    expect(slowLogs.some((l) => l.includes('ChatGPT ответил за') && l.endsWith('(автооткат, 400 мс, 13 КБ)'))).toBe(true);
+  });
 });
