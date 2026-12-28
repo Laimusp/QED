@@ -8,7 +8,7 @@ export const DEFAULT_VOICE_CHUNK_SECONDS = 10;
 /** Allowed integer range of chunk duration for the first rollout (seconds). */
 export const VOICE_CHUNK_MIN_SECONDS = 5;
 export const VOICE_CHUNK_MAX_SECONDS = 60;
-/** Maximum number of distinct chunks (and upstream Codex chunk requests) active at the same time. */
+/** Maximum number of distinct chunks (and upstream chunk requests) active at the same time. */
 export const VOICE_CHUNK_MAX_INFLIGHT = 2;
 
 /** Opaque target fingerprint passed as `?target=` on chunked transcription requests. */

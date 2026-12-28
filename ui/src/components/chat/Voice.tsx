@@ -29,7 +29,7 @@ import {
 import { createVoiceJobs, type WholeTarget, type ChunkedHandle, type OnWords, type VoiceChunkProgress, type VoiceProblem, type VoiceThen } from '../../voice/jobs';
 import { startRecording, toWav, type Recording } from '../../voice/recorder';
 import { fetchFreshVoiceStatus, freshVoiceStatus, notReadyWords, voiceReady, voiceStatus, warmVoice } from '../../voice/settings';
-import type { VoiceChunkLogEvent, VoiceStatus } from '@shared/api';
+import type { VoiceChunkLogEvent, VoiceChunking, VoiceStatus } from '@shared/api';
 
 export type { VoiceProblem, VoiceThen } from '../../voice/jobs';
 
@@ -73,7 +73,7 @@ type Phase = Exclude<Local, { kind: 'recording' }> | { kind: 'recording'; rec: R
 export interface VoiceField {
   /** the same key after the field comes back (the chat of a session: `chat:<id>`) finds its recognition going */
   key: string;
-  /** Enables optional server-confirmed chunked Codex dictation (chat composer only; T-359). */
+  /** Enables optional server-confirmed chunked dictation across ready engines (chat composer only; T-359, T-413). */
   chunked?: boolean;
   /** Called synchronously when stopping (■ or ↑) so callers can snapshot question/plan context at press time. */
   onStop?: (then: VoiceThen) => void;
@@ -96,6 +96,26 @@ export interface VoiceInput {
   retry: () => void;
   retryWhole: () => void;
   dismiss: () => void;
+}
+
+/** Confirms server-verified chunked dictation for the pinned engine and AudioWorklet stream (T-359, T-413). */
+export function canAttachChunking(
+  fieldChunked: boolean | undefined,
+  known: VoiceStatus,
+  confirmed: VoiceStatus | null,
+  hasPcm: boolean,
+): confirmed is VoiceStatus & { chunking: VoiceChunking; chunk_target: string } {
+  return (
+    !!fieldChunked &&
+    !!confirmed &&
+    confirmed.engine === known.engine &&
+    !!known.voice_target &&
+    confirmed.voice_target === known.voice_target &&
+    voiceReady(confirmed) &&
+    !!confirmed.chunking?.enabled &&
+    !!confirmed.chunk_target &&
+    hasPcm
+  );
 }
 
 /** The microphone's state machine; `onWords` gets the words of each recording that went while the field is on screen. */
@@ -178,25 +198,21 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
     // the recording starts within the press (a phone lets the sound play only then); the key is asked meanwhile
     const rec = startRecording({ signal: ac.signal });
     rec.catch(() => {});
-    // Chat composer fetches fresh server status to confirm optional chunked Codex dictation without delaying the mic.
-    const wantChunkConfirm = !!field.chunked && known.engine === 'codex';
-    const confirmedPromise = wantChunkConfirm ? fetchFreshVoiceStatus(known?.engine === 'codex') : null;
-    if (!wantChunkConfirm && known?.engine === 'codex') warmVoice();
+    // Chat composer fetches fresh server status to confirm optional chunked dictation without delaying the mic.
+    // Only Codex warms the remote ChatGPT socket; local stays strictly offline.
+    const wantChunkConfirm = !!field.chunked;
+    const confirmedPromise = wantChunkConfirm ? fetchFreshVoiceStatus(known.engine === 'codex') : null;
+    if (!wantChunkConfirm && known.engine === 'codex') warmVoice();
 
     let confirmed: VoiceStatus | null = null;
     const tryAttachChunking = () => {
       if (run.current !== mine) return;
       const p = now.current;
       if (
-        wantChunkConfirm &&
         p.kind === 'recording' &&
         !p.chunkHandle &&
-        confirmed?.engine === 'codex' &&
-        confirmed.voice_target === whole.target &&
-        confirmed.codex?.login === 'ready' &&
-        confirmed.chunking?.enabled &&
-        confirmed.chunk_target &&
-        p.rec.pcm
+        p.rec.pcm &&
+        canAttachChunking(field.chunked, known, confirmed, true)
       ) {
         const chunkHandle = jobs.beginChunked(
           key,
@@ -204,6 +220,7 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
             seconds: confirmed.chunking.seconds,
             pauseSplit: confirmed.chunking.pause_split,
             target: confirmed.chunk_target,
+            local: confirmed.engine === 'local',
             whole,
             sampleRate: p.rec.pcm.sampleRate,
           },
@@ -543,9 +560,13 @@ export function VoiceBar({ v, touch, send = true, hotkey = null, className = '' 
           recording && v.chunked
             ? v.chunked.stoppedEarly
               ? 'Ранняя отправка остановлена — остаток сохраняется до остановки записи'
-              : v.chunked.sent > 0
-                ? 'Звук уходит на распознавание во время записи. Отмена не вернёт переданные части'
-                : 'Режим по частям включён: звук начнёт уходить после интервала или паузы. Отмена не вернёт переданные части'
+              : v.chunked.local
+                ? v.chunked.sent > 0
+                  ? 'Части распознаются на ПК с QED во время записи без отправки в облако'
+                  : 'Режим по частям включён: части начнут распознаваться на ПК с QED после интервала или паузы'
+                : v.chunked.sent > 0
+                  ? 'Звук уходит на распознавание во время записи. Отмена не вернёт переданные части'
+                  : 'Режим по частям включён: звук начнёт уходить после интервала или паузы. Отмена не вернёт переданные части'
             : undefined
         }
       >

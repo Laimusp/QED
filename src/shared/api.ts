@@ -2648,8 +2648,8 @@ export interface VoiceStatus {
   /** Chunked voice dictation settings (T-359); absent on servers older than T-359. */
   chunking?: VoiceChunking;
   /**
-   * Opaque destination fingerprint confirming chunked Codex dictation is allowed right now (engine, account, route).
-   * Present only when `chunking.enabled`, `engine === 'codex'`, Codex login is ready and network config is valid.
+   * Opaque destination fingerprint confirming chunked dictation is allowed right now (engine, model/account, route).
+   * Present when `chunking.enabled`, the selected engine is ready and (for online engines) network config is valid.
    */
   chunk_target?: string;
 }

@@ -8,19 +8,21 @@ interface Call {
   id: string;
   audio: Blob;
   signal: AbortSignal;
-  chunk?: { target: string; fallback?: boolean };
+  chunk?: { target: string; chunk?: boolean; fallback?: boolean; local?: boolean };
   answer(text: string): void;
   refuse(status: number, message: string, body?: unknown): void;
 }
 
 function bench() {
   const calls: Call[] = [];
+  const cancelledLocal: string[] = [];
   const events: VoiceChunkLogEvent[] = [];
   const page = { hidden: false, onVisibility: null as (() => void) | null };
   const waits: number[] = [];
   let n = 0;
   let now = 10_000;
   const jobs = createVoiceJobs({
+    cancelLocal: (id) => void cancelledLocal.push(id),
     transcribe: (audio, signal, id, chunk) =>
       new Promise((resolve, reject) => {
         signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
@@ -56,7 +58,7 @@ function bench() {
   const advance = (ms: number) => {
     now += ms;
   };
-  return { jobs, calls, events, waits, got, field, kept, keep, setHidden, advance };
+  return { jobs, calls, cancelledLocal, events, waits, got, field, kept, keep, setHidden, advance };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -1132,5 +1134,110 @@ describe('chunked voice dictation jobs (T-359)', () => {
           e.duration_ms === 25_000,
       ),
     ).toBe(true);
+  });
+
+  it('keeps local chunks, auto-fallback, retryWhole and cancellation strictly on the local route (T-413)', async () => {
+    const b = bench();
+    const localChunkTarget = '03aaaaaaaaaaaaaaaaaaaaaa';
+    const localWhole = { local: true, target: 'pinned-local-whole' };
+
+    // 1. Strict 10 s interval dispatches chunks during speech on the local route and assembles remainder in order
+    const audio = speechStream(23);
+    const h = b.jobs.beginChunked(
+      'chat:loc1',
+      { seconds: 10, pauseSplit: false, target: localChunkTarget, local: true, whole: localWhole },
+      b.keep,
+    );
+    audio.pushUpTo(10.5);
+    h.feed(audio.source);
+    await tick();
+    expect(b.calls).toHaveLength(1);
+    expect(b.calls[0].chunk).toEqual({ target: localChunkTarget, chunk: true, local: true });
+    expect(b.jobs.slot('chat:loc1').chunked).toMatchObject({ sent: 1, inflight: 1, local: true });
+
+    // Page hide/show re-asks same local chunk id WITHOUT cancelling it on QED ASR
+    b.setHidden(true);
+    b.setHidden(false);
+    await tick();
+    expect(b.cancelledLocal).toEqual([]);
+    expect(b.calls).toHaveLength(2);
+    expect(b.calls[1].id).toBe(b.calls[0].id);
+    expect(b.calls[1].chunk).toEqual({ target: localChunkTarget, chunk: true, local: true });
+
+    audio.pushUpTo(20.5);
+    h.feed(audio.source);
+    await tick();
+    expect(b.calls).toHaveLength(3);
+    expect(b.calls[2].chunk).toEqual({ target: localChunkTarget, chunk: true, local: true });
+
+    // Finish slices 3 s tail; out-of-order replies assemble strictly in order
+    h.finish(audio.fullBlob(), 'send', b.keep);
+    await tick();
+    b.calls[2].answer('вторая');
+    await tick();
+    expect(b.calls).toHaveLength(4);
+    expect(b.calls[3].chunk).toEqual({ target: localChunkTarget, chunk: true, local: true });
+    b.calls[3].answer('третья');
+    b.calls[1].answer('первая');
+    await tick();
+    expect(b.kept).toEqual([['первая вторая третья', 'send']]);
+
+    // 2. Empty speech chunk triggers local auto-fallback and cancels aborted inflight sibling chunk on PC
+    const a2 = speechStream(21);
+    const cStart = b.calls.length;
+    const h2 = b.jobs.beginChunked(
+      'chat:loc2',
+      { seconds: 10, pauseSplit: false, target: localChunkTarget, local: true, whole: localWhole },
+      b.keep,
+    );
+    a2.pushUpTo(20.5);
+    h2.feed(a2.source);
+    await tick();
+    expect(b.calls.length - cStart).toBe(2);
+    const siblingId = b.calls[cStart + 1].id;
+    b.calls[cStart].answer('');
+    await tick();
+    expect(b.cancelledLocal).toContain(siblingId);
+
+    h2.finish(a2.fullBlob(), 'field', b.keep);
+    await tick();
+    expect(b.calls.length - cStart).toBe(3);
+    expect(b.calls[cStart + 2].chunk).toEqual({ target: localChunkTarget, fallback: true, local: true });
+    b.calls[cStart + 2].answer('полный локальный текст');
+    await tick();
+    expect(b.kept.at(-1)).toEqual(['полный локальный текст', 'field']);
+
+    // 3. Cancel during local chunking cancels every inflight chunk on QED ASR
+    b.cancelledLocal.length = 0;
+    const a3 = speechStream(12);
+    const h3 = b.jobs.beginChunked(
+      'chat:loc3',
+      { seconds: 10, pauseSplit: false, target: localChunkTarget, local: true, whole: localWhole },
+      b.keep,
+    );
+    a3.pushUpTo(10.5);
+    h3.feed(a3.source);
+    await tick();
+    const activeId = b.calls.at(-1)!.id;
+    b.jobs.cancel('chat:loc3');
+    expect(b.cancelledLocal).toEqual([activeId]);
+
+    // 4. Explicit retryWhole after chunk_disabled preserves pinned local whole route
+    const a4 = speechStream(12);
+    const h4 = b.jobs.beginChunked(
+      'chat:loc4',
+      { seconds: 10, pauseSplit: false, target: localChunkTarget, local: true, whole: localWhole },
+      b.keep,
+    );
+    a4.pushUpTo(10.5);
+    h4.feed(a4.source);
+    await tick();
+    b.calls.at(-1)!.refuse(409, 'распознавание по частям выключено → ранняя отправка остановлена', { code: 'chunk_disabled' });
+    await tick();
+    h4.finish(a4.fullBlob(), 'field', b.keep);
+    await tick();
+    b.jobs.retryWhole('chat:loc4', b.keep);
+    await tick();
+    expect(b.calls.at(-1)!.chunk).toEqual(localWhole);
   });
 });

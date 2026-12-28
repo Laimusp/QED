@@ -149,10 +149,33 @@ describe('chunked voice dictation settings and server guards (T-359)', () => {
     expect(saved()).toEqual(before);
   });
 
-  it('exposes chunk_target only for ready Codex login with valid network route', () => {
+  it('exposes chunk_target for every ready engine and hides it when unconfigured or on broken strict-proxy (except offline local)', () => {
+    // OpenRouter: hidden without key, present with key, changes on model/proxy, hidden on broken strict-proxy
     voice.update({ engine: 'openrouter', chunking: { enabled: true } });
     expect(voice.status().chunk_target).toBeUndefined();
+    voice.update({ key: or.key });
+    const tOr1 = voice.status().chunk_target;
+    expect(tOr1).toMatch(/^[a-f0-9]{24}$/);
+    voice.update({ model: 'openai/whisper-1' });
+    const tOr2 = voice.status().chunk_target;
+    expect(tOr2).toMatch(/^[a-f0-9]{24}$/);
+    expect(tOr2).not.toBe(tOr1);
+    fs.writeFileSync(file, JSON.stringify({ openrouter: { key: or.key }, voice: { chunking: { enabled: true, seconds: 10, pause_split: true } }, network: { mode: 'strict-proxy' } }));
+    expect(voice.status().chunk_target).toBeUndefined();
 
+    // OpenAI-compatible: hidden without url or without key on api.openai.com; present for local Whisper without key
+    fs.writeFileSync(file, '{}');
+    voice.update({ engine: 'openai', chunking: { enabled: true } });
+    expect(voice.status().chunk_target).toBeUndefined();
+    voice.update({ openai: { url: 'https://api.openai.com/v1/audio/transcriptions', model: 'whisper-1' } });
+    expect(voice.status().chunk_target).toBeUndefined();
+    voice.update({ openai: { url: 'http://127.0.0.1:8080/v1/audio/transcriptions', model: 'whisper-1' } });
+    const tOai1 = voice.status().chunk_target;
+    expect(tOai1).toMatch(/^[a-f0-9]{24}$/);
+    voice.update({ openai: { model: 'whisper-large-v3' } });
+    expect(voice.status().chunk_target).not.toBe(tOai1);
+
+    // Codex: ready login, changes with proxy, hidden on broken strict-proxy or missing login
     voice.update({ engine: 'codex' });
     const tDirect = voice.status().chunk_target;
     expect(tDirect).toMatch(/^[a-f0-9]{16,64}$/);
@@ -163,12 +186,40 @@ describe('chunked voice dictation settings and server guards (T-359)', () => {
     expect(tProxy).toMatch(/^[a-f0-9]{16,64}$/);
     expect(tProxy).not.toBe(tDirect);
 
-    // Broken mandatory proxy hides chunk_target
-    fs.writeFileSync(file, JSON.stringify({ voice: { engine: 'codex', chunking: { enabled: true } }, network: { mode: 'strict-proxy' } }));
+    // Broken mandatory proxy hides chunk_target for online Codex
+    fs.writeFileSync(file, JSON.stringify({ voice: { engine: 'codex', chunking: { enabled: true, seconds: 10, pause_split: true } }, network: { mode: 'strict-proxy' } }));
     expect(voice.status().chunk_target).toBeUndefined();
 
+    // Local on PC: hidden without selected model, present with model even when strict-proxy has no proxy (offline)
+    const modelHash = 'a'.repeat(64);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        voice: { engine: 'local', chunking: { enabled: true, seconds: 10, pause_split: true }, local: { model: null, device: null, language: null, idle: 15 } },
+        network: { mode: 'strict-proxy' },
+      }),
+    );
+    expect(voice.status().chunk_target).toBeUndefined();
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        voice: { engine: 'local', chunking: { enabled: true, seconds: 10, pause_split: true }, local: { model: modelHash, device: null, language: null, idle: 15 } },
+        network: { mode: 'strict-proxy' },
+      }),
+    );
+    const tLocal1 = voice.status().chunk_target;
+    expect(tLocal1).toMatch(/^[a-f0-9]{24}$/);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        voice: { engine: 'local', chunking: { enabled: true, seconds: 10, pause_split: true }, local: { model: modelHash, device: 'gpu-1', language: null, idle: 15 } },
+        network: { mode: 'strict-proxy' },
+      }),
+    );
+    expect(voice.status().chunk_target).not.toBe(tLocal1);
+
     // Missing Codex login hides chunk_target
-    fs.writeFileSync(file, JSON.stringify({ voice: { engine: 'codex', chunking: { enabled: true } } }));
+    fs.writeFileSync(file, JSON.stringify({ voice: { engine: 'codex', chunking: { enabled: true, seconds: 10, pause_split: true } } }));
     fs.rmSync(codexFile);
     expect(voice.status().chunk_target).toBeUndefined();
   });
@@ -671,5 +722,254 @@ describe('chunked voice dictation settings and server guards (T-359)', () => {
     cg.hang = 1;
     await slowVoice.transcribe(realWav, 'audio/wav', 'dictslow_fb1', { target: st.chunk_target, fallback: true });
     expect(slowLogs.some((l) => l.includes('ChatGPT ответил за') && l.endsWith('(автооткат, 400 мс, 13 КБ)'))).toBe(true);
+  });
+
+  it('supports chunked dictation, target guards, 429 limits, auto-fallback and whole mode on OpenRouter, OpenAI-compatible and local engines (T-413)', async () => {
+    const post = (routePath: string, qs: Record<string, string>, body: Buffer = WAV) =>
+      fetch(`${base}${routePath}?${new URLSearchParams(qs).toString()}`, {
+        method: 'POST',
+        headers: { 'content-type': 'audio/wav' },
+        body: new Uint8Array(body),
+      });
+
+    // 1. OpenRouter chunking, dedup, target/engine guards, 429, fallback and whole-recording mode
+    const orPatch = await fetch(`${base}${ROUTES.voice}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ engine: 'openrouter', key: or.key, chunking: { enabled: true, seconds: 10, pause_split: false } }),
+    });
+    const orSt = (await orPatch.json()) as { chunk_target: string; voice_target: string };
+    expect(orSt.chunk_target).toMatch(/^[a-f0-9]{24}$/);
+
+    or.transcribe = { status: 200, body: { text: 'часть опенроутера' } };
+    const orOk1 = await post(ROUTES.voiceTranscribe, { id: 'orjob001_c000', chunk: '1', target: orSt.chunk_target });
+    const orOk2 = await post(ROUTES.voiceTranscribe, { id: 'orjob001_c000', chunk: '1', target: orSt.chunk_target });
+    expect([orOk1.status, orOk2.status]).toEqual([200, 200]);
+    expect([await orOk1.json(), await orOk2.json()]).toEqual([{ text: 'часть опенроутера' }, { text: 'часть опенроутера' }]);
+    expect(or.sent).toHaveLength(1);
+
+    // Model change invalidates OpenRouter chunk_target
+    voice.update({ model: 'openai/whisper-1' });
+    const orChanged = await post(ROUTES.voiceTranscribe, { id: 'orjob001_c001', chunk: '1', target: orSt.chunk_target });
+    expect(orChanged.status).toBe(409);
+    expect(await orChanged.json()).toMatchObject({ code: 'chunk_target_changed' });
+    expect(or.sent).toHaveLength(1);
+
+    // Restore default model, test 429 chunk_rate_limited and fallback logging without leaking transcript
+    voice.update({ model: null });
+    or.transcribe = { status: 429, body: { error: { message: 'too many' } } };
+    const orRl = await post(ROUTES.voiceTranscribe, { id: 'orjob001_c002', chunk: '1', target: orSt.chunk_target });
+    expect(orRl.status).toBe(429);
+    expect(await orRl.json()).toMatchObject({ code: 'chunk_rate_limited' });
+
+    logs.length = 0;
+    or.transcribe = { status: 200, body: { text: 'СЕКРЕТ_OR_9922' } };
+    const orFb = await post(ROUTES.voiceTranscribe, { id: 'orjob001_fb01', fallback: '1', target: orSt.chunk_target });
+    expect(orFb.status).toBe(200);
+    expect(await orFb.json()).toEqual({ text: 'СЕКРЕТ_OR_9922' });
+    expect(logs.some((l) => l.includes('автооткат целиком — слова получены'))).toBe(true);
+    expect(logs.join('\n')).not.toContain('СЕКРЕТ_OR_9922');
+
+    // Disabling chunking refuses chunks and allows whole-recording mode
+    voice.update({ chunking: { enabled: false } });
+    expect((await post(ROUTES.voiceTranscribe, { id: 'orjob001_c003', chunk: '1', target: orSt.chunk_target })).status).toBe(409);
+    or.transcribe = { status: 200, body: { text: 'целиком or' } };
+    const orWhole = await post(ROUTES.voiceTranscribe, { id: 'orjob001_whole', target: orSt.voice_target });
+    expect(orWhole.status).toBe(200);
+    expect(await orWhole.json()).toEqual({ text: 'целиком or' });
+
+    // 2. OpenAI-compatible chunking, concurrency cap (≤ 2), 429, 401→409, fallback, engine switch and whole mode
+    let oaiStatus = 200;
+    let oaiBody: unknown = { text: 'часть openai' };
+    let oaiDelayMs = 0;
+    let oaiActive = 0;
+    let oaiPeak = 0;
+    let oaiCalls = 0;
+    const oaiServer = http.createServer((req, res) => {
+      oaiCalls++;
+      oaiActive++;
+      if (oaiActive > oaiPeak) oaiPeak = oaiActive;
+      req.resume();
+      req.on('end', () => {
+        const respond = () => {
+          oaiActive--;
+          res.writeHead(oaiStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(oaiBody));
+        };
+        if (oaiDelayMs > 0) setTimeout(respond, oaiDelayMs);
+        else respond();
+      });
+    });
+    await new Promise<void>((r) => oaiServer.listen(0, '127.0.0.1', r));
+    const oaiUrl = `http://127.0.0.1:${(oaiServer.address() as net.AddressInfo).port}/v1/audio/transcriptions`;
+    try {
+      const oaiSt = voice.update({
+        engine: 'openai',
+        openai: { url: oaiUrl, model: 'whisper-1', key: 'oai-test-key' },
+        chunking: { enabled: true, seconds: 10, pause_split: true },
+      });
+      expect(oaiSt.chunk_target).toMatch(/^[a-f0-9]{24}$/);
+
+      // Old OpenRouter target is refused as chunk_engine_changed
+      const crossEng = await post(ROUTES.voiceTranscribe, { id: 'cross001_c000', chunk: '1', target: orSt.chunk_target });
+      expect(crossEng.status).toBe(409);
+      expect(await crossEng.json()).toMatchObject({ code: 'chunk_engine_changed' });
+
+      // Concurrency cap ≤ 2 across 4 simultaneous OpenAI-compatible chunk requests
+      oaiDelayMs = 60;
+      const burst = await Promise.all(
+        [0, 1, 2, 3].map((i) => post(ROUTES.voiceTranscribe, { id: `oaijob01_c00${i}`, chunk: '1', target: oaiSt.chunk_target! })),
+      );
+      expect(burst.every((r) => r.status === 200)).toBe(true);
+      expect(oaiPeak).toBeLessThanOrEqual(VOICE_CHUNK_MAX_INFLIGHT);
+      oaiDelayMs = 0;
+
+      // 429 → chunk_rate_limited, 401 → 409 settings refusal
+      oaiStatus = 429;
+      const oaiRl = await post(ROUTES.voiceTranscribe, { id: 'oaijob02_c000', chunk: '1', target: oaiSt.chunk_target! });
+      expect(oaiRl.status).toBe(429);
+      expect(await oaiRl.json()).toMatchObject({ code: 'chunk_rate_limited' });
+
+      oaiStatus = 401;
+      const oaiAuth = await post(ROUTES.voiceTranscribe, { id: 'oaijob02_c001', chunk: '1', target: oaiSt.chunk_target! });
+      expect(oaiAuth.status).toBe(409);
+
+      // Fallback & whole mode
+      oaiStatus = 200;
+      oaiBody = { text: 'автооткат openai' };
+      const oaiFb = await post(ROUTES.voiceTranscribe, { id: 'oaijob02_fb01', fallback: '1', target: oaiSt.chunk_target! });
+      expect(oaiFb.status).toBe(200);
+      expect(await oaiFb.json()).toEqual({ text: 'автооткат openai' });
+
+      voice.update({ chunking: { enabled: false } });
+      oaiBody = { text: 'целиком openai' };
+      const oaiWhole = await post(ROUTES.voiceTranscribe, { id: 'oaijob02_whole', target: oaiSt.voice_target! });
+      expect(oaiWhole.status).toBe(200);
+      expect(await oaiWhole.json()).toEqual({ text: 'целиком openai' });
+      expect(oaiCalls).toBeGreaterThanOrEqual(8);
+    } finally {
+      await new Promise<void>((r) => oaiServer.close(() => r()));
+    }
+
+    // 3. Local engine chunking stays strictly on /api/voice/local/transcribe with zero cloud calls and concurrency cap ≤ 2
+    const localModel = 'b'.repeat(64);
+    let localActive = 0;
+    let localPeak = 0;
+    let localCalls = 0;
+    const localVoice = new VoiceService({
+      settingsFile: file,
+      log: (l) => void logs.push(l),
+      base: or.base,
+      codexFile,
+      codexUrl: cg.url,
+      asr: {
+        legacy: async () => false,
+        connect: async () => ({
+          close: () => {},
+          request: async (op) => {
+            if (op === 'models') return { models: [{ id: localModel, name: 'LocalTest', languages: ['ru'] }] };
+            if (op === 'devices') return { devices: [{ id: 'gpu0', name: 'GPU 0' }] };
+            if (op === 'status') return { verbaConnected: false, loaded: true, shared: false, device: 'gpu0' };
+            if (op === 'check') return { device: 'gpu0', runMs: 12 };
+            if (op === 'transcribe') {
+              localCalls++;
+              localActive++;
+              if (localActive > localPeak) localPeak = localActive;
+              await new Promise((r) => setTimeout(r, 50));
+              localActive--;
+              return { text: `локально_${localCalls}` };
+            }
+            return {};
+          },
+        }),
+      },
+    });
+    const localApp = new App({
+      port: 0,
+      recentFile: path.join(dir, 'recent-local.json'),
+      settingsFile: file,
+      mergeRetryMs: 0,
+      log: () => {},
+      watch: false,
+      voice: localVoice,
+    });
+    const localServer = http.createServer(createRequestHandler(localApp, { staticDir: null, log: () => {} }));
+    await new Promise<void>((r) => localServer.listen(0, '127.0.0.1', r));
+    const localBase = `http://127.0.0.1:${(localServer.address() as net.AddressInfo).port}`;
+    try {
+      const orBefore = or.sent.length;
+      const cgBefore = cg.sent.length;
+      localVoice.update({ engine: 'local', chunking: { enabled: true, seconds: 10, pause_split: false } });
+      await localVoice.local.settings({ op: 'select', selection: { model: localModel, device: 'gpu0', language: null, idle: 15 } });
+      const locSt = localVoice.status();
+      expect(locSt.chunk_target).toMatch(/^[a-f0-9]{24}$/);
+
+      // Valid canonical 16 kHz mono WAV
+      const dataBytes = 3200;
+      const localWav = Buffer.alloc(44 + dataBytes);
+      localWav.write('RIFF', 0, 'ascii');
+      localWav.writeUInt32LE(36 + dataBytes, 4);
+      localWav.write('WAVE', 8, 'ascii');
+      localWav.write('fmt ', 12, 'ascii');
+      localWav.writeUInt32LE(16, 16);
+      localWav.writeUInt16LE(1, 20);
+      localWav.writeUInt16LE(1, 22);
+      localWav.writeUInt32LE(16_000, 24);
+      localWav.writeUInt32LE(32_000, 28);
+      localWav.writeUInt16LE(2, 32);
+      localWav.writeUInt16LE(16, 34);
+      localWav.write('data', 36, 'ascii');
+      localWav.writeUInt32LE(dataBytes, 40);
+
+      // Online route refuses local chunks
+      const wrongRoute = await fetch(
+        `${localBase}${ROUTES.voiceTranscribe}?id=loc01_c000&chunk=1&target=${locSt.chunk_target}`,
+        { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: new Uint8Array(localWav) },
+      );
+      expect(wrongRoute.status).toBe(409);
+      expect(await wrongRoute.json()).toMatchObject({ code: 'chunk_engine_changed' });
+
+      // 4 concurrent local chunk requests stay capped at VOICE_CHUNK_MAX_INFLIGHT (2) with zero cloud calls
+      const locBurst = await Promise.all(
+        [0, 1, 2, 3].map((i) =>
+          fetch(`${localBase}${ROUTES.voiceLocalTranscribe}?id=loc01_c00${i}&chunk=1&target=${locSt.chunk_target}`, {
+            method: 'POST',
+            headers: { 'content-type': 'audio/wav' },
+            body: new Uint8Array(localWav),
+          }),
+        ),
+      );
+      expect(locBurst.every((r) => r.status === 200)).toBe(true);
+      expect(localPeak).toBeLessThanOrEqual(VOICE_CHUNK_MAX_INFLIGHT);
+
+      // Local auto-fallback stays on local route
+      const locFb = await fetch(
+        `${localBase}${ROUTES.voiceLocalTranscribe}?id=loc01_fb01&fallback=1&target=${locSt.chunk_target}`,
+        { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: new Uint8Array(localWav) },
+      );
+      expect(locFb.status).toBe(200);
+
+      // Disabling chunking switches cleanly to whole-recording local dictation
+      localVoice.update({ chunking: { enabled: false } });
+      const locChunkOff = await fetch(
+        `${localBase}${ROUTES.voiceLocalTranscribe}?id=loc01_c009&chunk=1&target=${locSt.chunk_target}`,
+        { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: new Uint8Array(localWav) },
+      );
+      expect(locChunkOff.status).toBe(409);
+      expect(await locChunkOff.json()).toMatchObject({ code: 'chunk_disabled' });
+
+      const locWhole = await fetch(
+        `${localBase}${ROUTES.voiceLocalTranscribe}?id=loc01_whole&target=${locSt.voice_target}`,
+        { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: new Uint8Array(localWav) },
+      );
+      expect(locWhole.status).toBe(200);
+
+      // Zero cloud requests occurred during any local dictation
+      expect(or.sent).toHaveLength(orBefore);
+      expect(cg.sent).toHaveLength(cgBefore);
+    } finally {
+      localVoice.local.close();
+      await new Promise<void>((r) => localServer.close(() => r()));
+    }
   });
 });

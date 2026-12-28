@@ -244,6 +244,13 @@ describe('settings live search (T-385)', () => {
     const chunk = searchSettings(index, 'Длина части');
     expect(chunk[0]).toMatchObject({
       key: 'voiceChunkSec',
+      parentKey: 'voiceChunking',
+      reason: 'Включите распознавание по частям',
+    });
+
+    const codexLogin = searchSettings(index, 'Вход Codex');
+    expect(codexLogin[0]).toMatchObject({
+      key: 'voiceLogin',
       parentKey: 'voiceEngine',
       reason: 'Выберите «ChatGPT через Codex»',
     });

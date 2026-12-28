@@ -6,11 +6,12 @@
  * A field without `keep` (a new task, the provider's form) takes its recognition with it (`forget`): its text goes with
  * it anyway.
  *
- * Optional chunked dictation (T-359, D-2026-12-23-T356): when confirmed by the server for chat/Codex/AudioWorklet,
- * chunks cut during speech are dispatched up to VOICE_CHUNK_MAX_INFLIGHT (2) at once with stable per-chunk ids and
- * target fingerprint, assembled strictly in order without deduplication, and delivered once after stop. Failed chunks
- * retry only missing chunks under their original ids; doubtful empty speech or target changes preserve the full WAV
- * for an explicit whole-recording retry under a brand new id.
+ * Optional chunked dictation (T-359, T-413, D-2026-12-23-T356): when confirmed by the server for chat/AudioWorklet
+ * across any ready engine (local on PC, OpenRouter, OpenAI-compatible or Codex), chunks cut during speech are
+ * dispatched up to VOICE_CHUNK_MAX_INFLIGHT (2) at once with stable per-chunk ids and target fingerprint, assembled
+ * strictly in order without deduplication, and delivered once after stop. Local chunks and auto-fallback stay strictly
+ * on the local route. Failed chunks retry only missing chunks under their original ids; doubtful empty speech or target
+ * changes preserve the full WAV for an explicit whole-recording retry under a brand new id.
  *
  * A hidden page (another browser tab, another app on a phone) does not stop the request — but a phone freezes the page
  * and drops its connections. So once the page is in sight again, a request that went while it was hidden is asked anew
@@ -49,6 +50,8 @@ export interface VoiceChunkProgress {
   done: number;
   stopped: boolean;
   stoppedEarly: boolean;
+  /** Present and true when chunks are processed locally on the PC with QED (T-413). */
+  local?: boolean;
 }
 
 /** What a field shows of its key: the recognition going (where its words go), why the last one gave no words. */
@@ -71,6 +74,8 @@ export type WholeTarget = { local: boolean; target: string };
 
 export interface ChunkedConfig {
   whole?: WholeTarget;
+  /** True when chunked recognition stays on the local QED ASR route (T-413). */
+  local?: boolean;
   seconds: number;
   pauseSplit: boolean;
   target: string;
@@ -90,7 +95,7 @@ export interface VoiceJobsDeps {
     audio: Blob,
     signal: AbortSignal,
     id: string,
-    chunk?: { target: string; fallback?: boolean; local?: boolean },
+    chunk?: { target: string; chunk?: boolean; fallback?: boolean; local?: boolean },
   ): Promise<{ text: string }>;
   /** the recording → WAV (never throws: what it cannot decode goes as it is) */
   toWav(audio: Blob): Promise<Blob>;
@@ -124,6 +129,7 @@ interface ChunkAcoustics {
 
 interface WholeFallbackMeta {
   target: string;
+  local?: boolean;
   triggerChunkIndex: number;
   triggerDurationMs: number;
   triggerBytes: number;
@@ -173,6 +179,7 @@ interface ChunkEntry {
 
 interface ChunkedJob {
   whole?: WholeTarget;
+  local: boolean;
   kind: 'chunked';
   /** Attempt generation bumped on halt, abortOthers and retry so stale deferred loops never fire into a new attempt. */
   gen: number;
@@ -288,7 +295,14 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         sent++;
       }
     }
-    return { sent, inflight: job.inflight.size, done, stopped: job.stopped, stoppedEarly: job.earlyStopped || job.earlyPaused };
+    return {
+      sent,
+      inflight: job.inflight.size,
+      done,
+      stopped: job.stopped,
+      stoppedEarly: job.earlyStopped || job.earlyPaused,
+      ...(job.local ? { local: true } : {}),
+    };
   };
   const show = (key: string, s: Slot, problem: VoiceProblem | null) => {
     const busy = s.job ? (s.job.kind === 'whole' ? s.job.then : s.job.stopped ? s.job.then : null) : null;
@@ -302,7 +316,8 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         prev.inflight === chunked.inflight &&
         prev.done === chunked.done &&
         prev.stopped === chunked.stopped &&
-        prev.stoppedEarly === chunked.stoppedEarly);
+        prev.stoppedEarly === chunked.stoppedEarly &&
+        prev.local === chunked.local);
     if (busy !== s.view.busy || problem !== s.view.problem || !sameChunked) {
       s.view = !busy && !problem && !chunked ? IDLE : chunked ? { busy, problem, chunked } : { busy, problem };
       for (const l of [...s.listeners]) l();
@@ -310,6 +325,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     tidy(key, s);
   };
   const haltWhole = (j: WholeJob) => {
+    if (j.whole?.local || j.fallback?.local) d.cancelLocal?.(j.id);
     j.attempt?.abort();
     j.attempt = null;
     const shown = j.shown;
@@ -320,6 +336,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     j.gen++;
     j.cancelled = true;
     for (const c of j.chunks) {
+      if (j.local && c.status === 'inflight') d.cancelLocal?.(c.id);
       c.attempt?.abort();
       c.attempt = null;
       const shown = c.shown;
@@ -336,6 +353,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
     j.gen++;
     for (const c of j.chunks) {
       if (c.status === 'inflight') {
+        if (j.local) d.cancelLocal?.(c.id);
         c.attempt?.abort();
         c.attempt = null;
         const shown = c.shown;
@@ -478,7 +496,12 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       j.attempt = attempt;
       j.hidden = d.hidden();
       try {
-        const { text } = await d.transcribe(body, attempt.signal, j.id, fb ? { target: fb.target, fallback: true } : j.whole);
+        const { text } = await d.transcribe(
+          body,
+          attempt.signal,
+          j.id,
+          fb ? { target: fb.target, fallback: true, ...(fb.local ? { local: true } : {}) } : j.whole,
+        );
         if (s.job !== j) return;
         s.kept = null;
         const trimmed = text.trim();
@@ -644,6 +667,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         });
         goWhole(key, s, j.fullWav, j.then, d.newId(), j.keep, {
           target: j.target,
+          ...(j.local ? { local: true } : {}),
           triggerChunkIndex: trig.chunkIndex,
           triggerDurationMs: trig.durationMs,
           triggerBytes: trig.bytes,
@@ -763,7 +787,12 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       chunk.attempt = attempt;
       chunk.hidden = d.hidden();
       try {
-        const { text } = await d.transcribe(chunk.blob, attempt.signal, chunk.id, { target: j.target });
+        const { text } = await d.transcribe(
+          chunk.blob,
+          attempt.signal,
+          chunk.id,
+          j.local ? { target: j.target, chunk: true, local: true } : { target: j.target },
+        );
         if (stale()) return;
         chunk.attempt = null;
         j.inflight.delete(chunk.index);
@@ -953,6 +982,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         gen: 0,
         baseId: d.newId(),
         target: config.target,
+        local: Boolean(config.local ?? config.whole?.local),
         whole: config.whole,
         sampleRate,
         pauseSplit: config.pauseSplit,
@@ -1158,7 +1188,6 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       } else if (s.job.kind === 'chunked' && s.job.stopped) {
         emitChunkedSummary(s.job, 'cancelled', s.job.autoFallbackDone);
       }
-      if (s.job.kind === 'whole' && s.job.whole?.local) d.cancelLocal?.(s.job.id);
       halt(s.job);
       s.job = null;
       s.kept = null;

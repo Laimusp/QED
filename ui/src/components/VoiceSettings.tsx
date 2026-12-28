@@ -790,7 +790,7 @@ export function HotkeyRow() {
   );
 }
 
-/** Optional chunked dictation settings for chat through Codex (T-359, D-2026-12-23-T356). */
+/** Optional chunked dictation settings for chat across all voice engines (T-359, T-413, D-2026-12-23-T356). */
 export function ChunkingRows() {
   const status = useStore((s) => s.voice);
   const old = !!status && status.chunking === undefined;
@@ -834,12 +834,15 @@ export function ChunkingRows() {
   };
 
   const dirty = secondsText.trim() !== String(chunking.seconds);
+  const isLocal = status.engine === 'local';
   const mainHint = old ? (
     <Err text={OLD_SERVER} />
   ) : error ? (
     <Err text={error} />
+  ) : isLocal ? (
+    'Только чат и основной способ записи. Части распознаются на ПК с QED во время записи. Отмена остановит текущую обработку'
   ) : (
-    'Только чат, Codex и основной способ записи. Звук уходит на распознавание во время записи. Отмена не вернёт переданные части'
+    'Только чат и основной способ записи. Звук уходит на распознавание во время записи. Отмена не вернёт переданные части'
   );
   const secondsHint = secondsError ? (
     <Err text={secondsError} />
@@ -921,10 +924,7 @@ export function VoiceRecognitionRows() {
     <section className="set-list">
       <EngineRow />
       {engine === 'codex' ? (
-        <>
-          <CodexRow />
-          <ChunkingRows />
-        </>
+        <CodexRow />
       ) : engine === 'openai' ? (
         <SpeechRows />
       ) : (
@@ -941,6 +941,9 @@ export function VoiceSettings() {
   return (
     <>
       <VoiceRecognitionRows />
+      <section className="set-list">
+        <ChunkingRows />
+      </section>
       <HotkeyRow />
     </>
   );

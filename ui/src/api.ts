@@ -346,7 +346,7 @@ export const rest = {
    * (the dev server, the remote access) that lost the server: the server's own refusals are JSON with `error`.
    */
   voiceChunkEvent: (event: VoiceChunkLogEvent) => request<{ ok: boolean }>('POST', ROUTES.voiceChunkEvent, event),
-  transcribe: async (audio: Blob, signal?: AbortSignal, id?: string, chunk?: { target: string; fallback?: boolean; local?: boolean }): Promise<TranscribeResponse> => {
+  transcribe: async (audio: Blob, signal?: AbortSignal, id?: string, chunk?: { target: string; chunk?: boolean; fallback?: boolean; local?: boolean }): Promise<TranscribeResponse> => {
     let res: Response;
     let text: string;
     try {
@@ -354,7 +354,7 @@ export const rest = {
       if (id) params.set('id', id);
       if (chunk) {
         if (chunk.fallback) params.set('fallback', '1');
-        else if (chunk.local === undefined) params.set('chunk', '1');
+        else if (chunk.chunk || chunk.local === undefined) params.set('chunk', '1');
         params.set('target', chunk.target);
       }
       const qs = params.toString();

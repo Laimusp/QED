@@ -92,7 +92,6 @@ async function route(voice: VoiceService, { method, path: p, body, type, id, war
   }
   if (p === ROUTES.voiceTranscribe || p === ROUTES.voiceLocalTranscribe) {
     const local = p === ROUTES.voiceLocalTranscribe;
-    if (local && (chunk || fallback)) throw new HttpError(400, { error: 'Локальная запись передаётся целиком' });
     if (method !== 'POST') throw new HttpError(405, { error: 'только POST' });
     if (!Buffer.isBuffer(body)) throw new HttpError(400, { error: 'тело — сама запись' });
     if (id != null && !VOICE_ID_RE.test(id)) throw new HttpError(400, { error: 'id записи: 8–64 латинских букв, цифр, «-» или «_»' });
@@ -102,7 +101,7 @@ async function route(voice: VoiceService, { method, path: p, body, type, id, war
       if (!target || !VOICE_CHUNK_TARGET_RE.test(target)) {
         throw new HttpError(400, { error: fallback ? 'для автоотката записи не указана цель распознавания' : 'для части записи не указана цель распознавания' });
       }
-      return { status: 200, body: await voice.transcribe(body, type, id, { target, ...(fallback ? { fallback: true } : {}) }, { client }) };
+      return { status: 200, body: await voice.transcribe(body, type, id, { target, ...(fallback ? { fallback: true } : {}) }, { client, local }) };
     }
     return { status: 200, body: await voice.transcribe(body, type, id, undefined, { client, local, target }) };
   }

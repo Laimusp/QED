@@ -183,10 +183,13 @@ export function codexHedgeMs(bytes: number): number {
 export function codexChunkTarget(auth: CodexAuth, network: Network): string {
   const account = auth.accountId || auth.email || createHash('sha256').update(auth.token).digest('hex');
   const route = network.proxy ? proxyLine(network.proxy) : null;
-  return createHash('sha256')
-    .update(JSON.stringify(['codex', account, network.mode, route]))
-    .digest('hex')
-    .slice(0, 24);
+  return (
+    'c0' +
+    createHash('sha256')
+      .update(JSON.stringify(['codex', account, network.mode, route]))
+      .digest('hex')
+      .slice(0, 22)
+  );
 }
 
 /**

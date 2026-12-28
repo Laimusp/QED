@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { ROUTES, type VoiceStatus } from '@shared/api';
+import { rest } from '../api';
 import {
   MicButton,
   STARTING_LABEL_DELAY_MS,
   VoiceBar,
+  canAttachChunking,
   createMicPressController,
   shouldForwardVoiceChunkEvent,
   voiceBarLabel,
@@ -185,5 +188,63 @@ describe('VoiceBar delayed «Включаю микрофон…» label (T-366)'
     expect(shouldForwardVoiceChunkEvent({ kind: 'auto_fallback_whole', chunk_index: 1, duration_ms: 5000, outcome: 'empty' })).toBe(false);
     expect(shouldForwardVoiceChunkEvent({ kind: 'auto_fallback_whole', chunk_index: 1, duration_ms: 5000, outcome: 'error' })).toBe(false);
     expect(shouldForwardVoiceChunkEvent({ kind: 'auto_fallback_whole', chunk_index: 1, duration_ms: 5000, outcome: 'refused' })).toBe(false);
+  });
+
+  it('routes local and online whole, chunk and fallback transcriptions to their exact endpoints (T-413)', async () => {
+    const urls: string[] = [];
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify({ text: 'ок' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    try {
+      const wav = new Blob(['RIFF'], { type: 'audio/wav' });
+      await rest.transcribe(wav, undefined, 'rec-1', { target: '01aaaaaaaaaaaaaaaaaaaaaa', local: false });
+      await rest.transcribe(wav, undefined, 'rec-1_c000', { target: '01aaaaaaaaaaaaaaaaaaaaaa' });
+      await rest.transcribe(wav, undefined, 'rec-1_fb', { target: '01aaaaaaaaaaaaaaaaaaaaaa', fallback: true });
+      await rest.transcribe(wav, undefined, 'loc-1', { target: '03bbbbbbbbbbbbbbbbbbbbbb', local: true });
+      await rest.transcribe(wav, undefined, 'loc-1_c000', { target: '03bbbbbbbbbbbbbbbbbbbbbb', chunk: true, local: true });
+      await rest.transcribe(wav, undefined, 'loc-1_fb', { target: '03bbbbbbbbbbbbbbbbbbbbbb', fallback: true, local: true });
+      expect(urls).toEqual([
+        `${ROUTES.voiceTranscribe}?id=rec-1&target=01aaaaaaaaaaaaaaaaaaaaaa`,
+        `${ROUTES.voiceTranscribe}?id=rec-1_c000&chunk=1&target=01aaaaaaaaaaaaaaaaaaaaaa`,
+        `${ROUTES.voiceTranscribe}?id=rec-1_fb&fallback=1&target=01aaaaaaaaaaaaaaaaaaaaaa`,
+        `${ROUTES.voiceLocalTranscribe}?id=loc-1&target=03bbbbbbbbbbbbbbbbbbbbbb`,
+        `${ROUTES.voiceLocalTranscribe}?id=loc-1_c000&chunk=1&target=03bbbbbbbbbbbbbbbbbbbbbb`,
+        `${ROUTES.voiceLocalTranscribe}?id=loc-1_fb&fallback=1&target=03bbbbbbbbbbbbbbbbbbbbbb`,
+      ]);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('attaches chunking for every ready engine in chat and blocks on mismatch, disabled mode or MediaRecorder fallback (T-413)', () => {
+    const base: VoiceStatus = {
+      key: 'sk-…1234',
+      model: null,
+      default_model: 'openai/whisper-1',
+      proxy: null,
+      engine: 'openrouter',
+      codex: { login: 'ready', plan: 'plus', email: 'dev@example.com' },
+      openai: { url: 'http://127.0.0.1:8080/v1/audio/transcriptions', model: 'whisper-1', has_key: false },
+      local: { model: 'a'.repeat(64), device: null, language: null, idle: 15 },
+      voice_target: 'pinned-target-1234567890',
+      chunking: { enabled: true, seconds: 10, pause_split: true },
+      chunk_target: '01aaaaaaaaaaaaaaaaaaaaaa',
+    };
+
+    for (const engine of ['local', 'openrouter', 'openai', 'codex'] as const) {
+      const st: VoiceStatus = { ...base, engine };
+      expect(canAttachChunking(true, st, st, true)).toBe(true);
+      expect(canAttachChunking(true, st, { ...st, chunking: { enabled: false, seconds: 10, pause_split: true } }, true)).toBe(false);
+      expect(canAttachChunking(false, st, st, true)).toBe(false);
+      expect(canAttachChunking(true, st, st, false)).toBe(false);
+    }
+
+    // Engine or pinned voice_target change while mic opens blocks chunking (never mixes local/cloud)
+    const loc: VoiceStatus = { ...base, engine: 'local', voice_target: 'local-target-12345678901' };
+    const cloud: VoiceStatus = { ...base, engine: 'openrouter', voice_target: 'cloud-target-12345678901' };
+    expect(canAttachChunking(true, loc, cloud, true)).toBe(false);
+    expect(canAttachChunking(true, loc, { ...loc, voice_target: 'other-local-target-12345' }, true)).toBe(false);
+    expect(canAttachChunking(true, loc, { ...loc, local: { model: null, device: null, language: null, idle: 15 } }, true)).toBe(false);
   });
 });

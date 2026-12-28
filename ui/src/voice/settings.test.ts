@@ -151,20 +151,29 @@ describe('speech settings', () => {
     expect(oldHtml).toContain('Сервер старой версии');
   });
 
-  it('renders chunked dictation controls only for Codex, hides sub-rows while disabled, and validates integer seconds strictly', () => {
-    // Hidden for OpenAI-compatible and OpenRouter engines
-    setState({ voice: { ...status, engine: 'openai', chunking: DEFAULT_VOICE_CHUNKING } });
-    expect(renderToStaticMarkup(createElement(VoiceSettings))).not.toContain('Распознавать по частям');
-    setState({ voice: { ...status, engine: 'openrouter', chunking: DEFAULT_VOICE_CHUNKING } });
-    expect(renderToStaticMarkup(createElement(VoiceSettings))).not.toContain('Распознавать по частям');
+  it('renders chunked dictation controls for all voice engines, hides sub-rows while disabled, and validates integer seconds strictly', () => {
+    // Available for every engine: OpenAI-compatible, OpenRouter, Codex, and local on PC
+    for (const engine of ['openai', 'openrouter', 'codex'] as const) {
+      setState({ voice: { ...status, engine, chunking: DEFAULT_VOICE_CHUNKING } });
+      const offHtml = renderToStaticMarkup(createElement(VoiceSettings));
+      expect(offHtml).toContain('Распознавать по частям');
+      expect(offHtml).toContain('Отмена не вернёт переданные части');
+      expect(offHtml).not.toContain('Длина части, с');
+      expect(offHtml).not.toContain('Разделять на паузах');
+    }
 
-    // Shown for Codex, default OFF hides duration and pause controls and warns about early upload
-    setState({ voice: { ...status, engine: 'codex', chunking: DEFAULT_VOICE_CHUNKING } });
-    const offHtml = renderToStaticMarkup(createElement(VoiceSettings));
-    expect(offHtml).toContain('Распознавать по частям');
-    expect(offHtml).toContain('Отмена не вернёт переданные части');
-    expect(offHtml).not.toContain('Длина части, с');
-    expect(offHtml).not.toContain('Разделять на паузах');
+    // Local engine shows offline PC hint instead of cloud-upload warning
+    setState({ voice: { ...status, engine: 'local', voice_target: 'pinned', chunking: DEFAULT_VOICE_CHUNKING } });
+    const localOffHtml = renderToStaticMarkup(createElement(VoiceSettings));
+    expect(localOffHtml).toContain('Распознавать по частям');
+    expect(localOffHtml).toContain('Части распознаются на ПК с QED во время записи');
+    expect(localOffHtml).not.toContain('Отмена не вернёт переданные части');
+    expect(localOffHtml).not.toContain('Длина части, с');
+
+    setState({ voice: { ...status, engine: 'local', voice_target: 'pinned', chunking: { enabled: true, seconds: 10, pause_split: true } } });
+    const localOnHtml = renderToStaticMarkup(createElement(VoiceSettings));
+    expect(localOnHtml).toContain('Длина части, с');
+    expect(localOnHtml).toContain('Разделять на паузах');
 
     // Enabled shows duration and pause toggle (default ON)
     setState({ voice: { ...status, engine: 'codex', chunking: { enabled: true, seconds: 10, pause_split: true } } });
@@ -253,5 +262,25 @@ describe('speech settings', () => {
       }),
     );
     expect(barStopped).toContain('накопление · 0:09');
+
+    const barLocal = renderToStaticMarkup(
+      createElement(VoiceBar, {
+        touch: false,
+        v: {
+          phase: { kind: 'recording', rec: { level: () => 0, seconds: () => 12, stop: async () => new Blob(), cancel: () => {} } },
+          secs: 12,
+          problem: null,
+          chunked: { sent: 1, inflight: 1, done: 0, stopped: false, stoppedEarly: false, local: true },
+          start: () => {},
+          stop: () => {},
+          cancel: () => {},
+          retry: () => {},
+          retryWhole: () => {},
+          dismiss: () => {},
+        },
+      }),
+    );
+    expect(barLocal).toContain('передаю · 0:12');
+    expect(barLocal).toContain('без отправки в облако');
   });
 });

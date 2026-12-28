@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { LocalVoice, selection } from './local.js';
-import { type Bridge } from './asr-bridge.js';
+import { AsrError, type Bridge } from './asr-bridge.js';
 import {
   type LocalSelection,
   AGENT_KINDS,
@@ -44,7 +44,7 @@ import {
 } from '../../shared/api.js';
 import { AGENT_LABEL, NETWORK_AGENT_MODE_LABEL, NETWORK_MODE_LABEL, NETWORK_SCOPE_LABEL, PROXY_KIND_LABEL, VOICE_ENGINE_LABEL, proxyLabel } from '../../shared/labels.js';
 import { activeProxy, defaultNetworkAgents, networkFile, networkFromRaw, type Network } from './network.js';
-import { speechKey, speechModel, speechRequest, speechSettings, speechUrl, type OpenAiSpeech } from './openai.js';
+import { SpeechHttpError, speechKey, speechModel, speechRequest, speechSettings, speechUrl, type OpenAiSpeech } from './openai.js';
 import { writeFileAtomic } from '../../shared/store.js';
 import {
   authOfToken,
@@ -63,6 +63,7 @@ import {
   UpstreamLimiter,
   type CodexAnswer,
   type CodexAuth,
+  type CodexLogin,
 } from './codex.js';
 import { orMessage, orRequest, ReachError, type OrAnswer } from './openrouter.js';
 import { isKnownKind, parseProxy, proxyLine, proxyView, withKind, type Proxy } from './proxy.js';
@@ -140,6 +141,33 @@ interface ChunkDispatchMode {
   kind: 'chunk' | 'fallback';
   target: string;
   id?: string;
+}
+
+/** 2-hex-char engine prefix inside the 24-hex-char `chunk_target` so server guards separate engine vs target changes. */
+const CHUNK_TARGET_PREFIX: Record<VoiceEngine, string> = {
+  openrouter: '01',
+  openai: '02',
+  codex: 'c0',
+  local: '03',
+};
+
+function chunkTargetEngine(target: string | null | undefined): VoiceEngine | null {
+  if (!target || target.length < 2) return null;
+  const p = target.slice(0, 2);
+  for (const [engine, prefix] of Object.entries(CHUNK_TARGET_PREFIX)) {
+    if (prefix === p) return engine as VoiceEngine;
+  }
+  return null;
+}
+
+function openaiReady(cfg: OpenAiSpeech): boolean {
+  if (!cfg.url || !cfg.model) return false;
+  try {
+    const host = new URL(cfg.url).hostname;
+    return !!cfg.key || !['api.openai.com', 'api.groq.com'].includes(host);
+  } catch {
+    return false;
+  }
 }
 
 const TAIL_SKIP_REASON_LABEL = {
@@ -300,7 +328,7 @@ export class VoiceService {
   private readonly asked = new Map<string, { at: number; answer: Promise<TranscribeResponse> }>();
   /** one renewal of Codex's login at a time: two at once would spend the same refresh token twice */
   private renewing: Promise<string | null> | null = null;
-  /** shared concurrency cap for chunked Codex HTTP requests (T-359) */
+  /** shared concurrency cap for chunked recognition requests across engines (T-359, T-413) */
   private readonly chunkLimiter = new UpstreamLimiter(VOICE_CHUNK_MAX_INFLIGHT);
 
   readonly local: LocalVoice;
@@ -443,16 +471,57 @@ export class VoiceService {
     return createHash('sha256').update(JSON.stringify([s.engine, destination])).digest('hex').slice(0, 24);
   }
 
+  private chunkTarget(s: Saved, login?: CodexLogin): string | undefined {
+    if (s.engine === 'local') {
+      if (!s.local.model) return undefined;
+      const { model, device, language } = s.local;
+      return (
+        CHUNK_TARGET_PREFIX.local +
+        createHash('sha256')
+          .update(JSON.stringify(['local', model, device, language]))
+          .digest('hex')
+          .slice(0, 22)
+      );
+    }
+    const route = s.proxy ? proxyLine(s.proxy) : null;
+    if (s.engine === 'codex') {
+      const auth = login ?? readCodexAuth(this.codexFile());
+      return auth.login === 'ready' ? codexChunkTarget(auth, s) : undefined;
+    }
+    if (s.engine === 'openrouter') {
+      if (!s.key) return undefined;
+      return (
+        CHUNK_TARGET_PREFIX.openrouter +
+        createHash('sha256')
+          .update(JSON.stringify(['openrouter', s.key, s.model ?? this.defaultModel(), s.mode, route]))
+          .digest('hex')
+          .slice(0, 22)
+      );
+    }
+    if (!openaiReady(s.openai)) return undefined;
+    return (
+      CHUNK_TARGET_PREFIX.openai +
+      createHash('sha256')
+        .update(JSON.stringify(['openai', s.openai.url, s.openai.model, s.openai.key ?? '', s.mode, route]))
+        .digest('hex')
+        .slice(0, 22)
+    );
+  }
+
   status(): VoiceStatus {
     const s = this.read();
     const login = s.engine === 'local' ? { login: 'none' as const } : readCodexAuth(this.codexFile());
     let chunkTarget: string | undefined;
-    if (s.chunking.enabled && s.engine === 'codex' && login.login === 'ready') {
-      try {
-        activeProxy(s);
-        chunkTarget = codexChunkTarget(login, s);
-      } catch {
-        chunkTarget = undefined;
+    if (s.chunking.enabled) {
+      if (s.engine === 'local') {
+        chunkTarget = this.chunkTarget(s);
+      } else {
+        try {
+          activeProxy(s);
+          chunkTarget = this.chunkTarget(s, login);
+        } catch {
+          chunkTarget = undefined;
+        }
       }
     }
     return {
@@ -765,11 +834,14 @@ export class VoiceService {
     chunk?: { target?: string | null; fallback?: boolean },
     request: { client: string; local?: boolean; target?: string | null } = { client: 'pc' },
   ): Promise<TranscribeResponse> {
+    let saved: Saved;
     let mode: ChunkDispatchMode | undefined;
+    let target: string;
     if (chunk) {
       try {
-        this.verifyChunkTarget(chunk.target);
+        saved = this.verifyChunkTarget(chunk.target, !!request.local);
         mode = { kind: chunk.fallback ? 'fallback' : 'chunk', target: chunk.target ?? '', id: id ?? undefined };
+        target = mode.target;
       } catch (e) {
         if (chunk.fallback && e instanceof VoiceRefusal) {
           this.o.log(
@@ -778,17 +850,16 @@ export class VoiceService {
         }
         return Promise.reject(e);
       }
+    } else {
+      try {
+        saved = this.read();
+        target = this.target(saved);
+        if ((saved.engine === 'local') !== !!request.local || (request.local && (!request.target || !id)) ||
+            (request.target != null && target !== request.target)) {
+          throw new VoiceRefusal(409, 'Способ распознавания изменился → верни прежние настройки и повтори');
+        }
+      } catch (e) { return Promise.reject(e); }
     }
-    let saved: Saved;
-    let target: string;
-    try {
-      saved = this.read();
-      target = this.target(saved);
-      if ((saved.engine === 'local') !== !!request.local || (request.local && (!request.target || !id || chunk)) ||
-          (request.target != null && target !== request.target)) {
-        throw new VoiceRefusal(409, 'Способ распознавания изменился → верни прежние настройки и повтори');
-      }
-    } catch (e) { return Promise.reject(e); }
     if (!id) return this.recognize(saved, audio, type, mode);
     const key = JSON.stringify([request.client, id, mode?.kind ?? 'whole', target]);
     const now = this.now();
@@ -797,7 +868,7 @@ export class VoiceService {
     if (had) return had.answer;
     while (this.asked.size >= VOICE_KEEP_MAX) this.asked.delete(this.asked.keys().next().value as string);
     const job = { at: now, answer: request.local
-      ? this.recognizeLocal(audio, type, JSON.stringify([request.client, id]))
+      ? this.recognizeLocal(audio, type, JSON.stringify([request.client, id]), mode)
       : this.recognize(saved, audio, type, mode) };
     this.asked.set(key, job);
     job.answer.catch(() => {
@@ -806,35 +877,92 @@ export class VoiceService {
     return job.answer;
   }
 
-  private verifyChunkTarget(target: string | null | undefined): Saved {
+  private verifyChunkTarget(target: string | null | undefined, localRoute = false): Saved {
     const saved = this.read();
-    if (saved.engine !== 'codex') {
+    if ((saved.engine === 'local') !== localRoute) {
+      throw new VoiceRefusal(409, 'служба распознавания изменилась → ранняя отправка остановлена', { code: 'chunk_engine_changed' });
+    }
+    const targetEngine = chunkTargetEngine(target);
+    if (targetEngine && targetEngine !== saved.engine) {
       throw new VoiceRefusal(409, 'служба распознавания изменилась → ранняя отправка остановлена', { code: 'chunk_engine_changed' });
     }
     if (!saved.chunking.enabled) {
       throw new VoiceRefusal(409, 'распознавание по частям выключено → ранняя отправка остановлена', { code: 'chunk_disabled' });
+    }
+    if (saved.engine === 'local') {
+      if (!saved.local.model) {
+        throw new VoiceRefusal(409, 'выбери модель в настройках локальной диктовки');
+      }
+      if (!target || this.chunkTarget(saved) !== target) {
+        throw new VoiceRefusal(409, 'параметры локальной модели изменились → ранняя отправка остановлена', { code: 'chunk_target_changed' });
+      }
+      return saved;
     }
     try {
       activeProxy(saved);
     } catch (e) {
       throw new VoiceRefusal(502, (e as Error).message, { code: 'chunk_proxy_error' });
     }
-    const login = readCodexAuth(this.codexFile());
-    if (login.login !== 'ready') {
-      throw new VoiceRefusal(
-        409,
-        login.login === 'api-key'
-          ? 'Codex вошёл по ключу API, а распознаванию нужен вход ChatGPT → войди в Codex через ChatGPT: Настройки → Второе мнение'
-          : 'Codex не вошёл в ChatGPT → войди в Codex: Настройки → Второе мнение',
-      );
+    if (saved.engine === 'codex') {
+      const login = readCodexAuth(this.codexFile());
+      if (login.login !== 'ready') {
+        throw new VoiceRefusal(
+          409,
+          login.login === 'api-key'
+            ? 'Codex вошёл по ключу API, а распознаванию нужен вход ChatGPT → войди в Codex через ChatGPT: Настройки → Второе мнение'
+            : 'Codex не вошёл в ChatGPT → войди в Codex: Настройки → Второе мнение',
+        );
+      }
+      if (!target || codexChunkTarget(login, saved) !== target) {
+        throw new VoiceRefusal(409, 'маршрут или учётная запись изменились → ранняя отправка остановлена', { code: 'chunk_target_changed' });
+      }
+      return saved;
     }
-    if (!target || codexChunkTarget(login, saved) !== target) {
-      throw new VoiceRefusal(409, 'маршрут или учётная запись изменились → ранняя отправка остановлена', { code: 'chunk_target_changed' });
+    if (saved.engine === 'openrouter') {
+      if (!saved.key) {
+        throw new VoiceRefusal(409, 'голосовой ввод не настроен → вставь ключ OpenRouter: Настройки → Голосовой ввод');
+      }
+      if (!target || this.chunkTarget(saved) !== target) {
+        throw new VoiceRefusal(409, 'настройки распознавания или маршрут изменились → ранняя отправка остановлена', { code: 'chunk_target_changed' });
+      }
+      return saved;
+    }
+    if (!saved.openai.url || !saved.openai.model) {
+      throw new VoiceRefusal(409, 'укажи адрес и модель в настройках голосового ввода');
+    }
+    if (!openaiReady(saved.openai)) {
+      throw new VoiceRefusal(409, 'вставь ключ сервиса в настройках голосового ввода');
+    }
+    if (!target || this.chunkTarget(saved) !== target) {
+      throw new VoiceRefusal(409, 'настройки распознавания или маршрут изменились → ранняя отправка остановлена', { code: 'chunk_target_changed' });
     }
     return saved;
   }
 
-  private async recognizeLocal(audio: Buffer, type: string | undefined, key: string) {
+  private async withChunkLimit<T>(
+    mode: ChunkDispatchMode | undefined,
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    if (!mode) return fn();
+    const timeoutCtrl = new AbortController();
+    const timer = setTimeout(() => timeoutCtrl.abort(), timeoutMs);
+    const sig = signal ? AbortSignal.any([signal, timeoutCtrl.signal]) : timeoutCtrl.signal;
+    const release = await this.chunkLimiter.acquire(sig);
+    clearTimeout(timer);
+    if (!release) {
+      if (signal?.aborted) throw new AsrError('Распознавание отменено', 499);
+      throw new VoiceRefusal(502, `сервис распознавания не ответил за ${Math.round(timeoutMs / 1000)} с`);
+    }
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private async recognizeLocal(audio: Buffer, type: string | undefined, key: string, mode?: ChunkDispatchMode) {
     if (audioFormat(type) !== 'wav' || audio.length <= 44 || audio.toString('ascii', 0, 4) !== 'RIFF' ||
         audio.toString('ascii', 8, 12) !== 'WAVE' || audio.readUInt32LE(4) !== audio.length - 8 ||
         audio.readUInt16LE(20) !== 1 || audio.readUInt16LE(22) !== 1 || audio.readUInt32LE(24) !== 16000 ||
@@ -844,62 +972,158 @@ export class VoiceService {
     if (this.runningLocal.has(key)) throw new VoiceRefusal(429, 'Запись уже обрабатывается');
     const controller = new AbortController();
     this.runningLocal.set(key, controller);
-    try { return await this.local.recognize(audio, controller.signal); }
-    finally { this.runningLocal.delete(key); }
+    const started = performance.now();
+    try {
+      const result = await this.withChunkLimit(mode, controller.signal, TRANSCRIBE_TIMEOUT_MS, async () => {
+        if (mode) this.verifyChunkTarget(mode.target, true);
+        return this.local.recognize(audio, controller.signal);
+      });
+      const ms = Math.round(performance.now() - started);
+      if (mode?.kind === 'chunk' && !result.text) {
+        const idx = chunkIndexFromId(mode.id);
+        this.o.log(
+          `голосовой ввод (по частям): пустой ответ локальной модели на часть${idx !== null ? ` #${idx}` : ''} (${fmtAudioMeta(audio)}, ответ ${fmtDuration(ms)})`,
+        );
+      } else if (mode?.kind === 'fallback') {
+        this.o.log(
+          `голосовой ввод (по частям): автооткат целиком — ${result.text ? 'слова получены' : 'снова пустой ответ'} (${fmtAudioMeta(audio)}, ответ ${fmtDuration(ms)})`,
+        );
+      }
+      return result;
+    } catch (e) {
+      if (mode?.kind === 'fallback') {
+        const status = e instanceof VoiceRefusal || e instanceof AsrError ? e.status : 503;
+        const code = e instanceof VoiceRefusal ? e.extra?.code : undefined;
+        this.o.log(
+          `голосовой ввод (по частям): автооткат целиком остановлен (${status}${code ? `, ${code}` : ''}, ${fmtAudioMeta(audio)})`,
+        );
+      }
+      if (mode && e instanceof AsrError && e.status === 429) {
+        throw new VoiceRefusal(429, e.message, { code: 'chunk_rate_limited' });
+      }
+      throw e;
+    } finally { this.runningLocal.delete(key); }
   }
 
   private async recognize(saved: Saved, audio: Buffer, type: string | undefined, mode?: ChunkDispatchMode): Promise<TranscribeResponse> {
-    if (saved.engine === 'local') throw new VoiceRefusal(409, 'Для локальной диктовки обнови страницу');
-    if (mode) {
-      if (saved.engine !== 'codex') throw new VoiceRefusal(409, 'служба распознавания изменилась → ранняя отправка остановлена', { code: 'chunk_engine_changed' });
-      if (!saved.chunking.enabled) throw new VoiceRefusal(409, 'распознавание по частям выключено → ранняя отправка остановлена', { code: 'chunk_disabled' });
-      return this.codexRecognize(audio, type, mode);
+    if (saved.engine === 'local') {
+      if (mode) throw new VoiceRefusal(409, 'служба распознавания изменилась → ранняя отправка остановлена', { code: 'chunk_engine_changed' });
+      throw new VoiceRefusal(409, 'Для локальной диктовки обнови страницу');
     }
-    if (saved.engine === 'codex') return this.codexRecognize(audio, type);
-    if (saved.engine === 'openai') return this.openaiRecognize(saved, audio, type, TRANSCRIBE_TIMEOUT_MS);
+    if (saved.engine === 'codex') return this.codexRecognize(audio, type, mode);
+    if (saved.engine === 'openai') return this.openaiRecognize(saved, audio, type, TRANSCRIBE_TIMEOUT_MS, mode);
     if (!saved.key) throw new VoiceRefusal(409, 'голосовой ввод не настроен → вставь ключ OpenRouter: Настройки → Голосовой ввод');
     const format = audioFormat(type);
     if (!format) throw new VoiceRefusal(415, `запись ${type ? `вида ${type.split(';')[0]}` : 'без вида'} OpenRouter не примет → нужен звук wav, webm, ogg, mp4 или mp3`);
     if (!audio.length) throw new VoiceRefusal(400, 'запись пустая → скажи что-нибудь');
-    const model = saved.model ?? this.defaultModel();
+    let model = saved.model ?? this.defaultModel();
     let answer: OrAnswer;
     try {
-      answer = await orRequest({
-        method: 'POST',
-        path: '/api/v1/audio/transcriptions',
-        key: saved.key,
-        body: { model, input_audio: { data: audio.toString('base64'), format } },
-        proxy: await this.known(activeProxy(saved)),
-        timeoutMs: TRANSCRIBE_TIMEOUT_MS,
-        base: this.o.base,
+      answer = await this.withChunkLimit(mode, undefined, TRANSCRIBE_TIMEOUT_MS, async () => {
+        const fresh = mode ? this.verifyChunkTarget(mode.target, false) : saved;
+        try {
+          const proxy = await this.known(activeProxy(fresh));
+          const ready = mode ? this.verifyChunkTarget(mode.target, false) : fresh;
+          if (!ready.key) throw new VoiceRefusal(409, 'голосовой ввод не настроен → вставь ключ OpenRouter: Настройки → Голосовой ввод');
+          model = ready.model ?? this.defaultModel();
+          return await orRequest({
+            method: 'POST',
+            path: '/api/v1/audio/transcriptions',
+            key: ready.key,
+            body: { model, input_audio: { data: audio.toString('base64'), format } },
+            proxy,
+            timeoutMs: TRANSCRIBE_TIMEOUT_MS,
+            base: this.o.base,
+          });
+        } catch (e) {
+          if (e instanceof VoiceRefusal) throw e;
+          const why = (e as Error).message;
+          this.o.log(`голосовой ввод: OpenRouter недоступен — ${why}`);
+          throw new VoiceRefusal(502, fresh.proxy ? `${why} → проверь прокси в настройках` : why);
+        }
       });
     } catch (e) {
-      const why = (e as Error).message;
-      this.o.log(`голосовой ввод: OpenRouter недоступен — ${why}`);
-      throw new VoiceRefusal(502, saved.proxy ? `${why} → проверь прокси в настройках` : why);
+      if (mode?.kind === 'fallback' && e instanceof VoiceRefusal) {
+        this.o.log(
+          `голосовой ввод (по частям): автооткат целиком остановлен (${e.status}${e.extra?.code ? `, ${e.extra.code}` : ''}, ${fmtAudioMeta(audio)})`,
+        );
+      }
+      throw e;
     }
     if (answer.status === 200) {
       const text = (answer.json as { text?: unknown } | null)?.text;
-      if (typeof text !== 'string') throw new VoiceRefusal(502, 'OpenRouter ответил без текста → попробуй ещё раз или выбери другую модель');
-      return { text: text.trim() };
+      if (typeof text !== 'string') {
+        if (mode?.kind === 'fallback') {
+          this.o.log(`голосовой ввод (по частям): автооткат целиком — ответ без текста (${fmtAudioMeta(audio)}, ответ ${fmtDuration(answer.ms)})`);
+        }
+        throw new VoiceRefusal(502, 'OpenRouter ответил без текста → попробуй ещё раз или выбери другую модель');
+      }
+      const trimmed = text.trim();
+      if (mode?.kind === 'chunk' && !trimmed) {
+        const idx = chunkIndexFromId(mode.id);
+        this.o.log(
+          `голосовой ввод (по частям): пустой ответ OpenRouter на часть${idx !== null ? ` #${idx}` : ''} (${fmtAudioMeta(audio)}, ответ ${fmtDuration(answer.ms)})`,
+        );
+      } else if (mode?.kind === 'fallback') {
+        this.o.log(
+          `голосовой ввод (по частям): автооткат целиком — ${trimmed ? 'слова получены' : 'снова пустой ответ'} (${fmtAudioMeta(audio)}, ответ ${fmtDuration(answer.ms)})`,
+        );
+      }
+      return { text: trimmed };
     }
     const said = orMessage(answer.json);
     const words = refusalWords(answer.status, said, model);
     this.o.log(`голосовой ввод: OpenRouter отказал (${answer.status}) — ${said || words}`);
+    if (mode?.kind === 'fallback') {
+      this.o.log(`голосовой ввод (по частям): автооткат целиком — отказ ${answer.status} (${fmtAudioMeta(audio)})`);
+    }
+    if (mode && answer.status === 429) {
+      throw new VoiceRefusal(429, words, { code: 'chunk_rate_limited' });
+    }
     throw new VoiceRefusal(answer.status >= 500 ? 502 : answer.status === 401 || answer.status === 402 ? 409 : 400, words);
   }
 
-  private async openaiRecognize(saved: Saved, audio: Buffer, type: string | undefined, timeoutMs: number): Promise<TranscribeResponse> {
+  private async openaiRecognize(saved: Saved, audio: Buffer, type: string | undefined, timeoutMs: number, mode?: ChunkDispatchMode): Promise<TranscribeResponse> {
     const format = audioFormat(type);
     if (!format || !CODEX_AUDIO[format]) throw new VoiceRefusal(415, 'нужен звук wav, webm, ogg, mp4 или mp3');
     if (!audio.length) throw new VoiceRefusal(400, 'запись пустая → скажи что-нибудь');
     if (!saved.openai.url || !saved.openai.model) throw new VoiceRefusal(409, 'укажи адрес и модель в настройках голосового ввода');
     try {
-      const route = activeProxy(saved);
-      const proxy = route ? withKind(route, route.kind ?? 'http') : null;
-      const { text } = await speechRequest(saved.openai, audio, format, proxy, timeoutMs);
+      const { text, ms } = await this.withChunkLimit(mode, undefined, timeoutMs, async () => {
+        const fresh = mode ? this.verifyChunkTarget(mode.target, false) : saved;
+        const route = activeProxy(fresh);
+        const proxy = route ? withKind(route, route.kind ?? 'http') : null;
+        return speechRequest(fresh.openai, audio, format, proxy, timeoutMs);
+      });
+      if (mode?.kind === 'chunk' && !text) {
+        const idx = chunkIndexFromId(mode.id);
+        this.o.log(
+          `голосовой ввод (по частям): пустой ответ сервиса на часть${idx !== null ? ` #${idx}` : ''} (${fmtAudioMeta(audio)}, ответ ${fmtDuration(ms)})`,
+        );
+      } else if (mode?.kind === 'fallback') {
+        this.o.log(
+          `голосовой ввод (по частям): автооткат целиком — ${text ? 'слова получены' : 'снова пустой ответ'} (${fmtAudioMeta(audio)}, ответ ${fmtDuration(ms)})`,
+        );
+      }
       return { text };
     } catch (e) {
+      if (e instanceof VoiceRefusal) {
+        if (mode?.kind === 'fallback') {
+          this.o.log(
+            `голосовой ввод (по частям): автооткат целиком остановлен (${e.status}${e.extra?.code ? `, ${e.extra.code}` : ''}, ${fmtAudioMeta(audio)})`,
+          );
+        }
+        throw e;
+      }
+      if (mode && e instanceof SpeechHttpError) {
+        if (mode.kind === 'fallback') {
+          this.o.log(`голосовой ввод (по частям): автооткат целиком — отказ ${e.status} (${fmtAudioMeta(audio)})`);
+        }
+        if (e.status === 429) throw new VoiceRefusal(429, e.message, { code: 'chunk_rate_limited' });
+        if (e.status === 401 || e.status === 403) throw new VoiceRefusal(409, e.message);
+      } else if (mode?.kind === 'fallback') {
+        this.o.log(`голосовой ввод (по частям): автооткат целиком — ошибка (${fmtAudioMeta(audio)})`);
+      }
       throw new VoiceRefusal(502, (e as Error).message);
     }
   }
@@ -983,7 +1207,7 @@ export class VoiceService {
   ): Promise<CodexAnswer> {
     const guarded = !!mode;
     const assertChunkAllowed = (authForSend?: CodexAuth): Saved => {
-      const freshSaved = this.verifyChunkTarget(mode?.target);
+      const freshSaved = this.verifyChunkTarget(mode?.target, false);
       if (authForSend && codexChunkTarget(authForSend, freshSaved) !== mode?.target) {
         throw new VoiceRefusal(409, 'учётная запись Codex изменилась → ранняя отправка остановлена', { code: 'chunk_target_changed' });
       }

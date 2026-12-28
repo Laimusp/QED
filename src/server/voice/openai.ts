@@ -39,6 +39,16 @@ export function speechSettings(raw: Record<string, unknown>): OpenAiSpeech {
   return { url: url ?? '', model, ...(url && speechKey(raw.key) ? { key: raw.key } : {}) };
 }
 
+export class SpeechHttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'SpeechHttpError';
+  }
+}
+
 export async function speechRequest(
   config: OpenAiSpeech, audio: Buffer, format: string, proxy: NetRequest['proxy'], timeoutMs: number,
 ): Promise<{ text: string; ms: number }> {
@@ -52,9 +62,9 @@ export async function speechRequest(
   if (config.key) headers.authorization = `Bearer ${config.key}`;
   const { status, json, ms } = await netRequest({ url: config.url, method: 'POST', body, headers, proxy, timeoutMs });
   // Do not echo a remote body: it may contain credentials, audio, or the transcript.
-  if (status === 401 || status === 403) throw new Error('сервис распознавания не принял ключ → проверь ключ и адрес');
-  if (status === 429) throw new Error('сервис распознавания ограничил запросы → повтори позже');
-  if (status < 200 || status >= 300) throw new Error(`сервис распознавания ответил ${status} → проверь адрес и модель`);
+  if (status === 401 || status === 403) throw new SpeechHttpError(status, 'сервис распознавания не принял ключ → проверь ключ и адрес');
+  if (status === 429) throw new SpeechHttpError(status, 'сервис распознавания ограничил запросы → повтори позже');
+  if (status < 200 || status >= 300) throw new SpeechHttpError(status, `сервис распознавания ответил ${status} → проверь адрес и модель`);
   const text = (json as { text?: unknown } | null)?.text;
   if (typeof text !== 'string') throw new Error('сервис распознавания ответил без текста → проверь адрес и модель');
   return { text: text.trim(), ms };

@@ -46,6 +46,7 @@ export class LocalVoice {
   private changing = false;
   private epoch = 0;
   private active = 0;
+  private pendingRetain = false;
   private discovered = false;
 
   constructor(private options: Options) {}
@@ -53,6 +54,7 @@ export class LocalVoice {
   close() {
     this.epoch++;
     this.consent = false;
+    this.pendingRetain = false;
     this.discovered = false;
     clearTimeout(this.timer);
     const old = this.connection;
@@ -214,18 +216,26 @@ export class LocalVoice {
     const s = this.current(epoch).local;
     if (!s.model) throw missing();
     this.active++;
+    let bridge: Bridge | null = null;
     try {
       const b = await this.open(epoch);
       if (!b) throw missing();
+      bridge = b;
       const status = await b.request('status', fields(s));
       if (status.verbaConnected !== true && !this.consent && await (this.options.legacy ?? runningVerba)()) throw blocked();
       if (JSON.stringify(this.current(epoch).local) !== JSON.stringify(s)) throw changed();
       if (signal.aborted) throw new AsrError('Запись отменена', 499);
       const result = await b.request('transcribe', fields(s), audio, signal);
       if (typeof result.text !== 'string' || result.truncated) throw new AsrError('Не удалось распознать всю запись');
-      // Losing the bridge after a complete transcript must not discard the result.
-      if (epoch === this.epoch) await this.retain(b, s, epoch).catch(() => {});
+      this.pendingRetain = true;
       return { text: result.text.trim() };
-    } finally { this.active--; }
+    } finally {
+      // Defer retain/release until the last concurrent recognition finishes so `idle: 0` never unloads under another chunk.
+      if (this.active === 1 && this.pendingRetain) {
+        this.pendingRetain = false;
+        if (epoch === this.epoch && bridge) await this.retain(bridge, s, epoch).catch(() => {});
+      }
+      this.active--;
+    }
   }
 }

@@ -198,7 +198,7 @@ import { ProvidersSettings } from './ProvidersSettings';
 import { SettingsNavContext, useExpandOnJump, type SettingsJump } from './settingsNav';
 import { StepSlider, type Step } from './StepSlider';
 import { useMedia } from './useMedia';
-import { HotkeyRow, ProxyRow, VoiceRecognitionRows, useVoiceShown } from './VoiceSettings';
+import { ChunkingRows, HotkeyRow, ProxyRow, VoiceRecognitionRows, useVoiceShown } from './VoiceSettings';
 import { DiscordSettings } from './DiscordSettings';
 import { CoreSkillsRows, OptionalSkillsRows } from './SkillsSettings';
 import { WinterAppearance } from './Winter';
@@ -2006,6 +2006,7 @@ export const SETTINGS_THEMES: SettingsTheme[] = [
     icon: IcMic,
     sections: [
       { id: 'recognition', Body: VoiceRecognitionRows, bare: true },
+      { id: 'chunking', Body: ChunkingRows },
       { id: 'hotkey', Body: HotkeyRow },
     ],
     useShown: useVoiceShown,

@@ -783,30 +783,21 @@ export function buildSettingsSearchIndex(ctx: SettingsSearchContext): SettingsSe
       key: 'voiceChunking',
       themeId: 'voice',
       label: 'Распознавать по частям',
-      context: cxCtx,
-      syn: 'чанки ChatGPT Codex диктовка',
-      ...cxCond,
+      syn: 'чанки диктовка по частям локально OpenRouter OpenAI Codex ChatGPT',
     });
-    const chunkCond =
-      eng !== 'codex'
-        ? cxCond
-        : v.chunking?.enabled
-          ? {}
-          : { parentKey: 'voiceChunking', reason: 'Включите распознавание по частям' };
+    const chunkCond = v.chunking?.enabled ? {} : { parentKey: 'voiceChunking', reason: 'Включите распознавание по частям' };
     push({
       key: 'voiceChunkSec',
       themeId: 'voice',
       label: 'Длина части, с',
-      context: cxCtx,
-      syn: `ChatGPT Codex чанки интервал секунды ${v.chunking?.seconds ?? ''}`,
+      syn: `чанки интервал секунды диктовка ${v.chunking?.seconds ?? ''}`,
       ...chunkCond,
     });
     push({
       key: 'voicePauseSplit',
       themeId: 'voice',
       label: 'Разделять на паузах',
-      context: cxCtx,
-      syn: 'ChatGPT Codex паузы чанки',
+      syn: 'паузы чанки строго по времени диктовка',
       ...chunkCond,
     });
     push({

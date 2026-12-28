@@ -77,9 +77,17 @@ describe('local voice', () => {
     expect(status.checkMs).toBe(42);
     expect(calls).not.toContain('import');
     const target = voice.status().voice_target;
+    const chunkTarget = voice.status().chunk_target!;
+    expect(chunkTarget).toMatch(/^[a-f0-9]{24}$/);
     await expect(post({ path: ROUTES.voiceTranscribe, target: null })).rejects.toMatchObject({ status: 409 });
-    await expect(post({ chunk: true })).rejects.toMatchObject({ status: 400 });
-    await expect(post({ fallback: true })).rejects.toMatchObject({ status: 400 });
+    await expect(post({ path: ROUTES.voiceTranscribe, chunk: true, target: chunkTarget, id: 'rec-online-c000' })).rejects.toMatchObject({
+      status: 409,
+      body: { code: 'chunk_engine_changed' },
+    });
+    await expect(post({ chunk: true, target: null })).rejects.toMatchObject({ status: 400 });
+    await expect(post({ chunk: true, fallback: true, target: chunkTarget })).rejects.toMatchObject({ status: 400 });
+    await expect(post({ chunk: true, target: chunkTarget, id: 'rec-local_c000' })).resolves.toMatchObject({ body: { text: 'тестовая фраза' } });
+    await expect(post({ fallback: true, target: chunkTarget, id: 'rec-local_fb01' })).resolves.toMatchObject({ body: { text: 'тестовая фраза' } });
     await expect(post({ target: null })).rejects.toMatchObject({ status: 409 });
     await expect(post({ type: 'audio/webm' })).rejects.toMatchObject({ status: 415 });
     await expect(post()).resolves.toMatchObject({ body: { text: 'тестовая фраза' } });
@@ -87,10 +95,18 @@ describe('local voice', () => {
     expect(get().openrouter.key).toBe(cloud.key);
     expect(voice.status().chunking?.enabled).toBe(true);
     await expect(post({ target })).rejects.toMatchObject({ status: 409 });
+    await expect(post({ chunk: true, target: chunkTarget, id: 'rec-local_c001' })).rejects.toMatchObject({
+      status: 409,
+      body: { code: 'chunk_engine_changed' },
+    });
     await expect(post({ path: ROUTES.voiceTranscribe, target })).rejects.toMatchObject({ status: 409 });
     voice.update({ engine: 'local' });
     await voice.local.settings({ op: 'select', selection: { ...status.selection, language: 'ru' } });
     await expect(post({ target })).rejects.toMatchObject({ status: 409 });
+    await expect(post({ chunk: true, target: chunkTarget, id: 'rec-local_c002' })).rejects.toMatchObject({
+      status: 409,
+      body: { code: 'chunk_target_changed' },
+    });
     fs.writeFileSync(file, JSON.stringify({ voice: { engine: 'future' }, openrouter: { key: cloud.key } }));
     await expect(voice.transcribe(silenceWav(), 'audio/wav')).rejects.toMatchObject({ status: 409 });
   });
@@ -145,6 +161,29 @@ describe('local voice', () => {
     expect(calls.at(-1)).not.toBe('release');
     await voice.local.settings({ op: 'select', selection: { ...selection, idle: 0 } });
     expect(calls.filter(c => c === 'release')).toHaveLength(2);
+  });
+
+  it('defers release on idle=0 until concurrent local chunks finish and cancels inflight chunks cleanly', async () => {
+    const { selection } = await install();
+    await voice.local.settings({ op: 'select', selection: { ...selection, idle: 0 } });
+    const chunkTarget = voice.status().chunk_target!;
+    calls.length = 0;
+    const pending: Array<{ signal: AbortSignal; resolve: (r: Reply) => void }> = [];
+    recognize = async (signal) =>
+      new Promise((resolve, reject) => {
+        pending.push({ signal: signal!, resolve });
+        signal!.addEventListener('abort', () => reject(new AsrError('Отмена', 499)));
+      });
+    const c0 = post({ chunk: true, target: chunkTarget, id: 'dict-loc_c000' });
+    const c1 = post({ chunk: true, target: chunkTarget, id: 'dict-loc_c001' });
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
+    pending[0].resolve({ text: 'первая часть' });
+    expect(await c0).toMatchObject({ body: { text: 'первая часть' } });
+    // Second chunk is still running: idle=0 must NOT release the model underneath it.
+    expect(calls.filter((c) => c === 'release')).toHaveLength(0);
+    await post({ path: ROUTES.voiceLocalCancel, body: { id: 'dict-loc_c001' } });
+    await expect(c1).rejects.toMatchObject({ status: 499 });
+    expect(calls.filter((c) => c === 'release')).toHaveLength(1);
   });
 
   it('rejects invalid names, sizes and unverified binaries', async () => {
