@@ -28,6 +28,10 @@ export interface StatsPaths {
   qedHome: string;
   claudeHome: string;
   codexHome: string;
+  /** Additional isolated Claude Code account homes (`<QED_HOME>/accounts/claude/<id>`, T-418). */
+  claudeHomes?: string[];
+  /** Additional isolated Codex account homes (`<QED_HOME>/accounts/codex/<id>`, T-418). */
+  codexHomes?: string[];
   userHome: string;
   timeZone?: string;
 }
@@ -387,6 +391,30 @@ interface ClaudeFileEntry {
   parentNativeId: string | null;
 }
 
+function discoverAccountSubdirs(qedHomeDir: string, agent: 'claude' | 'codex'): string[] {
+  const root = path.join(qedHomeDir, 'accounts', agent);
+  const out: string[] = [];
+  for (const e of safeReaddir(root)) {
+    if (!e.isDirectory() || e.name.startsWith('.staging-')) continue;
+    out.push(path.join(root, e.name));
+  }
+  return out;
+}
+
+function uniqueRoots(dirs: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const d of dirs) {
+    if (!d) continue;
+    const abs = path.resolve(d);
+    const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(abs);
+  }
+  return out;
+}
+
 function discoverClaudeFiles(claudeHome: string): ClaudeFileEntry[] {
   const out: ClaudeFileEntry[] = [];
   const projectsDir = path.join(claudeHome, 'projects');
@@ -557,8 +585,22 @@ export async function runIndexPass(
 
   if (stop()) return { changed, scannedFiles, updatedFiles };
 
-  // 2. Claude JSONL files (main + subagents)
-  const claudeFiles = discoverClaudeFiles(paths.claudeHome);
+  // 2. Claude JSONL files (main + subagents) across system home and all isolated account dirs (T-418)
+  const claudeRoots = uniqueRoots([
+    paths.claudeHome,
+    ...(paths.claudeHomes ?? []),
+    ...discoverAccountSubdirs(paths.qedHome, 'claude'),
+  ]);
+  const claudeFiles: ClaudeFileEntry[] = [];
+  const seenClaudeFile = new Set<string>();
+  for (const root of claudeRoots) {
+    for (const entry of discoverClaudeFiles(root)) {
+      const k = process.platform === 'win32' ? entry.filePath.toLowerCase() : entry.filePath;
+      if (seenClaudeFile.has(k)) continue;
+      seenClaudeFile.add(k);
+      claudeFiles.push(entry);
+    }
+  }
   for (let i = 0; i < claudeFiles.length; i++) {
     if (stop()) return { changed, scannedFiles, updatedFiles };
     if (i > 0 && i % BATCH_YIELD_EVERY === 0) await yieldTick();
@@ -628,8 +670,23 @@ export async function runIndexPass(
 
   if (stop()) return { changed, scannedFiles, updatedFiles };
 
-  // 3. Codex rollout JSONL files + thread_spawn_edges from state_*.sqlite
-  const codexFiles = discoverCodexRollouts(paths.codexHome);
+  // 3. Codex rollout JSONL files + thread_spawn_edges from state_*.sqlite across all account homes (T-418)
+  const codexRoots = uniqueRoots([
+    paths.codexHome,
+    ...(paths.codexHomes ?? []),
+    ...discoverAccountSubdirs(paths.qedHome, 'codex'),
+  ]);
+  const codexFiles: string[] = [];
+  const seenCodexFile = new Set<string>();
+  for (const root of codexRoots) {
+    for (const f of discoverCodexRollouts(root)) {
+      const k = process.platform === 'win32' ? f.toLowerCase() : f;
+      if (seenCodexFile.has(k)) continue;
+      seenCodexFile.add(k);
+      codexFiles.push(f);
+    }
+  }
+  codexFiles.sort((a, b) => path.basename(a).localeCompare(path.basename(b)));
   for (let i = 0; i < codexFiles.length; i++) {
     if (stop()) return { changed, scannedFiles, updatedFiles };
     if (i > 0 && i % BATCH_YIELD_EVERY === 0) await yieldTick();
@@ -720,44 +777,46 @@ export async function runIndexPass(
     }
   }
 
-  // Codex thread_spawn_edges (built-in subagents linkage)
-  const codexStatePath = findCodexStateDb(paths.codexHome, 'state');
-  if (codexStatePath) {
-    const st = safeStat(codexStatePath);
-    if (st) {
-      scannedFiles++;
-      const prev = stmts.getSource.get(codexStatePath) as SourceRow | undefined;
-      if (!prev || prev.size !== st.size || prev.mtime_ms !== st.mtimeMs) {
-        let cdb: DatabaseSync | null = null;
-        try {
-          cdb = new DatabaseSync(codexStatePath, { readOnly: true, timeout: 2000 });
-          const hasTable = cdb
-            .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'thread_spawn_edges'")
-            .get();
-          if (hasTable) {
-            const edges = cdb
-              .prepare('SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges')
-              .all() as Array<{ parent_thread_id?: unknown; child_thread_id?: unknown }>;
-            runTx(db, () => {
-              const upd = db.prepare(
-                'UPDATE sessions SET parent_native_id = COALESCE(parent_native_id, ?), is_builtin_sub = 1 WHERE session_key = ?',
-              );
-              for (const e of edges) {
-                if (typeof e.parent_thread_id !== 'string' || typeof e.child_thread_id !== 'string') continue;
-                upd.run(e.parent_thread_id.toLowerCase(), `codex:${e.child_thread_id.toLowerCase()}`);
-              }
-              stmts.upsertSource.run(codexStatePath, 'codex', 'state-edges', st.size, st.mtimeMs, st.size, -1, null, now);
-            });
-            updatedFiles++;
-            changed = true;
-          }
-        } catch {
-          /* Codex may hold lock transiently */
-        } finally {
+  // Codex thread_spawn_edges (built-in subagents linkage) across every Codex home
+  for (const cHome of codexRoots) {
+    const codexStatePath = findCodexStateDb(cHome, 'state');
+    if (codexStatePath) {
+      const st = safeStat(codexStatePath);
+      if (st) {
+        scannedFiles++;
+        const prev = stmts.getSource.get(codexStatePath) as SourceRow | undefined;
+        if (!prev || prev.size !== st.size || prev.mtime_ms !== st.mtimeMs) {
+          let cdb: DatabaseSync | null = null;
           try {
-            cdb?.close();
+            cdb = new DatabaseSync(codexStatePath, { readOnly: true, timeout: 2000 });
+            const hasTable = cdb
+              .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'thread_spawn_edges'")
+              .get();
+            if (hasTable) {
+              const edges = cdb
+                .prepare('SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges')
+                .all() as Array<{ parent_thread_id?: unknown; child_thread_id?: unknown }>;
+              runTx(db, () => {
+                const upd = db.prepare(
+                  'UPDATE sessions SET parent_native_id = COALESCE(parent_native_id, ?), is_builtin_sub = 1 WHERE session_key = ?',
+                );
+                for (const e of edges) {
+                  if (typeof e.parent_thread_id !== 'string' || typeof e.child_thread_id !== 'string') continue;
+                  upd.run(e.parent_thread_id.toLowerCase(), `codex:${e.child_thread_id.toLowerCase()}`);
+                }
+                stmts.upsertSource.run(codexStatePath, 'codex', 'state-edges', st.size, st.mtimeMs, st.size, -1, null, now);
+              });
+              updatedFiles++;
+              changed = true;
+            }
           } catch {
-            /* ignore */
+            /* Codex may hold lock transiently */
+          } finally {
+            try {
+              cdb?.close();
+            } catch {
+              /* ignore */
+            }
           }
         }
       }

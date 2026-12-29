@@ -179,7 +179,16 @@ export class AgyDriver implements AgentDriver {
       if (netRes instanceof Error) throw netRes;
       const network: AgentNetwork = netRes;
       if (opts.gone?.()) return false;
-      env = hostEnv(info, app.port, process.env, network);
+      let accountEnv: Record<string, string> = {};
+      if (!info.agy_provider && app.accounts) {
+        const acct = await app.accounts.resolveForLaunch('antigravity', {
+          accountId: was?.account_id ?? info.account_id ?? null,
+          purpose: isSubagent ? 'subagent' : info.task ? 'task' : 'chat',
+        });
+        if (acct.accountId) info.account_id = acct.accountId;
+        accountEnv = acct.env;
+      }
+      env = hostEnv(info, app.port, { ...process.env, ...accountEnv }, network);
       if (readOnly) {
         env.QED_READ_AUTO_EXEC = readAutoExec ? '1' : '0';
         env.QED_SUBAGENT_ACCESS = accessLevel;

@@ -432,7 +432,9 @@ export interface CodexApp {
   /** a turn of the main thread failed on Codex's limit: its numbers are read past the cache; resolves once they are */
   limitHit?(): Promise<void>;
   /** `account/rateLimits/updated` of the session's app-server: Codex's numbers after a model answer */
-  limitsUpdated?(params: unknown): void;
+  limitsUpdated?(params: unknown, accountId?: string): void;
+  /** Env overlay (`CODEX_HOME`) for a Codex account id when reading history of ended sessions (T-418) */
+  accountEnv?(accountId?: string): NodeJS.ProcessEnv;
   /** main turn finished (T-274): lets live subagent waiters collect the final answer or interruption */
   onTurnEnded?(id: string, outcome: CodexTurnOutcome): void;
   /** User submitted a message directly in Codex's native terminal (T-390). */
@@ -3190,7 +3192,7 @@ export class CodexSession {
       return;
     }
     if (method === 'account/rateLimits/updated') {
-      this.app.limitsUpdated?.(params);
+      this.app.limitsUpdated?.(params, this.app.info(this.id)?.account_id);
       return;
     }
     if (method === 'turn/started' && main) {

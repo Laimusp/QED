@@ -24,6 +24,7 @@
  * (path-independent, so a moved package updates its entries instead of duplicating them; both `/` and `\` accepted).
  */
 import { BUILTIN_SKILLS, isOptionalSkill, type BuiltinSkillName, type OptionalSkillName } from '../shared/api.js';
+import { allClaudeHomes } from '../shared/accounts.js';
 import { PACKAGE_ROOT, selfCommand } from '../shared/self.js';
 import { readSettings, serverLogPath, settingsPath as boardSettingsPath } from '../shared/settings.js';
 import {
@@ -695,6 +696,32 @@ function install(o: InstallOptions, home: string): InstallResult {
       fs.copyFileSync(settingsPath, backup, fs.constants.COPYFILE_EXCL);
     }
     files.apply(settingsChanged ? { key: SETTINGS_FILE, original, text: serializeSettings(plan.next) } : undefined);
+
+    // T-418: keep isolated Claude Code account homes in sync with hooks, skills and output-styles
+    if (!o.claudeHome && !uninstall) {
+      const baseNorm = process.platform === 'win32' ? path.resolve(home).toLowerCase() : path.resolve(home);
+      for (const extraHome of allClaudeHomes(o.env ?? process.env)) {
+        const extraNorm = process.platform === 'win32' ? path.resolve(extraHome).toLowerCase() : path.resolve(extraHome);
+        if (extraNorm === baseNorm || !fs.existsSync(extraHome)) continue;
+        try {
+          const extraSettingsPath = path.join(extraHome, SETTINGS_FILE);
+          const extraOrig = fs.existsSync(extraSettingsPath) ? fs.readFileSync(extraSettingsPath) : undefined;
+          const extraCur: Json = extraOrig ? parseSettings(extraOrig.toString('utf8'), extraSettingsPath) : {};
+          const extraPlan = planHooks(extraCur, { uninstall: false, commandLine, file: extraSettingsPath });
+          const extraChanged = JSON.stringify(extraPlan.next) !== JSON.stringify(extraCur);
+          const extraFiles = new InstallFiles(extraHome, SKILL_NAMES, STYLE_FILES.map((s) => STYLES_DIR + '/' + s.file), false);
+          for (const name of SKILL_NAMES) {
+            extraFiles.skill(name, path.join(skillsSource, name), disabledSet.has(name));
+          }
+          for (const { file } of STYLE_FILES) {
+            extraFiles.style(STYLES_DIR + '/' + file, path.join(stylesSource, file), (raw) => renderStyleFile(file, raw, disabled), false);
+          }
+          extraFiles.apply(extraChanged ? { key: SETTINGS_FILE, original: extraOrig, text: serializeSettings(extraPlan.next) } : undefined);
+        } catch {
+          /* never fail base install if one isolated account folder is unreadable */
+        }
+      }
+    }
   }
 
   // 4. QED.exe + desktop launcher — after settings/skills, so a PowerShell or csc problem never blocks the hooks

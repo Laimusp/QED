@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { StatsHarnessFilter, StatsPeriod, StatsResponse, StatsSummaryResponse } from '../../shared/api.js';
 import { claudeHome, codexHome } from '../../shared/journal.js';
+import { allClaudeHomes, allCodexHomes } from '../../shared/accounts.js';
 import { PACKAGE_ROOT } from '../../shared/self.js';
 import { qedHome } from '../../shared/settings.js';
 import type { StatsPaths } from './indexer.js';
@@ -50,10 +51,13 @@ export function statsWorkerCommand(): string[] {
 }
 
 export function defaultStatsPaths(qedHomeDir?: string, env: NodeJS.ProcessEnv = process.env): StatsPaths {
+  const qedDir = qedHomeDir ?? qedHome(env);
   return {
-    qedHome: qedHomeDir ?? qedHome(env),
+    qedHome: qedDir,
     claudeHome: claudeHome(env),
     codexHome: codexHome(env),
+    claudeHomes: allClaudeHomes(env, qedDir),
+    codexHomes: allCodexHomes(env, qedDir),
     userHome: os.homedir(),
   };
 }
@@ -65,12 +69,13 @@ interface PendingCall {
 }
 
 type StatsRpcBody =
+  | { op: 'updatePaths'; paths: StatsPaths }
   | { op: 'index'; timeZone?: string }
   | { op: 'summary'; timeZone?: string }
   | { op: 'stats'; period: StatsPeriod; harness: StatsHarnessFilter; timeZone?: string };
 
 export class StatsService {
-  private readonly paths: StatsPaths;
+  private paths: StatsPaths;
   private readonly dbPath: string;
   private readonly getTimeZone: () => string | undefined;
   private readonly pollMs: number;
@@ -97,6 +102,14 @@ export class StatsService {
     this.pollMs = opts.pollMs ?? STATS_POLL_MS;
     this.startupDelayMs = opts.startupDelayMs ?? STATS_STARTUP_DELAY_MS;
     this.log = opts.log ?? (() => undefined);
+  }
+
+  /** Updates account root lists when new Claude/Codex accounts are added or removed (T-418). */
+  updateAccountHomes(claudeHomes: string[], codexHomes: string[]): void {
+    this.paths = { ...this.paths, claudeHomes, codexHomes };
+    if (this.ready && this.child && this.child.exitCode === null) {
+      void this.rpc({ op: 'updatePaths', paths: this.paths }, RPC_TIMEOUT_MS).catch(() => undefined);
+    }
   }
 
   /** Starts periodic background indexing (called by `qed serve`, omitted in unrelated unit tests). */

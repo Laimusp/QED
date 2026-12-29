@@ -748,12 +748,15 @@ const SENSITIVE_BASENAMES = new Set([
   'id_ed25519',
   'credentials',
   'credentials.json',
+  '.credentials.json',
+  '.claude.json',
   'secrets.json',
   'service-account.json',
   'auth.json',
   'token.json',
   '.htpasswd',
   'provider-keys.json',
+  'account-secrets.json',
 ]);
 
 const SENSITIVE_DOTENV_SAFE_SUFFIXES = new Set(['example', 'sample', 'template', 'schema', 'dist']);
@@ -774,6 +777,12 @@ export function isSensitiveReadPath(filePath: string): boolean {
     const seg = parts[i];
     if (SENSITIVE_DIR_SEGMENTS.has(seg)) return true;
     if (seg === '.git' && (parts[i + 1] === 'config' || parts[i + 1] === 'credentials')) return true;
+    if (seg === '.qed' && parts[i + 1] === 'accounts') return true;
+  }
+  const qedHomeEnv = process.env.QED_HOME?.trim();
+  if (qedHomeEnv && path.isAbsolute(filePath)) {
+    const accountsRoot = path.join(path.resolve(qedHomeEnv), 'accounts');
+    if (isWithinResolved(accountsRoot, filePath)) return true;
   }
   const base = parts[parts.length - 1] ?? '';
   if (!base) return false;
@@ -917,12 +926,15 @@ const UNAMBIGUOUS_SENSITIVE_CMD_BASENAMES = new Set([
   'id_ecdsa',
   'id_ed25519',
   'credentials.json',
+  '.credentials.json',
+  '.claude.json',
   'secrets.json',
   'service-account.json',
   'auth.json',
   'token.json',
   '.htpasswd',
   'provider-keys.json',
+  'account-secrets.json',
 ]);
 
 const UNAMBIGUOUS_SENSITIVE_CMD_EXTENSIONS = new Set(['.pem', '.p12', '.pfx', '.jks', '.keystore', '.kdbx']);
@@ -956,6 +968,12 @@ function isSensitiveCommandCandidate(rawTok: string, directFileReader: boolean, 
     const seg = parts[i];
     if (SENSITIVE_DIR_SEGMENTS.has(seg)) return true;
     if (seg === '.git' && (parts[i + 1] === 'config' || parts[i + 1] === 'credentials')) return true;
+    if (seg === '.qed' && parts[i + 1] === 'accounts') return true;
+  }
+  const qedHomeEnv = process.env.QED_HOME?.trim();
+  if (qedHomeEnv && path.isAbsolute(tok)) {
+    const accountsRoot = path.join(path.resolve(qedHomeEnv), 'accounts');
+    if (isWithinResolved(accountsRoot, tok)) return true;
   }
 
   const base = parts[parts.length - 1] ?? '';

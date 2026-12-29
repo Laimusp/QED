@@ -61,6 +61,8 @@ const STATE_DELTA_TYPES = new Set<ServerMessage['type']>([
   'helpers',
   'helper-limits',
   'agy-models',
+  'accounts',
+  'account-login',
   'limit-sleep',
   'codex-limit-sleep',
   'agy-limit-sleep',

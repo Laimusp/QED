@@ -23,8 +23,8 @@ export function codexChatFile(id: string): string {
 
 export class CodexSessions {
   private readonly map = new Map<string, CodexSession>();
-  /** reads the history of ended sessions (no app-server of theirs runs) */
-  private reader: CodexServer | null = null;
+  /** reads the history of ended sessions (keyed by accountId so isolated CODEX_HOME threads resolve cleanly, T-418) */
+  private readonly readers = new Map<string, CodexServer>();
 
   constructor(private readonly app: CodexApp) {}
 
@@ -90,10 +90,11 @@ export class CodexSessions {
 
   /**
    * A request to the app-server of a session on Codex connected now: Codex's limits are the login's (T-232), any
-   * session's app-server tells them; null — none is connected.
+   * session's app-server tells them (filtered by `accountId` when given, T-418); null — none is connected.
    */
-  limitsRequest(): ((method: string, params: unknown) => Promise<unknown>) | null {
-    for (const s of this.map.values()) {
+  limitsRequest(accountId?: string | null): ((method: string, params: unknown) => Promise<unknown>) | null {
+    for (const [id, s] of this.map) {
+      if (accountId && this.app.info(id)?.account_id !== accountId) continue;
       const rpc = s.rpc;
       // ~1 s as a rule; a stuck one must not hold the hooks of the turn that failed on the limit for long
       if (rpc) return (m, p) => rpc.request(m, p, LIMITS_READ_TIMEOUT_MS);
@@ -122,8 +123,8 @@ export class CodexSessions {
   dispose(): void {
     for (const s of this.map.values()) s.close();
     this.map.clear();
-    this.reader?.close(true);
-    this.reader = null;
+    for (const r of this.readers.values()) r.close(true);
+    this.readers.clear();
   }
 
   /**
@@ -138,12 +139,19 @@ export class CodexSessions {
     const thread = live?.thread ?? info(id)?.codex_thread ?? null;
     // the session's own app-server while it is connected (the session object may be replaced: looked up each time),
     // else a short-lived one of the server — the threads are on the disk, any app-server reads them
+    const accountId = info(id)?.account_id;
     const source = {
       history: (t: string) => {
         const now = this.map.get(id);
         if (now?.rpc) return now.history(t);
-        this.reader ??= new CodexServer({ log: (l) => this.app.log(l), version: this.app.version });
-        const reader = this.reader;
+        const key = accountId ?? '';
+        let reader = this.readers.get(key);
+        if (!reader) {
+          const env = this.app.accountEnv?.(accountId);
+          const extraArgs = env?.CODEX_HOME ? ['-c', 'cli_auth_credentials_store="file"'] : [];
+          reader = new CodexServer({ log: (l) => this.app.log(l), version: this.app.version, env, extraArgs });
+          this.readers.set(key, reader);
+        }
         return readHistoryWithLegacyFallback((m, p) => reader.request(m, p), t, o.cwd);
       },
     };

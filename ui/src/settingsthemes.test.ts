@@ -288,10 +288,11 @@ describe('the phone: a list of themes, a theme over it with «назад»', () 
 });
 
 describe('the themes of the app (T-102 → T-188 → T-385)', () => {
-  it('the 13 PC themes + device theme in their order and groups; old names and «скиллы» gone', () => {
+  it('the 14 PC themes + device theme in their order and groups; old names and «скиллы» gone', () => {
     expect(SETTINGS_THEMES.map((t) => `${t.scope}:${t.title}`)).toEqual([
       'app:Агенты и модели',
       'app:Провайдеры и профили',
+      'app:Аккаунты',
       'app:Чаты и лимиты',
       'app:Роли и субагенты',
       'app:Ревью',

@@ -14,6 +14,7 @@ import {
   isReadOnlyShellCommandInScope,
   isSafeCodexReadOnlyCommand,
   isSafeExternalReadPath,
+  isSensitiveReadPath,
 } from './readonly-policy.js';
 import { evaluateAgyReadOnlyHook, resolveReadOnlyHookCwd } from './agy/readonly-hook.js';
 
@@ -568,5 +569,20 @@ describe('read-only policy for --mode plan subagents (T-306)', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it('T-418: blocks reading .credentials.json, .claude.json, account-secrets.json and ~/.qed/accounts/**', () => {
+    expect(isSensitiveReadPath('/home/dev/.claude/.credentials.json')).toBe(true);
+    expect(isSensitiveReadPath('C:\\Users\\dev\\.claude\\.credentials.json')).toBe(true);
+    expect(isSensitiveReadPath('/home/dev/.claude.json')).toBe(true);
+    expect(isSensitiveReadPath('/home/dev/.qed/account-secrets.json')).toBe(true);
+    expect(isSensitiveReadPath('/home/dev/.qed/accounts/claude/claude-2/settings.json')).toBe(true);
+    expect(isSensitiveReadPath('C:\\Users\\dev\\.qed\\accounts\\codex\\codex-2\\auth.json')).toBe(true);
+
+    // Shell/script reads targeting those files must also be denied in read-only mode
+    expect(isReadOnlyClaudeTool({ tool_name: 'Bash', tool_input: { command: 'cat ~/.claude/.credentials.json' } }, { accessLevel: 'read-only', cwd: '/tmp' }).allow).toBe(false);
+    expect(isReadOnlyClaudeTool({ tool_name: 'Bash', tool_input: { command: 'cat ~/.claude.json' } }, { accessLevel: 'read-only', cwd: '/tmp' }).allow).toBe(false);
+    expect(isReadOnlyClaudeTool({ tool_name: 'Bash', tool_input: { command: 'cat ~/.qed/account-secrets.json' } }, { accessLevel: 'read-only', cwd: '/tmp' }).allow).toBe(false);
+    expect(isReadOnlyClaudeTool({ tool_name: 'Bash', tool_input: { command: 'cat ~/.qed/accounts/claude/c1/settings.json' } }, { accessLevel: 'read-only', cwd: '/tmp' }).allow).toBe(false);
   });
 });

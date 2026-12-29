@@ -2285,6 +2285,7 @@ export class SubagentManager {
       ...(rec.agy_model ? { agy_model: rec.agy_model } : {}),
       ...(rec.agy_effort ? { agy_effort: rec.agy_effort } : {}),
       ...(rec.agy_provider ? { agy_provider: rec.agy_provider } : {}),
+      ...(rec.account_id ? { account_id: rec.account_id } : {}),
       parent_session: rec.parent,
       subagent_desc: rec.agent.description,
       ...(rec.agent.role ? { subagent_role: rec.agent.role } : {}),
@@ -3402,7 +3403,9 @@ export class SubagentManager {
       if (target.instructions && pFile) args.push('--append-system-prompt-file', pFile);
       else if (run.accessLevel === 'read-only') args.push('--append-system-prompt', SUBAGENT_READONLY_WARNING);
       args.push('--permission-mode', permissionMode);
-      if (permissionMode === 'bypassPermissions') ensureClaudeTrust(info.cwd, process.env, (l) => this.app.log(l));
+      if (permissionMode === 'bypassPermissions') {
+        ensureClaudeTrust(info.cwd, { ...process.env, ...this.app.accounts.envForSync('claude', info.account_id) }, (l) => this.app.log(l));
+      }
       this.syncParent(run, { persist: true });
       try {
         this.checkOpen();
@@ -3513,6 +3516,7 @@ export class SubagentManager {
     const root = this.app.sessions.rootOf(parentInfo.session_id) ?? this.app.root ?? cwd;
     const id = prev?.session_id ?? req.resume ?? randomUUID();
     const now = nowIso();
+    const inheritedAccountId = agentOf(parentInfo) === agent ? parentInfo.account_id : undefined;
     const info: SessionInfo = {
       session_id: id,
       task: null,
@@ -3526,6 +3530,7 @@ export class SubagentManager {
       parent_session: parentInfo.session_id,
       subagent_desc: desc,
       subagent_depth: depth,
+      ...(prev?.account_id ?? inheritedAccountId ? { account_id: prev?.account_id ?? inheritedAccountId } : {}),
     };
     const who = `субагент «${shorten(desc, 40)}»`;
 

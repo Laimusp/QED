@@ -49,6 +49,10 @@ export interface CodexServerOptions {
   requestTimeoutMs?: number;
   /** QED's version for `clientInfo` (Codex puts it into its User-Agent: `qed/<codex> (…) (qed; <version>)`) */
   version?: string;
+  /** Optional process env override (static or dynamic getter for active account `CODEX_HOME`, T-418) */
+  env?: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv | undefined);
+  /** Optional extra CLI arguments appended to `codex app-server` (e.g. `-c cli_auth_credentials_store="file"`) */
+  extraArgs?: readonly string[] | (() => readonly string[]);
 }
 
 export interface CodexServer {
@@ -72,6 +76,8 @@ export class CodexServer extends EventEmitter {
   private readonly startTimeoutMs: number;
   private readonly requestTimeoutMs: number;
   private readonly version: string;
+  private readonly env?: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv | undefined);
+  private readonly extraArgs?: readonly string[] | (() => readonly string[]);
 
   constructor(opts: CodexServerOptions = {}) {
     super();
@@ -80,6 +86,8 @@ export class CodexServer extends EventEmitter {
     this.startTimeoutMs = opts.startTimeoutMs ?? CODEX_START_TIMEOUT_MS;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? CODEX_REQUEST_TIMEOUT_MS;
     this.version = opts.version ?? '0.0.0';
+    this.env = opts.env;
+    this.extraArgs = opts.extraArgs;
   }
 
   /** The process is up (tests: dispose closes it). */
@@ -146,7 +154,9 @@ export class CodexServer extends EventEmitter {
 
   private start(): Promise<void> {
     if (this.ready) return this.ready;
-    const child = spawnHelper('codex', ['app-server']);
+    const env = typeof this.env === 'function' ? this.env() : this.env;
+    const extra = typeof this.extraArgs === 'function' ? this.extraArgs() : (this.extraArgs ?? []);
+    const child = spawnHelper('codex', ['app-server', ...extra], env ? { env } : {});
     this.child = child;
     this.buf = '';
     let stderr = '';

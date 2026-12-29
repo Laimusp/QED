@@ -130,6 +130,7 @@ export function fileToInfo(f: SessionFile): SessionInfo {
     if (typeof f.agy_provider === 'string' && f.agy_provider) info.agy_provider = f.agy_provider;
   }
   if (typeof f.parent_session === 'string' && f.parent_session) info.parent_session = f.parent_session;
+  if (typeof f.account_id === 'string' && f.account_id) info.account_id = f.account_id;
   if (typeof f.subagent_desc === 'string' && f.subagent_desc) info.subagent_desc = f.subagent_desc;
   if (typeof f.subagent_depth === 'number' && Number.isInteger(f.subagent_depth) && f.subagent_depth > 0) info.subagent_depth = f.subagent_depth;
   if (f.chat === true && !info.task) info.chat = true;
@@ -180,6 +181,7 @@ export function infoToFile(s: SessionInfo): SessionFile {
     if (s.agy_provider) f.agy_provider = s.agy_provider;
   }
   if (s.parent_session) f.parent_session = s.parent_session;
+  if (s.account_id) f.account_id = s.account_id;
   if (s.subagent_desc) f.subagent_desc = s.subagent_desc;
   if (typeof s.subagent_depth === 'number' && s.subagent_depth > 0) f.subagent_depth = s.subagent_depth;
   if (s.chat === true && !s.task) f.chat = true;

@@ -70,6 +70,7 @@ import {
 } from '@shared/labels';
 import { installedSessionAgents, mainAgentOf } from '../lib/agent';
 import { openChat } from '../actions';
+import { loadAccounts } from '../accounts';
 import { loadHelpers } from '../helpers';
 import { loadProfiles } from '../profiles';
 import { loadProviders } from '../providers';
@@ -189,6 +190,8 @@ import { styleTitle } from './chat/StyleSwitch';
 import type { DockPlace } from '../lib/dockplace';
 import { setBoardOnSwitch, setDockPlace, setGraphVisible, setSettingsOpen, setSettingsTheme, setSound, useStore, type UiState } from '../store';
 import { OtherModels, useOtherModelsShown } from './Helpers';
+import { AccountsSettings } from './AccountsSettings';
+import { IcAccount } from './HarnessBrandIcon';
 import { AgyPickRows, AgySessions } from './AgySettings';
 import { LimitsCustomize } from './LimitsCustomize';
 import { Switch, canTriggerRowToggle } from './Switch';
@@ -1964,6 +1967,13 @@ export const SETTINGS_THEMES: SettingsTheme[] = [
     ],
   },
   {
+    id: 'accounts',
+    title: 'Аккаунты',
+    scope: 'app',
+    icon: IcAccount,
+    sections: [{ id: 'accounts', Body: AccountsSettings, bare: true }],
+  },
+  {
     id: 'chats',
     title: 'Чаты и лимиты',
     scope: 'app',
@@ -2785,6 +2795,7 @@ export function Settings() {
     void loadProviders();
     void loadRoles();
     void loadHelpers();
+    void loadAccounts();
     void loadVoice();
     void loadVoiceModels();
     if (isDevice(getAccess())) {
@@ -2862,6 +2873,7 @@ function SettingsThemes({ onClose, clearSearchRef }: { onClose: () => void; clea
   const profiles = useStore((s) => s.profiles?.profiles ?? null);
   const roles = useStore((s) => s.roles);
   const helpers = useStore((s) => s.helpers);
+  const accounts = useStore((s) => s.accounts);
   const voice = useStore((s) => s.voice);
   const remote = useStore((s) => s.remote);
   const repo = useStore((s) => s.repo);
@@ -2886,6 +2898,7 @@ function SettingsThemes({ onClose, clearSearchRef }: { onClose: () => void; clea
         profiles,
         roles,
         helpers,
+        accounts,
         voice,
         remote,
         device: me?.where === 'device' ? me.device : null,

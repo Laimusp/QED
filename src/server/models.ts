@@ -207,6 +207,8 @@ export interface ModelsOptions {
   read?: (cwd: string) => Promise<ModelsOutcome>;
   /** where to start Claude Code: the open project, else the home folder */
   cwd: () => string;
+  /** optional env overlay (e.g. active Claude account `CLAUDE_CONFIG_DIR`, T-418) */
+  env?: () => NodeJS.ProcessEnv | undefined;
   now?: () => number;
   ttlMs?: number;
   retryMs?: number;
@@ -228,12 +230,19 @@ export class ModelsService {
   private inflight: Promise<ModelsResponse> | null = null;
 
   constructor(opts: ModelsOptions) {
-    this.read = opts.read ?? ((cwd) => readClaudeModels({ cwd }));
+    this.read = opts.read ?? ((cwd) => readClaudeModels({ cwd, ...(opts.env ? { env: opts.env() } : {}) }));
     this.cwd = opts.cwd;
     this.now = opts.now ?? Date.now;
     this.ttlMs = opts.ttlMs ?? MODELS_TTL_MS;
     this.retryMs = opts.retryMs ?? MODELS_RETRY_MS;
     this.log = opts.log ?? (() => {});
+  }
+
+  /** Resets the TTL cache (e.g. after switching active Claude account, T-418). */
+  invalidate(): void {
+    this.triedAt = null;
+    this.fetchedAt = null;
+    this.problem = undefined;
   }
 
   /** The list read last, without asking Claude Code; null = none read yet. */

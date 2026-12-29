@@ -128,6 +128,8 @@ export interface HelperRegistryOptions {
   sleepThreshold?: (id: HelperId) => SleepThresholdInfo | null;
   /** tests: Claude Code's login (default: its own file, `readClaudeLogin`) */
   readClaudeLogin?: () => ClaudeLogin | null;
+  /** T-418: active Codex account env (`CODEX_HOME`) so `HelperRegistry.codex` follows active account switch */
+  codexAccountEnv?: () => { env?: NodeJS.ProcessEnv; extraArgs?: readonly string[] };
 }
 
 type CheckState = Extract<HelperState, 'ready' | 'no-login' | 'api-key' | 'blocked' | 'failed'>;
@@ -273,7 +275,17 @@ export class HelperRegistry {
     // every read of Anthropic (a board, the sleep at the limit) is Claude's numbers here too: no request of its own
     this.offClaudeLimits = this.claudeLimits?.onRead((r) => this.setClaudeLimits(r)) ?? null;
     // QED's own version for `clientInfo` (Codex names the client in its User-Agent: `qed/<codex> (…) (qed; <version>)`)
-    this.codex = new CodexServer({ log: this.log, idleMs: opts.codexIdleMs, version: opts.version ?? (userAgent().split('/')[1] || '0.0.0') });
+    this.codex = new CodexServer({
+      log: this.log,
+      idleMs: opts.codexIdleMs,
+      version: opts.version ?? (userAgent().split('/')[1] || '0.0.0'),
+      ...(opts.codexAccountEnv
+        ? {
+            env: () => opts.codexAccountEnv!().env,
+            extraArgs: () => opts.codexAccountEnv!().extraArgs ?? [],
+          }
+        : {}),
+    });
     this.codex.on('notification', (method, params) => this.onCodexNotification(method, params));
     this.codex.on('exit', () => {
       if (this.login) this.finishLogin(false, 'Codex app-server вышел');
@@ -583,7 +595,7 @@ export class HelperRegistry {
       this.log(`Claude: ${(e as Error).message}`);
       return { state: 'failed', plan: this.slots.claude.check?.plan ?? '', account: '', problem: 'файл входа Claude Code не читается → нажми «Проверить снова»', at };
     }
-    if (login) return { state: 'ready', plan: login.plan ?? '', account: '', at };
+    if (login) return { state: 'ready', plan: login.plan ?? '', account: login.email ?? '', at };
     if (process.env.ANTHROPIC_API_KEY) return { state: 'api-key', plan: '', account: '', at };
     return { state: 'no-login', plan: '', account: '', problem: `не выполнен вход → ${HELPER_LOGIN_HINT.claude}`, at };
   }
@@ -661,6 +673,25 @@ export class HelperRegistry {
       .catch(() => {
         if (!this.disposed) this.onAgyPlanModelsFailed();
       });
+  }
+
+  /** Resets cached credential/limits for `id` after an active account switch (T-418) and triggers a refresh. */
+  onAccountSwitch(id: HelperId): void {
+    if (this.disposed) return;
+    const slot = this.slots[id];
+    slot.limits.triedAt = 0;
+    slot.limits.retryAt = 0;
+    if (id === 'antigravity') {
+      this.cred = undefined;
+      this.credAt = 0;
+      this.agyBadToken = null;
+      this.agyRenewTried = null;
+      this.agyModelsGen++;
+    } else if (id === 'codex') {
+      this.codex.close(false);
+    }
+    void this.recheck(id, true).catch(() => undefined);
+    void this.limits(true).catch(() => undefined);
   }
 
   /** Syncs a fresh model list obtained outside HelperRegistry (e.g. AgyModelsService refresh, T-363) without looping back. */

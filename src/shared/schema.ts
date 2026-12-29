@@ -952,6 +952,8 @@ export interface SessionFile {
   agy_effort?: string;
   /** Antigravity: the QED provider its turns run on (T-303, `SessionInfo.agy_provider`) */
   agy_provider?: string;
+  /** Official harness account id this session runs on (T-418, `SessionInfo.account_id`) */
+  account_id?: string;
   /** live inter-environment subagent (T-274): parent session id, short description, nesting depth */
   parent_session?: string;
   subagent_desc?: string;

@@ -104,6 +104,20 @@ import {
   type RolesResponse,
   type PresenceClientKind,
   type WorkPresenceSnapshot,
+  type AgentKind,
+  type AccountsResponse,
+  type AccountView,
+  type AgentAccountsGroup,
+  type AccountLoginView,
+  type AccountSwitchRequest,
+  type AccountSwitchResponse,
+  type AccountPatchRequest,
+  type AccountPolicyPatchRequest,
+  type AccountImportLocalRequest,
+  type AccountLoginStartRequest,
+  type AccountLoginSubmitRequest,
+  type AccountLoginResolveRequest,
+  type AccountLoginCommitRequest,
 } from '@shared/api';
 import { base64ToBytes } from './lib/bytes';
 import { noteMessage } from './lib/trail';
@@ -311,6 +325,33 @@ export const rest = {
   /** «Войти» of Codex: its own login — a page for the browser, or (`device`) a code to type on any device. */
   codexLogin: (device: boolean) => request<HelperInfo>('POST', `${ROUTES.helpers}/codex/login`, { device } satisfies HelperLoginRequest),
   cancelCodexLogin: () => request<HelperInfo>('DELETE', `${ROUTES.helpers}/codex/login`),
+  // ---- official harness multi-account management (T-418) ----
+  accounts: () => request<AccountsResponse>('GET', ROUTES.accounts),
+  switchAccount: (agent: AgentKind, id: string) =>
+    request<AccountSwitchResponse>('POST', `${ROUTES.accounts}/${agent}/active`, { id } satisfies AccountSwitchRequest),
+  patchAccount: (agent: AgentKind, id: string, body: AccountPatchRequest) =>
+    request<AccountView>('PATCH', `${ROUTES.accounts}/${agent}/${encodeURIComponent(id)}`, body),
+  setAccountPolicy: (agent: AgentKind, auto_switch: boolean) =>
+    request<AgentAccountsGroup>('PATCH', `${ROUTES.accounts}/${agent}/policy`, { auto_switch } satisfies AccountPolicyPatchRequest),
+  removeAccount: (agent: AgentKind, id: string, keepHistory = false) =>
+    request<AgentAccountsGroup>(
+      'DELETE',
+      `${ROUTES.accounts}/${agent}/${encodeURIComponent(id)}${keepHistory ? '?keep_history=1' : ''}`,
+    ),
+  importLocalAccount: (agent: AgentKind, body: AccountImportLocalRequest = {}) =>
+    request<{ account: AccountView; group: AgentAccountsGroup }>('POST', `${ROUTES.accounts}/${agent}/import-local`, body),
+  refreshAccount: (agent: AgentKind, id: string) =>
+    request<AccountView>('POST', `${ROUTES.accounts}/${agent}/${encodeURIComponent(id)}/refresh`),
+  startAccountLogin: (agent: AgentKind, body: AccountLoginStartRequest) =>
+    request<AccountLoginView>('POST', `${ROUTES.accounts}/${agent}/login`, body),
+  submitAccountLogin: (agent: AgentKind, body: AccountLoginSubmitRequest) =>
+    request<AccountLoginView>('POST', `${ROUTES.accounts}/${agent}/login/submit`, body),
+  resolveAccountLogin: (agent: AgentKind, body: AccountLoginResolveRequest) =>
+    request<AccountLoginView>('POST', `${ROUTES.accounts}/${agent}/login/resolve`, body),
+  commitAccountLogin: (agent: AgentKind, body: AccountLoginCommitRequest) =>
+    request<{ login: AccountLoginView | null; group: AgentAccountsGroup }>('POST', `${ROUTES.accounts}/${agent}/login/commit`, body),
+  cancelAccountLogin: (agent: AgentKind) =>
+    request<AgentAccountsGroup>('DELETE', `${ROUTES.accounts}/${agent}/login`),
   /** Limits of the connected models; `refresh` asks the providers now instead of the server's copy. */
   helperLimits: (refresh = false) => request<HelperLimitsResponse>('GET', refresh ? `${ROUTES.helperLimits}?refresh=1` : ROUTES.helperLimits),
   /** «Ревью» on live subagents (T-395): 202 — `{ state: 'queued' | 'running', agents, children? }`; 409 — why not. */
@@ -460,6 +501,8 @@ const STATE_DELTA_TYPES = new Set<ServerMessage['type']>([
   'limit-sleep',
   'codex-limit-sleep',
   'agy-limit-sleep',
+  'accounts',
+  'account-login',
   'update',
 ]);
 

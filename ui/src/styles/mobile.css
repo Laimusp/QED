@@ -1701,4 +1701,66 @@
   .st-more {
     min-height: 44px;
   }
+
+  /* Multi-account settings & wizard on narrow screens (T-418) */
+  .acct-snapshot {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    max-width: 46%;
+  }
+  .acct-quota.mini {
+    width: 84px;
+  }
+  .acct-list-head {
+    display: none;
+  }
+  .acct-row {
+    grid-template-columns: minmax(0, 1fr) 92px 44px;
+    gap: 6px 6px;
+    padding: 10px 6px 10px 14px;
+  }
+  .acct-row > .acct-quota,
+  .acct-row > .acct-detail {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .acct-row > .acct-quota {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding-right: 10px;
+  }
+  .acct-row > .acct-quota .lim-bar {
+    flex: 1;
+  }
+  .acct-inflight {
+    padding: 10px 12px;
+  }
+  .acct-actions {
+    padding: 12px;
+  }
+  .acct-actions .btn {
+    flex: 1 1 100%;
+    justify-content: center;
+  }
+  .acct-subhead {
+    padding: 8px 12px;
+    min-height: 44px;
+  }
+  .acct-rules {
+    padding: 6px 12px 12px;
+  }
+  .acct-w-btn-pair {
+    flex-direction: column;
+  }
+  .acct-wizard input:not([type='radio']):not([type='checkbox']) {
+    font-size: 16px;
+  }
+  .lc-acct-trigger,
+  .lc-acct-item,
+  .lc-acct-manage,
+  .acct-radio-row {
+    min-height: 44px;
+  }
 }

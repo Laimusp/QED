@@ -97,6 +97,7 @@ import { parseProjectsUpdate } from './projects.js';
 import { parseSessionOrderUpdate } from './sessionorder.js';
 import { clampDim } from './sessions.js';
 import { agentChoiceProblem, parseSettingsUpdate, readSettings, settingsLog, settingsResponse, writeSettings, type ProfileSettingKey } from './settings.js';
+import { accountsRoute, isAccountsPath } from './accounts/routes.js';
 import { helpersRoute, isHelpersPath } from './helpers/routes.js';
 import { isVoicePath, voiceRoute } from './voice/routes.js';
 import { isProvidersPath, providersRoute } from './providers/routes.js';
@@ -945,6 +946,20 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     return;
   }
 
+  // no repo needed: official harness accounts & login wizards (T-418); PC and paired devices (canSettings for mutations)
+  if (isAccountsPath(p)) {
+    const body = method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
+    const r = await accountsRoute(app.accounts, {
+      method,
+      path: p,
+      query: url.searchParams,
+      body,
+      device: device !== null,
+    });
+    sendJson(res, r.status, r.body);
+    return;
+  }
+
   // no repo needed: review models belong to the person (helpers/routes.ts); the PC board and the devices alike
   if (isHelpersPath(p)) {
     const body = method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
@@ -1394,6 +1409,7 @@ function settingsRoute(p: string, method: string): boolean {
   return (
     p === ROUTES.settings ||
     p === ROUTES.update ||
+    isAccountsPath(p) ||
     isHelpersPath(p) ||
     isProvidersPath(p) ||
     (isVoicePath(p) && p !== ROUTES.voiceTranscribe && p !== ROUTES.voiceLocalTranscribe && p !== ROUTES.voiceLocalCancel && p !== ROUTES.voiceChunkEvent) ||

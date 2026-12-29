@@ -6,6 +6,10 @@
  * (`DONE_MARKER_RE` в schema.ts), а Claude пересказывает вывод CLI.
  */
 import type {
+  AccountAuthKind,
+  AccountAuthMethod,
+  AccountLoginPhase,
+  AccountStatus,
   AgentKind,
   AgentOs,
   BuiltinSkillName,
@@ -1303,3 +1307,50 @@ export function plural(n: number, forms: readonly [string, string, string]): str
   if (b >= 2 && b <= 4) return forms[1];
   return forms[2];
 }
+
+// ---------- аккаунты харнесов (T-418) -----------------------------------------
+
+export const ACCOUNT_STATUS_LABEL: Record<AccountStatus, string> = {
+  ready: 'готов',
+  stale: 'токен устарел',
+  expired: 'вход истёк',
+  'no-login': 'вход не выполнен',
+  blocked: 'недоступен в стране',
+  'api-key': 'по ключу API',
+  checking: 'проверяю…',
+};
+
+export const ACCOUNT_AUTH_KIND_LABEL: Record<AccountAuthKind, string> = {
+  subscription: 'Подписка',
+  console: 'Console',
+  setup_token: 'Токен на год',
+  api_key: 'Ключ API',
+  access_token: 'Организация',
+  adc: 'Google Cloud',
+};
+
+export const ACCOUNT_AUTH_METHOD_LABEL: Record<AccountAuthMethod, string> = {
+  claudeai: 'Подписка Claude',
+  console: 'Anthropic Console',
+  setup_token: 'Токен setup-token',
+  anthropic_api_key: 'Ключ API Anthropic',
+  chatgpt: 'ChatGPT в браузере',
+  chatgpt_device: 'ChatGPT по коду устройства',
+  openai_api_key: 'Ключ API OpenAI',
+  access_token: 'Токен доступа организации',
+  google_code: 'Google по ссылке и коду',
+  google_browser: 'Google в браузере',
+  gemini_api_key: 'Ключ Gemini API',
+  gcp_adc: 'Google Cloud ADC',
+};
+
+export const ACCOUNT_LOGIN_PHASE_LABEL: Record<AccountLoginPhase, string> = {
+  starting: 'Запуск входа…',
+  waiting_browser: 'Идёт вход',
+  waiting_device_code: 'Ждёт код устройства',
+  waiting_code_paste: 'Ждёт код Google',
+  verifying: 'Проверяю аккаунт…',
+  duplicate_confirm: 'Повторный вход',
+  done: 'Подтвердите аккаунт',
+  error: 'Ошибка входа',
+};

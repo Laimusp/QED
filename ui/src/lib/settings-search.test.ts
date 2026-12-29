@@ -12,6 +12,7 @@ import {
 const ALL_THEMES = new Set([
   'agents',
   'providers',
+  'accounts',
   'chats',
   'roles',
   'review',
@@ -236,6 +237,14 @@ describe('settings live search (T-385)', () => {
     const codexReview = searchSettings(index, 'Codex модель ревью');
     expect(codexReview.some((h) => h.key === 'rev:codex:model' && h.expand?.kind === 'review-agent' && h.expand.id === 'codex')).toBe(true);
     expect(index.some((h) => h.key === 'rev:codex:access')).toBe(false);
+
+    // T-418: «Аккаунты» indexes agents, methods (setup-token, device code, ADC) and auto-switch
+    const claudeAcct = searchSettings(index, 'setup-token');
+    expect(claudeAcct.some((h) => h.themeId === 'accounts' && h.key === 'acct:claude' && h.expand?.kind === 'account-agent')).toBe(true);
+    const codexAuto = searchSettings(index, 'автопереключение codex');
+    expect(codexAuto.some((h) => h.themeId === 'accounts' && h.key === 'acct:codex:auto')).toBe(true);
+    const agyAdc = searchSettings(index, 'google cloud adc');
+    expect(agyAdc.some((h) => h.themeId === 'accounts' && h.key === 'acct:antigravity')).toBe(true);
   });
 
   it('annotates conditional settings with their governing parentKey and reason without enabling them', () => {

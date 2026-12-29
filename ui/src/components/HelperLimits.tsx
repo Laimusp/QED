@@ -25,6 +25,7 @@ import {
 import { exhaustedText, limitLevel, limitsVisibilityOf, paceText, pctText, shownUsed, updatedText } from '../lib/limits';
 import { useCanSettings } from '../remote/RemoteSection';
 import { useStore } from '../store';
+import { AccountQuickSwitcher } from './AccountQuickSwitcher';
 import { LimitBar, useCardDismiss, useCardPlacement, useClock } from './LimitBar';
 import { useEffectiveHeaderLimitAgent } from './Limits';
 import { LimitsCustomize } from './LimitsCustomize';
@@ -36,13 +37,15 @@ export interface HelperLimitsSectionsProps {
   /** the server could not be asked: every number is old */
   down: boolean;
   now: number;
+  /** Optional callback to dismiss the parent popover when jumping to Settings → Аккаунты (T-418). */
+  onCloseCard?: () => void;
 }
 
 /**
  * A section per model: «Codex · Plus» and when its numbers were read; why they are not fresh; each visible window as in
  * Claude's card — the share, a bar, the reset, the pace verdict (fresh numbers only).
  */
-export function HelperLimitsSections({ list, plans, down, now }: HelperLimitsSectionsProps) {
+export function HelperLimitsSections({ list, plans, down, now, onCloseCard }: HelperLimitsSectionsProps) {
   return (
     <div className="hl-sections">
       {list.map((l) => {
@@ -58,6 +61,7 @@ export function HelperLimitsSections({ list, plans, down, now }: HelperLimitsSec
               </span>
               {updated && <span className="hl-model-when">{updated}</span>}
             </div>
+            <AccountQuickSwitcher agent={l.id} onCloseCard={onCloseCard} />
             {problem && <div className="lc-problem">{problem}</div>}
             {l.windows.length > 0 ? (
               l.windows.map((w) => {
@@ -109,6 +113,7 @@ export function HelperLimitsView({
   up = true,
   maxHeight,
   onToggle,
+  onCloseCard,
   onRefresh,
   wrapRef,
   customizing = false,
@@ -180,7 +185,7 @@ export function HelperLimitsView({
             ) : (
               <>
                 <div className="lc-caption">сколько израсходовано</div>
-                <HelperLimitsSections list={list} plans={plans} down={down} now={now} />
+                <HelperLimitsSections list={list} plans={plans} down={down} now={now} onCloseCard={onCloseCard} />
               </>
             )}
           </div>
@@ -263,6 +268,7 @@ export function HelperLimits() {
       up={place.up}
       maxHeight={place.maxHeight}
       onToggle={toggle}
+      onCloseCard={() => setOpen(false)}
       onRefresh={() => refreshHelperLimits(true)}
       wrapRef={wrap}
       customizing={customizing && canSettings}

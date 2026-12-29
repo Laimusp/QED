@@ -349,6 +349,8 @@ function updateSession(
   if (typeof prev?.agy_model === 'string' && prev.agy_model) s.agy_model = prev.agy_model;
   if (typeof prev?.agy_effort === 'string' && prev.agy_effort) s.agy_effort = prev.agy_effort;
   if (typeof prev?.agy_provider === 'string' && prev.agy_provider) s.agy_provider = prev.agy_provider;
+  // official harness account id (T-418): preserved across hook rewrites
+  if (typeof prev?.account_id === 'string' && prev.account_id) s.account_id = prev.account_id;
   if (event === 'session-end') {
     s.ended = now;
     s.end_reason = typeof payload.reason === 'string' && payload.reason ? payload.reason : 'other';

@@ -6,11 +6,13 @@
  * permissions (`pc`, `canSettings`, `narrow`) and correcting EN→RU keyboard layout mistakes.
  */
 import {
+  ACCOUNT_AUTH_METHODS_BY_AGENT,
   AGENT_KINDS,
   CORE_SKILLS,
   LAUNCH_AGENT_SETTINGS,
   OPTIONAL_SKILLS,
   formatVoiceHotkey,
+  type AccountsResponse,
   type AgentKind,
   type AgyModelsResponse,
   type CodexModelsResponse,
@@ -28,6 +30,7 @@ import {
   type VoiceStatus,
 } from '@shared/api';
 import {
+  ACCOUNT_AUTH_METHOD_LABEL,
   AGENT_LABEL,
   ANSWER_STYLE_LABEL,
   BUILTIN_SKILL_HINT,
@@ -54,6 +57,7 @@ import { chatPick, linkAgentShown, linkPick } from '../settings';
 export type SettingsExpandTarget =
   | { kind: 'agent-summary'; id: AgentKind | 'link' }
   | { kind: 'provider'; id: string }
+  | { kind: 'account-agent'; id: AgentKind; rules?: boolean }
   | { kind: 'limits' }
   | { kind: 'role-context' }
   | { kind: 'review-agent'; id: HelperId }
@@ -99,6 +103,7 @@ export interface SettingsSearchContext {
   profiles: readonly ModelProfile[] | null;
   roles: RolesResponse | null;
   helpers: readonly HelperInfo[] | null;
+  accounts?: AccountsResponse | null;
   voice: VoiceStatus | null;
   remote: RemoteStatus | null;
   device: DeviceInfo | null;
@@ -112,6 +117,7 @@ export interface SettingsSearchContext {
 export const THEME_TITLES: Record<string, string> = {
   agents: 'Агенты и модели',
   providers: 'Провайдеры и профили',
+  accounts: 'Аккаунты',
   chats: 'Чаты и лимиты',
   roles: 'Роли и субагенты',
   review: 'Ревью',
@@ -129,6 +135,7 @@ export const THEME_TITLES: Record<string, string> = {
 const OLD_THEME_TITLES: Record<string, string> = {
   agents: 'Сессии Названия и связи',
   providers: 'Модели Провайдеры Профили',
+  accounts: 'Аккаунты Вход Авторизация Мультиаккаунт Переключение',
   chats: 'Сессии',
   roles: 'Роли агентов Сессии',
   review: 'Второе мнение Другие модели',
@@ -475,6 +482,46 @@ export function buildSettingsSearchIndex(ctx: SettingsSearchContext): SettingsSe
         hint: 'Для подключения сторонних моделей',
         syn: `мост agy ${s.agy_bridge_family ?? ''}`,
       });
+    }
+  }
+
+  // ---------- 2b. Аккаунты (T-418) ----------
+  if (hasApp('accounts')) {
+    const extraByAgent: Record<AgentKind, string> = {
+      claude: 'claude code anthropic подписка console setup-token sso почта ключ api инкогнито',
+      codex: 'codex openai chatgpt код устройства device code ключ api организация инкогнито',
+      antigravity: 'antigravity agy google gemini ключ api adc google cloud no-browser инкогнито',
+    };
+    for (const agent of AGENT_KINDS) {
+      const group = ctx.accounts?.agents[agent];
+      const methodWords = ACCOUNT_AUTH_METHODS_BY_AGENT[agent].map((m) => ACCOUNT_AUTH_METHOD_LABEL[m]).join(' ');
+      const acctWords = (group?.accounts ?? []).map((a) => `${a.label} ${a.email ?? ''} ${a.plan ?? ''}`).join(' ');
+      push({
+        key: `acct:${agent}`,
+        themeId: 'accounts',
+        label: `Аккаунты ${AGENT_LABEL[agent]}`,
+        syn: `аккаунт аккаунты вход авторизация добавить сменить переключить квота ${extraByAgent[agent]} ${methodWords} ${acctWords}`,
+        expand: { kind: 'account-agent', id: agent },
+      });
+      push({
+        key: `acct:${agent}:auto`,
+        themeId: 'accounts',
+        label: `Автопереключение при лимите · ${AGENT_LABEL[agent]}`,
+        context: AGENT_LABEL[agent],
+        syn: `автосмена автопереключение при лимите новые запуски квота ${AGENT_LABEL[agent]} ${extraByAgent[agent]}`,
+        expand: { kind: 'account-agent', id: agent, rules: true },
+      });
+      for (const acc of group?.accounts ?? []) {
+        push({
+          key: `acct:${agent}:${acc.id}`,
+          themeId: 'accounts',
+          label: acc.label,
+          context: AGENT_LABEL[agent],
+          hint: acc.email || acc.key_hint || acc.project_id,
+          syn: `${AGENT_LABEL[agent]} аккаунт ${acc.plan ?? ''} ${ACCOUNT_AUTH_METHOD_LABEL[acc.auth_method]}`,
+          expand: { kind: 'account-agent', id: agent },
+        });
+      }
     }
   }
 

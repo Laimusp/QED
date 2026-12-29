@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LIMITS_REFRESH_MIN_MS, LIMITS_TTL_MS, type LimitWindow, type LimitsProblem, type LimitsResponse, type LiveLimitWindow } from '../shared/api.js';
+import { claudeKeychainService } from '../shared/accounts.js';
 import { claudeHome } from '../shared/journal.js';
 import { PACKAGE_ROOT } from '../shared/self.js';
 
@@ -68,6 +69,10 @@ export interface ClaudeLogin {
   scopes: string[] | null;
   /** the plan as the file names it (`subscriptionType`: `max`, `pro`…); absent — not told (T-241: «Claude · Max» of the second opinion) */
   plan?: string;
+  /** account e-mail from `.claude.json` `oauthAccount.emailAddress`, when present (T-418) */
+  email?: string;
+  /** organization name from `.claude.json` `oauthAccount.organizationName`, when present (T-418) */
+  org?: string;
 }
 
 /** Claude Code's config folder: env QED_CLAUDE_HOME → CLAUDE_CONFIG_DIR → ~/.claude (the same rule as `qed install`; src/shared/journal.ts). */
@@ -103,6 +108,24 @@ export class LoginUnreadable extends Error {
  * LoginUnreadable: Claude Code writes it through a temp file and a rename, but on Windows a failed rename falls back
  * to rewriting in place — a reader may catch it empty or cut. A transient state the caller retries, not «no login».
  */
+function readClaudeOAuthAccountMeta(env: NodeJS.ProcessEnv): { email?: string; org?: string } {
+  const cfgPath = env.CLAUDE_CONFIG_DIR
+    ? path.join(path.resolve(env.CLAUDE_CONFIG_DIR), '.claude.json')
+    : env.QED_CLAUDE_HOME
+      ? path.join(path.dirname(path.resolve(env.QED_CLAUDE_HOME)), '.claude.json')
+      : path.join(os.homedir(), '.claude.json');
+  try {
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { oauthAccount?: unknown };
+    const oa = raw?.oauthAccount && typeof raw.oauthAccount === 'object' ? (raw.oauthAccount as Record<string, unknown>) : null;
+    if (!oa) return {};
+    const email = typeof oa.emailAddress === 'string' && oa.emailAddress.trim() ? oa.emailAddress.trim() : undefined;
+    const org = typeof oa.organizationName === 'string' && oa.organizationName.trim() ? oa.organizationName.trim() : undefined;
+    return { ...(email ? { email } : {}), ...(org ? { org } : {}) };
+  } catch {
+    return {};
+  }
+}
+
 export function readClaudeLogin(env: NodeJS.ProcessEnv = process.env): ClaudeLogin | null {
   let text: string | null = null;
   try {
@@ -118,13 +141,19 @@ export function readClaudeLogin(env: NodeJS.ProcessEnv = process.env): ClaudeLog
     } catch {
       throw new LoginUnreadable('не JSON');
     }
-    return parseLogin(json);
+    const parsed = parseLogin(json);
+    if (!parsed) return null;
+    const meta = readClaudeOAuthAccountMeta(env);
+    return { ...parsed, ...meta };
   }
   if (process.platform === 'darwin') {
-    const r = spawnSync('security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-w'], { encoding: 'utf8', windowsHide: true, timeout: 3_000 });
+    const service = claudeKeychainService(env.CLAUDE_CONFIG_DIR);
+    const r = spawnSync('security', ['find-generic-password', '-s', service, '-w'], { encoding: 'utf8', windowsHide: true, timeout: 3_000 });
     if (r.status === 0 && r.stdout.trim()) {
       try {
-        return parseLogin(JSON.parse(r.stdout.trim()));
+        const parsed = parseLogin(JSON.parse(r.stdout.trim()));
+        if (!parsed) return null;
+        return { ...parsed, ...readClaudeOAuthAccountMeta(env) };
       } catch {
         return null;
       }

@@ -257,6 +257,7 @@ export async function startServer(o: StartOptions): Promise<RunningServer> {
   if (o.buildCheck) app.build.start();
   if (o.tempClean) app.tempClean.start();
   if (o.stats) app.stats.start();
+  void app.accounts.init().catch((e: unknown) => log(`аккаунты: ${(e as Error).message}`));
   const url = `http://${host === '::1' ? '[::1]' : host}:${port}`;
 
   const remote = o.remote || null;

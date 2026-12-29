@@ -41,6 +41,7 @@ export interface PersistedSubagent {
   agy_model?: string;
   agy_effort?: AgyEffort;
   agy_provider?: string;
+  account_id?: string;
   /** T-408: explicit Claude model / effort / no_prompt preserved across idle sleep and restart. */
   claude_model?: string;
   claude_effort?: ProfileLevel;

@@ -134,28 +134,37 @@ export class CodexDriver implements AgentDriver {
     else delete info.codex_provider;
     if (effort) info.codex_effort = effort;
     if (thread) info.codex_thread = thread;
+    const pinnedAccountId = (was as Partial<SessionInfo> | null)?.account_id ?? info.account_id ?? null;
     let port: number;
     let spec: string;
     let env: NodeJS.ProcessEnv;
     try {
+      const acct =
+        (await app.accounts?.resolveForLaunch('codex', {
+          accountId: pinnedAccountId,
+          purpose: info.parent_session ? 'subagent' : info.task ? 'task' : 'chat',
+        })) ?? { accountId: null, account: null, env: {} };
+      if (acct.accountId) info.account_id = acct.accountId;
       const network = await networkForLaunch(app.settingsFile, 'codex');
       if (opts.gone?.()) return false;
-      env = hostEnv(info, app.port, process.env, network);
+      env = hostEnv(info, app.port, { ...process.env, ...acct.env }, network);
       port = await freePort();
       const boardSubagents = chosen.board_subagents !== false;
       const readOnlyChildMcp = app.port > 0 && sandbox === 'read-only' && !!info.parent_session;
       // T-391: attach QED MCP for all child sessions (including depth >= SUBAGENT_DEPTH_MAX) so they always have `reply_to_parent`;
       // `mcp/server.ts` enforces read-only (`reply_to_parent` only) and max-depth (`reply_to_parent` + `attach_file` only) restrictions.
       const attachMcp = (app.port > 0 && sandbox !== 'read-only') || readOnlyChildMcp;
+      const storeArgs = acct.env.CODEX_HOME ? ['-c', 'cli_auth_credentials_store="file"'] : [];
       const providerArgs = codexProviderArgs(providers, serviceOf, bridgeBase(app.port), selfCommand(), id);
       const serverArgs = [
+        ...storeArgs,
         ...providerArgs,
         '-c', `sandbox_mode="${sandbox}"`, '-c', `approval_policy="${full ? 'never' : 'on-request'}"`,
         ...(sandbox === 'read-only' ? await readOnlyMcpArgs(info.cwd, env) : disabledMcpArgs(chosen.blocked_mcps)),
         ...(boardSubagents ? CODEX_DISABLE_SUBAGENTS_FLAGS : []),
         ...(attachMcp ? qedCodexMcpArgs(app.port, id, full, readOnlyChildMcp) : []),
       ];
-      spec = writeHostSpec(id, port, serverArgs, { tuiArgs: providerArgs, headless: opts.headless });
+      spec = writeHostSpec(id, port, serverArgs, { tuiArgs: [...storeArgs, ...providerArgs], headless: opts.headless });
     } catch (e) {
       throw new HttpError(500, { error: `${who}: Codex не запустился — ${(e as Error).message}` });
     }

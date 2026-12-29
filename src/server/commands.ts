@@ -88,6 +88,15 @@ export function register(program: Command): void {
       await m.printProviderKey(id);
     });
 
+  // the API key of a saved official Claude Code API-key account (T-418): `apiKeyHelper`, not for people
+  program
+    .command('account-key <id>', { hidden: true })
+    .description('ключ API сохранённого аккаунта Claude Code для сессии доски (apiKeyHelper)')
+    .action(async (id: string) => {
+      const m = await import('./accounts/cli.js');
+      await m.printAccountKey(id);
+    });
+
   // what runs in the pty of a board's session on Codex (T-229): its app-server and its terminal on one thread — not for people
   program
     .command('codex-host', { hidden: true })

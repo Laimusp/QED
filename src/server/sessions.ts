@@ -31,6 +31,7 @@ import { argsWithKeyHelper, fullscreenEnv, scrubEnv, sessionEnv, type ProfileEnv
 import { parseMovePosition } from './sessionorder.js';
 import type { AgentDriver } from './agent/driver.js';
 import { loadTask, mainRootOf, sameRoot } from './state.js';
+import { ensureClaudeTrust } from './subagent.js';
 import { QED_NOT_IN_GIT, chooseCwd, commitQedConfig, discardWorktree, ensureWorktree, hasBranch, worktreeBlocker, worktreeExists } from './worktree.js';
 
 export { SCRUB_ENV_KEYS, argsWithKeyHelper, scrubEnv, sessionEnv, type ProfileEnv } from './sessionenv.js';
@@ -977,13 +978,14 @@ function dropSessionFile(app: App, root: string, id: string): void {
 function resumedJournal(app: App, info: SessionInfo, conv: string): string {
   const followed = app.chat.transcriptOf(info.session_id);
   if (followed && path.basename(followed, '.jsonl').toLowerCase() === conv.toLowerCase() && fs.existsSync(followed)) return followed;
-  return journalFile(info.cwd, conv);
+  return journalFile(info.cwd, conv, { ...process.env, ...app.accounts?.envForSync('claude', info.account_id) });
 }
 
 /** The journal the terminal of `sid` writes now, and where it goes in `to`'s folder. */
 function journalsOf(app: App, info: SessionInfo, from: string, to: string): { conv: string; src: string; dst: string } {
   const conv = app.conversationOf(info.session_id);
-  return { conv, src: app.chat.transcriptOf(info.session_id) ?? journalFile(info.cwd || from, conv), dst: journalFile(to, conv) };
+  const env = { ...process.env, ...app.accounts?.envForSync('claude', info.account_id) };
+  return { conv, src: app.chat.transcriptOf(info.session_id) ?? journalFile(info.cwd || from, conv, env), dst: journalFile(to, conv, env) };
 }
 
 /** `SessionInfo.move` of a chat going to `to`: the place as the board names it (T-205). */
@@ -1354,17 +1356,31 @@ export async function spawnPty(
   let launch: { file: string; args: string[] } | null = null;
   const cancelled = () => (!!info.parent_session && app.subagents.shuttingDown) || app.sessions.get(id) !== info || !isLiveState(info.state);
   try {
+    let accountEnv: Record<string, string> = {};
+    let accountKeyHelper: string | undefined;
+    if (!prof?.keyHelper && app.accounts) {
+      const acct = await app.accounts.resolveForLaunch('claude', {
+        accountId: info.account_id ?? null,
+        purpose: info.parent_session ? 'subagent' : info.task ? 'task' : 'chat',
+      });
+      if (acct.accountId) info.account_id = acct.accountId;
+      accountEnv = acct.env;
+      accountKeyHelper = acct.keyHelper;
+    }
     const network = prof?.keyHelper ? undefined : await networkForLaunch(app.settingsFile, 'claude');
     if (cancelled()) throw new HttpError(409, { error: 'Сессия закрыта во время проверки подключения' });
     // the fullscreen renderer, whatever Claude Code's start check decided after the board killed young sessions (T-208)
     const env = sessionEnv(
-      process.env,
+      { ...process.env, ...accountEnv },
       { ...fullscreenEnv(process.env, info.cwd), ...sessionEnvFor(info.task, id, app.port, info.cwd), ...subEnv },
       effort,
       prof,
       network,
     );
     if (opts.extraEnv) Object.assign(env, opts.extraEnv);
+    if (accountEnv.CLAUDE_CONFIG_DIR) {
+      ensureClaudeTrust(info.cwd, env, (l) => app.log(l));
+    }
     // what the session runs on, for its start hook (T-293): the roles on the same model are left out of its context
     if (!info.parent_session) {
       const at = claudeArgs.indexOf('--model');
@@ -1372,7 +1388,8 @@ export async function spawnPty(
       Object.assign(env, sessionChoiceEnv({ agent: 'claude', profile: info.profile ?? null, model }));
     }
     // throws for a `claude.cmd` of an unknown kind and a text cmd.exe would run as a command (T-185)
-    launch = launcherFor(prof?.keyHelper ? argsWithKeyHelper(effectiveArgs, prof.keyHelper) : effectiveArgs);
+    const activeKeyHelper = prof?.keyHelper ?? accountKeyHelper;
+    launch = launcherFor(activeKeyHelper ? argsWithKeyHelper(effectiveArgs, activeKeyHelper) : effectiveArgs);
     // the terminal holder keeps what a server after a restart needs to take the session back (T-173)
     const { pid } = app.pty.spawn({ id, file: launch.file, args: launch.args, cwd: info.cwd, env, cols: info.cols, rows: info.rows, meta: app.ptyMeta(id) });
     if (pid > 0) info.pid = pid; // otherwise arrives via the pty `pid` event (ConPTY connects asynchronously)

@@ -59,6 +59,8 @@ export async function readCodexModels(server: Pick<CodexServer, 'request'>): Pro
 export interface CodexModelsOptions {
   /** the read itself (tests: a fake); default — a CodexServer of its own, `locateHelper` first */
   read?: () => Promise<CodexModelsOutcome>;
+  /** active Codex account env (`CODEX_HOME` + key) so switching accounts refreshes models cleanly (T-418) */
+  accountEnv?: () => { key: string; env?: NodeJS.ProcessEnv; extraArgs?: readonly string[] };
   now?: () => number;
   ttlMs?: number;
   retryMs?: number;
@@ -73,6 +75,7 @@ export class CodexModelsService {
   private readonly retryMs: number;
   private readonly log: (line: string) => void;
   private server: CodexServer | null = null;
+  private serverKey = '';
   private models: CodexModel[] = [];
   private fetchedAt: number | null = null;
   private problem: CodexModelsProblem | undefined;
@@ -85,12 +88,27 @@ export class CodexModelsService {
       opts.read ??
       (async () => {
         if (!(await locateHelper('codex'))) return { problem: 'no-codex' };
-        this.server ??= new CodexServer({ log: this.log, version: opts.version });
+        const acct = opts.accountEnv?.() ?? { key: '' };
+        if (this.server && this.serverKey !== acct.key) {
+          this.server.close(true);
+          this.server = null;
+        }
+        this.serverKey = acct.key;
+        this.server ??= new CodexServer({ log: this.log, version: opts.version, env: acct.env, extraArgs: acct.extraArgs });
         return readCodexModels(this.server);
       });
     this.now = opts.now ?? Date.now;
     this.ttlMs = opts.ttlMs ?? MODELS_TTL_MS;
     this.retryMs = opts.retryMs ?? MODELS_RETRY_MS;
+  }
+
+  /** Invalidates cached model catalog and closes the pooled CodexServer (e.g. after account switch, T-418). */
+  invalidate(): void {
+    this.triedAt = null;
+    this.fetchedAt = null;
+    this.problem = undefined;
+    this.server?.close(true);
+    this.server = null;
   }
 
   /** The list read last; null — none yet. */

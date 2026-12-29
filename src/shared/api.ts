@@ -174,6 +174,8 @@ export const ROUTES = {
   // ---- unified usage statistics across Claude Code, Codex, and Antigravity (T-401) ----
   stats: '/api/stats', // GET ?period=all|90d|30d|7d&harness=all|claude|codex|antigravity[&refresh=1] → StatsResponse
   statsSummary: '/api/stats/summary', // GET → StatsSummaryResponse: lightweight streak & indexing status for the header entry
+  // ---- official harness multi-account management & login wizards (T-418) ----
+  accounts: '/api/accounts', // GET → AccountsResponse; /:agent/active, /:agent/:id, /:agent/policy, /:agent/import-local, /:agent/login[/submit|/resolve|/commit]
 } as const;
 
 // ---------- state --------------------------------------------------------------
@@ -382,6 +384,8 @@ export interface SessionInfo {
    * absent — Antigravity's own Google login. Switches live between turns via ACP `authenticate`
    */
   agy_provider?: string;
+  /** Official harness account id this session was launched on (T-418); preserved on resume/wake so switching active account only affects new launches. */
+  account_id?: string;
   /**
    * live child subagent spawned through `qed agent` (T-274): id of its parent session; absent for normal sessions.
    * Child sessions stay out of tabs, cards, SessionList and PastChats and close with their parent
@@ -578,6 +582,8 @@ export interface AppState {
   fixing?: FixMark[];
   /** live & recent child subagent sessions belonging to the open project's sessions (T-274); never listed in `sessions` */
   subagents?: SessionInfo[];
+  /** Official harness accounts & in-flight logins (T-418); absent on older servers */
+  accounts?: AccountsResponse;
 }
 
 // ---------- the sessions of one project see each other's work (T-239, `src/shared/coord.ts`) ----------
@@ -4390,6 +4396,10 @@ export type ServerMessage =
   | { type: 'helper-limits'; limits: HelperLimitsResponse }
   /** Antigravity's model list updated (T-363: plan change in limits, session discovery, or refresh) */
   | { type: 'agy-models'; agy_models: AgyModelsResponse }
+  /** Official harness accounts changed (active switch, added, removed, updated quotas, T-418) */
+  | { type: 'accounts'; accounts: AccountsResponse }
+  /** In-flight account login wizard step changed (T-418) */
+  | { type: 'account-login'; agent: AgentKind; login: AccountLoginView | null }
   /** the sleep at the limit began, moved its wake-up or ended (T-101): null — the agents are awake */
   | { type: 'limit-sleep'; sleep: LimitSleep | null }
   /** the same of the sessions on Codex, at Codex's own limit (T-232) */
@@ -4825,4 +4835,212 @@ export interface StatsResponse {
   harnesses: StatsHarnessItem[];
   all_harnesses_tokens: StatsTokens;
   models: StatsModelRow[];
+}
+
+// ---------- official harness multi-account management (T-418) -----------------------------------
+
+export const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+export const CLAUDE_AUTH_METHODS = ['claudeai', 'console', 'setup_token', 'anthropic_api_key'] as const;
+export type ClaudeAuthMethod = (typeof CLAUDE_AUTH_METHODS)[number];
+
+export const CODEX_AUTH_METHODS = ['chatgpt', 'chatgpt_device', 'openai_api_key', 'access_token'] as const;
+export type CodexAuthMethod = (typeof CODEX_AUTH_METHODS)[number];
+
+export const AGY_AUTH_METHODS = ['google_code', 'google_browser', 'gemini_api_key', 'gcp_adc'] as const;
+export type AgyAuthMethod = (typeof AGY_AUTH_METHODS)[number];
+
+export type AccountAuthMethod = ClaudeAuthMethod | CodexAuthMethod | AgyAuthMethod;
+
+export const ACCOUNT_AUTH_METHODS_BY_AGENT: Record<AgentKind, readonly AccountAuthMethod[]> = {
+  claude: CLAUDE_AUTH_METHODS,
+  codex: CODEX_AUTH_METHODS,
+  antigravity: AGY_AUTH_METHODS,
+};
+
+export function isAccountAuthMethod(agent: AgentKind, v: unknown): v is AccountAuthMethod {
+  return typeof v === 'string' && (ACCOUNT_AUTH_METHODS_BY_AGENT[agent] as readonly string[]).includes(v);
+}
+
+export type AccountAuthKind = 'subscription' | 'console' | 'setup_token' | 'api_key' | 'access_token' | 'adc';
+export type AccountStorage = 'system' | 'isolated' | 'keyring';
+export type AccountStatus = 'ready' | 'stale' | 'expired' | 'no-login' | 'blocked' | 'api-key' | 'checking';
+
+export interface AccountQuotaWindow {
+  kind: LimitWindowKind;
+  group?: string;
+  model?: string;
+  used: number;
+  resets_at: string | null;
+}
+
+export interface AccountQuotaSummary {
+  /** Highest used % among primary tracked windows; null when limits are unavailable for this auth kind or unread. */
+  primary_used: number | null;
+  /** Short Russian label of the primary window (e.g. «5 ч», «Gemini»). */
+  primary_label: string;
+  /** All known quota windows of this account. */
+  windows: AccountQuotaWindow[];
+  fetched_at: string | null;
+  problem?: string;
+}
+
+export interface AccountView {
+  id: string;
+  agent: AgentKind;
+  label: string;
+  storage: AccountStorage;
+  auth_method: AccountAuthMethod;
+  auth_kind: AccountAuthKind;
+  /** Account email (subscription/OAuth); empty when key/token-based */
+  email?: string;
+  /** Organization or workspace name, when known */
+  org?: string;
+  /** Subscription plan (Max, Pro, Plus, Google AI Pro, Console…) */
+  plan?: string;
+  /** Safe masked suffix for key/token entries (e.g. `sk-…8f2a`), never a usable secret */
+  key_hint?: string;
+  /** GCP project id for `gcp_adc` */
+  project_id?: string;
+  status: AccountStatus;
+  /** Optional short Russian diagnostic line */
+  problem?: string;
+  quota: AccountQuotaSummary;
+  /** Whether this account participates in opt-in auto-switching at limit */
+  auto_eligible: boolean;
+  priority: number;
+  /** Live sessions currently bound to this account */
+  live_sessions: number;
+  created_at: string;
+  last_used_at?: string;
+}
+
+export type AccountLoginPhase =
+  | 'starting'
+  | 'waiting_browser'
+  | 'waiting_device_code'
+  | 'waiting_code_paste'
+  | 'verifying'
+  | 'duplicate_confirm'
+  | 'done'
+  | 'error';
+
+export interface AccountLoginView {
+  agent: AgentKind;
+  method: AccountAuthMethod;
+  phase: AccountLoginPhase;
+  /** OAuth URL to open or copy into an Incognito window (never contains user secrets) */
+  url?: string;
+  /** Device code verification URL (e.g. `https://auth.openai.com/codex/device`) */
+  verification_url?: string;
+  /** One-time device code (Codex `chatgpt_device`) */
+  user_code?: string;
+  /** ISO expiry timestamp for the in-flight attempt */
+  expires_at?: string;
+  /** True when the server accepts a pasted `http://localhost:<port>/callback?...` URL for safe loopback relay */
+  allow_manual_url?: boolean;
+  /** True when the server accepts either a bare authorization code or full callback URL (`agy login --no-browser`) */
+  accept_code_or_url?: boolean;
+  /** True after a duplicate retry to emphasize «Скопировать для Инкогнито» */
+  incognito_hint?: boolean;
+  /** Whether to activate the account upon completion */
+  activate: boolean;
+  email_hint?: string;
+  sso?: boolean;
+  label?: string;
+  /** Existing account matched during duplicate detection */
+  duplicate?: AccountView;
+  /** Newly verified/saved account shown on Step 3 */
+  candidate?: AccountView;
+  /** Detected local GCP project id for `gcp_adc` */
+  adc_project?: string;
+  /** Human-readable Russian error («что не так → что сделать») */
+  error?: string;
+  started_at: string;
+}
+
+export interface AccountLocalDetected {
+  auth_method: AccountAuthMethod;
+  auth_kind: AccountAuthKind;
+  label: string;
+  email?: string;
+  org?: string;
+  plan?: string;
+  subject_id?: string;
+}
+
+export interface AgentAccountsGroup {
+  agent: AgentKind;
+  active_id: string | null;
+  /** Opt-in auto-switch for new launches when active account hits its limit (off by default) */
+  auto_switch: boolean;
+  accounts: AccountView[];
+  /** Unsaved local OS/CLI login detected on the PC, ready for 1-click import */
+  local_detected: AccountLocalDetected | null;
+  /** Active login wizard state on the server (survives modal close / Safari reload) */
+  login: AccountLoginView | null;
+  installed: boolean | null;
+  /** True while Antigravity holds `agyAuthLock` for an active Google login/swap */
+  busy_agy_auth?: boolean;
+}
+
+export interface AccountsResponse {
+  agents: Record<AgentKind, AgentAccountsGroup>;
+  /** True when served to a paired remote device (Mac Safari / phone) */
+  remote: boolean;
+}
+
+export interface AccountSwitchRequest {
+  id: string;
+}
+
+export interface AccountSwitchResponse {
+  group: AgentAccountsGroup;
+  /** Count of live sessions still running on a different account */
+  live_other_sessions: number;
+}
+
+export interface AccountPatchRequest {
+  label?: string;
+  auto_eligible?: boolean;
+  priority?: number;
+}
+
+export interface AccountPolicyPatchRequest {
+  auto_switch: boolean;
+}
+
+export interface AccountImportLocalRequest {
+  label?: string;
+  activate?: boolean;
+}
+
+export interface AccountLoginStartRequest {
+  method: AccountAuthMethod;
+  label?: string;
+  email?: string;
+  sso?: boolean;
+  /** Secret input for key/token methods (`setup_token`, `anthropic_api_key`, `openai_api_key`, `access_token`, `gemini_api_key`) */
+  secret?: string;
+  activate?: boolean;
+  /** Target existing account id when re-authenticating («Войти заново») */
+  reauth_id?: string;
+  /** Internal UI flag after choosing «Войти в другой (Инкогнито)» */
+  incognito_hint?: boolean;
+}
+
+export interface AccountLoginSubmitRequest {
+  /** Pasted callback URL (loopback relay) or Google authorization code (`agy login --no-browser`) */
+  code_or_url?: string;
+  /** Confirm `gcp_adc` after local check */
+  confirm_adc?: boolean;
+}
+
+export interface AccountLoginResolveRequest {
+  action: 'update' | 'retry_incognito';
+}
+
+export interface AccountLoginCommitRequest {
+  label?: string;
+  activate?: boolean;
 }

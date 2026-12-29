@@ -112,8 +112,8 @@ export interface VoiceOptions {
   /** OpenRouter's address; tests pass a local server */
   base?: string;
   now?: () => number;
-  /** Codex's auth.json (`codexAuthFile()`); tests pass a file of their own */
-  codexFile?: string;
+  /** Codex's auth.json (`codexAuthFile()`); tests pass a file of their own, App passes active Codex account getter (T-418) */
+  codexFile?: string | (() => string);
   /** ChatGPT's dictation (CODEX_TRANSCRIBE_URL); tests pass a local server */
   codexUrl?: string;
   /** no answer this long — the recording goes again (codex.ts `codexHedgeMs` of the body); tests pass a short one */
@@ -1131,7 +1131,7 @@ export class VoiceService {
   // ---------- ChatGPT's dictation by the login of Codex (T-169) ----------------------------------------
 
   private codexFile(): string {
-    return this.o.codexFile ?? codexAuthFile();
+    return typeof this.o.codexFile === 'function' ? this.o.codexFile() : (this.o.codexFile ?? codexAuthFile());
   }
 
   /**

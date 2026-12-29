@@ -32,6 +32,7 @@ import { sleepLine, sleepOrder, sleepThresholdCardLine } from '../lib/sleep';
 import { parseIso } from '../lib/time';
 import { useCanSettings } from '../remote/RemoteSection';
 import { setStatsOpen, useStore } from '../store';
+import { AccountQuickSwitcher } from './AccountQuickSwitcher';
 import { HelperLimitsSections, useHelperLimitsShown } from './HelperLimits';
 import { wakeAgents } from './LimitSleep';
 import { LimitBar as Bar, useCardDismiss as useDismiss, useCardPlacement, useClock as useNow } from './LimitBar';
@@ -126,6 +127,10 @@ function harnessOf(agent: AgentKind | undefined, who: string): AgentKind {
 }
 
 export interface LimitsCardProps extends LimitsWho {
+  /** Leading agent for the expanded-card account switcher (T-418); never alters the compact header button. */
+  agent?: AgentKind;
+  /** Optional callback to dismiss the card when navigating to Settings → Аккаунты. */
+  onCloseCard?: () => void;
   limits: LimitsResponse;
   down: boolean;
   now: number;
@@ -191,6 +196,7 @@ function SleepLine({ sleep, now, onWake }: { sleep: LimitSleep; now: number; onW
  * lines stay visible in every mode.
  */
 export function LimitsCard({
+  onCloseCard,
   limits,
   down,
   now,
@@ -227,6 +233,7 @@ export function LimitsCard({
   const sectionTitle = modelTitle ?? (title?.replace(/^Лимиты\s+/, '') || who);
   const head = allHidden ? 'Лимиты' : grouped ? 'Лимиты' : (title ?? `Лимиты ${who}`);
   const aria = customizing ? 'Настройка лимитов' : allHidden || grouped ? 'Лимиты' : `Лимиты ${who}`;
+  const switcherEl = <AccountQuickSwitcher agent={harness} onCloseCard={onCloseCard} />;
   const thresholdEl = !sleep && limits.sleep_threshold && (
     <div className={`lc-threshold${limits.sleep_threshold.at < LIMIT_SLEEP_AT ? ' active' : ''}`}>
       {sleepThresholdCardLine(limits.sleep_threshold)}
@@ -356,6 +363,7 @@ export function LimitsCard({
                     </span>
                     {updated && <span className="hl-model-when">{updated}</span>}
                   </div>
+                  {switcherEl}
                   {thresholdEl}
                   {problemEl}
                   {limits.windows.length > 0 ? (
@@ -368,6 +376,7 @@ export function LimitsCard({
               </div>
             ) : (
               <>
+                {switcherEl}
                 {thresholdEl}
                 {problemEl}
                 {limits.windows.length > 0 ? (
@@ -401,6 +410,7 @@ export interface LimitsViewProps extends LimitsWho {
   up?: boolean;
   maxHeight?: number;
   onToggle?: () => void;
+  onCloseCard?: () => void;
   onRefresh?: () => Promise<void>;
   wrapRef?: Ref<HTMLDivElement>;
   customizing?: boolean;
@@ -424,6 +434,7 @@ export function LimitsView({
   up = false,
   maxHeight,
   onToggle,
+  onCloseCard,
   onRefresh,
   wrapRef,
   sleep,
@@ -480,6 +491,7 @@ export function LimitsView({
       </button>
       {open && (
         <LimitsCard
+          onCloseCard={onCloseCard}
           limits={limits}
           down={down}
           now={now}
@@ -765,6 +777,7 @@ export function Limits() {
       up={place.up}
       maxHeight={place.maxHeight}
       onToggle={toggle}
+      onCloseCard={() => setOpen(false)}
       onRefresh={m.refresh}
       wrapRef={wrap}
       sleep={m.sleep}
@@ -782,6 +795,7 @@ export function Limits() {
 }
 
 export interface LimitsMiniViewProps extends LimitsWho {
+  agent?: AgentKind;
   limits: LimitsResponse;
   down: boolean;
   now: number;
@@ -790,6 +804,7 @@ export interface LimitsMiniViewProps extends LimitsWho {
   maxHeight?: number;
   allWindowsCount?: number;
   onToggle?: () => void;
+  onCloseCard?: () => void;
   onRefresh?: () => Promise<void>;
   wrapRef?: Ref<HTMLDivElement>;
   /** the other models' sections under the main agent's windows (T-072): the phone has no gauge of their own for them */
@@ -821,6 +836,7 @@ export function LimitsMiniView({
   maxHeight,
   allWindowsCount = 0,
   onToggle,
+  onCloseCard,
   onRefresh,
   wrapRef,
   helpers,
@@ -872,6 +888,7 @@ export function LimitsMiniView({
       </button>
       {open && (
         <LimitsCard
+          onCloseCard={onCloseCard}
           limits={limits}
           down={down}
           now={now}
@@ -978,6 +995,7 @@ export function LimitsMini() {
   const others = filterVisibleHelperLimits(otherModelLimits(models.list, m.agent), m.visibility);
   return (
     <LimitsMiniView
+      onCloseCard={() => setOpen(false)}
       limits={m.limits}
       down={m.down}
       now={now}
@@ -988,7 +1006,7 @@ export function LimitsMini() {
       onToggle={toggle}
       onRefresh={() => Promise.all([m.refresh(), ...(others.length && m.agent === 'claude' ? [refreshHelperLimits(true)] : [])]).then(() => undefined)}
       wrapRef={wrap}
-      helpers={others.length > 0 && <HelperLimitsSections list={others} plans={models.plans} down={models.down} now={now} />}
+      helpers={others.length > 0 && <HelperLimitsSections list={others} plans={models.plans} down={models.down} now={now} onCloseCard={() => setOpen(false)} />}
       sleep={m.sleep}
       onWake={m.onWake}
       otherSleeps={m.otherSleeps}

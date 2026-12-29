@@ -213,7 +213,9 @@ import { OverlapWatch } from './overlaps.js';
 import { listFixMarks, listPlans, readOverlaps } from '../shared/coord.js';
 import { serviceById } from './providers/services.js';
 import { readProviders } from './providers/store.js';
-import { LimitsService } from './limits.js';
+import { LimitsService, readClaudeLogin } from './limits.js';
+import { AccountManager } from './accounts/service.js';
+import { codexAuthFile } from './voice/codex.js';
 import { BuildWatch } from './build.js';
 import { DeferredStarts } from './deferred.js';
 import { TempCleanService } from './tempclean.js';
@@ -777,6 +779,10 @@ export class App extends EventEmitter {
   readonly tempClean: TempCleanService;
   /** unified usage statistics across Claude Code, Codex and Antigravity (T-401): WAL SQLite in dedicated worker process */
   readonly stats: StatsService;
+  /** Official harness multi-account manager & login wizards (T-418) */
+  readonly accounts: AccountManager;
+  /** Per-account secondary limit-sleep gates keyed by `${agent}:${accountId}` (T-418) */
+  private readonly accountSleeps = new Map<string, LimitSleepGate>();
   /**
    * `last_ask` the chat gave a session while a question or the plan waits in it (`onChatAsks`): the session is
    * «ждёт тебя» then — Claude Code shows no window, so no Notification says it
@@ -859,9 +865,35 @@ export class App extends EventEmitter {
     return agent === 'claude' ? this.sleep : (this.agentSleeps.get(agent)?.gate ?? null);
   }
 
+  /** Per-account limit sleep gate (T-418): active/default account uses the primary gate; secondary accounts isolate in `accountSleeps`. */
+  sleepGateFor(agent: AgentKind, accountId?: string | null): LimitSleepGate | null {
+    const activeId = this.accounts?.store.activeId(agent) ?? null;
+    if (!accountId || !activeId || accountId === activeId) return this.sleepOf(agent);
+    const acc = this.accounts.store.get(agent, accountId);
+    if (acc && acc.auth_kind !== 'subscription') return null;
+    const key = `${agent}:${accountId}`;
+    let gate = this.accountSleeps.get(key);
+    if (!gate) {
+      if (agent === 'antigravity') return this.sleepOf('antigravity');
+      const limits = agent === 'claude' ? this.accounts.claudeLimitsFor(accountId) : this.accounts.codexLimitsFor(accountId);
+      gate = new LimitSleepGate({
+        agent,
+        limits,
+        enabled: () => readSettings(this.settingsFile).limit_sleep,
+        load: () => this.sleepLoad(agent, accountId),
+        changed: () => undefined,
+        held: (id, until) => this.onSessionHeld(id, until),
+        log: this.log,
+      });
+      gate.start();
+      this.accountSleeps.set(key, gate);
+    }
+    return gate;
+  }
+
   /** Every gate of the sleep at the limit: Claude's first, then the driven agents' (start, stop, the setting changed). */
   sleepGates(): LimitSleepGate[] {
-    return [this.sleep, ...[...this.agentSleeps.values()].map((s) => s.gate)];
+    return [this.sleep, ...[...this.agentSleeps.values()].map((s) => s.gate), ...this.accountSleeps.values()];
   }
 
   /** The sleeps of the driven agents in the state (`AppState.codex_limit_sleep`, `agy_limit_sleep`): each registered one. */
@@ -905,7 +937,55 @@ export class App extends EventEmitter {
     this.sessions.setLoose(this.looseRoot);
     this.log = opts.log ?? ((l) => console.error(l));
     this.picker = opts.picker ?? powershellPicker();
-    this.limits = opts.limits ?? new LimitsService({ log: this.log });
+    this.accounts = new AccountManager({
+      qedHomeDir: path.dirname(this.settingsFile),
+      settingsFile: this.settingsFile,
+      log: this.log,
+      broadcast: (m) => this.broadcast(m),
+      liveSessionsCount: (agent, accountId) => {
+        const activeId = this.accounts?.store.activeId(agent) ?? null;
+        let count = 0;
+        for (const s of this.sessions.liveEverywhere()) {
+          if (agentOf(s) !== agent || !this.pty.isLive(s.session_id)) continue;
+          const sidAcc = s.account_id ?? activeId;
+          if (sidAcc === accountId) count++;
+        }
+        return count;
+      },
+      isAccountAsleep: (agent, accountId) => !!this.sleepGateFor(agent, accountId)?.current(),
+      codexSessionLimitsRequest: (accountId) => this.codex?.limitsRequest(accountId) ?? null,
+      onAccountChanged: (agent, _activeId, reason) => {
+        if (agent === 'claude') {
+          this.models?.invalidate();
+          if (reason === 'switch' || reason === 'auto-switch') void this.limits?.get(true).catch(() => undefined);
+        } else if (agent === 'codex') {
+          this.codexModels?.invalidate();
+        } else {
+          this.agyModels?.invalidate();
+        }
+        const homes = this.accounts.statsHomes();
+        this.stats?.updateAccountHomes(homes.claudeHomes, homes.codexHomes);
+        if (reason === 'switch' || reason === 'auto-switch') {
+          this.helpers?.onAccountSwitch(agent);
+        }
+      },
+      onAutoSwitched: (agent, from, to) => {
+        this.toast('info', `${AGENT_LABEL[agent]}: аккаунт «${from.label}» достиг лимита → новые запуски переведены на «${to.label}»`);
+      },
+    });
+    this.limits =
+      opts.limits ??
+      new LimitsService({
+        log: this.log,
+        readLogin: () => {
+          const activeId = this.accounts.store.activeId('claude');
+          const acc = activeId ? this.accounts.store.get('claude', activeId) : null;
+          if (acc && acc.auth_kind !== 'subscription') return null;
+          const overlay = this.accounts.envForSync('claude');
+          return readClaudeLogin({ ...process.env, ...overlay });
+        },
+      });
+    this.limits.onRead((r) => this.accounts.noteClaudeLimits(null, r));
     this.chatNotes = new ChatNotesQueue({
       runner: this.runner,
       roots: () => [...(this.root ? [this.root] : []), ...usableRecent(this.recentFile)],
@@ -935,11 +1015,11 @@ export class App extends EventEmitter {
       log: this.log,
     });
     // the sessions on Codex spend Codex's login (T-232): a gate of their own, the same setting
-    this.codexLimits = new CodexLimits({ request: () => this.codex?.limitsRequest() ?? null, log: this.log });
+    this.codexLimits = new CodexLimits({ request: () => this.codex?.limitsRequest(this.accounts.store.activeId('codex')) ?? null, log: this.log });
     this.registerSleep('codex', this.codexLimits);
     // the sleep at Antigravity's limit (T-252) registers once the models' registry is there: its numbers are the registry's
     // in the open project: its own .claude/settings.json may narrow the list, and linking runs there too
-    this.models = opts.models ?? new ModelsService({ cwd: () => this.root ?? os.homedir(), log: this.log });
+    this.models = opts.models ?? new ModelsService({ cwd: () => this.root ?? os.homedir(), env: () => this.accounts.envForSync('claude'), log: this.log });
     this.commands = opts.commands ?? new CommandsService({ log: this.log });
     this.helpers =
       opts.helpers ??
@@ -951,6 +1031,16 @@ export class App extends EventEmitter {
         mainAgent: () => readSettings(this.settingsFile).chat_agent,
         wantedAgents: () => this.limitAgents(),
         claudeLimits: this.limits,
+        readClaudeLogin: () => {
+          const activeId = this.accounts.store.activeId('claude');
+          const acc = activeId ? this.accounts.store.get('claude', activeId) : null;
+          if (acc && acc.auth_kind !== 'subscription') return null;
+          return readClaudeLogin({ ...process.env, ...this.accounts.envForSync('claude') });
+        },
+        codexAccountEnv: () => {
+          const ov = this.accounts.envForSync('codex');
+          return ov.CODEX_HOME ? { env: { ...process.env, ...ov }, extraArgs: ['-c', 'cli_auth_credentials_store="file"'] } : {};
+        },
         sleepThreshold: (id) => this.sleepOf(id)?.thresholdInfo() ?? null,
         // T-251: its `agy models` is the board's list of Antigravity's models too — one run serves both
         onAgyModels: (out) => this.agyModels?.offer(out),
@@ -958,7 +1048,14 @@ export class App extends EventEmitter {
         onAgyPlanModelsFailed: () => this.agyModels?.invalidate(),
       });
     // the numbers the sessions on Codex read for their sleep are the main gauge's too (T-241): no second request
-    this.codexLimits.onRead((r) => this.helpers.noteCodexLimits(r));
+    this.codexLimits.onRead((r) => {
+      this.helpers.noteCodexLimits(r);
+      this.accounts.noteCodexLimits(null, r);
+    });
+    this.helpers.onAgyLimits((l) => {
+      const plan = this.helpers.list().find((h) => h.id === 'antigravity')?.plan || undefined;
+      this.accounts.noteAgyLimits(null, l, plan);
+    });
     // the sessions on Antigravity spend Google's quota of their login (T-252): the gate reads it through the registry —
     // one read for the main gauge, the second opinion and the sleep — while Antigravity is active on the board or runs a session
     this.agyLimits = new AgyLimits({
@@ -974,9 +1071,14 @@ export class App extends EventEmitter {
       new VoiceService({
         settingsFile: this.settingsFile,
         log: this.log,
-        // T-169: a lapsed or refused token of the `codex` engine — Codex renews its login itself and writes it into auth.json
+        codexFile: () => codexAuthFile({ ...process.env, ...this.accounts.envForSync('codex') }),
+        // T-169, T-418: a lapsed or refused token of the `codex` engine — active Codex account renews its own login
         codexRenew: async () => {
-          const r = await this.helpers.codex.request<{ authToken?: unknown }>('getAuthStatus', { includeToken: true, refreshToken: true }, CODEX_RENEW_TIMEOUT_MS);
+          const activeCodex = this.accounts.store.activeId('codex');
+          const srv = activeCodex && this.accounts.envForSync('codex', activeCodex).CODEX_HOME
+            ? this.accounts.codexServerFor(activeCodex)
+            : this.helpers.codex;
+          const r = await srv.request<{ authToken?: unknown }>('getAuthStatus', { includeToken: true, refreshToken: true }, CODEX_RENEW_TIMEOUT_MS);
           return typeof r?.authToken === 'string' && r.authToken ? r.authToken : null;
         },
       });
@@ -1038,7 +1140,20 @@ export class App extends EventEmitter {
       if (!s || !s.bridgeToken || !info || info.agent !== 'antigravity') return null;
       return { token: s.bridgeToken, provider: info.agy_provider ?? null, model: info.agy_model ?? null, effort: info.agy_effort ?? null };
     });
-    this.codexModels = opts.codexModels ?? new CodexModelsService({ log: this.log, version: packageVersion() });
+    this.codexModels =
+      opts.codexModels ??
+      new CodexModelsService({
+        log: this.log,
+        version: packageVersion(),
+        accountEnv: () => {
+          const id = this.accounts.store.activeId('codex') ?? '';
+          const ov = this.accounts.envForSync('codex');
+          return {
+            key: id,
+            ...(ov.CODEX_HOME ? { env: { ...process.env, ...ov }, extraArgs: ['-c', 'cli_auth_credentials_store="file"'] } : {}),
+          };
+        },
+      });
     this.agyModels = opts.agyModels ?? new AgyModelsService({ log: this.log });
     // T-363: push updated Antigravity model lists to every open board and keep HelperRegistry in sync
     this.agyModels.onUpdate((own, list) => {
@@ -1584,12 +1699,15 @@ export class App extends EventEmitter {
     this.publish(info);
   }
 
-  /** Active sessions and running subagents spending `agent`'s subscription limit across all projects (T-273). */
-  sleepLoad(agent: AgentKind): SleepLoad {
+  /** Active sessions and running subagents spending `agent`'s subscription limit across all projects (T-273, per-account T-418). */
+  sleepLoad(agent: AgentKind, accountId?: string | null): SleepLoad {
+    const activeId = this.accounts?.store.activeId(agent) ?? null;
+    const targetAcc = accountId ?? activeId;
     let sessions = 0;
     let subagents = 0;
     for (const s of this.sessions.liveEverywhere()) {
       if (agentOf(s) !== agent) continue;
+      if (targetAcc && s.account_id && s.account_id !== targetAcc) continue;
       if (agent === 'claude' && this.onProvider(s.session_id)) continue;
       if (agent === 'codex' && s.codex_provider) continue;
       if (agent === 'antigravity' && this.agyLimits.spends(s) === false) continue;
@@ -2509,8 +2627,9 @@ export class App extends EventEmitter {
     const agentSleeps = this.agentSleepState();
     const update = this.update.state();
     const build = this.build.state();
+    const accounts = this.accounts.snapshotSync(false);
     if (!this.root)
-      return { state: { repo: null, tasks: [], records: [], sessions, subagents, graph: { nodes: [], edges: [] }, recent, projects, session_order, linking: [], away, releases: [], helpers, limit_sleep, ...agentSleeps, update, merge_waits: [], merging: [], build }, tasks: [] };
+      return { state: { repo: null, tasks: [], records: [], sessions, subagents, graph: { nodes: [], edges: [] }, recent, projects, session_order, linking: [], away, releases: [], helpers, limit_sleep, ...agentSleeps, update, merge_waits: [], merging: [], build, accounts }, tasks: [] };
     const root = this.root;
     const heads = this.heads?.get() ?? { head: null, branch: null }; // read from .git once per state, no git process
     const now = Date.now();
@@ -2581,6 +2700,7 @@ export class App extends EventEmitter {
       overlaps: disk.overlaps,
       fixing: disk.fixing.filter((m) => Date.parse(m.until) > now),
       subagents,
+      accounts,
     };
     return { state: slim ? slimState(state) : state, tasks: disk.tasks };
   }
@@ -3687,7 +3807,12 @@ export class App extends EventEmitter {
   }
 
   private backgroundEnv(): NodeJS.ProcessEnv {
-    return { QED_HOME: path.dirname(this.settingsFile), ...(this.port > 0 ? { QED_BRIDGE: bridgeBase(this.port) } : {}) };
+    return {
+      QED_HOME: path.dirname(this.settingsFile),
+      ...(this.port > 0 ? { QED_BRIDGE: bridgeBase(this.port) } : {}),
+      ...this.accounts.envForSync('claude'),
+      ...this.accounts.envForSync('codex'),
+    };
   }
 
   /**
@@ -4401,11 +4526,18 @@ export class App extends EventEmitter {
     return info;
   }
 
-  /** `POST /hook/limits`: live Claude `rate_limits` from `statusLine` (`qed hook status`, T-273). */
+  /** `POST /hook/limits`: live Claude `rate_limits` from `statusLine` (`qed hook status`, T-273, per-account T-418). */
   ingestLiveLimits(ingest: LiveLimitsIngest): boolean {
     const own = ingest.qed_session && this.sessions.isOwned(ingest.qed_session) ? ingest.qed_session : ingest.session_id;
     const id = own ? this.sessions.resolve(own) : null;
     if (id && this.onProvider(id)) return false;
+    const info = id ? this.sessions.get(id) : undefined;
+    const accountId = info?.account_id ?? null;
+    const activeId = this.accounts.store.activeId('claude');
+    if (accountId && activeId && accountId !== activeId) {
+      return this.accounts.ingestClaudeLiveLimits(accountId, ingest.windows);
+    }
+    this.accounts.ingestClaudeLiveLimits(accountId, ingest.windows);
     return this.limits.ingestLive(ingest.windows);
   }
 
@@ -4457,7 +4589,10 @@ export class App extends EventEmitter {
 
   /** The «file» the chat of `info` follows: its driver's channel (a driven agent), else Claude Code's journal. */
   private chatFileOf(info: SessionInfo): string {
-    return this.agents.of(info)?.chatFile(info.session_id) ?? journalFile(info.cwd, info.session_id);
+    return (
+      this.agents.of(info)?.chatFile(info.session_id) ??
+      journalFile(info.cwd, info.session_id, { ...process.env, ...this.accounts.envForSync('claude', info.account_id) })
+    );
   }
 
   /**
@@ -4490,7 +4625,8 @@ export class App extends EventEmitter {
         const info = this.sessions.get(id);
         // a session that spends another quota of its agent works on (T-252: Antigravity on a model of another group)
         if (!sleep || (info && sleep.limits.spends?.(info) === false)) return null;
-        const gate = sleep.gate;
+        const gate = this.sleepGateFor(agent, info?.account_id);
+        if (!gate) return null;
         const h = gate.hold(id, respond);
         return h ? { drop: () => gate.drop(h) } : null;
       },
@@ -4893,7 +5029,17 @@ export class App extends EventEmitter {
       // the sleep at Codex's limit (T-232): a turn a session would start waits at its gate
       sleepHold: host.sleepHold,
       limitHit: () => this.codexLimits.hit(),
-      limitsUpdated: (params) => this.codexLimits.update(params),
+      limitsUpdated: (params, accountId) => {
+        this.accounts.ingestCodexLiveLimits(accountId, params);
+        const activeId = this.accounts.store.activeId('codex');
+        if (!accountId || !activeId || accountId === activeId) {
+          this.codexLimits.update(params);
+        }
+      },
+      accountEnv: (accountId) => {
+        const ov = this.accounts.envForSync('codex', accountId);
+        return ov.CODEX_HOME ? { ...process.env, ...ov } : process.env;
+      },
       onTurnEnded: (id, outcome) => {
         if (outcome.status === 'interrupted' || outcome.status === 'failed') this.cancelChatClose(id);
         this.subagents.onCodexTurnEnded(id, outcome);
@@ -5083,9 +5229,12 @@ export class App extends EventEmitter {
   sleepHold(header: string | undefined, respond: () => void): SleepHold | null {
     const id = header ? this.sessions.resolve(header) : null;
     const known = id && this.sessions.has(id) ? id : null;
+    const info = known ? this.sessions.get(known) : undefined;
     // a session on a model provider (T-134) spends no Claude login: the sleep at its limit does not hold it
-    if (known && this.sleep.current() && this.onProvider(known)) return null;
-    return this.sleep.hold(known, respond);
+    if (known && this.onProvider(known)) return null;
+    const gate = this.sleepGateFor('claude', info?.account_id);
+    if (!gate) return null;
+    return gate.hold(known, respond);
   }
 
   /** The session runs on a profile with a model provider (T-134). */
@@ -6461,7 +6610,7 @@ export class App extends EventEmitter {
     ];
     const allowedCodexGeneratedImageDirs =
       opts?.allowCodexGeneratedImages && info && agentOf(info) === 'codex'
-        ? codexGeneratedImageDirs()
+        ? codexGeneratedImageDirs(os.homedir(), { ...process.env, ...this.accounts.envForSync('codex', info.account_id) })
         : [];
     return {
       cwd,
@@ -7568,6 +7717,8 @@ export class App extends EventEmitter {
     this.runner.shutdown?.();
     this.agyLimits.dispose();
     this.helpers.dispose();
+    await this.accounts.dispose();
+    this.accountSleeps.clear();
     this.codexModels.dispose();
     this.providers.shutdown();
     this.voice.local.close();

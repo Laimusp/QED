@@ -7,6 +7,11 @@ import { useSyncExternalStore } from 'react';
 import { setStartAtTimeZoneReader } from '@shared/startat';
 import { END_REASON_CHAT_CLOSED, END_REASON_TASK_CLOSED, isIdleAsleep } from '@shared/api';
 import type {
+  AccountLoginView,
+  AccountsResponse,
+  AccountView,
+  AgentAccountsGroup,
+  AgentKind,
   AiSetup,
   AppState,
   AwaySession,
@@ -175,6 +180,8 @@ export interface UiState {
   update: UpdateState | null;
   /** limits of the connected models (GET /api/helpers/limits, WS `helper-limits`); null until the first answer */
   helperLimits: HelperLimitsResponse | null;
+  /** official harness accounts across Claude Code, Codex and Antigravity (`AppState.accounts`, WS `accounts` / `account-login`; T-418) */
+  accounts: AccountsResponse | null;
   /** the server could not be asked for them (it is down): the gauge and the card mark the numbers as old */
   helperLimitsDown: boolean;
   /** Date.now() of the last fresh limits of the models (an answer or a WS push): the poll asks only when older */
@@ -410,6 +417,7 @@ function initial(): UiState {
     agyLimitSleepSeen: null,
     update: null,
     helperLimits: null,
+    accounts: null,
     helperLimitsDown: false,
     helperLimitsAt: 0,
     linkErrors: new Map(),
@@ -948,6 +956,7 @@ export function applyState(app: AppState): void {
       // a server older than T-094 sends none: no pictures
       images: shareMap(s.images, new Map((Array.isArray(app.images) ? app.images : []).filter((x) => x.files.length).map((x) => [x.task, x.files]))),
       helpers: share(s.helpers, Array.isArray(app.helpers) ? app.helpers : null),
+      accounts: share(s.accounts, app.accounts ?? s.accounts),
       // a server older than T-101 sends none: no sleep
       limitSleep: share(s.limitSleep, app.limit_sleep ?? null),
       // a server older than T-232 sends none: Codex's sessions do not sleep
@@ -1207,6 +1216,12 @@ export function applyServer(msg: ServerMessage): void {
       return;
     case 'helpers':
       setState({ helpers: msg.helpers });
+      return;
+    case 'accounts':
+      setState({ accounts: msg.accounts });
+      return;
+    case 'account-login':
+      setAccountLogin(msg.agent, msg.login);
       return;
     case 'helper-limits':
       setHelperLimits(msg.limits);
@@ -1834,6 +1849,76 @@ export function setSettingsOpen(settingsOpen: boolean): void {
 /** The theme of the settings window (T-188): a row of its column or of the phone's list; null — the phone's list. */
 export function setSettingsTheme(settingsTheme: string | null): void {
   setState((s) => (s.settingsTheme === settingsTheme ? {} : { settingsTheme }));
+}
+
+/** Opens the settings window directly on the chosen theme (e.g. from the header limits card → «Настроить аккаунты»). */
+export function openSettingsTheme(theme: string): void {
+  setState({ settingsOpen: true, settingsTheme: theme });
+}
+
+export function setAccounts(accounts: AccountsResponse | null): void {
+  setState({ accounts });
+}
+
+export function upsertAccountGroup(group: AgentAccountsGroup): void {
+  setState((s) => {
+    if (!s.accounts) return {};
+    return {
+      accounts: {
+        ...s.accounts,
+        agents: {
+          ...s.accounts.agents,
+          [group.agent]: group,
+        },
+      },
+    };
+  });
+}
+
+export function upsertAccountView(account: AccountView): void {
+  setState((s) => {
+    const cur = s.accounts?.agents[account.agent];
+    if (!s.accounts || !cur) return {};
+    const i = cur.accounts.findIndex((a) => a.id === account.id);
+    const list = i < 0 ? [...cur.accounts, account] : cur.accounts.map((a, idx) => (idx === i ? account : a));
+    return {
+      accounts: {
+        ...s.accounts,
+        agents: {
+          ...s.accounts.agents,
+          [account.agent]: { ...cur, accounts: list },
+        },
+      },
+    };
+  });
+}
+
+export function setAccountLogin(agent: AgentKind, login: AccountLoginView | null): void {
+  setState((s) => {
+    const cur = s.accounts?.agents[agent];
+    if (!s.accounts || !cur) return {};
+    return {
+      accounts: {
+        ...s.accounts,
+        agents: {
+          ...s.accounts.agents,
+          [agent]: {
+            ...cur,
+            login,
+            ...(agent === 'antigravity'
+              ? {
+                  busy_agy_auth:
+                    !!login &&
+                    (login.method === 'google_code' || login.method === 'google_browser') &&
+                    login.phase !== 'done' &&
+                    login.phase !== 'error',
+                }
+              : {}),
+          },
+        },
+      },
+    };
+  });
 }
 
 /** Opens the edit window for a task (the «…» menus) or closes it (null). */

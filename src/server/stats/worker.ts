@@ -11,6 +11,7 @@ import { openStatsDb } from './schema.js';
 
 export type WorkerRequest =
   | { id: number; op: 'init'; dbPath: string; paths: StatsPaths }
+  | { id: number; op: 'updatePaths'; paths: StatsPaths }
   | { id: number; op: 'index'; timeZone?: string }
   | { id: number; op: 'summary'; timeZone?: string }
   | { id: number; op: 'stats'; period: StatsPeriod; harness: StatsHarnessFilter; timeZone?: string }
@@ -94,6 +95,12 @@ function handleMessage(req: WorkerRequest): void {
     } catch (e) {
       writeMsg({ id: req.id, ok: false, error: (e as Error).message });
     }
+    return;
+  }
+
+  if (req.op === 'updatePaths') {
+    paths = req.paths;
+    writeMsg({ id: req.id, ok: true });
     return;
   }
 
