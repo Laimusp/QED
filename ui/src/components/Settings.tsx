@@ -82,6 +82,8 @@ import {
   IcClose,
   IcDevices,
   IcGlobe,
+  IcHarness,
+  IcLink,
   IcMic,
   IcModels,
   IcPalette,
@@ -573,6 +575,9 @@ function AgentModelSummaries() {
               aria-expanded={isOpen}
               onClick={(e) => toggle(id, e.currentTarget)}
             >
+              <span className={`harness-mark${id === 'link' ? ' harness-mark-muted' : ''}`}>
+                {id === 'link' ? <IcLink size={16} /> : <IcHarness agent={id} size={20} />}
+              </span>
               <span className="set-text set-label">{SUMMARY_TITLE[id]}</span>
               <span className="summary-values">
                 <span>{sum.model}</span>
@@ -613,10 +618,11 @@ export interface AgentRowProps {
 export function AgentRow({ value, problem, onChange }: AgentRowProps) {
   return (
     <SettingRow label="Основной агент" rowKey="mainAgent" hint={problem ? <span className="set-err">{problem}</span> : undefined}>
-      <div className="seg" role="radiogroup" aria-label="Основной агент">
+      <div className="seg seg-agents" role="radiogroup" aria-label="Основной агент">
         {AGENT_KINDS.map((a) => (
           <button key={a} role="radio" aria-checked={value === a} className={value === a ? 'on' : ''} disabled={value === null} onClick={() => onChange(a)}>
-            {AGENT_LABEL[a]}
+            <IcHarness agent={a} size={14} />
+            <span>{AGENT_LABEL[a]}</span>
           </button>
         ))}
       </div>
@@ -710,10 +716,11 @@ export function HeaderLimitsRow({ dynamic, agent, problem, onDynamic, onAgent }:
       </SettingRow>
       {dynamic === false && (
         <SettingRow label="Агент в шапке" rowKey="limitsAgent">
-          <div className="seg" role="radiogroup" aria-label="Агент в шапке">
+          <div className="seg seg-agents" role="radiogroup" aria-label="Агент в шапке">
             {AGENT_KINDS.map((a) => (
               <button key={a} role="radio" aria-checked={agent === a} className={agent === a ? 'on' : ''} onClick={() => onAgent(a)}>
-                {AGENT_LABEL[a]}
+                <IcHarness agent={a} size={14} />
+                <span>{AGENT_LABEL[a]}</span>
               </button>
             ))}
           </div>

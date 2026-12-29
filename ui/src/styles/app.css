@@ -1564,12 +1564,42 @@ body.proj-drag * {
 .lim-none {
   color: var(--fg-1);
 }
-/* whose limits, when the main agent is not Claude (T-241, ui/design/main-agent.md §«Лимиты»): «Codex» before the
-   windows, quiet as a label — the numbers stay the signal */
+/* whose limits (T-241 → T-416): 16 px brand mark before the windows; full name stays in tooltip and card */
 .lim-who {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  margin-right: -8px; /* 16 − 8 = 8 to the first window: the mark belongs to the block */
+}
+.limits-btn > .st-err,
+.limits-btn > .st-warn {
+  margin-right: -8px;
+}
+/* reusable 30×30 monogram plate for harness icons in Settings rows (T-416, matches Accounts/Review rhythm) */
+.harness-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: var(--r-md);
+  background: var(--fill-1);
   color: var(--fg-1);
-  font-weight: 500;
-  margin-right: -8px; /* 16 − 8 = 8 to the first window: the name belongs to the block */
+}
+.harness-mark-muted {
+  color: var(--fg-2);
+}
+.seg-agents button {
+  gap: 6px;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+.prof-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 /* the reset time is text, not a status: the colour stays on the bar and the number */
 .lim .until {
@@ -1655,11 +1685,19 @@ body.proj-drag * {
   flex: none;
 }
 .lc-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   font-weight: 600;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.lc-title > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .lc-body {
   flex: 1 1 auto;
@@ -4842,6 +4880,7 @@ body.card-drag.card-drag-no * {
 }
 .set-row.summary .summary-values > span {
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4915,16 +4954,19 @@ body.card-drag.card-drag-no * {
   pointer-events: none;
   z-index: 10;
 }
-/* align launch-agent dropdowns with «Основной агент» segment on wide desktop modals (T-385) */
+/* align launch-agent dropdowns with «Основной агент» / «Агент в шапке» segments on wide desktop modals (T-385, T-416) */
 @container (min-width: 860px) {
+  .set-row:is([data-row='mainAgent'], [data-row='task_agent'], [data-row='analysis_agent'], [data-row='project_chat_agent'], [data-row='loose_chat_agent'], [data-row='limitsAgent']) .set-text {
+    flex-basis: 140px;
+  }
   .set-row:is([data-row='task_agent'], [data-row='analysis_agent'], [data-row='project_chat_agent'], [data-row='loose_chat_agent']) .select,
-  .set-row[data-row='mainAgent'] .seg {
-    width: 276px;
+  .set-row:is([data-row='mainAgent'], [data-row='limitsAgent']) .seg {
+    width: 332px;
   }
   .set-row:is([data-row='task_agent'], [data-row='analysis_agent'], [data-row='project_chat_agent'], [data-row='loose_chat_agent']) .select select {
     width: 100%;
   }
-  .set-row[data-row='mainAgent'] .seg button {
+  .set-row:is([data-row='mainAgent'], [data-row='limitsAgent']) .seg button {
     flex-grow: 1;
   }
 }
@@ -6058,6 +6100,7 @@ body.card-drag.card-drag-no * {
 }
 .rv-values > span,
 .rv-values small {
+  max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -6218,12 +6261,16 @@ body.card-drag.card-drag-no * {
 }
 .hl-model-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   padding-bottom: 10px;
 }
 .hl-model-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
   font-weight: 600;
 }
 .hl-model-when {
@@ -6456,6 +6503,14 @@ body.card-drag.card-drag-no * {
   display: flex;
   flex-direction: column;
 }
+.rv-item-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.rv-item.blocked .ic-harness {
+  opacity: 0.55;
+}
 .rv-item-text small {
   margin-top: 2px;
   color: var(--fg-1);
@@ -6676,6 +6731,9 @@ body.card-drag.card-drag-no * {
   justify-content: center;
   padding-inline: 8px;
 }
+.lc-cfg-agents-seg button {
+  flex: 1 1 auto;
+}
 .lc-cfg-bar {
   display: flex;
   justify-content: flex-end;
@@ -6705,6 +6763,9 @@ body.card-drag.card-drag-no * {
 }
 .lc-cfg-agent.is-off .hl-model-title {
   color: var(--fg-2);
+}
+.lc-cfg-agent.is-off .ic-harness {
+  opacity: 0.55;
 }
 .lc-cfg-off-note {
   font-size: var(--fs-13);

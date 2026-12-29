@@ -6,7 +6,7 @@
  */
 import { AGENT_KINDS, isAgentKind, type AgentKind } from '@shared/api';
 import { AGENT_LABEL } from '@shared/labels';
-import { IcPin } from '../icons2';
+import { IcHarness, IcPin } from '../icons2';
 import { headerLimitAgent, mainAgentOf } from '../lib/agent';
 import { helperTitle } from '../lib/helpers';
 import {
@@ -127,7 +127,7 @@ export function LimitsCustomizeView({
             ))}
           </div>
           {dynamic === false && (
-            <div className="seg lc-cfg-seg lc-cfg-agents-seg" role="radiogroup" aria-label="Агент в шапке">
+            <div className="seg seg-agents lc-cfg-seg lc-cfg-agents-seg" role="radiogroup" aria-label="Агент в шапке">
               {AGENT_KINDS.map((a) => (
                 <button
                   key={a}
@@ -138,7 +138,8 @@ export function LimitsCustomizeView({
                   disabled={headerModeDisabled}
                   onClick={() => onFixedAgent?.(a)}
                 >
-                  {AGENT_LABEL[a]}
+                  <IcHarness agent={a} size={14} />
+                  <span>{AGENT_LABEL[a]}</span>
                 </button>
               ))}
             </div>
@@ -173,7 +174,10 @@ export function LimitsCustomizeView({
             >
               <div className="hl-model-head lc-cfg-agent-head">
                 <div className="lc-cfg-agent-info">
-                  <span className="hl-model-title">{title}</span>
+                  <span className="hl-model-title">
+                    <IcHarness agent={entry.agent} size={16} />
+                    <span>{title}</span>
+                  </span>
                   {!entry.visible && <span className="lc-cfg-off-note">скрыт</span>}
                 </div>
                 <LimitsSwitch

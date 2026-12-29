@@ -242,14 +242,15 @@ describe('limits: a session stopped on the limit (T-100)', () => {
     expect(renderToStaticMarkup(createElement(LimitsMiniView, { limits: { ...base, problem: 'offline' }, down: false, now: NOW }))).not.toMatch(/class="ic st-(err|warn)"/);
   });
 
-  it('T-241: a main Codex — the block says whose numbers, the card its title and the problem in its words', () => {
+  it('T-241 / T-416: a main Codex — the block shows its brand icon, tooltip/card keep full title and problem in its words', () => {
     const block = renderToStaticMarkup(createElement(LimitsView, { limits: base, down: false, now: NOW, who: 'Codex', title: 'Лимиты Codex · Plus', open: true, problemText: 'просят спрашивать реже — повторю позже сам' }));
-    expect(block).toContain('<span class="lim-who">Codex</span>');
+    expect(block).toMatch(/<span class="lim-who" data-agent="codex"><svg[^>]*class="ic ic-harness ic-harness-codex"/);
+    expect(block).not.toContain('<span class="lim-who">Codex</span>');
     expect(block).toContain('title="Лимиты Codex, израсходовано:');
     expect(block).toContain('aria-label="Лимиты Codex"');
-    expect(block).toContain('<span class="lc-title">Лимиты Codex · Plus</span>');
+    expect(block).toMatch(/<span class="lc-title"><svg[^>]*ic-harness-codex[\s\S]*?<\/svg><span>Лимиты Codex · Plus<\/span><\/span>/);
     expect(block).toContain('просят спрашивать реже — повторю позже сам');
-    expect(renderToStaticMarkup(createElement(LimitsView, { limits: base, down: false, now: NOW }))).toContain('<span class="lim-who">Claude</span>');
+    expect(renderToStaticMarkup(createElement(LimitsView, { limits: base, down: false, now: NOW }))).toMatch(/<span class="lim-who" data-agent="claude"><svg[^>]*class="ic ic-harness ic-harness-claude"/);
   });
 
   it('T-261: Antigravity grouped windows — compact block picks lead windows plus any low ones, card shows full group labels', () => {
@@ -274,10 +275,10 @@ describe('limits: a session stopped on the limit (T-100)', () => {
         open: true,
       }),
     );
-    expect(block).toContain('<span class="lim-who">Antigravity</span>');
+    expect(block).toMatch(/<span class="lim-who" data-agent="antigravity"><svg[^>]*class="ic ic-harness ic-harness-antigravity"/);
     expect(block).toContain('Gemini 5 ч');
     expect(block).toContain('Claude и GPT 5 ч');
-    expect(block).toContain('<span class="lc-title">Лимиты Antigravity · Google AI Pro</span>');
+    expect(block).toMatch(/<span class="lc-title"><svg[^>]*ic-harness-antigravity[\s\S]*?<\/svg><span>Лимиты Antigravity · Google AI Pro<\/span><\/span>/);
     expect(block).toContain('Claude и GPT · неделя');
   });
 
@@ -304,9 +305,9 @@ describe('limits: a session stopped on the limit (T-100)', () => {
     // no mixed .lc-row: all three models share the exact same .hl-model + .hl-win section markup
     expect(combined).not.toContain('class="lc-row');
     expect(combined.match(/<section class="hl-model/g)).toHaveLength(3);
-    expect(combined).toContain('<span class="hl-model-title">Claude · Max</span>');
-    expect(combined).toContain('<span class="hl-model-title">Codex · Plus</span>');
-    expect(combined).toContain('<span class="hl-model-title">Antigravity · Pro</span>');
+    expect(combined).toMatch(/<span class="hl-model-title"><svg[^>]*ic-harness-claude[\s\S]*?<\/svg><span>Claude · Max<\/span><\/span>/);
+    expect(combined).toMatch(/<span class="hl-model-title"><svg[^>]*ic-harness-codex[\s\S]*?<\/svg><span>Codex · Plus<\/span><\/span>/);
+    expect(combined).toMatch(/<span class="hl-model-title"><svg[^>]*ic-harness-antigravity[\s\S]*?<\/svg><span>Antigravity · Pro<\/span><\/span>/);
     // stale leading model gets `.hl-model.stale` while fresh other models stay `.hl-model` (and sleep threshold renders inside its section)
     const staleCombined = renderToStaticMarkup(
       createElement(LimitsMiniView, {
@@ -324,7 +325,7 @@ describe('limits: a session stopped on the limit (T-100)', () => {
     expect(staleCombined).toContain('class="lc-threshold active"');
     // single-agent card without other models stays flat (no grouped wrapper)
     const single = renderToStaticMarkup(createElement(LimitsMiniView, { limits: base, down: false, now: NOW, open: true }));
-    expect(single).toContain('<span class="lc-title">Лимиты Claude</span>');
+    expect(single).toMatch(/<span class="lc-title"><svg[^>]*ic-harness-claude[\s\S]*?<\/svg><span>Лимиты Claude<\/span><\/span>/);
     expect(single).toContain('class="lc-row');
     expect(single).not.toContain('hl-model');
   });
@@ -515,6 +516,12 @@ describe('T-364: canonical keys, visibility filtering, header pinning and agent 
     );
     expect(blockHtml).toContain('Gemini неделя');
     expect(blockHtml).not.toContain('Claude и GPT 5 ч');
+    // T-416: header shows 16 px colored Antigravity icon instead of text word; full name stays in aria-label, title and card
+    expect(blockHtml).toMatch(/<span class="lim-who" data-agent="antigravity"><svg[^>]*width="16"[^>]*class="ic ic-harness ic-harness-antigravity"/);
+    expect(blockHtml).not.toMatch(/<span class="lim-who"[^>]*>Antigravity<\/span>/);
+    expect(blockHtml).toContain('aria-label="Лимиты Antigravity"');
+    expect(blockHtml).toContain('title="Лимиты Antigravity, израсходовано:');
+    expect(blockHtml).toMatch(/<span class="lc-title"><svg[^>]*class="ic ic-harness ic-harness-antigravity"[^>]*>[\s\S]*?<\/svg><span>Лимиты Antigravity<\/span><\/span>/);
     expect(blockHtml).toContain('style="max-height:540px"');
     expect(blockHtml).toContain('class="lc-head"');
     expect(blockHtml).toContain('class="lc-body"');

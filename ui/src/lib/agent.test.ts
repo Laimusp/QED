@@ -172,7 +172,9 @@ describe('T-261: dynamic and fixed header limit agent', () => {
 
     const offHtml = renderToStaticMarkup(createElement(HeaderLimitsRow, { dynamic: false, agent: 'claude', problem: null, onDynamic: noop, onAgent: noop }));
     expect(offHtml).toContain('Агент в шапке');
-    expect(offHtml).toMatch(/aria-checked="true" class="on"[^>]*>Claude Code</);
+    expect(offHtml).toMatch(/aria-checked="true" class="on"[^>]*><svg[^>]*ic-harness-claude[\s\S]*?<\/svg><span>Claude Code<\/span></);
+    expect(offHtml).toContain('ic-harness-codex');
+    expect(offHtml).toContain('ic-harness-antigravity');
     expect(offHtml).toContain('Codex');
     expect(offHtml).toContain('Antigravity');
     expect(claimsDone(offHtml)).toBe(false);

@@ -51,6 +51,10 @@ describe('Settings → «Ревью» (HelperRows, T-395)', () => {
     // Order: Codex → Antigravity → Claude Code
     expect(pc.indexOf('>Codex<')).toBeLessThan(pc.indexOf('>Antigravity<'));
     expect(pc.indexOf('>Antigravity<')).toBeLessThan(pc.indexOf('>Claude Code<'));
+    // T-416: colored harness icons in Settings → «Ревью» rows
+    expect(pc).toContain('ic-harness-codex');
+    expect(pc).toContain('ic-harness-antigravity');
+    expect(pc).toContain('ic-harness-claude');
     // Codex enabled switch is on; Antigravity (off + no-login) & Claude (missing) switches are disabled
     expect(pc).toMatch(/aria-checked="true" aria-label="Codex по умолчанию для ревью"/);
     expect(pc).toMatch(/aria-checked="false" aria-label="Antigravity по умолчанию для ревью"[^>]*disabled=""/);
@@ -130,9 +134,12 @@ describe('Task panel «Ревью» split button & popover (ReviewButton, T-395)
     expect(out).toContain('class="rv-choose"');
     expect(out).toContain('Ревью');
     expect(out).toContain('aria-label="Выбрать модели для ревью"');
-    // Popover dialog with 3 checkboxes and «Начать ревью»
+    // Popover dialog with 3 checkboxes, harness icons and «Начать ревью»
     expect(out).toContain('class="rv-pop"');
     expect((out.match(/type="checkbox"/g) ?? []).length).toBe(3);
+    expect(out).toContain('ic-harness-codex');
+    expect(out).toContain('ic-harness-antigravity');
+    expect(out).toContain('ic-harness-claude');
     expect(out).toContain('Начать ревью');
     // Unavailable claude checkbox is disabled and shows reason
     expect(out).toContain('Нужен вход');

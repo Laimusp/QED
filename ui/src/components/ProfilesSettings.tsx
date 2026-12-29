@@ -14,12 +14,13 @@ import {
   PROFILE_PROMPT_MAX,
   PROFILE_PROMPT_MODES,
   PROFILE_SEND_MODES,
+  profileAgent,
   profileLayoutSwitch,
   profilePromptMode,
   profileSendMode,
 } from '@shared/api';
 import { AGENT_LABEL, PROFILE_PROMPT_MODE_LABEL, PROFILE_SEND_MODE_LABEL, plural, profileLevelLabel } from '@shared/labels';
-import { IcChevronDown } from '../icons2';
+import { IcChevronDown, IcHarness } from '../icons2';
 import { countInvisible } from '../lib/invisible';
 import { carriesFiles, readPromptFile, type PromptFileWay } from '../lib/promptfile';
 import { choiceAgent, choiceValue, keepLevel, parseChoice, profileHintWords, profileLevels, profileModel, profileModelGroups, type ModelChoice } from '../lib/providers';
@@ -443,8 +444,18 @@ function ProfileRow({
   agyModels: readonly AgyModel[];
   onEdit: () => void;
 }) {
+  const agent = profileAgent(p);
   return (
-    <SettingRow label={p.name} rowKey={`profile:${p.id}`} hint={profileHint(p, models, providers, codexModels, agyModels)}>
+    <SettingRow
+      label={
+        <span className="prof-label">
+          <IcHarness agent={agent} size={16} />
+          <span>{p.name}</span>
+        </span>
+      }
+      rowKey={`profile:${p.id}`}
+      hint={profileHint(p, models, providers, codexModels, agyModels)}
+    >
       <button type="button" className="btn" onClick={onEdit}>
         Изменить
       </button>

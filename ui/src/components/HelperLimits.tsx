@@ -7,7 +7,7 @@
  */
 import { useEffect, useRef, useState, type ReactNode, type Ref } from 'react';
 import type { AgentKind, HelperId, HelperInfo, HelperLimits, HelperLimitsResponse } from '@shared/api';
-import { IcArrowLeft, IcGauge, IcRetry, IcSettings } from '../icons2';
+import { IcArrowLeft, IcGauge, IcHarness, IcRetry, IcSettings } from '../icons2';
 import { refreshHelperLimits } from '../helpers';
 import { wantedLimitAgents } from '../lib/agent';
 import {
@@ -52,7 +52,10 @@ export function HelperLimitsSections({ list, plans, down, now }: HelperLimitsSec
         return (
           <section className={`hl-model${stale ? ' stale' : ''}`} key={l.id} aria-label={helperTitle(l.id, plans.get(l.id))}>
             <div className="hl-model-head">
-              <span className="hl-model-title">{helperTitle(l.id, plans.get(l.id))}</span>
+              <span className="hl-model-title">
+                <IcHarness agent={l.id} size={16} />
+                <span>{helperTitle(l.id, plans.get(l.id))}</span>
+              </span>
               {updated && <span className="hl-model-when">{updated}</span>}
             </div>
             {problem && <div className="lc-problem">{problem}</div>}

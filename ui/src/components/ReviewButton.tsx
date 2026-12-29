@@ -11,7 +11,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Keyboar
 import { HELPER_IDS, type HelperId, type HelperInfo, type SessionReviewState } from '@shared/api';
 import { REVIEW_LABEL } from '@shared/labels';
 import { loadHelpers } from '../helpers';
-import { IcChevronDown, IcClose, IcReview, IcStop } from '../icons2';
+import { IcChevronDown, IcClose, IcHarness, IcReview, IcStop } from '../icons2';
 import {
   REVIEW_AGENT_LABEL,
   canQuickReview,
@@ -312,7 +312,10 @@ export function ReviewButton({ analysis, who, live, review, disabled = false, on
                   onChange={(e) => togglePick(h.id, e.currentTarget.checked)}
                 />
                 <span className="rv-item-text">
-                  <span className="rv-item-name">{REVIEW_AGENT_LABEL[h.id]}</span>
+                  <span className="rv-item-name">
+                    <IcHarness agent={h.id} size={16} />
+                    <span>{REVIEW_AGENT_LABEL[h.id]}</span>
+                  </span>
                   <small className={blocked ? 'rv-warn' : undefined}>{blocked ? issue : sub}</small>
                 </span>
               </label>

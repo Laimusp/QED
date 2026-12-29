@@ -99,8 +99,8 @@ describe('settings: «Основной агент» and the list «Codex»', () 
     const h = html(createElement(AgentRow, { value: 'codex', problem: null, onChange: noop }));
     expect(words(h)).toEqual(['Основной агент', 'Claude Code', 'Codex', 'Antigravity']);
     expect(h).not.toContain('set-hint');
-    expect(h).toMatch(/aria-checked="true" class="on"[^>]*>Codex</);
-    expect(h).toMatch(/aria-checked="false" class=""[^>]*>Claude Code</);
+    expect(h).toMatch(/aria-checked="true" class="on"[^>]*><svg[^>]*ic-harness-codex[\s\S]*?<\/svg><span>Codex<\/span></);
+    expect(h).toMatch(/aria-checked="false" class=""[^>]*><svg[^>]*ic-harness-claude[\s\S]*?<\/svg><span>Claude Code<\/span></);
   });
 
   it('a server from before Codex: one line instead of the hint, the segment off', () => {
@@ -427,7 +427,7 @@ describe('T-243 / T-385: the settings by the main agent', () => {
   it('T-249: «Основной агент» offers the three agents', () => {
     const h = html(createElement(AgentRow, { value: 'antigravity', problem: null, onChange: noop }));
     expect(words(h).slice(1, 4)).toEqual(['Claude Code', 'Codex', 'Antigravity']);
-    expect(h).toMatch(/aria-checked="true" class="on"[^>]*>Antigravity</);
+    expect(h).toMatch(/aria-checked="true" class="on"[^>]*><svg[^>]*ic-harness-antigravity[\s\S]*?<\/svg><span>Antigravity<\/span></);
   });
 
   const OPUS: ModelsResponse = { models: [{ value: 'opus', name: 'Opus 5.5', resolved: 'claude-opus-5-5', efforts: ['low', 'medium', 'high'] }], fetched_at: null };

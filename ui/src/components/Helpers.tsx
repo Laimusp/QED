@@ -42,7 +42,7 @@ import {
 } from '../lib/helpers';
 import { PHONE_QUERY } from '../lib/mobile';
 import { cancelCodexLogin, codexLogin, connectHelper, loadHelpers, setHelperEffort, setHelperEnabled, setHelperModel } from '../helpers';
-import { IcChevronDown, IcChevronRight } from '../icons2';
+import { IcChevronDown, IcChevronRight, IcHarness } from '../icons2';
 import { clock } from '../lib/time';
 import { isDevice, useAccess } from '../remote/access';
 import { loadAgyModels, loadCodexModels, loadModels } from '../settings';
@@ -392,6 +392,9 @@ function ReviewAgentRow({
           aria-controls={foldId}
           onClick={onToggleOpen}
         >
+          <span className="harness-mark">
+            <IcHarness agent={h.id} size={20} />
+          </span>
           <span className="rv-name-col">
             <span className="rv-name">{label}</span>
             {issue ? <small className="rv-warn">{issue}</small> : checking ? <small>Проверяю вход…</small> : null}

@@ -1439,12 +1439,18 @@
   .modal.settings .set-section > .section-label {
     padding-inline: 12px;
   }
+  .modal.settings .set-row.summary .set-text {
+    flex: 0 1 auto;
+  }
   .modal.settings .set-row.summary[aria-expanded='false'] .summary-values {
     display: flex;
     flex-direction: column;
     align-items: flex-end;
     gap: 2px;
-    width: 54%;
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    overflow: hidden;
   }
   .modal:is(.settings, .edit-task, .term-text) .modal-foot {
     flex-wrap: wrap;
@@ -1483,6 +1489,19 @@
   .topbar > .btn.icon,
   .topbar > .limits-mini > .btn.icon {
     width: var(--ctl-sm);
+  }
+  /* on ultra-narrow screens (≤ 380 px), keep 3-agent segmented choices single-line without overflow (T-416) */
+  .seg.seg-agents button {
+    padding: 0 8px;
+    gap: 4px;
+    font-size: var(--fs-13);
+  }
+  .seg.seg-agents .ic-harness {
+    display: none;
+  }
+  .harness-mark {
+    width: 28px;
+    height: 28px;
   }
 }
 
@@ -1539,12 +1558,22 @@
     gap: 8px;
     min-height: 64px;
   }
+  .rv-name-col {
+    flex: 0 1 auto;
+    overflow-wrap: normal;
+  }
+  .rv-name {
+    white-space: nowrap;
+  }
   .rv-values {
     display: flex;
     flex-direction: column;
     align-items: flex-end;
     gap: 2px;
-    width: 52%;
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    overflow: hidden;
     font-size: var(--fs-13);
   }
   .rv-agent.open .rv-values {

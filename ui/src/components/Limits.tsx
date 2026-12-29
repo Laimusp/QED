@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode, type Ref } from 'react';
 import { AGENT_KINDS, LIMIT_SLEEP_AT, type AgentKind, type LimitSleep, type LimitWindow, type LimitsResponse } from '@shared/api';
 import { HELPER_LABEL, LIMITS_PROBLEM_LABEL } from '@shared/labels';
-import { IcArrowLeft, IcGauge, IcRetry, IcSettings, IcStale, IcStats } from '../icons2';
+import { IcArrowLeft, IcGauge, IcHarness, IcRetry, IcSettings, IcStale, IcStats } from '../icons2';
 import { refreshHelperLimits } from '../helpers';
 import { refreshLimits } from '../limits';
 import { effectiveHeaderLimitAgent, headerLimitAgent, wantedLimitAgents } from '../lib/agent';
@@ -102,8 +102,10 @@ function tooltip(
   return lines.join('\n');
 }
 
-/** Whose limits a block shows (T-241): the board's main agent — Claude's subscription, or Codex's login. */
+/** Whose limits a block shows (T-241): the board's main agent — Claude's subscription, Codex's login, or Antigravity. */
 export interface LimitsWho {
+  /** leading agent key for the brand mark and header pin selection (T-364, T-416) */
+  agent?: AgentKind;
   /** «Claude», «Codex» — in «Лимиты Codex» and the reset lines; absent — Claude */
   who?: string;
   /** «Лимиты Codex · Plus» — the head of the card with the plan; absent — the name alone */
@@ -112,6 +114,15 @@ export interface LimitsWho {
   modelTitle?: string;
   /** why the numbers are old in the words of their source (a model's own problems); absent — Claude's (`limitsProblemText`) */
   problemText?: string;
+}
+
+/** Resolves the harness brand mark from explicit `agent` or fallback display name `who` (for showcase/tests). */
+function harnessOf(agent: AgentKind | undefined, who: string): AgentKind {
+  if (agent) return agent;
+  const low = who.toLowerCase();
+  if (low.includes('codex')) return 'codex';
+  if (low.includes('antigravity')) return 'antigravity';
+  return 'claude';
 }
 
 export interface LimitsCardProps extends LimitsWho {
@@ -190,6 +201,7 @@ export function LimitsCard({
   sleep,
   onWake,
   otherSleeps = [],
+  agent,
   who = CLAUDE_WHO,
   title,
   modelTitle,
@@ -207,6 +219,7 @@ export function LimitsCard({
   useEffect(() => {
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
   }, [customizing]);
+  const harness = harnessOf(agent, who);
   const updated = updatedText(limits.fetched_at, now);
   const problem = problemText ?? limitsProblemText(limits, down, now);
   const stale = limitsStale(limits, down, now);
@@ -253,7 +266,18 @@ export function LimitsCard({
       style={maxHeight ? { maxHeight } : undefined}
     >
       <div className="lc-head">
-        <span className="lc-title">{customizing ? 'Настройка лимитов' : head}</span>
+        <span className="lc-title">
+          {!customizing && !allHidden && !grouped ? (
+            <>
+              <IcHarness agent={harness} size={16} />
+              <span>{head}</span>
+            </>
+          ) : customizing ? (
+            'Настройка лимитов'
+          ) : (
+            head
+          )}
+        </span>
         {customizing ? (
           onBack && (
             <button type="button" className="btn ghost sm lc-back" onClick={onBack} title="Вернуться к лимитам">
@@ -326,7 +350,10 @@ export function LimitsCard({
               <div className="hl-sections">
                 <section className={`hl-model${stale ? ' stale' : ''}`} aria-label={sectionTitle}>
                   <div className="hl-model-head">
-                    <span className="hl-model-title">{sectionTitle}</span>
+                    <span className="hl-model-title">
+                      <IcHarness agent={harness} size={16} />
+                      <span>{sectionTitle}</span>
+                    </span>
                     {updated && <span className="hl-model-when">{updated}</span>}
                   </div>
                   {thresholdEl}
@@ -362,8 +389,6 @@ export interface LimitsViewProps extends LimitsWho {
   limits: LimitsResponse;
   down: boolean;
   now: number;
-  /** leading agent key for header pin selection (T-364) */
-  agent?: AgentKind;
   visibility?: LimitsVisibility;
   /** total windows before visibility filtering, to distinguish «окна скрыты» from «нет данных» */
   allWindowsCount?: number;
@@ -412,6 +437,7 @@ export function LimitsView({
   onBack,
   customizeBody,
 }: LimitsViewProps) {
+  const harness = harnessOf(agent, who);
   const shown =
     agent && visibility
       ? headerCompactWindows(agent, limits.windows, visibility, now, limits.fetched_at)
@@ -429,7 +455,9 @@ export function LimitsView({
       <button className="limits-btn" onClick={onToggle} aria-expanded={open} aria-haspopup="dialog" aria-label={`Лимиты ${who}`} title={hover}>
         {/* a stop on the limit after the numbers (T-100), the agents asleep at it (T-101): the gauge at the colour of a spent window instead of «old» */}
         {hit || sleep ? <IcGauge size={16} className="st-err" /> : stale && shown.length > 0 && <IcStale size={16} className="st-warn" />}
-        <span className="lim-who">{who}</span>
+        <span className="lim-who" data-agent={harness}>
+          <IcHarness agent={harness} size={16} />
+        </span>
         {shown.length === 0 ? (
           <span className="lim-none">
             {allWindowsHidden ? 'окна скрыты' : limits.problem === 'no-login' ? 'лимиты: нет входа' : 'лимиты: нет данных'}
@@ -461,6 +489,7 @@ export function LimitsView({
           sleep={sleep}
           onWake={onWake}
           otherSleeps={otherSleeps}
+          agent={harness}
           who={who}
           title={title}
           problemText={problemText}
@@ -798,6 +827,7 @@ export function LimitsMiniView({
   sleep,
   onWake,
   otherSleeps = [],
+  agent,
   who = CLAUDE_WHO,
   title,
   modelTitle,
@@ -851,6 +881,7 @@ export function LimitsMiniView({
           sleep={sleep}
           onWake={onWake}
           otherSleeps={otherSleeps}
+          agent={agent}
           who={who}
           title={title}
           modelTitle={modelTitle}
@@ -961,6 +992,7 @@ export function LimitsMini() {
       sleep={m.sleep}
       onWake={m.onWake}
       otherSleeps={m.otherSleeps}
+      agent={m.agent}
       who={m.who}
       title={m.title}
       modelTitle={m.modelTitle}

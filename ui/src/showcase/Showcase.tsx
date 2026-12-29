@@ -59,7 +59,7 @@ import { StepSlider } from '../components/StepSlider';
 import { Switch } from '../components/Switch';
 import { ToastView } from '../components/Toasts';
 import * as I from '../icons2';
-import { ICON_NAMES, STATE_NAMES } from '../icons2';
+import { HARNESS_KINDS, ICON_NAMES, STATE_NAMES } from '../icons2';
 import { EDIT_LABEL, EDIT_SUB_LINKING, editBlockLine, editSub } from '../lib/edit';
 import { COLUMN_ORDERS, ORDER_BY, ORDER_DESC, type ColumnOrder } from '../lib/order';
 import { plural } from '../lib/text';
@@ -125,6 +125,19 @@ function IconsSheet() {
             </span>
           );
         })}
+      </div>
+      <div className="sc-strip">
+        <span className="sc-label">Среды (14 / 16 / 20 / 24 px · цвет и монохром)</span>
+        {HARNESS_KINDS.map((k) => (
+          <span key={k} className="sc-row" style={{ gap: 8 }}>
+            <I.IcHarness agent={k} size={14} />
+            <I.IcHarness agent={k} size={16} />
+            <I.IcHarness agent={k} size={20} />
+            <I.IcHarness agent={k} size={24} />
+            <I.IcHarness agent={k} size={16} tone="mono" />
+            <span className="mono dim">{k}</span>
+          </span>
+        ))}
       </div>
       <div className="sc-strip">
         <span className="sc-label">Порядок колонки (20 / 16 px)</span>

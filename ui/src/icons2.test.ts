@@ -5,11 +5,13 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import mark from '../icon/qed.svg?inline';
 import { Header } from './components/Header';
+import { ProfilesSettings } from './components/ProfilesSettings';
+import { SETTINGS_THEMES, ThemesView } from './components/Settings';
 import { ServerStopped } from './components/ServerStopped';
 import { SessionList } from './components/SessionList';
 import * as Icons from './icons2';
-import { applyState, openTab, resetStore } from './store';
-import type { RepoInfo, SessionInfo, Task } from '@shared/api';
+import { applyState, openTab, resetStore, setState } from './store';
+import type { RepoInfo, SessionInfo, SettingsResponse, Task } from '@shared/api';
 
 describe('UI design hygiene & icon registry (T-281)', () => {
   it('the header starts with the same QED mark as the disconnected board', () => {
@@ -223,6 +225,101 @@ describe('UI design hygiene & icon registry (T-281)', () => {
       expect(row('s9')).toContain('>чинит проверку слияния<');
       expect(row('s10')).toContain('st-ok');
       expect(row('s10')).toContain('>чинит выкладку<');
+    } finally {
+      resetStore();
+    }
+  });
+
+  it('T-416: IcHarness exports dark-adapted brand SVG marks (Claude 12-ray, OpenAI Blossom for Codex, Antigravity arch with unique ids) and reuses them in Settings', () => {
+    expect(Icons.HARNESS_KINDS).toEqual(['claude', 'codex', 'antigravity']);
+    expect(Icons.HARNESS_NAMES).toEqual(['Claude', 'Codex', 'Antigravity']);
+    expect(typeof Icons.IcHarness).toBe('function');
+    for (const name of Icons.HARNESS_NAMES) {
+      expect(typeof (Icons as Record<string, unknown>)[`Ic${name}`], `Ic${name}`).toBe('function');
+    }
+
+    // Claude: 12-ray Anthropic mark in dark-adapted terracotta
+    const claude = renderToStaticMarkup(createElement(Icons.IcHarness, { agent: 'claude', size: 16 }));
+    expect(claude).toContain('viewBox="0 0 24 24"');
+    expect(claude).toContain('width="16"');
+    expect(claude).toContain('height="16"');
+    expect(claude).toContain('ic-harness-claude');
+    expect(claude).toContain('var(--brand-claude, #e58867)');
+    expect(claude).toContain('M11.376 24');
+    expect(claude).toContain('aria-hidden="true"');
+
+    // Codex: 6-petal OpenAI Blossom (explicitly NOT the terminal-in-cloud mark)
+    const codex = renderToStaticMarkup(createElement(Icons.IcHarness, { agent: 'codex', size: 16, title: 'Codex' }));
+    expect(codex).toContain('viewBox="0 0 24 24"');
+    expect(codex).toContain('ic-harness-codex');
+    expect(codex).toContain('var(--brand-codex, #bbbcbf)');
+    expect(codex).toContain('fill-rule="evenodd"');
+    expect(codex).toContain('M508.749 317.399');
+    expect(codex).not.toContain('M11.347 9.622');
+    expect(codex).toContain('role="img"');
+    expect(codex).toContain('<title>Codex</title>');
+
+    // Antigravity: IDE arch clipped over Google brand colour layers, with unique SVG defs ids per instance
+    const twoAg = renderToStaticMarkup(
+      createElement('div', null, createElement(Icons.IcHarness, { agent: 'antigravity', size: 16 }), createElement(Icons.IcHarness, { agent: 'antigravity', size: 20 })),
+    );
+    expect(twoAg).toContain('ic-harness-antigravity');
+    expect(twoAg).toContain('M144.248 149.062');
+    expect(twoAg).toContain('#3186FF');
+    expect(twoAg).toContain('#FC413D');
+    expect(twoAg).toContain('#00B95C');
+    expect(twoAg).toContain('#FBBC04');
+    const clipIds = [...twoAg.matchAll(/<clipPath id="([^"]+)"/g)].map((m) => m[1]);
+    expect(clipIds.length).toBe(2);
+    expect(new Set(clipIds).size).toBe(2);
+
+    // Monochrome mode uses currentColor and drops SVG filters on Antigravity
+    const agMono = renderToStaticMarkup(createElement(Icons.IcHarness, { agent: 'antigravity', tone: 'mono', size: 14 }));
+    expect(agMono).toContain('ic-harness-mono');
+    expect(agMono).toContain('fill="currentColor"');
+    expect(agMono).not.toContain('<filter');
+
+    // Design tokens in tokens.css
+    const tokens = fs.readFileSync(path.resolve(import.meta.dirname, 'styles', 'tokens.css'), 'utf8');
+    expect(tokens).toMatch(/--brand-claude:\s*#e58867\b/i);
+    expect(tokens).toMatch(/--brand-codex:\s*#bbbcbf\b/i);
+
+    // Settings reuse: «Агенты и модели» (AgentRow + AgentModelSummaries) and «Профили» (ProfileRow)
+    try {
+      resetStore();
+      setState({
+        settings: {
+          settings: { chat_agent: 'antigravity' },
+          inherited_effort: 'high',
+          session_agents: ['claude', 'codex', 'antigravity'],
+        } as unknown as SettingsResponse,
+        profiles: {
+          dir: 'C:\\Users\\dev\\.qed\\profiles',
+          profiles: [
+            { id: 'p1', name: 'Claude аудит', model: 'opus', prompt: '' },
+            { id: 'p2', name: 'Codex рефакторинг', model: 'gpt-5', agent: 'codex', prompt: '' },
+            { id: 'p3', name: 'Gemini обзор', model: 'gemini-3', agent: 'antigravity', prompt: '' },
+          ],
+        },
+      });
+      const agentsTheme = renderToStaticMarkup(
+        createElement(ThemesView, {
+          themes: SETTINGS_THEMES.filter((t) => t.id === 'agents'),
+          scopeTitles: { app: 'Для всех проектов', local: 'Этот компьютер', project: 'Проект' },
+          current: 'agents',
+          narrow: false,
+          onSelect: () => {},
+        }),
+      );
+      expect(agentsTheme).toContain('ic-harness-claude');
+      expect(agentsTheme).toContain('ic-harness-codex');
+      expect(agentsTheme).toContain('ic-harness-antigravity');
+      expect(agentsTheme).toContain('harness-mark');
+
+      const profilesHtml = renderToStaticMarkup(createElement(ProfilesSettings));
+      expect(profilesHtml).toContain('ic-harness-claude');
+      expect(profilesHtml).toContain('ic-harness-codex');
+      expect(profilesHtml).toContain('ic-harness-antigravity');
     } finally {
       resetStore();
     }
