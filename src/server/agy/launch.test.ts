@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { SUBAGENT_READONLY_WARNING } from '../../shared/api.js';
-import { QED_RULES, SUBAGENT_READONLY_RULE, SUBAGENT_RULES, agyMcpServersFor, dropHostFiles, hostEnv, portFile, qedAgyMcpServers, readHostPort, sessionParams, systemPrompt, writeHostSpec } from './launch.js';
+import { QED_RULES, SUBAGENT_READONLY_RULE, SUBAGENT_RULES, agyMcpServersFor, dropHostFiles, hostEnv, portFile, qedAgyMcpServers, readHostPort, readHostStatus, sessionParams, statusFile, systemPrompt, writeHostSpec } from './launch.js';
 import { hostTokenHash, readSpec } from './host.js';
 import { prepareSubagentProfile } from './profile.js';
 
@@ -169,10 +169,33 @@ describe('Antigravity launch systemPrompt and style priority (T-276)', () => {
     fs.writeFileSync(spec2.portFile!, JSON.stringify({ port: 41234, tokenHash: hostTokenHash(spec1.token) }));
     expect(readHostPort(id, spec2.token, qedEnv)).toBeNull();
 
-    // dropHostFiles cleans both spec and port files
+    // dropHostFiles cleans spec, port and status files
+    fs.writeFileSync(spec2.statusFile!, JSON.stringify({ state: 'failed', code: 'auth', message: 'нужен вход', tokenHash: hostTokenHash(spec2.token), updatedAt: Date.now() }));
+    expect(readHostStatus(id, spec2.token, qedEnv)).toMatchObject({ state: 'failed', code: 'auth', message: 'нужен вход' });
+    expect(readHostStatus(id, spec1.token, qedEnv)).toBeNull();
     dropHostFiles(id, qedEnv);
     expect(fs.existsSync(spec2Path)).toBe(false);
     expect(fs.existsSync(spec2.portFile!)).toBe(false);
+    expect(fs.existsSync(statusFile(id, qedEnv))).toBe(false);
+  });
+
+  it('T-415: writeHostSpec configures statusFile, clears stale statusFile on reuse, and populates shared server budget/retry defaults', () => {
+    const qedEnv = { ...process.env, QED_HOME: dir };
+    const id = 'test-status-file';
+    const spec1Path = writeHostSpec(id, 0, cwd, qedEnv, undefined, { serverHome: home });
+    const spec1 = readSpec(spec1Path);
+    expect(spec1.statusFile).toBe(statusFile(id, qedEnv));
+    expect(spec1.server?.startRetries).toBe(1);
+    expect(spec1.server?.readyTimeoutMs).toBeGreaterThan(0);
+    expect(spec1.server?.startBudgetMs).toBeGreaterThan(spec1.server!.readyTimeoutMs!);
+    fs.writeFileSync(spec1.statusFile!, JSON.stringify({ state: 'ready', port: 43210, tokenHash: hostTokenHash(spec1.token), updatedAt: 1 }));
+    expect(readHostStatus(id, spec1.token, qedEnv)).toMatchObject({ state: 'ready', port: 43210 });
+
+    const spec2Path = writeHostSpec(id, 0, cwd, qedEnv, undefined, { serverHome: home });
+    const spec2 = readSpec(spec2Path);
+    expect(fs.existsSync(spec1.statusFile!)).toBe(false);
+    expect(readHostStatus(id, spec2.token, qedEnv)).toBeNull();
+    dropHostFiles(id, qedEnv);
   });
 
   it('T-393: Level 2 (read-only) omits --sandbox and --dangerously-skip-permissions while keeping hooks requirement and Python warning', async () => {

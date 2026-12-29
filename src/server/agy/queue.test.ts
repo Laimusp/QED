@@ -12,7 +12,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { ROUTES, type SessionInfo } from '../../shared/api.js';
 import { AgyDriver } from './driver.js';
-import { AgyHost, type AgyHostSpec } from './host.js';
+import { AgyHost, hostTokenHash, type AgyHostSpec } from './host.js';
+import { statusFile } from './launch.js';
 import { startServer, type RunningServer } from '../serve.js';
 
 const FAKE = path.resolve(__dirname, '../../../fixtures/helpers/fake-agy-acp.mjs');
@@ -238,5 +239,43 @@ describe('T-259: Antigravity message queue & seamless terminal through the serve
     await until(() => t.host.tuiOpen && t.session.terminalOpen());
     ws.send(JSON.stringify({ type: 'detach', session: t.id }));
     await until(() => !t.host.tuiOpen && !t.session.terminalOpen());
+  });
+
+  it('T-415: ended() reads statusFile before cleanup so queued sends get the real auth diagnostic instead of generic exit error', async () => {
+    const t = await boot();
+    const qedHomeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-t415-qhome-'));
+    dirs.push(qedHomeDir);
+    vi.stubEnv('QED_HOME', qedHomeDir);
+    const token = 'f'.repeat(64);
+    const stPath = statusFile(t.id);
+    fs.mkdirSync(path.dirname(stPath), { recursive: true });
+    fs.writeFileSync(
+      stPath,
+      JSON.stringify({
+        state: 'failed',
+        code: 'auth',
+        message: 'Antigravity требует вход в аккаунт → запусти agy login в терминале и начни сессию снова',
+        retryable: false,
+        tokenHash: hostTokenHash(token),
+        updatedAt: Date.now(),
+      }),
+    );
+    const s = t.driver.sessions.create(t.id, 0, {
+      token,
+      readStatus: () => {
+        try {
+          return JSON.parse(fs.readFileSync(stPath, 'utf8'));
+        } catch {
+          return null;
+        }
+      },
+    });
+    const r1 = t.post({ text: 'раннее сообщение' });
+    await until(() => s.hasPendingInput());
+    t.killPty();
+    const res = await r1;
+    expect(res.status).toBe(409);
+    expect(res.body?.error).toContain('Antigravity требует вход в аккаунт');
+    expect(fs.existsSync(stPath)).toBe(false);
   });
 });

@@ -72,7 +72,7 @@ export class AgyClient extends EventEmitter {
   private closed = false;
   /** lines before `attached` are the past (replayed), after it — live */
   private isLive = false;
-  private attachWait: ((a: Attached) => void) | null = null;
+  private attachWait: { resolve: (a: Attached) => void; reject: (e: Error) => void; timer: NodeJS.Timeout } | null = null;
 
   private constructor(private readonly ws: WebSocket) {
     super();
@@ -88,18 +88,27 @@ export class AgyClient extends EventEmitter {
       headers: { Authorization: `Bearer ${token}` },
     });
     await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(t);
+        ws.off('open', onOpen);
+        ws.off('error', onError);
+        ws.off('close', onClose);
+        if (err) reject(err);
+        else resolve();
+      };
+      const onOpen = () => done();
+      const onError = (e: Error) => done(new Error(`держатель Antigravity недоступен на ${url}: ${e.message}`));
+      const onClose = () => done(new Error(`держатель Antigravity закрыл соединение на ${url}`));
       const t = setTimeout(() => {
         ws.terminate();
-        reject(new Error(`держатель Antigravity не ответил на ${url}`));
+        done(new Error(`держатель Antigravity не ответил на ${url}`));
       }, timeoutMs);
-      ws.once('open', () => {
-        clearTimeout(t);
-        resolve();
-      });
-      ws.once('error', (e) => {
-        clearTimeout(t);
-        reject(new Error(`держатель Antigravity недоступен на ${url}: ${e.message}`));
-      });
+      ws.once('open', onOpen);
+      ws.once('error', onError);
+      ws.once('close', onClose);
     });
     return new AgyClient(ws);
   }
@@ -114,15 +123,13 @@ export class AgyClient extends EventEmitter {
 
   /** The journal's lines after `since` (emitted as the past), then live; resolves with the host's state then. */
   attach(since: number, timeoutMs = CONNECT_TIMEOUT_MS): Promise<Attached> {
+    if (!this.isOpen()) return Promise.reject(new Error('соединение с Antigravity закрыто'));
     return new Promise((resolve, reject) => {
-      const t = setTimeout(() => {
+      const timer = setTimeout(() => {
         this.attachWait = null;
         reject(new Error('держатель Antigravity не прислал журнал'));
       }, timeoutMs);
-      this.attachWait = (a) => {
-        clearTimeout(t);
-        resolve(a);
-      };
+      this.attachWait = { resolve, reject, timer };
       this.send({ qed: 'attach', since });
     });
   }
@@ -247,6 +254,12 @@ export class AgyClient extends EventEmitter {
   private shut(why: string): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.attachWait) {
+      const w = this.attachWait;
+      this.attachWait = null;
+      clearTimeout(w.timer);
+      w.reject(new Error(`Antigravity: ${why} (attach)`));
+    }
     for (const [id, p] of this.pending) {
       if (p.timer) clearTimeout(p.timer);
       p.reject(new Error(`Antigravity: ${why} (${p.method})`));
@@ -272,15 +285,18 @@ export class AgyClient extends EventEmitter {
       this.isLive = true;
       const w = this.attachWait;
       this.attachWait = null;
-      w?.({
-        ...(typeof a.serverPort === 'number' && a.serverPort > 0 && a.serverPort <= 65535 ? { serverPort: a.serverPort, provider: a.provider === true } : {}),
-        seq: typeof a.seq === 'number' ? a.seq : 0,
-        tui: a.tui === true,
-        reloading: a.reloading === true,
-        busy: a.busy === true,
-        session: typeof a.session === 'string' ? a.session : null,
-        pid: typeof a.pid === 'number' ? a.pid : null,
-      });
+      if (w) {
+        clearTimeout(w.timer);
+        w.resolve({
+          ...(typeof a.serverPort === 'number' && a.serverPort > 0 && a.serverPort <= 65535 ? { serverPort: a.serverPort, provider: a.provider === true } : {}),
+          seq: typeof a.seq === 'number' ? a.seq : 0,
+          tui: a.tui === true,
+          reloading: a.reloading === true,
+          busy: a.busy === true,
+          session: typeof a.session === 'string' ? a.session : null,
+          pid: typeof a.pid === 'number' ? a.pid : null,
+        });
+      }
       return;
     }
     if (v && typeof v === 'object' && (v as { qed?: unknown }).qed === 'ack') {

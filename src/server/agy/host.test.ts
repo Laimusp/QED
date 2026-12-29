@@ -6,7 +6,9 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { AgyClient } from './client.js';
-import { AgyHost, hostTokenHash, journalCopy, readSpec, tuiModelArgs, type AgyHostOptions, type AgyHostSpec } from './host.js';
+import { AgyHost, classifyAgyStartupFailure, hostTokenHash, journalCopy, readSpec, tuiModelArgs, type AgyHostOptions, type AgyHostSpec, type AgyHostStartStatus } from './host.js';
+import { AGY_APP_DATA_DIR } from '../../shared/agypaths.js';
+import { AGY_LS_TOKEN_ENV } from './ls.js';
 import { CONVERSATION_BUSY, parseEntries, type AgyEntry } from './journal.js';
 
 const FAKE = path.resolve(__dirname, '../../../fixtures/helpers/fake-agy-acp.mjs');
@@ -490,4 +492,157 @@ describe('qed agy-host', () => {
     );
     expect(new Set(launched).size).toBe(3);
   });
+
+  it('T-415: classifyAgyStartupFailure distinguishes timeout, auth, proxy, blocked and leaks no OAuth URL or raw stderr', () => {
+    const oauthLeak = 'https://accounts.google.com/o/oauth2/auth?client_id=secret123&state=xyz999';
+    const timeoutThenPrompt = classifyAgyStartupFailure(
+      `Post "https://oauth2.googleapis.com/token": context deadline exceeded\nPlease visit ${oauthLeak}\nEnter the authorization code:`,
+    );
+    expect(timeoutThenPrompt.code).toBe('network-timeout');
+    expect(timeoutThenPrompt.retryable).toBe(true);
+    expect(timeoutThenPrompt.message).not.toContain('accounts.google.com');
+    expect(timeoutThenPrompt.message).not.toContain('secret123');
+    expect(timeoutThenPrompt.message).not.toContain('context deadline exceeded');
+
+    const pureAuth = classifyAgyStartupFailure(`Please visit ${oauthLeak}\nEnter the authorization code:`);
+    expect(pureAuth.code).toBe('auth');
+    expect(pureAuth.retryable).toBe(false);
+    expect(pureAuth.message).not.toContain('accounts.google.com');
+    expect(pureAuth.message).not.toContain('xyz999');
+
+    expect(classifyAgyStartupFailure('proxyconnect tcp: dial tcp 127.0.0.1:17810: connection refused').code).toBe('proxy');
+    expect(classifyAgyStartupFailure('UNSUPPORTED_LOCATION').code).toBe('blocked');
+    expect(classifyAgyStartupFailure('eligibility check failed').code).toBe('eligibility');
+    expect(classifyAgyStartupFailure('', { timedOut: true }).code).toBe('startup-timeout');
+    expect(classifyAgyStartupFailure('mystery crash').code).toBe('exit');
+  });
+
+  it('T-415: agy server run closes stdin, retries once on definite network timeout, stops without retry on auth prompt and leaks no OAuth URL', async () => {
+    const prevLsToken = process.env[AGY_LS_TOKEN_ENV];
+    process.env[AGY_LS_TOKEN_ENV] = 'tok-t415-host';
+    try {
+      // 1) Attempt 1 gets immediate stdin EOF + prints context deadline exceeded & OAuth prompt -> retries once and succeeds on attempt 2
+      const dir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-agyhost-t415-retry-'));
+      dirs.push(dir1);
+      const daemon1 = path.join(dir1, '.gemini', AGY_APP_DATA_DIR, 'daemon');
+      fs.mkdirSync(daemon1, { recursive: true });
+      const countFile1 = path.join(dir1, 'attempts.txt');
+      const stdinCheckFile = path.join(dir1, 'stdin.txt');
+      const retryScript = `
+        const fs = require('node:fs');
+        const n = (fs.existsSync(${JSON.stringify(countFile1)}) ? Number(fs.readFileSync(${JSON.stringify(countFile1)}, 'utf8')) : 0) + 1;
+        fs.writeFileSync(${JSON.stringify(countFile1)}, String(n));
+        let eof = false;
+        process.stdin.resume();
+        process.stdin.on('end', () => {
+          eof = true;
+          fs.writeFileSync(${JSON.stringify(stdinCheckFile)}, 'eof');
+          if (n === 1) {
+            process.stderr.write('Post "https://oauth2.googleapis.com/token": context deadline exceeded\\n');
+            process.stderr.write('Please visit https://accounts.google.com/o/oauth2/auth?state=secret1\\nEnter the authorization code:\\n');
+            process.exit(1);
+          }
+          fs.writeFileSync(${JSON.stringify(path.join(daemon1, 'cli-server.json'))}, JSON.stringify({ pid: process.pid, port: 44555, csrfToken: process.env.${AGY_LS_TOKEN_ENV} }));
+          setInterval(() => {}, 60000);
+        });
+        setTimeout(() => { if (!eof) process.exit(99); }, 5000);
+      `;
+      const status1 = path.join(dir1, 'host.status.json');
+      const port1 = path.join(dir1, 'host.port.json');
+      const host1 = new AgyHost({
+        port: 0,
+        portFile: port1,
+        statusFile: status1,
+        token: TEST_TOKEN,
+        journal: path.join(dir1, 'j.jsonl'),
+        log: path.join(dir1, 'agy.log'),
+        cwd: dir1,
+        acp: { file: process.execPath, args: ['--invalid'] },
+        server: { home: dir1, args: ['-e', retryScript], provider: false, readyTimeoutMs: 5_000, startBudgetMs: 10_000, startRetries: 1 },
+        tui: { file: process.execPath, args: ['-e', ''], env: {} },
+      });
+      hosts.push(host1);
+      void host1.run();
+      await until(() => fs.existsSync(port1) && host1.port > 0, 10_000);
+      expect(fs.readFileSync(stdinCheckFile, 'utf8')).toBe('eof');
+      expect(Number(fs.readFileSync(countFile1, 'utf8'))).toBe(2);
+      const st1 = JSON.parse(fs.readFileSync(status1, 'utf8')) as AgyHostStartStatus;
+      expect(st1).toMatchObject({ state: 'ready', port: host1.port, tokenHash: hostTokenHash(TEST_TOKEN) });
+      host1.stop(0);
+      await host1.exited();
+
+      // 2) Hung interactive OAuth prompt (no timeout error, process does NOT exit on its own): aborts fast, no retry, safe statusFile with zero URL leak
+      const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-agyhost-t415-auth-'));
+      dirs.push(dir2);
+      const countFile2 = path.join(dir2, 'attempts.txt');
+      const authHangScript = `
+        const fs = require('node:fs');
+        const n = (fs.existsSync(${JSON.stringify(countFile2)}) ? Number(fs.readFileSync(${JSON.stringify(countFile2)}, 'utf8')) : 0) + 1;
+        fs.writeFileSync(${JSON.stringify(countFile2)}, String(n));
+        process.stderr.write('Please visit https://accounts.google.com/o/oauth2/auth?client_id=topsecret&code=42\\nEnter the authorization code:\\n');
+        setInterval(() => {}, 60000);
+      `;
+      const status2 = path.join(dir2, 'host.status.json');
+      const port2 = path.join(dir2, 'host.port.json');
+      const startedAt = Date.now();
+      const host2 = new AgyHost({
+        port: 0,
+        portFile: port2,
+        statusFile: status2,
+        token: TEST_TOKEN,
+        journal: path.join(dir2, 'j.jsonl'),
+        log: path.join(dir2, 'agy.log'),
+        cwd: dir2,
+        acp: { file: process.execPath, args: ['--invalid'] },
+        server: { home: dir2, args: ['-e', authHangScript], provider: false, readyTimeoutMs: 15_000, startBudgetMs: 20_000, startRetries: 1 },
+        tui: { file: process.execPath, args: ['-e', ''], env: {} },
+      });
+      hosts.push(host2);
+      const code2 = await host2.run();
+      expect(code2).not.toBe(0);
+      expect(Date.now() - startedAt).toBeLessThan(8_000);
+      expect(Number(fs.readFileSync(countFile2, 'utf8'))).toBe(1);
+      expect(fs.existsSync(port2)).toBe(false);
+      const rawStatus2 = fs.readFileSync(status2, 'utf8');
+      expect(rawStatus2).not.toContain('accounts.google.com');
+      expect(rawStatus2).not.toContain('topsecret');
+      const st2 = JSON.parse(rawStatus2) as AgyHostStartStatus;
+      expect(st2).toMatchObject({ state: 'failed', code: 'auth', retryable: false, tokenHash: hostTokenHash(TEST_TOKEN) });
+      const rawJournal2 = fs.readFileSync(path.join(dir2, 'j.jsonl'), 'utf8');
+      expect(rawJournal2).not.toContain('accounts.google.com');
+      expect(rawJournal2).not.toContain('topsecret');
+
+      // 3) Double network timeout exhausts the single retry and writes safe network-timeout failure
+      const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-agyhost-t415-fail2-'));
+      dirs.push(dir3);
+      const countFile3 = path.join(dir3, 'attempts.txt');
+      const failTwiceScript = `
+        const fs = require('node:fs');
+        const n = (fs.existsSync(${JSON.stringify(countFile3)}) ? Number(fs.readFileSync(${JSON.stringify(countFile3)}, 'utf8')) : 0) + 1;
+        fs.writeFileSync(${JSON.stringify(countFile3)}, String(n));
+        process.stderr.write('TLS handshake timeout\\n');
+        process.exit(1);
+      `;
+      const status3 = path.join(dir3, 'host.status.json');
+      const host3 = new AgyHost({
+        port: 0,
+        statusFile: status3,
+        token: TEST_TOKEN,
+        journal: path.join(dir3, 'j.jsonl'),
+        log: path.join(dir3, 'agy.log'),
+        cwd: dir3,
+        acp: { file: process.execPath, args: ['--invalid'] },
+        server: { home: dir3, args: ['-e', failTwiceScript], provider: false, readyTimeoutMs: 5_000, startBudgetMs: 10_000, startRetries: 1 },
+        tui: { file: process.execPath, args: ['-e', ''], env: {} },
+      });
+      hosts.push(host3);
+      expect(await host3.run()).not.toBe(0);
+      expect(Number(fs.readFileSync(countFile3, 'utf8'))).toBe(2);
+      const st3 = JSON.parse(fs.readFileSync(status3, 'utf8')) as AgyHostStartStatus;
+      expect(st3).toMatchObject({ state: 'failed', code: 'network-timeout', retryable: false });
+    } finally {
+      if (prevLsToken === undefined) delete process.env[AGY_LS_TOKEN_ENV];
+      else process.env[AGY_LS_TOKEN_ENV] = prevLsToken;
+    }
+  }, 30_000);
 });

@@ -26,12 +26,12 @@ import { readSettings } from '../settings.js';
 import { agyCommand, supportsSharedServer } from './bin.js';
 import { agyCommands } from './commands.js';
 import { cloudCodeUrl, geoProblem } from './env.js';
-import { agyMcpServersFor, dropHostFiles, hostEnv, hostLaunch, readHostPort, readHostSpec, sessionParams, writeHostSpec } from './launch.js';
+import { agyMcpServersFor, dropHostFiles, hostEnv, hostLaunch, readHostPort, readHostSpec, readHostStatus, sessionParams, writeHostSpec } from './launch.js';
 import { readSpec } from './host.js';
 import { dropServerProfile, prepareMainProfileSerialized, prepareServerProfile, prepareSubagentProfile } from './profile.js';
 import { AgySessions, agyChatFile } from './registry.js';
 import { agyTurnOf, rewindAgy } from './rewind.js';
-import type { AgyApp, AgyTurnOutcome } from './session.js';
+import { AgyStartError, READY_WAIT_MS, type AgyApp, type AgyTurnOutcome } from './session.js';
 
 /** Spacing between consecutive real `agy acp` cold starts so burst subagent launches do not flood the local proxy backlog (T-275). */
 export const AGY_START_STAGGER_MS = 500;
@@ -153,13 +153,16 @@ export class AgyDriver implements AgentDriver {
     if (pick.effort) info.agy_effort = pick.effort;
     else delete info.agy_effort;
     if (opts.conversation) info.agy_session = opts.conversation;
-    // Check a configured local endpoint before starting a real agent on Google's service.
-    if (!agyCommand().fake && !info.agy_provider) {
-      const geo = await geoProblem(cloudCodeUrl());
-      if (geo) {
-        if (!isSubagent) app.toast('error', `${who}: Antigravity не запущен — ${geo}`);
-        throw new HttpError(409, { error: `${who}: Antigravity не запущен — ${geo}` });
-      }
+    // Run local Cloud Code endpoint check and proxy reachability check in parallel before spawning.
+    const checkGeo = !agyCommand().fake && !info.agy_provider;
+    const geoTask = checkGeo ? geoProblem(cloudCodeUrl()) : Promise.resolve<string | null>(null);
+    const netTask: Promise<AgentNetwork | Error> = info.agy_provider
+      ? Promise.resolve().then(() => savedAgentNetwork(app.settingsFile, 'antigravity')).catch((e: unknown) => e as Error)
+      : networkForLaunch(app.settingsFile, 'antigravity').catch((e: unknown) => e as Error);
+    const [geo, netRes] = await Promise.all([geoTask, netTask]);
+    if (geo) {
+      if (!isSubagent) app.toast('error', `${who}: Antigravity не запущен — ${geo}`);
+      throw new HttpError(409, { error: `${who}: Antigravity не запущен — ${geo}` });
     }
     const accessLevel: SubagentAccessLevel = opts.accessLevel ?? (opts.sandbox === 'read-only' ? 'sandbox' : 'full');
     const readOnly = accessLevel !== 'full';
@@ -173,9 +176,8 @@ export class AgyDriver implements AgentDriver {
     let serverHome: string | undefined;
     let env: NodeJS.ProcessEnv;
     try {
-      const network: AgentNetwork = info.agy_provider
-        ? savedAgentNetwork(app.settingsFile, 'antigravity')
-        : await networkForLaunch(app.settingsFile, 'antigravity');
+      if (netRes instanceof Error) throw netRes;
+      const network: AgentNetwork = netRes;
       if (opts.gone?.()) return false;
       env = hostEnv(info, app.port, process.env, network);
       if (readOnly) {
@@ -223,10 +225,12 @@ export class AgyDriver implements AgentDriver {
       }
     }
     app.sessions.register(info, root);
+    const startDeadline = Date.now() + READY_WAIT_MS;
     const session = this.sessions.create(id, port, {
       token,
       bridgeToken: agyBridgeToken(token),
       resolvePort: () => readHostPort(id, token),
+      readStatus: () => readHostStatus(id, token),
       onPort: () => {
         if (app.pty.isLive(id)) app.pty.setMeta?.(id, app.ptyMeta(id));
       },
@@ -264,14 +268,19 @@ export class AgyDriver implements AgentDriver {
       prompt: out?.text,
       displayPrompt: opts.prompt,
       onPromptFailed: out?.rollback,
+      deadline: startDeadline,
     }).catch((e: unknown) => {
-      // The same QED id may already belong to a replacement. Only stop our own empty holder.
-      if (this.sessions.get(id) !== session) return;
+      // The same QED id may already belong to a replacement. Only act for our own empty holder.
+      const cur = this.sessions.get(id);
+      if (cur && cur !== session) return;
       const why = (e as Error).message;
       app.log(`${who}: разговор Antigravity не начат — ${why}`);
+      const cancelled = e instanceof AgyStartError && e.kind === 'cancelled';
       if (isSubagent) app.onSubagentStartFailed(id, why);
-      else if (app.pty.isLive(id)) app.toast('error', `${who}: разговор Antigravity не начат — ${why}`);
-      if (!session.sessionId && app.pty.isLive(id)) app.pty.kill(id);
+      else if (!cancelled && (app.pty.isLive(id) || (e instanceof AgyStartError && e.kind !== 'early-exit'))) {
+        app.toast('error', `${who}: разговор Antigravity не начат — ${why}`);
+      }
+      if (cur === session && !session.sessionId && app.pty.isLive(id)) app.pty.kill(id);
     });
     if (isSubagent) app.subagents.trackOpening(opening);
     return true;
@@ -401,6 +410,7 @@ export class AgyDriver implements AgentDriver {
     }
     const agyData = info.parent_session ? agySubagentData(id) : undefined;
     const resolvePort = () => (spec.port > 0 ? spec.port : readHostPort(id, spec.token));
+    const readStatus = () => readHostStatus(id, spec.token);
     const initialPort = port > 0 ? port : (resolvePort() ?? 0);
     const accessLevel: SubagentAccessLevel =
       o.accessLevel ?? (spec.readOnly ? (spec.accessLevel ?? 'sandbox') : 'full');
@@ -409,6 +419,7 @@ export class AgyDriver implements AgentDriver {
       token: spec.token,
       bridgeToken: agyBridgeToken(spec.token),
       resolvePort,
+      readStatus,
       ...(o.onPort ? { onPort: () => o.onPort!() } : {}),
       ...(readOnly ? { readOnly: true, accessLevel } : {}),
       ...(agyData ? { agyData } : {}),

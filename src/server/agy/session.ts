@@ -39,8 +39,9 @@ import { agyCommand } from './bin.js';
 import { AgySubagentReader, CHILD_LINK_MS } from './subagents.js';
 import type { AgyChat } from './chat.js';
 import { ModelState } from './chat.js';
-import { AgyClient, AgyRpcError, type Attached } from './client.js';
+import { AgyClient, AgyRpcError, CONNECT_TIMEOUT_MS, type Attached } from './client.js';
 import { agyFailure, failureWords, type AgyFailure } from './failure.js';
+import type { AgyHostStartStatus } from './host.js';
 import { quotaOrCountry } from './limits.js';
 import { AgyLimitWait } from './limitwait.js';
 import { isObj, str } from './items.js';
@@ -50,6 +51,52 @@ import { agyModelCommand, agyModelOf, agyTurnConfig, applyAgyChange, parseAgyMod
 /** The host answers its WebSocket within this after the pty started (agy itself starts in ~1 s; a loaded PC — more). */
 export const READY_WAIT_MS = 60_000;
 const READY_POLL_MS = 200;
+const MAX_CONNECT_TRANSPORT_RETRIES = 4;
+const WS_FATAL_AUTH_RE = /\b401\b|\b403\b|Unauthorized|Forbidden/i;
+
+export type AgyStartFailureKind =
+  | 'cancelled'
+  | 'early-exit'
+  | 'auth'
+  | 'network-timeout'
+  | 'proxy'
+  | 'blocked'
+  | 'eligibility'
+  | 'timeout'
+  | 'transport';
+
+export class AgyStartError extends Error {
+  constructor(
+    readonly kind: AgyStartFailureKind,
+    message: string,
+    readonly retryable = false,
+  ) {
+    super(message);
+    this.name = 'AgyStartError';
+  }
+}
+
+export function startErrorFromStatus(status: AgyHostStartStatus): AgyStartError {
+  const fallback = 'держатель Antigravity не запустился';
+  const msg = status.message || fallback;
+  switch (status.code) {
+    case 'auth':
+      return new AgyStartError('auth', msg);
+    case 'network-timeout':
+      return new AgyStartError('network-timeout', msg, status.retryable === true);
+    case 'startup-timeout':
+      return new AgyStartError('timeout', msg);
+    case 'proxy':
+      return new AgyStartError('proxy', msg);
+    case 'blocked':
+      return new AgyStartError('blocked', msg);
+    case 'eligibility':
+      return new AgyStartError('eligibility', msg);
+    case 'exit':
+    default:
+      return new AgyStartError('early-exit', msg);
+  }
+}
 /** agy's files of the subagents are looked at this often while one works (T-271). */
 const AGENT_POLL_MS = 1_000;
 
@@ -151,8 +198,13 @@ export class AgySession {
   readonly id: string;
   private _port: number;
   private readonly resolvePort?: () => number | null;
+  private readonly readStatus?: () => AgyHostStartStatus | null;
   private readonly onPort?: (port: number) => void;
   client: AgyClient | null = null;
+  /** Pre-connected working socket opened by `waitReady()` and reused directly by `connect()` without probe disconnect. */
+  private readyClient: AgyClient | null = null;
+  private lastStartFailure: AgyStartError | null = null;
+  private closeFailure: AgyStartError | null = null;
   /** agy's conversation (= `SessionInfo.agy_session`) */
   sessionId: string | null = null;
   private chatRef: AgyChat | null = null;
@@ -278,12 +330,14 @@ export class AgySession {
       agyData?: string | null;
       agentPollMs?: number;
       resolvePort?: () => number | null;
+      readStatus?: () => AgyHostStartStatus | null;
       onPort?: (port: number) => void;
     },
   ) {
     this.id = id;
     this._port = port;
     this.resolvePort = opts.resolvePort;
+    this.readStatus = opts.readStatus;
     this.onPort = opts.onPort;
     this.token = opts.token;
     this.bridgeToken = opts.bridgeToken ?? '';
@@ -446,72 +500,195 @@ export class AgySession {
     }
   }
 
-  /** The host's WebSocket answers; false — the pty ended or it did not answer in time. */
-  async waitReady(timeoutMs = READY_WAIT_MS): Promise<boolean> {
-    const until = Date.now() + timeoutMs;
-    while (Date.now() < until) {
-      if (this.closed || !this.app.live(this.id)) return false;
+  get startFailure(): AgyStartError | null {
+    return this.lastStartFailure ?? this.closeFailure;
+  }
+
+  /** Reads a host startup failure from its atomic status file, if published. */
+  readStartFailure(): AgyStartError | null {
+    const st = this.readStatus?.() ?? null;
+    return st?.state === 'failed' ? startErrorFromStatus(st) : null;
+  }
+
+  private checkStartupStop(): AgyStartError | null {
+    if (this.closeFailure) return this.closeFailure;
+    if (this.closed) return new AgyStartError('cancelled', SEND_NOT_LIVE);
+    const st = this.readStatus?.() ?? null;
+    if (st?.state === 'failed') return startErrorFromStatus(st);
+    if (st?.state === 'ready' && st.port && st.port > 0 && this._port <= 0) {
+      this._port = st.port;
+      this.onPort?.(st.port);
+    }
+    if (!this.app.live(this.id)) {
+      const finalStatus = this.readStatus?.() ?? null;
+      if (finalStatus?.state === 'failed') return startErrorFromStatus(finalStatus);
+      return new AgyStartError('early-exit', 'процесс держателя Antigravity завершился до готовности');
+    }
+    return null;
+  }
+
+  /** Waits for the host port and opens one working WebSocket (reused by `connect()` without a probe disconnect). */
+  private async awaitClient(deadline: number, defaultTimeoutMsg: string): Promise<AgyClient> {
+    if (this.readyClient?.isOpen()) return this.readyClient;
+    this.readyClient = null;
+    let transportTries = 0;
+    let lastTransportErr = '';
+    while (Date.now() < deadline) {
+      const stop = this.checkStartupStop();
+      if (stop) throw stop;
       if (this.refreshPort() > 0) {
+        const left = Math.max(200, deadline - Date.now());
         try {
-          const c = await AgyClient.connect(this.url, this.token, 2_000);
-          c.close();
-          return true;
-        } catch {
-          /* not up yet */
+          const c = await AgyClient.connect(this.url, this.token, Math.min(2_500, left));
+          if (this.closed) {
+            c.close();
+            throw this.closeFailure ?? new AgyStartError('cancelled', SEND_NOT_LIVE);
+          }
+          this.readyClient = c;
+          return c;
+        } catch (e) {
+          const msg = (e as Error).message || 'ошибка подключения';
+          const stopAfter = this.checkStartupStop();
+          if (stopAfter) throw stopAfter;
+          if (WS_FATAL_AUTH_RE.test(msg)) throw new AgyStartError('transport', msg);
+          lastTransportErr = msg;
+          transportTries++;
+          const delayMs = Math.min(READY_POLL_MS * Math.min(transportTries, 4), Math.max(1, deadline - Date.now()));
+          await new Promise((r) => setTimeout(r, delayMs));
         }
-        await new Promise((r) => setTimeout(r, READY_POLL_MS));
       } else {
-        await new Promise((r) => setTimeout(r, 50));
+        const delayMs = Math.min(50, Math.max(1, deadline - Date.now()));
+        await new Promise((r) => setTimeout(r, delayMs));
       }
     }
-    return false;
+    const finalStop = this.checkStartupStop();
+    if (finalStop) throw finalStop;
+    if (lastTransportErr && this._port > 0) throw new AgyStartError('transport', lastTransportErr);
+    throw new AgyStartError('timeout', defaultTimeoutMsg);
+  }
+
+  /**
+   * The host's WebSocket answers; false — cancelled, exited early, login/host error, or timed out
+   * (exact cause available on `startFailure`). Opens the working socket directly so `connect()` reuses it.
+   */
+  async waitReady(timeoutMs = READY_WAIT_MS): Promise<boolean> {
+    try {
+      await this.awaitClient(Date.now() + timeoutMs, 'держатель Antigravity не ответил вовремя');
+      this.lastStartFailure = null;
+      return true;
+    } catch (e) {
+      this.lastStartFailure = e instanceof AgyStartError ? e : new AgyStartError('transport', (e as Error).message || 'держатель Antigravity не ответил');
+      return false;
+    }
   }
 
   /** Connects to the host and reads the journal after what was seen: the past rebuilds the state, then live. */
-  async connect(): Promise<Attached> {
-    if (!(this.refreshPort() > 0)) throw new Error('держатель Antigravity не сообщил порт');
-    const client = await AgyClient.connect(this.url, this.token);
-    if (this.closed) {
-      client.close();
-      throw new Error(SEND_NOT_LIVE);
-    }
-    this.client = client;
-    client.on('entry', (e, live) => this.onEntry(e, live));
-    client.on('prompt-accepted', (id) => this.settlePromptWait(id, { accepted: true }));
-    client.on('close', (why) => {
-      if (this.client !== client) return;
-      this.client = null;
-      this.settleAllPromptWaits({ accepted: false, error: `соединение с Antigravity прервалось (${why})` });
-      if (this.closed) return;
-      this.app.log(`сессия ${this.id}: связь с Antigravity прервалась (${why}) — подключаюсь снова`);
-      this.reconnect();
-    });
-    const a = await client.attach(this.seq);
-    this.serverPort = a.serverPort;
-    if (this.serverPort) {
-      this.sharedHost = true;
-      this.authState = a.provider ? 'provider' : 'oauth';
-      if (this.replayedTerminalModel) this.terminalModel(!!a.provider);
-      this.replayedTerminalModel = false;
-      if (a.busy && this.pending.size === 0) {
-        if (!this.selfTurnOn) this.selfTurnGen++;
-        this.selfTurnOn = true;
-        this.sharedSelfRunning = true;
-        if (this.selfTimer) {
-          clearTimeout(this.selfTimer);
-          this.selfTimer = null;
+  async connect(opts: { timeoutMs?: number; deadline?: number; maxTransportRetries?: number } = {}): Promise<Attached> {
+    const deadline = opts.deadline ?? Date.now() + (opts.timeoutMs ?? CONNECT_TIMEOUT_MS);
+    const maxAttempts = 1 + (opts.maxTransportRetries ?? MAX_CONNECT_TRANSPORT_RETRIES);
+    let lastErr: Error | null = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (this.closeFailure) throw this.closeFailure;
+      if (this.closed) throw new AgyStartError('cancelled', SEND_NOT_LIVE);
+      if (!(this.refreshPort() > 0)) {
+        const stop = this.checkStartupStop();
+        if (stop) throw stop;
+        throw new Error('держатель Antigravity не сообщил порт');
+      }
+      let client = this.readyClient;
+      this.readyClient = null;
+      if (client && !client.isOpen()) {
+        client.close();
+        client = null;
+      }
+      const left = Math.max(500, deadline - Date.now());
+      try {
+        client ??= await AgyClient.connect(this.url, this.token, Math.min(CONNECT_TIMEOUT_MS, left));
+        if (this.closed) {
+          client.close();
+          throw this.closeFailure ?? new AgyStartError('cancelled', SEND_NOT_LIVE);
         }
-      } else if (!a.busy && this.sharedSelfRunning) {
-        this.stopSelfTurn();
+        const onEntry = (e: AgyEntry, live: boolean) => this.onEntry(e, live);
+        const onAccepted = (id: string) => this.settlePromptWait(id, { accepted: true });
+        client.on('entry', onEntry);
+        client.on('prompt-accepted', onAccepted);
+        let a: Attached;
+        try {
+          a = await client.attach(this.seq, Math.min(CONNECT_TIMEOUT_MS, Math.max(500, deadline - Date.now())));
+        } catch (err) {
+          client.off('entry', onEntry);
+          client.off('prompt-accepted', onAccepted);
+          client.close();
+          throw err;
+        }
+        if (this.closed) {
+          client.close();
+          throw this.closeFailure ?? new AgyStartError('cancelled', SEND_NOT_LIVE);
+        }
+        this.client = client;
+        client.on('close', (why) => {
+          if (this.client !== client) return;
+          this.client = null;
+          this.settleAllPromptWaits({ accepted: false, error: `соединение с Antigravity прервалось (${why})` });
+          if (this.closed) return;
+          this.app.log(`сессия ${this.id}: связь с Antigravity прервалась (${why}) — подключаюсь снова`);
+          this.reconnect();
+        });
+        this.serverPort = a.serverPort;
+        if (this.serverPort) {
+          this.sharedHost = true;
+          this.authState = a.provider ? 'provider' : 'oauth';
+          if (this.replayedTerminalModel) this.terminalModel(!!a.provider);
+          this.replayedTerminalModel = false;
+          if (a.busy && this.pending.size === 0) {
+            if (!this.selfTurnOn) this.selfTurnGen++;
+            this.selfTurnOn = true;
+            this.sharedSelfRunning = true;
+            if (this.selfTimer) {
+              clearTimeout(this.selfTimer);
+              this.selfTimer = null;
+            }
+          } else if (!a.busy && this.sharedSelfRunning) {
+            this.stopSelfTurn();
+          }
+        }
+        if (!this.serverPort && this.pendingSends.length) this.terminalDetached();
+        this.tui = a.tui;
+        this.reloading = a.reloading;
+        if (a.session && !this.sessionId) this.sessionId = a.session;
+        if (a.pid !== null) this.pid = a.pid;
+        if (!this.tui && !this.reloading) this.settleTuiWaiters(null);
+        this.lastStartFailure = null;
+        return a;
+      } catch (e) {
+        if (e instanceof AgyStartError && e.kind !== 'transport') throw e;
+        const stop = this.checkStartupStop();
+        if (stop) throw stop;
+        const err = e instanceof Error ? e : new Error(String(e));
+        lastErr = err;
+        if (WS_FATAL_AUTH_RE.test(err.message)) throw new AgyStartError('transport', err.message);
+        if (attempt + 1 >= maxAttempts || Date.now() >= deadline) break;
+        const backoff = Math.min(100 * 2 ** attempt, 1_000, Math.max(1, deadline - Date.now()));
+        await new Promise((r) => setTimeout(r, backoff));
       }
     }
-    if (!this.serverPort && this.pendingSends.length) this.terminalDetached();
-    this.tui = a.tui;
-    this.reloading = a.reloading;
-    if (a.session && !this.sessionId) this.sessionId = a.session;
-    if (a.pid !== null) this.pid = a.pid;
-    if (!this.tui && !this.reloading) this.settleTuiWaiters(null);
-    return a;
+    throw new AgyStartError('transport', lastErr?.message || 'держатель Antigravity оборвал соединение');
+  }
+
+  /** Unified wait + WebSocket attach in one connection with bounded pre-RPC transport retry and one budget. */
+  async connectWhenReady(opts: { timeoutMs?: number; deadline?: number; timeoutMessage?: string } = {}): Promise<Attached> {
+    const deadline = opts.deadline ?? Date.now() + (opts.timeoutMs ?? READY_WAIT_MS);
+    const timeoutMsg = opts.timeoutMessage ?? 'держатель Antigravity не ответил вовремя';
+    try {
+      await this.awaitClient(deadline, timeoutMsg);
+      const attached = await this.connect({ deadline, maxTransportRetries: MAX_CONNECT_TRANSPORT_RETRIES });
+      this.lastStartFailure = null;
+      return attached;
+    } catch (e) {
+      const err = e instanceof AgyStartError ? e : new AgyStartError('transport', (e as Error).message || timeoutMsg);
+      this.lastStartFailure = err;
+      throw err;
+    }
   }
 
   private reconnect(): void {
@@ -524,7 +701,7 @@ export class AgySession {
           const wasBusy = this.isWorking();
           const wasBg = this.bg.hasAwaited();
           const prevSeq = this.seq;
-          await this.connect();
+          await this.connect({ maxTransportRetries: 1 });
           this.settleAgents(false);
           // a turn that ended while the connection was down: its end came with the journal's lines just read
           if (this.serverPort) this.restoreShared();
@@ -566,23 +743,23 @@ export class AgySession {
   }
 
   /** Starts the host connection and the conversation: early messages wait on `readyPromise` behind it. */
-  async launch(params: AgySessionParams, opts: { conversation?: string; prompt?: string; displayPrompt?: string; onPromptFailed?: () => Promise<void> }): Promise<void> {
+  async launch(params: AgySessionParams, opts: { conversation?: string; prompt?: string; displayPrompt?: string; onPromptFailed?: () => Promise<void>; timeoutMs?: number; deadline?: number }): Promise<void> {
+    const deadline = opts.deadline ?? Date.now() + (opts.timeoutMs ?? READY_WAIT_MS);
     try {
-      if (!(await this.waitReady())) throw new Error('держатель Antigravity не ответил вовремя');
-      await this.connect();
+      await this.connectWhenReady({ deadline, timeoutMessage: 'держатель Antigravity не ответил вовремя' });
     } catch (e) {
       await opts.onPromptFailed?.().catch(() => undefined);
-      this.close((e as Error).message || 'разговор Antigravity не начат');
+      const failure = e instanceof AgyStartError ? e : undefined;
+      this.close((e as Error).message || 'разговор Antigravity не начат', failure);
       throw e;
     }
     await this.begin(params, opts);
   }
 
   /** Reconnects to a kept host over a server restart: early messages wait on `readyPromise` behind it. */
-  async attach(): Promise<void> {
+  async attach(timeoutMs = 10_000): Promise<void> {
     try {
-      if (!(await this.waitReady(10_000))) throw new Error('держатель Antigravity сессии не отвечает');
-      await this.connect();
+      await this.connectWhenReady({ timeoutMs, timeoutMessage: 'держатель Antigravity сессии не отвечает' });
       await this.rejoin();
     } catch (e) {
       this.failStart((e as Error).message || 'связь с Antigravity не восстановлена');
@@ -723,14 +900,19 @@ export class AgySession {
     }
   }
 
-  close(why = SEND_NOT_LIVE): void {
+  close(why = SEND_NOT_LIVE, failure?: AgyStartError): void {
+    if (failure && !this.closeFailure) this.closeFailure = failure;
+    else if (!this.closeFailure && !this.sessionId) this.closeFailure = this.readStartFailure();
+    const reason = this.closeFailure?.message || why;
     this.closed = true;
     this.wait.close();
     this.wantTerminal = false;
     this.stopSelfTurn();
     this.stopAgentTimer();
-    this.settleAllPromptWaits({ accepted: false, error: why });
-    this.failStart(why);
+    this.settleAllPromptWaits({ accepted: false, error: reason });
+    this.failStart(reason);
+    this.readyClient?.close();
+    this.readyClient = null;
     this.client?.close();
     this.client = null;
   }

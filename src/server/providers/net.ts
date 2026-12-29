@@ -5,7 +5,7 @@
  */
 import http from 'node:http';
 import https from 'node:https';
-import type net from 'node:net';
+import net from 'node:net';
 import tls from 'node:tls';
 import type { AgentKind, ProxyKind } from '../../shared/api.js';
 import { ProxyError, socketWords, openTunnel, type Proxy } from '../voice/proxy.js';
@@ -45,19 +45,38 @@ export class NetError extends Error {
 
 const CERT_RE = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|ALTNAME|UNABLE_TO_GET_ISSUER/;
 
-function overTls(sock: net.Socket, servername: string, signal: AbortSignal): Promise<tls.TLSSocket> {
+export function overTls(
+  sock: net.Socket,
+  servername: string,
+  signal?: AbortSignal,
+  extra?: Pick<tls.ConnectionOptions, 'ca' | 'rejectUnauthorized'>,
+): Promise<tls.TLSSocket> {
   return new Promise((resolve, reject) => {
-    const t = tls.connect({ socket: sock, servername, ALPNProtocols: ['http/1.1'] });
+    if (signal?.aborted) {
+      sock.destroy();
+      reject(signal.reason instanceof Error ? signal.reason : new Error('отменено'));
+      return;
+    }
+    const t = tls.connect({
+      socket: sock,
+      ...(servername && !net.isIP(servername) ? { servername } : {}),
+      ALPNProtocols: ['http/1.1'],
+      ...extra,
+    });
     const onAbort = () => t.destroy();
-    signal.addEventListener('abort', onAbort, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
     t.once('secureConnect', () => {
       t.removeListener('error', onErr);
-      signal.removeEventListener('abort', onAbort);
+      signal?.removeEventListener('abort', onAbort);
       resolve(t);
     });
     const onErr = (e: NodeJS.ErrnoException) => {
-      signal.removeEventListener('abort', onAbort);
+      signal?.removeEventListener('abort', onAbort);
       sock.destroy();
+      if (signal?.aborted) {
+        reject(signal.reason instanceof Error ? signal.reason : new Error('отменено'));
+        return;
+      }
       reject(new NetError(e.code && CERT_RE.test(e.code) ? `подпись ${servername} не сошлась — прокси подменяет соединение (${e.code}) → нужен другой прокси` : `TLS с ${servername} не сложился (${e.code ?? e.message})`));
     };
     t.once('error', onErr);

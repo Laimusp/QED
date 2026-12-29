@@ -39,9 +39,19 @@ function identity(s: AgyStep): string {
 
 type Interaction = { index: number; trajectoryId: string; questions: Question[] };
 
-export async function serverReady(home: string, pid: number, token: string, signal: AbortSignal) {
+/** Default wait for `agy server run` to publish `daemon/cli-server.json` on one start attempt. */
+export const SERVER_READY_TIMEOUT_MS = 35_000;
+
+export async function serverReady(
+  home: string,
+  pid: number,
+  token: string,
+  signal: AbortSignal,
+  timeoutMs = SERVER_READY_TIMEOUT_MS,
+) {
   const file = path.join(home, '.gemini', AGY_APP_DATA_DIR, 'daemon', 'cli-server.json');
-  for (let i = 0; i < 600 && !signal.aborted; i++) {
+  const deadline = Date.now() + Math.max(50, timeoutMs);
+  while (!signal.aborted) {
     let descriptor;
     try { descriptor = JSON.parse(await fs.promises.readFile(file, 'utf8')); }
     catch { /* daemon has not published the descriptor yet */ }
@@ -49,8 +59,11 @@ export async function serverReady(home: string, pid: number, token: string, sign
         Number.isInteger(descriptor.port) && descriptor.port > 0 && descriptor.port <= 65535) {
       return { ls: new AgyLs(descriptor.port, token), descriptor: descriptor as Obj };
     }
-    await delay(100, null, { signal });
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    await delay(Math.min(100, left), null, { signal });
   }
+  signal.throwIfAborted();
   throw new Error('Локальный сервер Antigravity не ответил → проверь версию agy и вход');
 }
 

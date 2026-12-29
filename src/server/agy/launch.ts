@@ -19,7 +19,8 @@ import { bridgeBase } from '../providers/launch.js';
 import { scrubEnv } from '../sessionenv.js';
 import { agyCommand } from './bin.js';
 import { agyRunEnv } from './env.js';
-import { hostTokenHash, readSpec, type AgyHostSpec } from './host.js';
+import { SERVER_READY_TIMEOUT_MS } from './cascade.js';
+import { SERVER_START_BUDGET_MS, hostTokenHash, readSpec, type AgyHostSpec, type AgyHostStartStatus, type AgyStartErrorCode } from './host.js';
 import { QED_CTX_CLOSE, QED_CTX_OPEN, journalDir, journalPath } from './journal.js';
 import { AGY_LS_TOKEN_ENV, agyLsToken } from './ls.js';
 import { dropServerProfile, requireReadOnlyHooks } from './profile.js';
@@ -36,6 +37,40 @@ export function specFile(id: string, env: NodeJS.ProcessEnv = process.env): stri
 
 export function portFile(id: string, env: NodeJS.ProcessEnv = process.env): string {
   return path.join(agyHostDir(env), `${id}.port.json`);
+}
+
+export function statusFile(id: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(agyHostDir(env), `${id}.status.json`);
+}
+
+const VALID_START_ERROR_CODES = new Set<AgyStartErrorCode>(['auth', 'network-timeout', 'startup-timeout', 'proxy', 'blocked', 'eligibility', 'exit', 'other']);
+
+/** Reads the host's atomically published startup status/diagnostics; verifies token digest when provided. */
+export function readHostStatus(id: string, expectedToken?: string, env: NodeJS.ProcessEnv = process.env): AgyHostStartStatus | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(statusFile(id, env), 'utf8')) as Partial<AgyHostStartStatus>;
+    if (raw.state !== 'starting' && raw.state !== 'ready' && raw.state !== 'failed') return null;
+    if (typeof raw.tokenHash !== 'string' || !raw.tokenHash) return null;
+    if (expectedToken && raw.tokenHash !== hostTokenHash(expectedToken)) return null;
+    const port = typeof raw.port === 'number' && Number.isInteger(raw.port) && raw.port > 0 && raw.port <= 65535 ? raw.port : undefined;
+    const code = typeof raw.code === 'string' && VALID_START_ERROR_CODES.has(raw.code as AgyStartErrorCode) ? (raw.code as AgyStartErrorCode) : undefined;
+    const message = typeof raw.message === 'string' && raw.message.trim() ? raw.message.trim().slice(0, 300) : undefined;
+    const attempt = typeof raw.attempt === 'number' && Number.isInteger(raw.attempt) && raw.attempt > 0 ? raw.attempt : undefined;
+    const exitCode = raw.exitCode === null || (typeof raw.exitCode === 'number' && Number.isInteger(raw.exitCode)) ? raw.exitCode : undefined;
+    return {
+      state: raw.state,
+      tokenHash: raw.tokenHash,
+      ...(port !== undefined ? { port } : {}),
+      ...(attempt !== undefined ? { attempt } : {}),
+      ...(code ? { code } : {}),
+      ...(message ? { message } : {}),
+      ...(raw.retryable === true ? { retryable: true } : raw.retryable === false ? { retryable: false } : {}),
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /** Reads the host's dynamically bound WebSocket port once published; verifies token digest when provided. */
@@ -128,6 +163,7 @@ export function writeHostSpec(id: string, port: number, cwd: string, env: NodeJS
     fullAccess,
     port,
     ...(port === 0 ? { portFile: portFile(id, env) } : {}),
+    statusFile: statusFile(id, env),
     token: randomBytes(32).toString('hex'),
     journal: journalPath(id, env),
     conversation,
@@ -135,7 +171,18 @@ export function writeHostSpec(id: string, port: number, cwd: string, env: NodeJS
     cwd,
     acp: { file: c.file, args: [...c.pre, ...acpArgs(env, opts.geminiDir, { readOnly, fullAccess, accessLevel })] },
     tui: opts.headless || readOnly ? null : tuiCommand(env, home ?? opts.homeDir, fullAccess),
-    ...(home ? { server: { home, args: [...c.pre, ...(fullAccess ? ['--dangerously-skip-permissions'] : []), 'server', 'run'], provider: !!opts.provider } } : {}),
+    ...(home
+      ? {
+          server: {
+            home,
+            args: [...c.pre, ...(fullAccess ? ['--dangerously-skip-permissions'] : []), 'server', 'run'],
+            provider: !!opts.provider,
+            readyTimeoutMs: SERVER_READY_TIMEOUT_MS,
+            startBudgetMs: SERVER_START_BUDGET_MS,
+            startRetries: 1,
+          },
+        }
+      : {}),
     ...(readOnly ? { readOnly: true, accessLevel } : {}),
     ...(readOnly && opts.readAutoExec ? { readAutoExec: true } : {}),
   };
@@ -148,11 +195,13 @@ export function writeHostSpec(id: string, port: number, cwd: string, env: NodeJS
       /* best effort */
     }
   }
-  // Drop any stale port file from a previous launch of the same session id (e.g. cold resume).
-  try {
-    fs.rmSync(portFile(id, env), { force: true });
-  } catch {
-    /* none yet */
+  // Drop any stale port/status files from a previous launch of the same session id (e.g. cold resume).
+  for (const stale of [portFile(id, env), statusFile(id, env)]) {
+    try {
+      fs.rmSync(stale, { force: true });
+    } catch {
+      /* none yet */
+    }
   }
   const file = specFile(id, env);
   writeFileAtomic(file, JSON.stringify(spec, null, 2), { mode: 0o600 });
@@ -162,7 +211,7 @@ export function writeHostSpec(id: string, port: number, cwd: string, env: NodeJS
 export function dropHostFiles(id: string, env: NodeJS.ProcessEnv = process.env): void {
   const server = readHostSpec(id, env)?.server;
   if (server) dropServerProfile(server.home, env);
-  for (const file of [specFile(id, env), portFile(id, env)]) {
+  for (const file of [specFile(id, env), portFile(id, env), statusFile(id, env)]) {
     try {
       fs.rmSync(file, { force: true });
     } catch {

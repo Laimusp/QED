@@ -8,6 +8,7 @@ import type { SessionInfo, SubagentAccessLevel } from '../../shared/api.js';
 import { agyMainData, agySubagentData } from '../../shared/agypaths.js';
 import type { JournalChat, JournalChatOptions } from '../chat/types.js';
 import { AgyChat } from './chat.js';
+import type { AgyHostStartStatus } from './host.js';
 import { journalPath } from './journal.js';
 import { dropHostFiles } from './launch.js';
 import { AgySession, type AgyApp, type AgySessionParams } from './session.js';
@@ -45,6 +46,7 @@ export class AgySessions {
       accessLevel?: SubagentAccessLevel;
       agyData?: string | null;
       resolvePort?: () => number | null;
+      readStatus?: () => AgyHostStartStatus | null;
       onPort?: (port: number) => void;
     },
   ): AgySession {
@@ -57,6 +59,7 @@ export class AgySessions {
       ...(opts.accessLevel ? { accessLevel: opts.accessLevel } : {}),
       ...(opts.agyData !== undefined ? { agyData: opts.agyData } : {}),
       ...(opts.resolvePort ? { resolvePort: opts.resolvePort } : {}),
+      ...(opts.readStatus ? { readStatus: opts.readStatus } : {}),
       ...(opts.onPort ? { onPort: opts.onPort } : {}),
     });
     this.map.set(id, s);
@@ -69,7 +72,11 @@ export class AgySessions {
    * Starts the conversation of a session just spawned: waits for its host, connects, starts or takes up the conversation,
    * runs SessionStart, sends the first message. Rejects on a failure (the pty shows the host's own words).
    */
-  start(id: string, params: AgySessionParams, opts: { conversation?: string; prompt?: string; displayPrompt?: string; onPromptFailed?: () => Promise<void> }): Promise<void> {
+  start(
+    id: string,
+    params: AgySessionParams,
+    opts: { conversation?: string; prompt?: string; displayPrompt?: string; onPromptFailed?: () => Promise<void>; timeoutMs?: number; deadline?: number },
+  ): Promise<void> {
     const s = this.map.get(id);
     if (!s) {
       void opts.onPromptFailed?.().catch(() => undefined);
@@ -89,6 +96,7 @@ export class AgySessions {
       accessLevel?: SubagentAccessLevel;
       agyData?: string | null;
       resolvePort?: () => number | null;
+      readStatus?: () => AgyHostStartStatus | null;
       onPort?: (port: number) => void;
     },
   ): Promise<void> {
@@ -105,7 +113,8 @@ export class AgySessions {
   close(id: string): void {
     const s = this.map.get(id);
     this.map.delete(id);
-    s?.close();
+    const failure = s && !s.sessionId ? s.readStartFailure() : null;
+    s?.close(failure?.message, failure ?? undefined);
     dropHostFiles(id);
   }
 

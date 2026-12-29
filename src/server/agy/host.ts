@@ -30,29 +30,65 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { killChild } from '../proc.js';
 import { takeSessionLock } from '../session-lock.js';
 import { isReadOnlyAgyPermission } from '../readonly-policy.js';
-import { agyMainHome } from '../../shared/agypaths.js';
+import { AGY_APP_DATA_DIR, agyMainHome } from '../../shared/agypaths.js';
 import { CONVERSATION_BUSY, JOURNAL_MAX_BYTES, readJournal, resumeJournal, type AgyDir, type AgyEntry } from './journal.js';
 import { AGY_LS_TOKEN_ENV, cascadeBusy } from './ls.js';
 import { followTerminalMessages, TerminalInputLog } from './terminal-messages.js';
-import { CascadeEngine, serverReady } from './cascade.js';
+import { CascadeEngine, SERVER_READY_TIMEOUT_MS, serverReady } from './cascade.js';
 import { CascadeRoute } from './cascade-route.js';
 import { agyBridgeToken } from '../providers/agy.js';
+import { ProxyError } from '../voice/proxy.js';
 import { qedHome } from '../../shared/settings.js';
 import { QED_OWNER_HOME_ENV, realUserHome } from '../../shared/homeguard.js';
 import { writeFileAtomic } from '../../shared/store.js';
 import { dropServerProfile, prepareTerminalHome } from './profile.js';
 
+export type AgyStartErrorCode =
+  | 'auth'
+  | 'network-timeout'
+  | 'startup-timeout'
+  | 'proxy'
+  | 'blocked'
+  | 'eligibility'
+  | 'exit'
+  | 'other';
+
+export interface AgyHostStartStatus {
+  state: 'starting' | 'ready' | 'failed';
+  tokenHash: string;
+  port?: number;
+  attempt?: number;
+  code?: AgyStartErrorCode;
+  message?: string;
+  retryable?: boolean;
+  exitCode?: number | null;
+  updatedAt: number;
+}
+
 export interface AgyHostSpec {
   /** Present only for interactive, writable sessions on 1.6+. */
-  server?: { home: string; args: string[]; provider: boolean };
+  server?: {
+    home: string;
+    args: string[];
+    provider: boolean;
+    /** Per-attempt wait for cli-server.json (ms); defaults to SERVER_READY_TIMEOUT_MS. */
+    readyTimeoutMs?: number;
+    /** Total startup budget across attempts (ms); defaults to SERVER_START_BUDGET_MS. */
+    startBudgetMs?: number;
+    /** Max auto-retries on definite transient network timeout before port publication (0 or 1, default 1). */
+    startRetries?: number;
+  };
   /** 0 lets the host bind an ephemeral port directly on 127.0.0.1 (no freePort TOCTOU race). */
   port: number;
   /** Optional path where the host atomically publishes `{ port, tokenHash }` once listening. */
   portFile?: string;
+  /** Optional path where the host atomically publishes startup state/diagnostics before WS opens. */
+  statusFile?: string;
   /** per-session 32-byte auth token required in `Authorization: Bearer <token>` (T-279 K2) */
   token: string;
   /** the session's journal */
@@ -82,6 +118,114 @@ const LOG_MAX_BYTES = 4 * 1024 * 1024;
 const HOST_REQUEST_MS = 60_000;
 /** The biggest frame of the server. */
 const MAX_FRAME = 64 * 1024 * 1024;
+/** Total startup budget for `agy server run` inside the holder (fits cleanly inside `READY_WAIT_MS`). */
+export const SERVER_START_BUDGET_MS = 55_000;
+/** Pause before one automatic retry of `agy server run` after a definite transient network timeout. */
+export const SERVER_RETRY_DELAY_MS = 500;
+/** Short grace after an interactive auth prompt is detected so adjacent error lines flush and EOF exit completes. */
+const AUTH_PROMPT_GRACE_MS = 200;
+/** Bounded RAM buffer for classifying startup stdout/stderr (never persisted to statusFile or sent over WS). */
+const STARTUP_OUTPUT_MAX = 32 * 1024;
+
+const STARTUP_NETWORK_TIMEOUT_RE =
+  /context deadline exceeded|client\.timeout(?: exceeded)?|tls handshake timeout|i\/o timeout|timeout awaiting response headers|connection timed out|\bETIMEDOUT\b|dial tcp[^\n]*timeout/i;
+const STARTUP_BLOCKED_RE =
+  /UNSUPPORTED_LOCATION|not available in your (?:country|region|location)|location is not supported/i;
+const STARTUP_ELIGIBILITY_RE =
+  /eligibility check failed|not eligible for antigravity|verifying your account|eligibility verdict/i;
+const STARTUP_PROXY_RE =
+  /proxyconnect|bad gateway|\b502\b|connection refused|actively refused|no connection could be made|\bECONNREFUSED\b|\bECONNRESET\b|no such host|\bENOTFOUND\b|\bEAI_AGAIN\b|x509:|certificate|remote error: tls:/i;
+const STARTUP_INTERACTIVE_AUTH_RE =
+  /enter (?:the )?authorization code|paste (?:the )?authorization code|(?:please )?(?:visit|open) the following url[^\n]*accounts\.google\.com|accounts\.google\.com\/o\/oauth2/i;
+const STARTUP_AUTH_RE =
+  /enter (?:the )?authorization code|paste (?:the )?authorization code|accounts\.google\.com\/o\/oauth2|invalid_grant|token (?:has been )?(?:expired|revoked)|failed to refresh (?:oauth )?token|not logged in|please log ?in|login required|run[^\n]*agy login|no credentials|unauthori[sz]ed|\b401\b/i;
+
+export interface AgyStartupDiagnostic {
+  code: AgyStartErrorCode;
+  message: string;
+  retryable: boolean;
+}
+
+/**
+ * Classifies `agy server run` startup output into a fixed, safe Russian diagnostic reason.
+ * Never returns raw stdout/stderr, OAuth URLs, tokens or credentials.
+ */
+export function classifyAgyStartupFailure(
+  output: string,
+  opts: { timedOut?: boolean; exitCode?: number | null } = {},
+): AgyStartupDiagnostic {
+  if (STARTUP_BLOCKED_RE.test(output)) {
+    return {
+      code: 'blocked',
+      retryable: false,
+      message: 'Google ограничил доступ к Antigravity → проверь доступность сервиса и настройки сети',
+    };
+  }
+  if (STARTUP_ELIGIBILITY_RE.test(output)) {
+    return {
+      code: 'eligibility',
+      retryable: false,
+      message: 'Google ещё проверяет аккаунт Antigravity → повтори через минуту или проверь вход',
+    };
+  }
+  if (STARTUP_NETWORK_TIMEOUT_RE.test(output)) {
+    return {
+      code: 'network-timeout',
+      retryable: true,
+      message: 'локальный сервер Antigravity не дождался ответа сети → проверь прокси и повтори запуск',
+    };
+  }
+  if (STARTUP_PROXY_RE.test(output)) {
+    return {
+      code: 'proxy',
+      retryable: false,
+      message: 'локальный сервер Antigravity не достучался до сети → проверь интернет и настройки прокси',
+    };
+  }
+  if (STARTUP_AUTH_RE.test(output)) {
+    return {
+      code: 'auth',
+      retryable: false,
+      message: 'Antigravity требует вход в аккаунт → запусти agy login в терминале и начни сессию снова',
+    };
+  }
+  if (opts.timedOut) {
+    return {
+      code: 'startup-timeout',
+      retryable: false,
+      message: 'локальный сервер Antigravity не запустился вовремя → проверь сеть, вход через agy login и версию agy',
+    };
+  }
+  return {
+    code: 'exit',
+    retryable: false,
+    message: 'не запустил локальный сервер → проверь вход через agy login и версию agy',
+  };
+}
+
+class StartupFailure extends Error {
+  constructor(
+    readonly code: AgyStartErrorCode,
+    message: string,
+    readonly exitCode: number | null = 1,
+  ) {
+    super(message);
+    this.name = 'StartupFailure';
+  }
+}
+
+/** Strips URLs/query strings from arbitrary exception messages before writing to statusFile. */
+function safeHostError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const clean = raw.replace(/https?:\/\/\S+/gi, '[url]').replace(/\s+/g, ' ').trim();
+  return clean ? clean.slice(0, 240) : 'локальный сервер Antigravity не запустился';
+}
+
+interface StartupHooks {
+  onChunk: (chunk: Buffer) => void;
+  onExit: (code: number | null) => void;
+  onError: (err: Error) => void;
+}
 
 /** SHA-256 hex digest of a host session token (published next to the bound port so stale files never match). */
 export function hostTokenHash(token: string): string {
@@ -107,6 +251,7 @@ export function readSpec(file: string): AgyHostSpec {
   return {
     port: raw.port,
     ...(typeof raw.portFile === 'string' && raw.portFile ? { portFile: raw.portFile } : {}),
+    ...(typeof raw.statusFile === 'string' && raw.statusFile ? { statusFile: raw.statusFile } : {}),
     token: raw.token.trim(),
     journal: raw.journal,
     ...(typeof raw.conversation === 'string' && raw.conversation ? { conversation: raw.conversation } : {}),
@@ -114,7 +259,23 @@ export function readSpec(file: string): AgyHostSpec {
     cwd: typeof raw.cwd === 'string' && raw.cwd ? raw.cwd : process.cwd(),
     acp: { file: raw.acp.file, args: raw.acp.args.map(String) },
     ...(raw.server
-      ? { server: { home: raw.server.home, args: raw.server.args.map(String), provider: raw.server.provider === true } } : {}),
+      ? {
+          server: {
+            home: raw.server.home,
+            args: raw.server.args.map(String),
+            provider: raw.server.provider === true,
+            ...(typeof raw.server.readyTimeoutMs === 'number' && Number.isFinite(raw.server.readyTimeoutMs) && raw.server.readyTimeoutMs > 0
+              ? { readyTimeoutMs: Math.floor(raw.server.readyTimeoutMs) }
+              : {}),
+            ...(typeof raw.server.startBudgetMs === 'number' && Number.isFinite(raw.server.startBudgetMs) && raw.server.startBudgetMs > 0
+              ? { startBudgetMs: Math.floor(raw.server.startBudgetMs) }
+              : {}),
+            ...(typeof raw.server.startRetries === 'number' && Number.isInteger(raw.server.startRetries) && raw.server.startRetries >= 0
+              ? { startRetries: Math.min(raw.server.startRetries, 1) }
+              : {}),
+          },
+        }
+      : {}),
     tui,
     ...(raw.fullAccess === true && !raw.readOnly ? { fullAccess: true } : {}),
     ...(raw.readOnly === true ? { readOnly: true, ...(raw.accessLevel === 'read-only' ? { accessLevel: 'read-only' as const } : raw.accessLevel === 'sandbox' ? { accessLevel: 'sandbox' as const } : {}) } : {}),
@@ -242,6 +403,8 @@ export class AgyHost {
   private agyExit: Promise<void> = Promise.resolve();
   private tuiExit: Promise<void> = Promise.resolve();
   private finished: Promise<number> | null = null;
+  private startupPublished = false;
+  private startupHooks: StartupHooks | null = null;
 
   constructor(spec: AgyHostSpec, opts: AgyHostOptions = {}) {
     this.spec = spec;
@@ -318,9 +481,25 @@ export class AgyHost {
     }
   }
 
+  private publishStatus(patch: Omit<AgyHostStartStatus, 'tokenHash' | 'updatedAt'>): void {
+    if (!this.spec.statusFile) return;
+    const payload: AgyHostStartStatus = {
+      ...patch,
+      tokenHash: hostTokenHash(this.spec.token),
+      updatedAt: Date.now(),
+    };
+    try {
+      fs.mkdirSync(path.dirname(this.spec.statusFile), { recursive: true });
+      writeFileAtomic(this.spec.statusFile, JSON.stringify(payload), { mode: 0o600 });
+    } catch {
+      /* best effort: never crash a healthy host because statusFile failed */
+    }
+  }
+
   private async runLocked(): Promise<number> {
     const { journal, conversation } = this.spec;
     try {
+      this.publishStatus({ state: 'starting', attempt: 1 });
       const release = takeSessionLock(journal + '.lock');
       if (!release) throw new Error('журнал Antigravity уже открыт другой сессией');
       this.unlockJournal = release;
@@ -336,9 +515,15 @@ export class AgyHost {
       this.listen();
       return await stopped;
     } catch (e) {
-      if (!this.exiting) say(`QED: Antigravity не запущен — ${(e as Error).message}`);
-      this.stop(1);
-      return 1;
+      const code = e instanceof StartupFailure ? e.code : e instanceof ProxyError ? 'proxy' : 'other';
+      const message = e instanceof StartupFailure || e instanceof ProxyError ? e.message : safeHostError(e);
+      const exitCode = e instanceof StartupFailure && typeof e.exitCode === 'number' ? e.exitCode : 1;
+      if (!this.startupPublished) {
+        this.publishStatus({ state: 'failed', code, message, retryable: false, exitCode });
+      }
+      if (!this.exiting) say(`QED: Antigravity не запущен — ${message}`);
+      this.stop(exitCode || 1);
+      return exitCode || 1;
     } finally {
       await Promise.all([this.agyExit, this.tuiExit]);
       if (this.spec.server && this.unlockJournal) dropServerProfile(this.spec.server.home);
@@ -369,27 +554,126 @@ export class AgyHost {
     delete env.GEMINI_API_KEY;
     delete env.GOOGLE_API_KEY;
     this.serverEnv = env;
-    const child = this.startAgy(server.args, env);
-    if (!child.pid) throw new Error('Не запустился локальный сервер Antigravity');
-    const { ls, descriptor } = await serverReady(server.home, child.pid, token, this.lifetime.signal);
-    if (this.spec.tui) {
-      const port = this.route.terminal(ls.port, token, () => this.cascade!.beforeTerminalSend());
-      const home = prepareTerminalHome(server.home, descriptor, port);
-      this.spec.tui.env = { ...this.spec.tui.env, USERPROFILE: home, ...(process.platform !== 'win32' ? { HOME: home } : {}) };
+
+    const budgetMs = server.startBudgetMs ?? SERVER_START_BUDGET_MS;
+    const perAttemptMs = server.readyTimeoutMs ?? SERVER_READY_TIMEOUT_MS;
+    const maxRetries = server.startRetries ?? 1;
+    const deadline = Date.now() + budgetMs;
+    const minRetryMs = Math.min(3_000, Math.floor(budgetMs * 0.25));
+    const descriptorFile = path.join(server.home, '.gemini', AGY_APP_DATA_DIR, 'daemon', 'cli-server.json');
+
+    for (let attempt = 0; ; attempt++) {
+      if (this.exiting) return;
+      if (attempt > 0) {
+        try { fs.rmSync(descriptorFile, { force: true }); } catch { /* absent */ }
+        this.publishStatus({ state: 'starting', attempt: attempt + 1 });
+        const waitMs = Math.min(SERVER_RETRY_DELAY_MS, Math.max(0, deadline - Date.now()));
+        if (waitMs > 0) {
+          try { await delay(waitMs, null, { signal: this.lifetime.signal }); }
+          catch { return; }
+        }
+        if (this.exiting) return;
+      }
+
+      let startupOut = '';
+      let exitCode: number | null | undefined = undefined;
+      let spawnErr: Error | null = null;
+      let interactiveAuth = false;
+      let authGraceTimer: NodeJS.Timeout | null = null;
+      const attemptAbort = new AbortController();
+      const onLifetimeAbort = () => attemptAbort.abort(this.lifetime.signal.reason);
+      this.lifetime.signal.addEventListener('abort', onLifetimeAbort, { once: true });
+
+      const hooks: StartupHooks = {
+        onChunk: (chunk) => {
+          if (startupOut.length < STARTUP_OUTPUT_MAX) {
+            startupOut += chunk.toString('utf8').slice(0, STARTUP_OUTPUT_MAX - startupOut.length);
+          }
+          if (!interactiveAuth && STARTUP_INTERACTIVE_AUTH_RE.test(startupOut)) {
+            interactiveAuth = true;
+            authGraceTimer = setTimeout(() => attemptAbort.abort(new Error('interactive-auth')), AUTH_PROMPT_GRACE_MS);
+            authGraceTimer.unref?.();
+          }
+        },
+        onExit: (code) => {
+          exitCode = code ?? 1;
+          attemptAbort.abort(new Error('child-exited'));
+        },
+        onError: (err) => {
+          spawnErr = err;
+          attemptAbort.abort(err);
+        },
+      };
+      this.startupHooks = hooks;
+
+      const child = this.startAgy(server.args, env);
+      if (!child.pid) {
+        this.startupHooks = null;
+        this.lifetime.signal.removeEventListener('abort', onLifetimeAbort);
+        if (authGraceTimer) clearTimeout(authGraceTimer);
+        throw new StartupFailure('exit', 'Не запустился локальный сервер Antigravity', 1);
+      }
+
+      try {
+        const remainingMs = Math.max(50, Math.min(perAttemptMs, deadline - Date.now()));
+        const { ls, descriptor } = await serverReady(server.home, child.pid, token, attemptAbort.signal, remainingMs);
+        if (authGraceTimer) clearTimeout(authGraceTimer);
+        this.lifetime.signal.removeEventListener('abort', onLifetimeAbort);
+        if (this.exiting) return;
+        if (this.spec.tui) {
+          const port = this.route.terminal(ls.port, token, () => this.cascade!.beforeTerminalSend());
+          const home = prepareTerminalHome(server.home, descriptor, port);
+          this.spec.tui.env = { ...this.spec.tui.env, USERPROFILE: home, ...(process.platform !== 'win32' ? { HOME: home } : {}) };
+        }
+        this.cascade = new CascadeEngine(ls, this.spec.cwd, this.route, {
+          message: m => this.fromAgyMessage(m),
+          request: m => this.write('h', m),
+          note: text => this.write('e', { ev: 'note', text, level: 'error' }),
+          log: line => this.log?.write(line + '\n'),
+          model: (id, fromBoard) => {
+            if (fromBoard && this.tui && this.model.id !== id) this.refreshModel = true;
+            this.model = { id, family: '', level: '' };
+            if (!this.cascade?.busy) this.refreshTuiModel();
+          },
+          idle: () => this.refreshTuiModel(),
+          accepted: id => this.sendPromptAccepted(id),
+        }, this.spec.fullAccess === true);
+        this.startupHooks = null;
+        if (child.exitCode !== null || child.signalCode !== null) {
+          this.agyGone(child.exitCode, child.exitCode === 0 ? '' : `вышел с кодом ${child.exitCode}`);
+        }
+        return;
+      } catch {
+        if (authGraceTimer) clearTimeout(authGraceTimer);
+        this.lifetime.signal.removeEventListener('abort', onLifetimeAbort);
+        if (this.exiting) {
+          this.startupHooks = null;
+          return;
+        }
+        if (child.exitCode === null && child.signalCode === null) killChild(child);
+        // Drain final stdout/stderr chunks flushed right before exit (e.g. context deadline exceeded).
+        await Promise.race([this.agyExit, delay(200).catch(() => undefined)]);
+        this.startupHooks = null;
+        if (this.exiting) return;
+        if (spawnErr) {
+          const msg = `не запустился: ${(spawnErr as Error).message}`;
+          this.write('e', { ev: 'exit', code: null, why: msg });
+          throw new StartupFailure('exit', msg, 1);
+        }
+        const timedOut = exitCode === undefined && !interactiveAuth;
+        const diag = classifyAgyStartupFailure(startupOut, { timedOut, exitCode });
+        const remaining = deadline - Date.now();
+        if (diag.retryable && attempt < maxRetries && remaining >= minRetryMs) {
+          say('QED: локальный сервер Antigravity не дождался ответа сети — повторяю запуск…');
+          this.log?.write('QED: повтор запуска локального сервера Antigravity после временного сетевого сбоя\n');
+          this.agy = null;
+          continue;
+        }
+        const code = exitCode ?? 1;
+        this.write('e', { ev: 'exit', code, why: diag.message });
+        throw new StartupFailure(diag.code, diag.message, code);
+      }
     }
-    this.cascade = new CascadeEngine(ls, this.spec.cwd, this.route, {
-      message: m => this.fromAgyMessage(m),
-      request: m => this.write('h', m),
-      note: text => this.write('e', { ev: 'note', text, level: 'error' }),
-      log: line => this.log?.write(line + '\n'),
-      model: (id, fromBoard) => {
-        if (fromBoard && this.tui && this.model.id !== id) this.refreshModel = true;
-        this.model = { id, family: '', level: '' };
-        if (!this.cascade?.busy) this.refreshTuiModel();
-      },
-      idle: () => this.refreshTuiModel(),
-      accepted: id => this.sendPromptAccepted(id),
-    }, this.spec.fullAccess === true);
   }
 
   private refreshTuiModel(): void {
@@ -410,39 +694,59 @@ export class AgyHost {
     }
     const fresh = this.logged > LOG_MAX_BYTES;
     if (fresh) this.logged = 0;
+    this.log?.end();
     this.log = fs.createWriteStream(this.spec.log, { flags: fresh ? 'w' : 'a' });
     const childEnv: NodeJS.ProcessEnv = { ...env, QED_CWD: this.spec.cwd };
-    const agy = spawn(file, args, { cwd: this.spec.cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: childEnv });
+    // Close stdin for `agy server run` so an auth/network timeout cannot block 60s waiting for `Enter the authorization code:`.
+    const isSharedServer = Boolean(this.spec.server && !this.spec.readOnly);
+    const stdio: ['ignore' | 'pipe', 'pipe', 'pipe'] = isSharedServer ? ['ignore', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'];
+    const agy = spawn(file, args, { cwd: this.spec.cwd, stdio, windowsHide: true, env: childEnv });
     this.agy = agy;
     this.agyExit = new Promise<void>((resolve) => {
       agy.once('close', () => resolve());
     });
     const logChunk = (d: Buffer) => {
+      if (this.agy === agy) this.startupHooks?.onChunk(d);
       const room = LOG_MAX_BYTES - this.logged;
       if (room <= 0) return;
       this.logged += Math.min(room, d.length);
       this.log?.write(d.subarray(0, room));
     };
-    if (this.spec.server) agy.stdout?.on('data', logChunk);
+    if (isSharedServer) agy.stdout?.on('data', logChunk);
     else agy.stdout?.setEncoding('utf8').on('data', (d: string) => this.fromAgy(d));
     agy.stderr?.on('data', logChunk);
     agy.stdin?.on('error', () => undefined);
     // the exit of an agy the host replaced itself (after the terminal) is no end of the session
     agy.on('error', (e) => {
-      if (this.agy === agy) this.agyGone(null, `не запустился: ${e.message}`);
+      if (this.agy !== agy) return;
+      if (this.startupHooks) this.startupHooks.onError(e);
+      else this.agyGone(null, `не запустился: ${e.message}`);
     });
     agy.on('exit', (code) => {
       if (this.agy !== agy) return;
-      if (this.spec.server && !this.cascade) {
+      if (this.startupHooks) {
+        this.startupHooks.onExit(code);
+        return;
+      }
+      if (isSharedServer && !this.cascade) {
         this.agyGone(code || 1, 'не запустил локальный сервер → проверь вход через agy login и версию agy');
       } else this.agyGone(code, code === 0 ? '' : `вышел с кодом ${code}`);
     });
-    this.write('e', { ev: 'start', ...(agy.pid ? { pid: agy.pid } : {}), ...(this.spec.server ? { shared: true } : {}) });
+    this.write('e', { ev: 'start', ...(agy.pid ? { pid: agy.pid } : {}), ...(isSharedServer ? { shared: true } : {}) });
     return agy;
   }
 
   private agyGone(code: number | null, why: string): void {
     if (this.exiting) return;
+    if (!this.startupPublished) {
+      this.publishStatus({
+        state: 'failed',
+        code: 'exit',
+        message: why ? safeHostError(new Error(why)) : 'Antigravity завершился при запуске',
+        retryable: false,
+        exitCode: code,
+      });
+    }
     this.exiting = true;
     this.write('e', { ev: 'exit', code, ...(why ? { why } : {}) });
     if (why) say(`QED: Antigravity ${why} — подробности в ${this.spec.log}`);
@@ -621,13 +925,20 @@ export class AgyHost {
         try {
           writeFileAtomic(this.spec.portFile, JSON.stringify({ port: actual, tokenHash: hostTokenHash(this.spec.token) }), { mode: 0o600 });
         } catch (e) {
-          say(`QED: порт Antigravity не записан: ${(e as Error).message}`);
+          const msg = `порт Antigravity не записан: ${(e as Error).message}`;
+          if (!this.startupPublished) this.publishStatus({ state: 'failed', code: 'other', message: safeHostError(new Error(msg)), retryable: false, exitCode: 1 });
+          say(`QED: ${msg}`);
           this.stop(1);
+          return;
         }
       }
+      this.startupPublished = true;
+      if (actual > 0) this.publishStatus({ state: 'ready', port: actual });
     });
     wss.on('error', (e) => {
-      say(`QED: порт ${this.spec.port} для сервера QED не открыт: ${e.message}`);
+      const msg = `порт ${this.spec.port} для сервера QED не открыт: ${e.message}`;
+      if (!this.startupPublished) this.publishStatus({ state: 'failed', code: 'other', message: safeHostError(new Error(msg)), retryable: false, exitCode: 1 });
+      say(`QED: ${msg}`);
       this.stop(1);
     });
     wss.on('connection', (ws) => {

@@ -1,21 +1,24 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { WebSocketServer } from 'ws';
+import { sampleLoginUrl } from '../../../test/helpers/urls.js';
 import { CHAT_TEXT_MAX, type SessionInfo } from '../../shared/api.js';
 import { AGY_APP_DATA_DIR, agyMainData } from '../../shared/agypaths.js';
 import { awaitedWork, stopAsk, stopState } from '../../shared/schema.js';
 import { AgyChat, AgyConversation } from './chat.js';
-import { AgyHost, type AgyHostSpec } from './host.js';
+import { AgyHost, hostTokenHash, type AgyHostSpec, type AgyHostStartStatus } from './host.js';
 import { readJournal } from './journal.js';
-import { AgySession, type AgyApp } from './session.js';
+import { AgySession, AgyStartError, type AgyApp } from './session.js';
 import { AGY_LS_TOKEN_ENV, SERVICE, agyLsToken, connectFrames, type AgyStep } from './ls.js';
 import { AGY_QED_MCP_TIMEOUT_SEC, dropServerProfile, prepareServerProfile, pruneServerProfiles } from './profile.js';
 import { CascadeModels, cascadeSettings } from './cascade-config.js';
 import { rewindAgy } from './rewind.js';
-import { CascadeRoute } from './cascade-route.js';
+import { CascadeRoute, matchesNoProxy, resolveRouteProxy } from './cascade-route.js';
 import { approval, questionResponse, StepJournal } from './cascade-steps.js';
 import { supportsSharedServer } from './bin.js';
 
@@ -1522,4 +1525,268 @@ describe('agy server run', () => {
       await t.close();
     }
   }, 20_000);
+
+  it('T-415: CascadeRoute routes remote Cloud Code through SOCKS5 with auth and keep-alive, enforces strict policy fail-closed, and respects timeouts and aborts', async () => {
+    let targetHits = 0;
+    const target = http.createServer((req, res) => {
+      targetHits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, path: req.url, hits: targetHits }));
+    });
+    const targetPort = await listen(target);
+
+    // Local SOCKS5 server with RFC 1929 auth that remaps `remote.cloud.invalid` -> local target
+    const socksSockets = new Set<net.Socket>();
+    const socksTunnels: string[] = [];
+    const socks = net.createServer((client) => {
+      socksSockets.add(client);
+      client.on('close', () => socksSockets.delete(client));
+      client.on('error', () => undefined);
+      let buf = Buffer.alloc(0);
+      let stage = 0;
+      client.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (stage < 3) {
+          if (stage === 0) {
+            if (buf.length < 2) return;
+            const n = buf[1];
+            if (buf.length < 2 + n) return;
+            const methods = [...buf.subarray(2, 2 + n)];
+            buf = buf.subarray(2 + n);
+            if (!methods.includes(0x02)) { client.end(Buffer.from([5, 0xff])); return; }
+            client.write(Buffer.from([5, 0x02]));
+            stage = 1;
+          } else if (stage === 1) {
+            if (buf.length < 2) return;
+            const ulen = buf[1];
+            if (buf.length < 2 + ulen + 1) return;
+            const user = buf.subarray(2, 2 + ulen).toString();
+            const plen = buf[2 + ulen];
+            if (buf.length < 3 + ulen + plen) return;
+            const pass = buf.subarray(3 + ulen, 3 + ulen + plen).toString();
+            buf = buf.subarray(3 + ulen + plen);
+            const ok = user === 'devuser' && pass === 'devpass';
+            client.write(Buffer.from([1, ok ? 0 : 1]));
+            if (!ok) { client.end(); return; }
+            stage = 2;
+          } else if (stage === 2) {
+            if (buf.length < 5) return;
+            const atyp = buf[3];
+            let host = '';
+            let off = 4;
+            if (atyp === 3) {
+              const len = buf[4];
+              if (buf.length < 5 + len + 2) return;
+              host = buf.subarray(5, 5 + len).toString();
+              off = 5 + len;
+            } else { client.destroy(); return; }
+            const port = buf.readUInt16BE(off);
+            const rest = buf.subarray(off + 2);
+            stage = 3;
+            client.removeAllListeners('data');
+            const up = net.connect({ host: '127.0.0.1', port: targetPort }, () => {
+              socksTunnels.push(`${host}:${port}`);
+              client.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, (port >> 8) & 0xff, port & 0xff]));
+              if (rest.length) up.write(rest);
+              client.pipe(up);
+              up.pipe(client);
+            });
+            up.on('error', () => client.destroy());
+            client.on('error', () => up.destroy());
+          }
+        }
+      });
+    });
+    await new Promise<void>((r) => socks.listen(0, '127.0.0.1', r));
+    const socksPort = (socks.address() as net.AddressInfo).port;
+
+    // Stalled SOCKS5 server: accepts TCP, drains bytes and never replies (tests timeout budget & abort cancellation)
+    const stalledSockets = new Set<net.Socket>();
+    const stalled = net.createServer((s) => {
+      stalledSockets.add(s);
+      s.resume();
+      s.on('close', () => stalledSockets.delete(s));
+      s.on('error', () => undefined);
+    });
+    await new Promise<void>((r) => stalled.listen(0, '127.0.0.1', r));
+    const stalledPort = (stalled.address() as net.AddressInfo).port;
+
+    const qedHomeDir = tmp();
+    const settingsFile = path.join(qedHomeDir, 'settings.json');
+    fs.writeFileSync(
+      settingsFile,
+      JSON.stringify({
+        network: { mode: 'strict-proxy', proxy: sampleLoginUrl(`socks5://127.0.0.1:${socksPort}`, 'devuser', 'devpass') },
+      }),
+    );
+
+    const route = new CascadeRoute(
+      { QED_HOME: qedHomeDir, CLOUD_CODE_URL: `http://remote.cloud.invalid:${targetPort}` },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+    );
+    const stalledRoute = new CascadeRoute(
+      { CLOUD_CODE_URL: `http://remote.cloud.invalid:${targetPort}`, HTTP_PROXY: `socks5://127.0.0.1:${stalledPort}` },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+      { timeoutMs: 200, connectTimeoutMs: 200 },
+    );
+    const loopbackRoute = new CascadeRoute(
+      { CLOUD_CODE_URL: `http://127.0.0.1:${targetPort}`, HTTP_PROXY: 'socks5://127.0.0.1:1' },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+    );
+    try {
+      // 1) Remote Cloud Code goes through SOCKS5 with auth and reuses the tunneled keep-alive socket
+      const baseUrl = await route.listen();
+      const r1 = await fetch(`${baseUrl}/v1internal:fetchAvailableModels`, { method: 'POST', body: '{}' });
+      expect(r1.status).toBe(200);
+      expect(await r1.json()).toMatchObject({ ok: true, path: '/v1internal:fetchAvailableModels' });
+      const r2 = await fetch(`${baseUrl}/v1internal:listExperiments`, { method: 'POST', body: '{}' });
+      expect(r2.status).toBe(200);
+      expect(await r2.json()).toMatchObject({ ok: true, path: '/v1internal:listExperiments' });
+      expect(socksTunnels).toEqual([`remote.cloud.invalid:${targetPort}`]);
+
+      // 2) Loopback Cloud Code always bypasses external SOCKS5 proxy
+      const localUrl = await loopbackRoute.listen();
+      const rLocal = await fetch(`${localUrl}/v1internal:loadCodeAssist`, { method: 'POST', body: '{}' });
+      expect(rLocal.status).toBe(200);
+
+      // 3) Stalled SOCKS5 hits timeout budget promptly (504) and destroys the stalled socket
+      const stalledUrl = await stalledRoute.listen();
+      const t0 = Date.now();
+      const rTimeout = await fetch(`${stalledUrl}/v1internal:fetchUserInfo`, { method: 'POST', body: '{}' });
+      expect(rTimeout.status).toBe(504);
+      expect(Date.now() - t0).toBeLessThan(3_000);
+      await check(() => expect(stalledSockets.size).toBe(0));
+
+      // 4) Client abort cancels stalled streaming request promptly without hanging
+      const ac = new AbortController();
+      const tAbort = Date.now();
+      setTimeout(() => ac.abort(), 60);
+      await expect(
+        fetch(`${stalledUrl}/v1internal:streamGenerateContent?alt=sse`, {
+          method: 'POST',
+          body: JSON.stringify({ request: { labels: { cascade_id: 'c1' } }, model: 'm' }),
+          signal: ac.signal,
+        }),
+      ).rejects.toThrow();
+      expect(Date.now() - tAbort).toBeLessThan(2_000);
+      await check(() => expect(stalledSockets.size).toBe(0));
+
+      // 5) Strict policy with missing proxy or invalid proxy URL fails closed (never silently goes direct)
+      fs.writeFileSync(settingsFile, JSON.stringify({ network: { mode: 'strict-proxy' } }));
+      expect(() => resolveRouteProxy(new URL('https://cloudcode-pa.googleapis.com'), { QED_HOME: qedHomeDir })).toThrow(/прокси/);
+      expect(() => resolveRouteProxy(new URL('https://cloudcode-pa.googleapis.com'), { HTTPS_PROXY: 'notaproto://bad' })).toThrow(/вид прокси/);
+      expect(matchesNoProxy('localhost,.internal.example,10.0.0.1:8080', 'api.internal.example', 443)).toBe(true);
+      expect(matchesNoProxy('10.0.0.1:8080', '10.0.0.1', 443)).toBe(false);
+    } finally {
+      route.close();
+      stalledRoute.close();
+      loopbackRoute.close();
+      for (const s of socksSockets) s.destroy();
+      for (const s of stalledSockets) s.destroy();
+      socks.close();
+      stalled.close();
+      target.closeAllConnections();
+      target.close();
+    }
+  }, 20_000);
+
+  it('T-415: AgySession distinguishes waitReady failure causes, unifies probe+connect into one WS, and retries pre-RPC ECONNRESET on attach', async () => {
+    const token = 'b'.repeat(64);
+    const makeApp = (liveRef: { live: boolean }): AgyApp => ({
+      log: vi.fn(),
+      version: 'test',
+      info: () => ({ session_id: 's-t415', cwd: '.', state: 'starting' } as SessionInfo),
+      changed: vi.fn(),
+      live: () => liveRef.live,
+      markIdle: vi.fn(),
+      port: () => 0,
+      sleepHold: () => null,
+      limitHit: async () => undefined,
+      hookEnv: () => ({}),
+      sessionParams: () => ({ cwd: '.' }),
+      runHook: async () => ({ context: '', block: null }),
+    });
+
+    // 1) Auth failure in statusFile stops waitReady immediately with kind === 'auth'
+    const authStatus: AgyHostStartStatus = {
+      state: 'failed',
+      code: 'auth',
+      message: 'Antigravity требует вход в аккаунт',
+      retryable: false,
+      tokenHash: hostTokenHash(token),
+      updatedAt: Date.now(),
+    };
+    const sAuth = new AgySession(makeApp({ live: true }), 's-t415', 0, { token, readStatus: () => authStatus });
+    expect(await sAuth.waitReady(5_000)).toBe(false);
+    expect(sAuth.startFailure).toBeInstanceOf(AgyStartError);
+    expect(sAuth.startFailure?.kind).toBe('auth');
+    expect(sAuth.startFailure?.message).toContain('вход');
+    sAuth.close();
+
+    // 2) Early exit without statusFile gives kind === 'early-exit'
+    const sEarly = new AgySession(makeApp({ live: false }), 's-t415', 0, { token, readStatus: () => null });
+    expect(await sEarly.waitReady(5_000)).toBe(false);
+    expect(sEarly.startFailure?.kind).toBe('early-exit');
+    sEarly.close();
+
+    // 3) Cancelled gives kind === 'cancelled'
+    const sCancel = new AgySession(makeApp({ live: true }), 's-t415', 0, { token });
+    sCancel.close();
+    expect(await sCancel.waitReady(5_000)).toBe(false);
+    expect(sCancel.startFailure?.kind).toBe('cancelled');
+
+    // 4) Timeout gives kind === 'timeout'
+    const sTimeout = new AgySession(makeApp({ live: true }), 's-t415', 0, { token });
+    expect(await sTimeout.waitReady(120)).toBe(false);
+    expect(sTimeout.startFailure?.kind).toBe('timeout');
+    sTimeout.close();
+
+    // 5) Unified waitReady + connect opens ONLY ONE WebSocket; attach() retries transient ECONNRESET before attached
+    let connections = 0;
+    let dropFirstN = 0;
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((r) => wss.once('listening', () => r()));
+    const wsPort = (wss.address() as net.AddressInfo).port;
+    wss.on('connection', (ws) => {
+      connections++;
+      const n = connections;
+      if (n <= dropFirstN) {
+        ws.terminate();
+        return;
+      }
+      ws.on('message', (raw) => {
+        const m = JSON.parse(String(raw)) as { qed?: string };
+        if (m.qed === 'attach') {
+          ws.send(JSON.stringify({ qed: 'attached', seq: 0, tui: false, reloading: false, busy: false, session: 'conv-1', pid: 123 }));
+        }
+      });
+    });
+    try {
+      const sSingle = new AgySession(makeApp({ live: true }), 's-t415', wsPort, { token });
+      expect(await sSingle.waitReady(3_000)).toBe(true);
+      await sSingle.connect();
+      expect(connections).toBe(1);
+      expect(sSingle.sessionId).toBe('conv-1');
+      sSingle.close();
+
+      connections = 0;
+      dropFirstN = 2;
+      const sAdopt = new AgySession(makeApp({ live: true }), 's-t415', wsPort, { token });
+      await sAdopt.attach(5_000);
+      expect(connections).toBe(3);
+      expect(sAdopt.sessionId).toBe('conv-1');
+      sAdopt.close();
+    } finally {
+      wss.close();
+    }
+  }, 15_000);
 });
