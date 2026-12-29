@@ -3,8 +3,10 @@ import { EFFORT_LEVELS, PROVIDER_EXTRA_MAX, THINK_LEVELS, foundLevels, providerM
 import {
   AI_TITLE_MAX,
   aiTitle,
+  availableKeysCount,
   checkWords,
   choiceValue,
+  countBulkKeyLines,
   draftChanges,
   endpointFacts,
   endpointVariant,
@@ -13,8 +15,11 @@ import {
   extraText,
   fieldMark,
   filterCatalog,
+  formatCooldownShort,
   formLevels,
   keepLevel,
+  keysCount,
+  keyStatusInfo,
   levelWords,
   manualModelId,
   modelDraft,
@@ -29,10 +34,12 @@ import {
   profileModelGroups,
   isProviderModelId,
   providerFacts,
+  providerRowStatus,
   routeOrder,
   routeWords,
   sessionMoney,
   sessionProfile,
+  splitHint,
   windowWords,
 } from './providers';
 import { clock } from './time';
@@ -494,5 +501,53 @@ describe('multi-agent model profiles in UI helpers (T-283)', () => {
     expect(profileHintWords(pCodex, CLAUDE, [OR], CODEX, AGY)).toBe('GPT-5.3 Codex · Codex · очень высокая');
     expect(profileHintWords(pAgy, CLAUDE, [OR], CODEX, AGY)).toBe('Gemini 4 Neon · Antigravity · низкая');
     expect(profileHintWords(pAgyProv, CLAUDE, [OR], CODEX, AGY)).toBe('DeepSeek V4.1 Flash · Antigravity · OpenRouter · максимальная');
+  });
+});
+
+describe('token pool UI helpers (T-417)', () => {
+  it('formats key counts, availability, cooldown countdown, split hints, and bulk line count', () => {
+    expect(keysCount(0)).toBe('Нет ключей');
+    expect(keysCount(1)).toBe('1 ключ');
+    expect(keysCount(2)).toBe('2 ключа');
+    expect(keysCount(5)).toBe('5 ключей');
+
+    const p = provider({
+      keys: [
+        { id: 'k1', label: 'Основной', hint: 'oc_sk_…1111', enabled: true, added_at: iso(T0) },
+        { id: 'k2', label: 'Рабочий', hint: 'oc_sk_…2222', enabled: true, added_at: iso(T0) },
+        { id: 'k3', label: 'Выключен', hint: 'oc_sk_…3333', enabled: false, added_at: iso(T0) },
+      ],
+    });
+    const rt = {
+      provider: p.id,
+      active_key: 'k1',
+      keys: [
+        { id: 'k1', status: 'active' as const, cooldown_until: null, last_error: null, last_error_status: null, last_used_at: null, requests: 5, errors: 0, in_flight: 0, usage: [{ kind: 'five_hour' as const, used: 42, resets_at: null, status: 'ok' as const }, { kind: 'weekly' as const, used: 18, resets_at: null, status: 'ok' as const }] },
+        { id: 'k2', status: 'cooldown' as const, cooldown_until: iso(T0 + 185_000), last_error: '429', last_error_status: 429, last_used_at: null, requests: 2, errors: 1, in_flight: 0 },
+        { id: 'k3', status: 'disabled' as const, cooldown_until: null, last_error: null, last_error_status: null, last_used_at: null, requests: 0, errors: 0, in_flight: 0 },
+      ],
+      events: [],
+    };
+    expect(availableKeysCount(p, rt, T0)).toEqual({ available: 1, enabled: 2, total: 3, blocked: 1 });
+    expect(formatCooldownShort(iso(T0 + 45_000), T0)).toBe('45 с');
+    expect(formatCooldownShort(iso(T0 + 185_000), T0)).toBe('4 мин');
+    expect(formatCooldownShort(iso(T0 + 4500_000), T0)).toBe('1 ч 15 мин');
+
+    expect(keyStatusInfo(p.keys![0], rt.keys[0], { now: T0 })).toMatchObject({ label: 'Активен', tone: 'ok', usageNote: '5 ч 42% · нед 18%' });
+    expect(keyStatusInfo(p.keys![1], rt.keys[1], { now: T0 })).toMatchObject({ label: 'Пауза 4 мин', tone: 'warn' });
+    expect(keyStatusInfo(p.keys![2], rt.keys[2], { now: T0 })).toMatchObject({ label: 'Выключен', tone: 'plain' });
+    expect(
+      keyStatusInfo(
+        p.keys![0],
+        { ...rt.keys[0], status: 'ready', sessions: 2 },
+        { isSessionMode: true, now: T0 },
+      ),
+    ).toMatchObject({ label: '2 сессии', tone: 'ok' });
+
+    expect(splitHint('sk-or-v1-…a1b2')).toEqual({ prefix: 'sk-or-v1-', tail: '…a1b2' });
+    expect(countBulkKeyLines('\n  Акк 1 | sk-1111 \n\n sk-2222 \n')).toBe(2);
+
+    expect(providerRowStatus(p, rt, false, T0)).toEqual({ dot: 'ok', problem: null });
+    expect(providerRowStatus(provider({ key_hint: null, keys: [] }), null, false, T0)).toEqual({ dot: 'empty', problem: 'Нет ключей' });
   });
 });

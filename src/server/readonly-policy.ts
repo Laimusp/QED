@@ -756,6 +756,7 @@ const SENSITIVE_BASENAMES = new Set([
   'token.json',
   '.htpasswd',
   'provider-keys.json',
+  'bridge-secret',
   'account-secrets.json',
 ]);
 
@@ -934,6 +935,7 @@ const UNAMBIGUOUS_SENSITIVE_CMD_BASENAMES = new Set([
   'token.json',
   '.htpasswd',
   'provider-keys.json',
+  'bridge-secret',
   'account-secrets.json',
 ]);
 

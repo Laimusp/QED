@@ -49,10 +49,13 @@ async function route(s: ProvidersService, { method, path: p, query, body }: Prov
     if (method === 'DELETE') return { status: 200, body: s.dropAi(ai[1]) };
     throw only('DELETE');
   }
-  const m = /^\/api\/providers\/([^/]+)(?:\/(check|catalog|models|docs|endpoints|usage|pending))?$/.exec(p);
+  const m = /^\/api\/providers\/([^/]+)(?:\/(check|catalog|models|docs|endpoints|usage|pending|keys)(?:\/(check|reset|status))?)?$/.exec(p);
   if (!m || !PROVIDER_ID_RE.test(m[1])) throw new HttpError(404, { error: 'провайдера нет — его удалили, обнови окно настроек' });
   const id = m[1];
-  switch (m[2]) {
+  const sub = m[2];
+  const sub2 = m[3];
+  if (sub2 && sub !== 'keys') throw new HttpError(404, { error: `маршрут ${method} ${p} не найден` });
+  switch (sub) {
     case undefined:
       if (method === 'PATCH') return { status: 200, body: await s.patch(id, body) };
       if (method === 'DELETE') return { status: 200, body: await s.remove(id) };
@@ -73,7 +76,7 @@ async function route(s: ProvidersService, { method, path: p, query, body }: Prov
       return { status: 200, body: await s.endpoints(id, query.get('model') ?? '', query.get('refresh') === '1') };
     case 'usage':
       if (method !== 'GET') throw only('GET');
-      return { status: 200, body: await s.usage(id, query.get('refresh') === '1') };
+      return { status: 200, body: await s.usage(id, query.get('refresh') === '1', query.get('key') || undefined) };
     case 'pending':
       if (method !== 'POST') throw only('POST');
       return { status: 200, body: await s.settlePending(id, body) };
@@ -82,6 +85,23 @@ async function route(s: ProvidersService, { method, path: p, query, body }: Prov
       if (method === 'GET') return { status: 200, body: s.docsJob(id) };
       if (method === 'DELETE') return { status: 200, body: s.stopDocs(id) };
       throw only('POST, GET или DELETE');
+    case 'keys':
+      if (sub2 === 'check') {
+        if (method !== 'POST') throw only('POST');
+        return { status: 200, body: await s.checkKeys(id, body) };
+      }
+      if (sub2 === 'reset') {
+        if (method !== 'POST') throw only('POST');
+        return { status: 200, body: s.resetKeys(id, body) };
+      }
+      if (sub2 === 'status') {
+        if (method !== 'GET') throw only('GET');
+        return { status: 200, body: s.keysStatus(id) };
+      }
+      if (method === 'POST') return { status: 200, body: await s.addKeys(id, body) };
+      if (method === 'PATCH') return { status: 200, body: await s.patchKeys(id, body) };
+      if (method === 'DELETE') return { status: 200, body: await s.removeKey(id, query.get('key') ?? '') };
+      throw only('POST, PATCH или DELETE');
   }
   throw new HttpError(404, { error: `маршрут ${method} ${p} не найден` });
 }

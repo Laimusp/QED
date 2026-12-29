@@ -1,22 +1,9 @@
 /**
- * The relay of board sessions on Codex (T-231, providers/codex.ts): `http://127.0.0.1:<port>/llm/<provider>/codex` is
- * the `base_url` of the provider in the session's app-server. Codex posts `…/codex/responses` there in the Responses
- * format — the one it speaks — and the request goes on in that same format to the provider's root of it
- * (`responsesRoot`): no translation, only what Codex has no field for is added on the way —
- * - the model's suppliers (`ProviderModel.route`: OpenRouter's `provider.order`) and «Свои параметры запроса» over
- *   Codex's body, the provider's headers, «держать у одного поставщика» with the thread as the session;
- * - the model's own thinking levels: the level Codex sends (`reasoning.effort`) is kept to them as for Claude Code's
- *   sessions (`effortFor`), none sent — the model's default level;
- * - the shared network proxy selected for this provider, SOCKS too (Codex takes HTTP proxies of its
- *   environment only);
- * - a field the service refuses (400/422 naming it) is left out and the request sent again — at most 3 times; what was
- *   learned holds for that model of that provider until the server restarts.
- * The answer — the service's stream — goes back to Codex byte for byte. A refusal of the service goes back with its
- * status and its words (the key cut out of them), in OpenAI's shape `{error: {message}}` that Codex reads.
- *
- * The key is Codex's: its `auth.command` (`qed provider-key <id>`) printed it, Codex sends it here as
- * `Authorization: Bearer`, the relay passes it on; it keeps none and logs none. A page of a site posting here (it sends
- * an `Origin`) is refused, and a token of Anthropic (`sk-ant-…`) never goes to another service.
+ * The relay of board sessions on Codex (T-231, T-417, providers/codex.ts): `http://127.0.0.1:<port>/llm/<provider>/codex`
+ * is the `base_url` of the provider in the session's app-server. Codex posts `…/codex/responses` in the Responses format
+ * and authenticates with the opaque local bridge token (`qed bridge-token <id>`). The relay picks an API key from the
+ * shared `TokenPoolManager`, adds suppliers/sticky/custom fields/proxy, retries rejected optional fields (400/422), and
+ * performs pre-stream failover (including lazy-header in-band SSE error detection) on 429/402/401/403-auth/5xx.
  */
 import type http from 'node:http';
 import { StringDecoder } from 'node:string_decoder';
@@ -25,10 +12,25 @@ import type { Proxy } from '../../voice/proxy.js';
 import { codexProblem, responsesRoot, thinkLevelOf } from '../codex.js';
 import { deepMerge, effectiveSticky, mergeHeaders, withRoute, withSession } from '../launch.js';
 import { netStream, NetError, savedProxy, type NetStreamAnswer, type NetStreamRequest } from '../net.js';
+import {
+  classifyUpstreamError,
+  poolSessionId,
+  scrubPoolKeys,
+  type KeyLease,
+  type TokenPoolManager,
+} from '../pool.js';
 import { serviceById } from '../services.js';
 import { hostOf, readProviders } from '../store.js';
 import type { ServiceInfo } from '../types.js';
 import { effortFor, isObj, upstreamWords, withoutKey, type Json } from './anthropic.js';
+import {
+  acquireOrWait,
+  authenticateBridgeRequest,
+  detectInBandSseError,
+  makeDirectLease,
+  type BridgeAuthResult,
+  type InBandError,
+} from './pool-exec.js';
 
 /** A request of Codex: its whole history and its tools — up to tens of MB with pictures. */
 export const CODEX_BODY_BYTES = 64 * 1024 * 1024;
@@ -95,12 +97,14 @@ export interface CodexSseFilterOptions {
   bytesPerToken: number;
   onCleanUsage?: (inputTokens: number) => void;
   onFixed?: (fix: WebSearchUsageFix) => void;
+  /** Called for each complete SSE event (used for lazy-header pre-stream failover & mid-stream error reporting). */
+  onEvent?: (rawEvent: string, err: InBandError | null) => boolean | void;
 }
 
 /**
- * Streaming SSE passthrough filter for Responses streams (T-323): every non-terminal event and every normal stream goes
+ * Streaming SSE passthrough filter for Responses streams (T-323, T-417): every non-terminal event and every normal stream goes
  * through verbatim with zero extra latency; only a `response.completed` / `response.incomplete` event after
- * `web_search_call` whose `usage.input_tokens` spiked is rewritten.
+ * `web_search_call` whose `usage.input_tokens` spiked is rewritten. Also reports in-band `error` / `response.failed` events.
  */
 export class CodexSseFilter {
   private readonly dec = new StringDecoder('utf8');
@@ -108,6 +112,7 @@ export class CodexSseFilter {
   private lineStart = 0;
   private scanPos = 0;
   private sawWebSearch = false;
+  abortedByEvent = false;
 
   constructor(private readonly o: CodexSseFilterOptions) {}
 
@@ -126,9 +131,14 @@ export class CodexSseFilter {
       const lineLen = i - this.lineStart;
       const nextStart = c === 13 && this.buf.charCodeAt(i + 1) === 10 ? i + 2 : i + 1;
       if (lineLen === 0) {
-        out += this.processEvent(this.buf.slice(0, nextStart));
+        const piece = this.processEvent(this.buf.slice(0, nextStart));
         this.buf = this.buf.slice(nextStart);
         this.lineStart = 0;
+        if (this.abortedByEvent) {
+          this.scanPos = 0;
+          return out;
+        }
+        out += piece;
         i = -1;
         continue;
       }
@@ -140,9 +150,10 @@ export class CodexSseFilter {
   }
 
   end(): string {
+    if (this.abortedByEvent) return '';
     const tail = this.dec.end();
     let out = tail ? this.push(tail) : '';
-    if (this.buf.length) {
+    if (!this.abortedByEvent && this.buf.length) {
       out += this.processEvent(this.buf);
       this.buf = '';
       this.lineStart = 0;
@@ -152,6 +163,14 @@ export class CodexSseFilter {
   }
 
   private processEvent(raw: string): string {
+    const err = this.o.onEvent ? detectInBandSseError(raw) : null;
+    if (this.o.onEvent) {
+      const stop = this.o.onEvent(raw, err);
+      if (stop === true) {
+        this.abortedByEvent = true;
+        return '';
+      }
+    }
     const eol = raw.includes('\r\n') ? '\r\n' : '\n';
     const hasBlank = raw.endsWith(`${eol}${eol}`);
     const hasTailEol = !hasBlank && raw.endsWith(eol);
@@ -338,6 +357,8 @@ export interface CodexRelayOptions {
   settingsFile: string;
   log: (line: string) => void;
   env?: NodeJS.ProcessEnv;
+  /** Shared token pool manager (T-417). */
+  pool?: TokenPoolManager;
   /** tests: the request to the service (default — `netStream`) */
   send?: (r: NetStreamRequest) => Promise<NetStreamAnswer>;
   idleMs?: number;
@@ -356,8 +377,16 @@ export class CodexRelay {
   private readonly usageBase = new Map<string, UsageBaseline>();
   /** `<provider>\0<model>` → observed UTF-8 bytes per token on clean turns, used as fallback on Turn 1 (T-323) */
   private readonly modelBpt = new Map<string, number>();
+  private readonly pool: TokenPoolManager | null;
 
-  constructor(private readonly o: CodexRelayOptions) {}
+  constructor(private readonly o: CodexRelayOptions) {
+    this.pool = o.pool ?? null;
+  }
+
+  private scrub(pid: string, text: string, key: string): string {
+    const s1 = this.pool ? scrubPoolKeys(text, this.pool.cachedSecrets(pid)) : text;
+    return withoutKey(s1, key);
+  }
 
   private rememberUsage(sessKey: string | null, learnKey: string, reqBytes: number, inputTokens: number): void {
     if (sessKey) {
@@ -404,14 +433,18 @@ export class CodexRelay {
       return sendError(res, 400, 'тело запроса не читается как JSON');
     }
     if (!isObj(json) || typeof json.model !== 'string' || !json.model) return sendError(res, 400, 'в запросе нет модели');
-    const key = keyOf(req);
-    if (!key) return sendError(res, 401, `${t.provider.name}: ключ не пришёл → проверь ключ в настройках провайдера`);
-    if (key.startsWith('sk-ant-')) return sendError(res, 401, `${t.provider.name}: пришёл ключ Anthropic — чужому сервису он не уходит → проверь ключ провайдера`);
+    const auth = await authenticateBridgeRequest({
+      pool: this.pool,
+      provider: t.provider,
+      gotToken: keyOf(req),
+      settingsFile: this.o.settingsFile,
+      env: this.o.env,
+    });
+    if (!auth.ok) return sendError(res, auth.status, auth.message);
     const reqSession = sessionOf(req, json);
-    // For mandatory sticky services (M5, T-371), prefer the per-session relay URL id so every request of a Codex
-    // conversation shares one stable x-opencode-session and two conversations stay isolated even without body metadata.
-    const session = t.service?.sticky?.required ? urlSession || reqSession : reqSession || urlSession;
-    await this.forward(t, json, key, session, res);
+    // For mandatory sticky services (M5, T-371) and session-pinned pools (T-417), prefer the per-session relay URL id.
+    const session = t.service?.sticky?.required || t.provider.pool?.mode === 'session' ? urlSession || reqSession : reqSession || urlSession;
+    await this.forward(t, json, auth, session, res);
   }
 
   private target(pid: string): CodexTarget | { problem: string; status: number } {
@@ -425,13 +458,13 @@ export class CodexRelay {
   }
 
   /** The body to the service: Codex's, the model's level, the provider's fields and suppliers over it, the refused fields left out. */
-  build(t: CodexTarget, body: Json, drop: ReadonlySet<string>, session: string): { url: string; body: Json; headers: Record<string, string> } {
+  build(t: CodexTarget, body: Json, drop: ReadonlySet<string>, session: string, keyId = 'default'): { url: string; body: Json; headers: Record<string, string> } {
     const p = t.provider;
     const model = p.models.find((m) => m.id === body.model) ?? null;
     let out = deepMerge(withModelLevel(body, model), withRoute({ ...p.body }, model));
     let headers: Record<string, string> = mergeHeaders([p.headers]);
     const sticky = effectiveSticky(p, t.service);
-    const effectiveSession = session || (sticky?.required ? `qed-codex-${p.id}` : '');
+    const effectiveSession = sticky ? poolSessionId(p, session || (sticky.required ? `qed-codex-${p.id}` : ''), keyId) : '';
     if (sticky && effectiveSession) {
       out = deepMerge(out, withSession(sticky.body ?? {}, effectiveSession) as Json);
       headers = mergeHeaders([headers, withSession(sticky.headers ?? {}, effectiveSession) as Record<string, string>]);
@@ -442,7 +475,7 @@ export class CodexRelay {
     return { url: `${t.root}/responses`, body: out, headers };
   }
 
-  private async forward(t: CodexTarget, body: Json, key: string, session: string, res: http.ServerResponse): Promise<void> {
+  private async forward(t: CodexTarget, body: Json, auth: Extract<BridgeAuthResult, { ok: true }>, session: string, res: http.ServerResponse): Promise<void> {
     const p = t.provider;
     const learnKey = `${p.id}\0${String(body.model)}`;
     const drop = this.learned.get(learnKey) ?? new Set<string>();
@@ -470,84 +503,200 @@ export class CodexRelay {
     }
     if (p.proxy && !proxy) return sendError(res, 400, `${p.name}: включено «через прокси», но прокси не задан → впиши его в настройках, «Сервер и сеть», или выключи прокси у провайдера`);
     const send = this.o.send ?? netStream;
-    let ans: NetStreamAnswer;
-    let sentBody: Json = body;
-    for (let attempt = 0; ; attempt++) {
-      const up = this.build(t, body, drop, session);
-      sentBody = up.body;
-      touch();
-      try {
-        ans = await send({ url: up.url, headers: mergeHeaders([up.headers, { authorization: `Bearer ${key}`, accept: 'text/event-stream' }]), body: up.body, proxy, signal: ctl.signal });
-      } catch (e) {
+
+    const tried = new Set<string>();
+    let attemptsFast = 0;
+    let attemptsServer = 0;
+    const startedAt = Date.now();
+    let prevKeyId: string | null = null;
+    let prevFailStatus: number | undefined;
+    let prevFailReason = '';
+
+    for (;;) {
+      let lease: KeyLease;
+      if (auth.mode === 'pool' && this.pool) {
+        const pick = await acquireOrWait(this.pool, p, { sessionId: session, exclude: tried, signal: ctl.signal });
+        if (!pick.ok) {
+          stopIdle();
+          if (ctl.signal.aborted && res.destroyed) return;
+          const hdrs: Record<string, string> = {};
+          if (pick.retryAfterMs !== null) hdrs['retry-after'] = String(Math.max(1, Math.ceil(pick.retryAfterMs / 1000)));
+          return sendError(res, pick.status, pick.message, hdrs);
+        }
+        lease = pick.lease;
+        if (prevKeyId && prevKeyId !== lease.keyId) {
+          this.pool.recordSwitch(p.id, prevKeyId, lease.keyId, prevFailStatus, prevFailReason);
+        }
+      } else {
+        lease = makeDirectLease(auth.mode === 'direct' ? auth.key : '');
+      }
+
+      let ans: NetStreamAnswer | null = null;
+      let sentBody: Json = body;
+      let fieldRetryDone = false;
+
+      for (let attempt = 0; ; attempt++) {
+        const up = this.build(t, body, drop, session, lease.keyId);
+        sentBody = up.body;
+        touch();
+        try {
+          ans = await send({ url: up.url, headers: mergeHeaders([up.headers, { authorization: `Bearer ${lease.secret}`, accept: 'text/event-stream' }]), body: up.body, proxy, signal: ctl.signal });
+        } catch (e) {
+          lease.release();
+          stopIdle();
+          if (ctl.signal.aborted && res.destroyed) return;
+          const words = this.scrub(
+            p.id,
+            e instanceof NetError ? e.message : ctl.signal.aborted ? `${hostOf(t.root)} не ответил за ${Math.round(idleMs / 60000)} мин` : (e as Error).message,
+            lease.secret,
+          );
+          this.o.log(`пересылка Codex ${p.name}: ${words}`);
+          return sendError(res, 502, `${p.name}: ${words}`);
+        }
+        if (ans.status >= 200 && ans.status < 300) {
+          fieldRetryDone = true;
+          break;
+        }
+        const text = await readText(ans.body, 256 * 1024).catch(() => '');
+        let ej: unknown = null;
+        try {
+          ej = JSON.parse(text);
+        } catch {
+          ej = null;
+        }
+        const words = this.scrub(p.id, upstreamWords(ej, text), lease.secret) || `ответ ${ans.status}`;
+        if ((ans.status === 400 || ans.status === 422) && attempt < MAX_RETRIES) {
+          const f = refusedCodexField(words, up.body, drop);
+          if (f) {
+            drop.add(f);
+            this.learned.set(learnKey, drop);
+            this.o.log(`пересылка Codex ${p.name}: ${String(body.model)} не принимает поле «${f}» — дальше без него`);
+            continue;
+          }
+        }
+        const cls = classifyUpstreamError({ status: ans.status, words, bodyText: text, json: ej, headers: ans.headers });
+        lease.reportFailure(cls, ans.status, words);
+        lease.release();
+
+        if (auth.mode === 'pool' && this.pool && this.pool.canFailover(p, cls, attemptsFast, attemptsServer, startedAt)) {
+          tried.add(lease.keyId);
+          if (cls.kind === 'server_error') attemptsServer++;
+          else attemptsFast++;
+          prevKeyId = lease.keyId;
+          prevFailStatus = ans.status;
+          prevFailReason = cls.reason;
+          break;
+        }
+
         stopIdle();
-        if (ctl.signal.aborted && res.destroyed) return;
-        const words = withoutKey(e instanceof NetError ? e.message : ctl.signal.aborted ? `${hostOf(t.root)} не ответил за ${Math.round(idleMs / 60000)} мин` : (e as Error).message, key);
-        this.o.log(`пересылка Codex ${p.name}: ${words}`);
-        return sendError(res, 502, `${p.name}: ${words}`);
+        this.o.log(`пересылка Codex ${p.name}: ${ans.status} ${words.slice(0, 300)}`);
+        const status = ans.status === 422 ? 400 : ans.status >= 400 && ans.status < 600 ? ans.status : 502;
+        const retry = ans.headers['retry-after'];
+        return sendError(res, status, `${p.name}: ${words}`, typeof retry === 'string' ? { 'retry-after': retry } : {});
       }
-      if (ans.status >= 200 && ans.status < 300) break;
-      const text = await readText(ans.body, 256 * 1024).catch(() => '');
-      let ej: unknown = null;
+
+      if (!fieldRetryDone || !ans) continue;
+
+      // Lazy-header streaming with CodexSseFilter so pre-stream SSE errors can transparently failover to another key
+      const contentType = String(ans.headers['content-type'] ?? 'text/event-stream');
+      const isSse = /text\/event-stream/i.test(contentType);
+      const sessKey = session ? `${p.id}\0${session}` : null;
+      const reqBytes = isSse ? requestContentBytes(sentBody) : 0;
+
+      let headersWritten = false;
+      let preStreamErr: InBandError | null = null;
+      let midStreamErr: InBandError | null = null;
+      const flushHeaders = () => {
+        if (headersWritten) return;
+        headersWritten = true;
+        res.statusCode = ans!.status;
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cache-Control', 'no-cache');
+        res.flushHeaders();
+      };
+
+      const filter = isSse
+        ? new CodexSseFilter({
+            reqBytes,
+            prev: sessKey ? (this.usageBase.get(sessKey) ?? null) : null,
+            bytesPerToken: this.modelBpt.get(learnKey) ?? DEFAULT_BYTES_PER_TOKEN,
+            onCleanUsage: (inputTokens) => this.rememberUsage(sessKey, learnKey, reqBytes, inputTokens),
+            onFixed: ({ rawInput, fixedInput }) => this.o.log(`пересылка Codex ${p.name}: web_search_call завысил input_tokens (${rawInput} → ${fixedInput}) — скорректировано`),
+            onEvent: (_rawEv, err) => {
+              if (!headersWritten && err) {
+                preStreamErr = err;
+                return true;
+              }
+              if (err && !midStreamErr) midStreamErr = err;
+              return false;
+            },
+          })
+        : null;
+
       try {
-        ej = JSON.parse(text);
-      } catch {
-        ej = null;
+        for await (const c of ans.body) {
+          touch();
+          if (res.destroyed) break;
+          if (filter) {
+            const out = filter.push(c as Buffer | string);
+            if (filter.abortedByEvent) {
+              ans.body.destroy();
+              break;
+            }
+            if (out) {
+              flushHeaders();
+              res.write(out);
+            }
+          } else {
+            flushHeaders();
+            res.write(c);
+          }
+        }
+        if (filter && !filter.abortedByEvent && !res.destroyed) {
+          const tail = filter.end();
+          if (!filter.abortedByEvent && tail) {
+            flushHeaders();
+            res.write(tail);
+          }
+        }
+      } catch (e) {
+        if (!(ctl.signal.aborted && res.destroyed)) {
+          this.o.log(`пересылка Codex ${p.name}: ответ оборвался — ${this.scrub(p.id, (e as Error).message, lease.secret)}`);
+        }
       }
-      const words = withoutKey(upstreamWords(ej, text), key) || `ответ ${ans.status}`;
-      if ((ans.status === 400 || ans.status === 422) && attempt < MAX_RETRIES) {
-        const f = refusedCodexField(words, up.body, drop);
-        if (f) {
-          drop.add(f);
-          this.learned.set(learnKey, drop);
-          this.o.log(`пересылка Codex ${p.name}: ${String(body.model)} не принимает поле «${f}» — дальше без него`);
+
+      if (preStreamErr) {
+        const err = preStreamErr as InBandError;
+        const words = this.scrub(p.id, err.message, lease.secret);
+        const cls = classifyUpstreamError({ status: err.status, words, json: err.json, headers: ans.headers });
+        lease.reportFailure(cls, err.status, words);
+        lease.release();
+        if (auth.mode === 'pool' && this.pool && this.pool.canFailover(p, cls, attemptsFast, attemptsServer, startedAt)) {
+          tried.add(lease.keyId);
+          if (cls.kind === 'server_error') attemptsServer++;
+          else attemptsFast++;
+          prevKeyId = lease.keyId;
+          prevFailStatus = err.status;
+          prevFailReason = cls.reason;
           continue;
         }
+        stopIdle();
+        return sendError(res, err.status, `${p.name}: ${words}`);
       }
+
+      if (midStreamErr) {
+        const err = midStreamErr as InBandError;
+        const words = this.scrub(p.id, err.message, lease.secret);
+        const cls = classifyUpstreamError({ status: err.status, words, json: err.json, headers: ans.headers });
+        lease.reportFailure(cls, err.status, words);
+      } else if (!(ctl.signal.aborted && res.destroyed)) {
+        lease.reportSuccess();
+      }
+      lease.release();
       stopIdle();
-      this.o.log(`пересылка Codex ${p.name}: ${ans.status} ${words.slice(0, 300)}`);
-      const status = ans.status === 422 ? 400 : ans.status >= 400 && ans.status < 600 ? ans.status : 502;
-      const retry = ans.headers['retry-after'];
-      return sendError(res, status, `${p.name}: ${words}`, typeof retry === 'string' ? { 'retry-after': retry } : {});
+      if (!headersWritten && !res.destroyed) flushHeaders();
+      if (!res.destroyed) res.end();
+      return;
     }
-    // the service's answer as it comes, guarding against false input_tokens jumps on server-side web_search_call (T-323)
-    const contentType = String(ans.headers['content-type'] ?? 'text/event-stream');
-    const isSse = /text\/event-stream/i.test(contentType);
-    const sessKey = session ? `${p.id}\0${session}` : null;
-    const reqBytes = isSse ? requestContentBytes(sentBody) : 0;
-    const filter = isSse
-      ? new CodexSseFilter({
-          reqBytes,
-          prev: sessKey ? (this.usageBase.get(sessKey) ?? null) : null,
-          bytesPerToken: this.modelBpt.get(learnKey) ?? DEFAULT_BYTES_PER_TOKEN,
-          onCleanUsage: (inputTokens) => this.rememberUsage(sessKey, learnKey, reqBytes, inputTokens),
-          onFixed: ({ rawInput, fixedInput }) => this.o.log(`пересылка Codex ${p.name}: web_search_call завысил input_tokens (${rawInput} → ${fixedInput}) — скорректировано`),
-        })
-      : null;
-    res.statusCode = ans.status;
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'no-cache');
-    res.flushHeaders();
-    try {
-      for await (const c of ans.body) {
-        touch();
-        if (res.destroyed) break;
-        if (filter) {
-          const out = filter.push(c as Buffer | string);
-          if (out) res.write(out);
-        } else {
-          res.write(c);
-        }
-      }
-      if (filter && !res.destroyed) {
-        const tail = filter.end();
-        if (tail) res.write(tail);
-      }
-    } catch (e) {
-      // cut short: Codex sees the stream end without `response.completed` and asks again
-      if (!(ctl.signal.aborted && res.destroyed)) this.o.log(`пересылка Codex ${p.name}: ответ оборвался — ${withoutKey((e as Error).message, key)}`);
-    } finally {
-      stopIdle();
-    }
-    if (!res.destroyed) res.end();
   }
 }

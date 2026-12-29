@@ -99,7 +99,7 @@ describe('the providers Codex can reach (T-231)', () => {
       'model_providers.qed-f7a238d9.base_url="http://127.0.0.1:4311/llm/f7a238d9/codex"',
       'model_providers.qed-f7a238d9.wire_api="responses"',
       'model_providers.qed-f7a238d9.auth.command="C:\\\\Program Files\\\\nodejs\\\\node.exe"',
-      'model_providers.qed-f7a238d9.auth.args=["C:\\\\q\\\\dist\\\\cli.js", "provider-key", "f7a238d9"]',
+      'model_providers.qed-f7a238d9.auth.args=["C:\\\\q\\\\dist\\\\cli.js", "bridge-token", "f7a238d9"]',
       'model_providers.qed-f7a238d9.auth.timeout_ms=30000',
     ]);
     expect(args.filter((a) => a === '-c')).toHaveLength(6);

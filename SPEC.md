@@ -812,9 +812,11 @@ server (`src/server`):
   устройство не смогло (нет доступа к папке, не скачался файл) или сервера нет — код 2.
 - `sessions` → живые сессии проекта своей папки (так же, как `open`);
   `--all` добавляет недавно закончившиеся — у проекта, открытого на доске (о другом проекте сервер держит только его живые терминалы, `AppState.away`).
-- `provider-key <id>` (скрытая, T-134) — печатает ключ провайдера из диспетчера учётных данных Windows и больше ничего;
-  её зовёт Claude Code сессии на провайдере (`apiKeyHelper` в `--settings` сессии), человеку она не нужна;
+- `provider-key <id>` (скрытая, T-134, T-417) — печатает первый включённый ключ пула провайдера из диспетчера учётных данных Windows (с откатом на прежний слот `<id>`) и больше ничего;
+  используется как автономный fallback для сессии без запущенного сервера доски;
   ключа нет — код 2, слова в stderr, Claude Code идёт с пустым ключом (токен подписки чужому адресу не уходит).
+- `bridge-token <id>` (скрытая, T-417) — печатает локальный непрозрачный токен `qed-br-…`, выведенный из `<QED_HOME>/bridge-secret` (права `0600`, защищён `readonly-policy.ts`);
+  его вызывают `apiKeyHelper` Claude Code и `auth.command` Codex при работе через локальный переходник сервера, поэтому настоящие ключи пула не покидают процесс сервера QED.
 - `model-launch <id> [--effort <уровень>] [--fallback <уровень>]` (скрытая, T-211, `src/server/modellaunch.ts`) — одной строкой JSON `ModelLaunch` в stdout: как одноразовому `claude -p` (`qed link`, `qed chat-notes`) пойти на профиль или модель провайдера `id` — `model`, `effort` (модели Claude; уровень провайдера — в `env`), `env`, `unset`, `key_helper`, `prompt_file`;
   провайдер вызывающего снимается (`callerProvider`), у модели без уровней снимается и `CLAUDE_CODE_EFFORT_LEVEL`;
   профиля нет или его не запустить — код 1, слова в stderr. Человеку она не нужна.
@@ -1621,8 +1623,8 @@ Shift+Tab в ряду клавиш, вопрос о доверии папке, �
 - Модели провайдеров QED (T-231, `src/server/providers/codex.ts`, пересылка — `providers/bridge/codex.ts`).
   Codex 0.170 говорит с сервисом моделей только форматом Responses (`wire_api = "responses"`, `"chat"` он отвергает), а у некоторых провайдеров доступен только формат Anthropic; поэтому у Codex — провайдеры, у которых есть и адрес Responses (`responsesRoot`): формат `openai-responses` — свой адрес, известный сервис с `ServiceInfo.responses_url` (OpenRouter `…/api/v1`, AnyModel `…/v1`), Ollama — `https://ollama.com/v1` и свой на порту 11434; и ключ задан.
   Остальные — только в сессиях Claude Code (перевода из Responses в другие форматы нет).
-  app-server и терминал сессии получают каждый такой провайдер `-c`-заменами (`codexProviderArgs`, в `~/.codex/config.toml` ничего не пишется): `model_providers.qed-<id>.name`, `base_url` = `http://127.0.0.1:<порт сервера>/llm/<id>/codex` (пересылка сервера), `wire_api="responses"`, `auth.command` + `auth.args` = `qed provider-key <id>`, `auth.timeout_ms=30000`.
-  Ключ: Codex сам запускает команду ключа, когда провайдер понадобился впервые (проверено 18.11: раз на запросы разговора, неиспользованных провайдеров — ни разу), держит его в памяти и шлёт пересылке `Authorization: Bearer`; ключа нет ни в окружении (команды Codex его не видят), ни в аргументах, ни в файлах.
+  app-server и терминал сессии получают каждый такой провайдер `-c`-заменами (`codexProviderArgs`, в `~/.codex/config.toml` ничего не пишется): `model_providers.qed-<id>.name`, `base_url` = `http://127.0.0.1:<порт сервера>/llm/<id>/codex` (пересылка сервера), `wire_api="responses"`, `auth.command` + `auth.args` = `qed bridge-token <id>`, `auth.timeout_ms=30000`.
+  Ключ: Codex сам запускает команду локального токена (`bridge-token`), когда провайдер понадобился впервые, и шлёт пересылке `Authorization: Bearer`; настоящие ключи пула хранятся и выбираются сервером через общий `TokenPoolManager` и не попадают ни в окружение, ни в процесс Codex.
   env pty сессии на Codex — с `NO_PROXY`, где есть `127.0.0.1,localhost`: прокси окружения не уводит запросы к пересылке.
   Разговор с моделью провайдера: `thread/start` / `thread/resume` с `modelProvider: "qed-<id>"` и моделью (`SessionInfo.codex_provider`, `SessionFile.codex_provider`; провайдер разговора Codex называет в `thread/started`, `thread/settings/updated` и ответах — сессия держит его по ним).
   Codex держит разговор на провайдере, с которого он начался: `thread/resume` с другим он отвергает («Cannot change this thread's model provider», 0.170), у загруженного разговора — молча оставляет прежний.
@@ -2267,8 +2269,9 @@ Codex и Antigravity — в инструкциях разговора (`develope
 Каждая добавленная модель провайдера формата Anthropic с ключом — сама пункт меню модели чата (T-141): профиль без инструкций, которого нет в `profiles`, с id `providerModelProfileId` (`m-<провайдер>-<8 hex FNV-1a id модели>`, вид id профиля);
 сервер находит его по id (`ProvidersService.findProfile`: сначала профили человека, потом модели провайдеров), поэтому `SessionInfo.profile`, перезапуск и `--resume` работают как с профилем;
 модель убрали у провайдера — продолжение идёт без неё, как с удалённым профилем.
-Провайдер — `Provider` в `providers` `~/.qed/settings.json` (≤ `PROVIDERS_MAX`, моделей ≤ `PROVIDER_MODELS_MAX`);
-ключ — в диспетчере учётных данных Windows (`qed:provider:<id>`, PowerShell CredWriteW / CredReadW, ключ через stdin), в файле — только `key_hint`.
+Провайдер — `Provider` в `providers` `~/.qed/settings.json` (≤ `PROVIDERS_MAX`, моделей ≤ `PROVIDER_MODELS_MAX`, ключей ≤ `PROVIDER_KEYS_MAX` = 100);
+ключи хранятся по одной записи на ключ в диспетчере учётных данных Windows (`qed:provider:<pid>:<kid>`, прежний слот `qed:provider:<pid>` сохранён для совместимости и отката; пакетные операции `getMany`/`setMany`/`deleteMany`/`deleteByPrefix` выполняются за один запуск PowerShell), а в `settings.json` лежат только метаданные (`keys`, `pool`, производное `key_hint`);
+живые статусы ключей, паузы, счётчики и журнал переключений держатся в памяти сервера (`TokenPoolManager`, `src/server/providers/pool.ts`).
 Человек даёт адрес и ключ, остальное — три уровня одной формы:
 - 1 — известный сервис по адресу (`known.ts`,
   выученные — `~/.qed/services/<id>.json`, смотрятся первыми): правильный адрес для Claude Code, валюта, откуда список моделей, как уровни доходят до сервиса, липкость кэша, строгий режим, заметки человеку;
@@ -2300,7 +2303,13 @@ Antigravity — `agy -p` в отдельной временной папке с 
 `GET /api/providers` → `ProvidersResponse`;
 `POST /api/providers` `ProviderConnect` («Подключить», ≤ ~30 с) → `ProviderReport` (строки находок);
 адрес не ответил ни в одном формате, ключ не подошёл, сервис не годится (Replicate: нет вызова инструментов) — 400 словами, ничего не сохранено;
-`PATCH /api/providers/:id` `ProviderPatch` → `Provider` (новый ключ — в диспетчер, обратно не отдаётся);
+`PATCH /api/providers/:id` `ProviderPatch` → `Provider` (поддерживает настройки ротации `pool`, смену `base_url` и `format`, новый ключ — в диспетчер, обратно не отдаётся);
+`POST /api/providers/:id/keys` `ProviderKeysAddRequest` → `ProviderKeysAddResponse` (одиночное или массовое добавление ключей с дедупликацией в памяти и пакетной записью);
+`PATCH /api/providers/:id/keys` `ProviderKeysPatchRequest` → `Provider` (метка, включение/выключение, замена секрета, выбор активного, порядок);
+`DELETE /api/providers/:id/keys?key=<kid>` → `Provider`;
+`POST /api/providers/:id/keys/check` → `ProviderKeysCheckResponse` (проверка одного или всех включённых ключей пула с ограничением параллелизма и чтением живых окон OpenCode Go);
+`POST /api/providers/:id/keys/reset` → `ProviderKeysResetResponse` (сброс пауз/ошибок ключа или пула);
+`GET /api/providers/:id/keys/status` → `ProviderPoolSnapshot` (живое состояние пула и последние события переключений; без секретов);
 `DELETE` → `ProvidersResponse` (409, пока на нём профиль);
 `POST /api/providers/:id/check` `ProviderCheckRequest`: без модели — формат, список, поля добавленных моделей;
 с моделью — короткий запрос на её низшем и высшем уровне и «без размышлений», если он есть, затем два одинаковых длинных (~4 500 токенов) с меткой `cache_control`: во втором `cache_read_input_tokens > 0` — «кэш работает» (итог — `ProviderModel.check`);
@@ -2330,14 +2339,24 @@ GigaChat переходник не берёт (`BRIDGE_UNFIT_SERVICES`: ключ
 токены — `ChatSnapshot.usage` и `{op:"meta", usage}` (по модели;
 ответ — один `message.id`, считается один раз, журналы агентов тоже).
 
-**Переходник к форматам OpenAI (T-139;
-`src/server/providers/bridge/`).**
-Сессия на провайдере формата OpenAI получает `ANTHROPIC_BASE_URL` = `http://127.0.0.1:<порт сервера>/llm/<id провайдера>` (`qed agent` — порт из `QED_PORT`, иначе 4242);
-сессия без запущенного сервера на такой провайдер не идёт — отказ словами.
-Claude Code шлёт туда `POST /v1/messages` (и `HEAD /api/hello`, `POST /v1/messages/count_tokens` — оценка ~4 знака на токен);
-сервер переводит запрос в `POST <адрес провайдера>/chat/completions` или `/responses` с `stream: true`, а поток ответа — обратно в события Anthropic; запрос без `stream` получает одно сообщение.
-Ключ — тот же `apiKeyHelper` сессии: Claude Code шлёт его переходнику (`x-api-key`, `Authorization`), переходник — сервису как `Authorization: Bearer`; сервер ключ для этого не хранит и не читает.
-Отказ до сервиса: запрос с `Origin` (страница сайта) — 403, без ключа или с ключом `sk-ant-…` — 401, провайдера нет — 404, провайдер формата Anthropic — 400; только слушатель ПК, по 127.0.0.1 и localhost.
+**Переходник и пул ключей трёх сред (T-139, T-417;
+`src/server/providers/bridge/`, `src/server/providers/pool.ts`).**
+При запущенном сервере QED все три среды (Claude Code всех форматов, включая прозрачный Anthropic passthrough, Codex `CodexRelay` и Antigravity `AgyBridge`) ходят через локальный прокси сервера и делят единый `TokenPoolManager`;
+в автономном запуске без сервера провайдер формата Anthropic ходит напрямую с `qed provider-key <id>`.
+Сессия Claude Code получает `ANTHROPIC_BASE_URL` = `http://127.0.0.1:<порт сервера>/llm/<id провайдера>` и `apiKeyHelper` = `qed bridge-token <id>` (`qed agent` — порт из `QED_PORT`, иначе 4242);
+настоящие ключи пула не покидают процесс сервера, а `scrubPoolKeys` очищает все ключи пула из текстов ошибок и логов.
+Три режима ротации пула (`ProviderPoolConfig.mode`, выбор при ≥ 2 ключах):
+- `failover` («До ошибки», по умолчанию) — держит активный ключ до 429/402/401/403-auth, затем переключается на следующий здоровый (остаётся на новом ключе, опционально `return_to_primary` и пользовательская пауза `cooldown_minutes`);
+- `session` («По сессиям») — закрепляет каждый чат и субагент за самым свободным здоровым ключом для сохранения prompt cache и прозрачно переносит сессию при ошибке ключа;
+- `round-robin` («Каждый запрос») — чередует здоровые ключи на каждом запросе с опцией `fallback_on_error`.
+Матрица ошибок: 429 → `cooldown` (`Retry-After` или адаптивный backoff с защитой от волновой эскалации и блокировкой Half-Open пробы), 402/квота/подписка → `exhausted` (у OpenCode Go — до `resets_at`), 401/auth-403 → `invalid`;
+HTML/WAF 403, гео-блокировки, 400, 404, 413, 422, сетевые сбои и отмена Esc не выводят ключ из строя.
+Для провайдеров с обязательной липкой сессией (`sticky.required`, OpenCode Go) при пуле ≥ 2 ключей метка сессии изолируется суффиксом ключа (`${session}-${key.id}`).
+Claude Code шлёт туда `POST /v1/messages` (сохраняя query string вроде `?beta=true`, `HEAD /api/hello`, `POST /v1/messages/count_tokens` — прокси для Anthropic с откатом на локальную оценку ~4 знака на токен);
+для `format === 'anthropic'` переходник прозрачно пересылает тело и заголовки (`anthropic-beta` без `strict`, учёт Bearer-only для `ollama.com`, SOCKS4/5 прокси) с ленивой отправкой заголовков SSE для перехвата и failover ошибок в начале потока;
+для форматов OpenAI сервер переводит запрос в `POST <адрес провайдера>/chat/completions` или `/responses` с `stream: true`, а поток ответа — обратно в события Anthropic; запрос без `stream` получает одно сообщение.
+Ключ: переходник проверяет локальный `qed-br-…` токен в постоянном времени (и временно принимает совпавший ключ старых уже открытых сессий), а для внешнего запроса всегда выбирает ключ из `TokenPoolManager`.
+Отказ до сервиса: запрос с `Origin` (страница сайта) — 403, без токена или с ключом `sk-ant-…` — 401, провайдера нет — 404, формат не определён — 400; только слушатель ПК, по 127.0.0.1 и localhost.
 Свои параметры запроса, заголовки, поставщики модели, «держать у одного поставщика» (`session_id` — из заголовка `x-claude-code-session-id`) и прокси (любой вид, SOCKS тоже) добавляет переходник; в окружение сессии из них не идёт ничего, кроме уровня.
 Уровень — из запроса Claude Code (`output_config.effort`, `thinking: disabled` → `none`), сведённый к уровням модели: нет такого — ближайший не глубже, иначе мельчайший; «без размышлений», которого у модели нет, — уровень не шлётся. Chat — `reasoning_effort`, Responses — `reasoning.effort`.
 Длина ответа — не больше выхода модели; Chat — `max_tokens` (OpenAI — `max_completion_tokens`), Responses — `max_output_tokens`.

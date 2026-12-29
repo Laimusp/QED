@@ -28,6 +28,7 @@ import type {
   ProfilesResponse,
   RolesResponse,
   ProjectPrefs,
+  ProviderPoolSnapshot,
   ProvidersResponse,
   RecordSummary,
   ReleaseRun,
@@ -283,6 +284,8 @@ export interface UiState {
    * models a profile may take, the prices of a session's money; null — not read yet
    */
   providers: ProvidersResponse | null;
+  /** live in-memory token pool status & switch events per provider id (T-417) */
+  providerRuntime: Readonly<Record<string, ProviderPoolSnapshot>>;
   /** why the list could not be read (`PROVIDERS_OLD` — a server older than the providers); null = read */
   providersError: string | null;
   /** «Разобрать документацию» of a provider (by its id): the job as the server told it last; the board asks while it runs */
@@ -469,6 +472,7 @@ function initial(): UiState {
     profiles: null,
     roles: null,
     providers: null,
+    providerRuntime: {},
     providersError: null,
     docsJobs: {},
     aiSetups: [],

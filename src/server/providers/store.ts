@@ -3,11 +3,38 @@
  * or hand-edited wrong is skipped or read as «not known», never stops the board or a session; written only by the
  * server, every other key of the file kept, atomically. The keys are not here (keys.ts).
  */
-import { isPriceCurrency, isProviderFormat, isThinkLevel, MODEL_FIELDS, PROVIDER_MODELS_MAX, PROVIDER_NAME_MAX, PROVIDER_ROUTE_MAX, PROVIDERS_MAX, ROUTE_TAG_RE, THINK_LEVELS, type FieldSource, type ModelCheck, type ModelField, type ModelPrice, type Provider, type ProviderModel, type ProviderPending, type ProviderRoute, type ThinkLevel } from '../../shared/api.js';
+import {
+  isPoolMode,
+  isPriceCurrency,
+  isProviderFormat,
+  isThinkLevel,
+  MODEL_FIELDS,
+  PROVIDER_KEY_LABEL_MAX,
+  PROVIDER_KEYS_MAX,
+  PROVIDER_MODELS_MAX,
+  PROVIDER_NAME_MAX,
+  PROVIDER_ROUTE_MAX,
+  PROVIDERS_MAX,
+  ROUTE_TAG_RE,
+  syncKeyHint,
+  THINK_LEVELS,
+  type FieldSource,
+  type ModelCheck,
+  type ModelField,
+  type ModelPrice,
+  type Provider,
+  type ProviderKeyMeta,
+  type ProviderModel,
+  type ProviderPending,
+  type ProviderPoolConfig,
+  type ProviderRoute,
+  type ThinkLevel,
+} from '../../shared/api.js';
 import { readSettingsRaw, readSettingsFile } from '../../shared/settings.js';
 import { writeFileAtomic } from '../../shared/store.js';
 
 export const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export const PROVIDER_KEY_ID_RE = /^[a-z0-9][a-z0-9-]{0,19}$/;
 /** A model id as services give them: `deepseek/deepseek-v4.1-flash-1017`, `qwen3-max`, `doubao-seed-2.0-pro`, `cc/claude-opus-4-8`, `x:free`. */
 export const PROVIDER_MODEL_RE = /^[A-Za-z0-9~][\w.:@/+~-]{0,159}$/;
 
@@ -83,6 +110,36 @@ function stringMap(v: unknown): Record<string, string> {
   return out;
 }
 
+function keyMetaFromRaw(v: unknown): ProviderKeyMeta | null {
+  const o = obj(v);
+  if (!o || typeof o.id !== 'string' || !PROVIDER_KEY_ID_RE.test(o.id)) return null;
+  const hint = str(o.hint, 40);
+  if (!hint) return null;
+  const label = (str(o.label, PROVIDER_KEY_LABEL_MAX) ?? '').trim();
+  const added_at = str(o.added_at, 40) ?? '';
+  return {
+    id: o.id,
+    label,
+    hint,
+    enabled: o.enabled !== false,
+    added_at,
+    ...(o.legacy === true ? { legacy: true as const } : {}),
+  };
+}
+
+function poolConfigFromRaw(v: unknown): ProviderPoolConfig | undefined {
+  const o = obj(v);
+  if (!o) return undefined;
+  const mode = isPoolMode(o.mode) ? o.mode : 'failover';
+  const mins = typeof o.cooldown_minutes === 'number' && Number.isInteger(o.cooldown_minutes) && o.cooldown_minutes >= 1 && o.cooldown_minutes <= 1440 ? o.cooldown_minutes : null;
+  return {
+    mode,
+    return_to_primary: o.return_to_primary === true,
+    fallback_on_error: o.fallback_on_error !== false,
+    ...(mins !== null ? { cooldown_minutes: mins } : {}),
+  };
+}
+
 export function providerFromRaw(v: unknown): Provider | null {
   const o = obj(v);
   if (!o || typeof o.id !== 'string' || !PROVIDER_ID_RE.test(o.id)) return null;
@@ -96,15 +153,29 @@ export function providerFromRaw(v: unknown): Provider | null {
     seen.add(pm.id);
     models.push(pm);
   }
+  const keys: ProviderKeyMeta[] = [];
+  const seenKeys = new Set<string>();
+  if (Array.isArray(o.keys)) {
+    for (const k of o.keys) {
+      const km = keyMetaFromRaw(k);
+      if (!km || seenKeys.has(km.id) || keys.length >= PROVIDER_KEYS_MAX) continue;
+      seenKeys.add(km.id);
+      keys.push(km);
+    }
+  }
+  const pool = poolConfigFromRaw(o.pool);
   const lines = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.length <= 300).slice(0, 30) : []);
   const pending = pendingFromRaw(o.pending, lines);
+  const hasExplicitKeys = Array.isArray(o.keys);
   return {
     id: o.id,
     name: (str(o.name, PROVIDER_NAME_MAX) ?? '').trim() || hostOf(base),
     base_url: base,
     service: str(o.service, 100),
     format: isProviderFormat(o.format) ? o.format : null,
-    key_hint: str(o.key_hint, 40),
+    key_hint: hasExplicitKeys ? syncKeyHint(keys) : str(o.key_hint, 40),
+    ...(hasExplicitKeys ? { keys } : {}),
+    ...(pool ? { pool } : {}),
     currency: isPriceCurrency(o.currency) ? o.currency : 'USD',
     proxy: o.proxy === true,
     sticky: o.sticky === true,

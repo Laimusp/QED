@@ -6,9 +6,10 @@
  * (T-143), and two runs of the network: one going, one that found nothing. OpenRouter has its service's six notes and
  * Ollama Cloud the network's six long ones of before T-182 (kept in the file as they were) — «Важно знать» shows three, the rest under «Ещё 3».
  */
-import type { AiSetup, ChatUsage, DocsJob, ModelProfile, Provider, ProviderModel, ProvidersResponse } from '@shared/api';
+import type { AiSetup, ChatUsage, DocsJob, ModelProfile, Provider, ProviderModel, ProviderPoolSnapshot, ProvidersResponse } from '@shared/api';
 
 const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+const inMin = (min: number) => new Date(Date.now() + min * 60_000).toISOString();
 const NO_PRICE = { input: null, output: null, cache_read: null, cache_write: null };
 
 const model = (over: Partial<ProviderModel> & Pick<ProviderModel, 'id' | 'name'>): ProviderModel => ({
@@ -45,6 +46,13 @@ export const OPENROUTER: Provider = provider({
   base_url: 'https://openrouter.ai/api',
   service: 'openrouter',
   key_hint: 'sk-or-v1-…a1b2',
+  keys: [
+    { id: 'k1a1b2', label: 'Основной', hint: 'sk-or-v1-…a1b2', enabled: true, added_at: ago(300), legacy: true },
+    { id: 'k2c3d4', label: 'Рабочий', hint: 'sk-or-v1-…c3d4', enabled: true, added_at: ago(240) },
+    { id: 'k3e5f6', label: 'Резерв', hint: 'sk-or-v1-…e5f6', enabled: true, added_at: ago(180) },
+    { id: 'k4g7h8', label: 'Запасной', hint: 'sk-or-v1-…g7h8', enabled: false, added_at: ago(90) },
+  ],
+  pool: { mode: 'failover', return_to_primary: false, fallback_on_error: true },
   sticky: true,
   body: { provider: { order: ['wafer'], allow_fallbacks: false } },
   notes: [
@@ -101,6 +109,21 @@ export const OPENROUTER: Provider = provider({
 
 export const PROVIDER_SAMPLES: ProvidersResponse = {
   proxy: 'HTTP 192.0.2.17:8080, с логином',
+  runtime: {
+    or7k2m9q: {
+      provider: 'or7k2m9q',
+      active_key: 'k1a1b2',
+      keys: [
+        { id: 'k1a1b2', status: 'active', cooldown_until: null, last_error: null, last_error_status: null, last_used_at: ago(2), requests: 48, errors: 0, in_flight: 0, remaining_usd: 14.5 },
+        { id: 'k2c3d4', status: 'ready', cooldown_until: null, last_error: null, last_error_status: null, last_used_at: ago(40), requests: 12, errors: 0, in_flight: 0, remaining_usd: 8.2 },
+        { id: 'k3e5f6', status: 'cooldown', cooldown_until: inMin(4), last_error: 'лимит запросов (429)', last_error_status: 429, last_used_at: ago(1), requests: 9, errors: 1, in_flight: 0 },
+        { id: 'k4g7h8', status: 'disabled', cooldown_until: null, last_error: null, last_error_status: null, last_used_at: null, requests: 0, errors: 0, in_flight: 0 },
+      ],
+      events: [
+        { at: ago(1), kind: 'switch', from_key: 'k3e5f6', to_key: 'k1a1b2', status: 429, reason: 'лимит запросов (429)' },
+      ],
+    } satisfies ProviderPoolSnapshot,
+  },
   providers: [
     OPENROUTER,
     provider({

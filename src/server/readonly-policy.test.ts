@@ -455,6 +455,7 @@ describe('read-only policy for --mode plan subagents (T-306)', () => {
         '~/.ssh/id_ed25519',
         '~/.aws/credentials',
         '~/.qed/provider-keys.json',
+        '~/.qed/bridge-secret',
         secretLink,
         '\\\\server\\share\\file.txt',
         'env:OPENAI_API_KEY',

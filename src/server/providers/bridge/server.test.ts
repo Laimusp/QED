@@ -172,7 +172,8 @@ describe('the translator in the server (T-139)', () => {
     writeProviders(settings, [
       provider({ base_url: fake.base }),
       provider({ id: 'resp0001', name: 'Фейк Responses', format: 'openai-responses', base_url: fake.base, service: 'openai', sticky: true, body: {}, headers: {} }),
-      provider({ id: 'anth0001', name: 'Anthropic-вид', format: 'anthropic', base_url: 'https://x.example' }),
+      provider({ id: 'anth0001', name: 'Anthropic-вид', format: 'anthropic', base_url: fake.base.replace(/\/v1$/, '') }),
+      provider({ id: 'noft0001', name: 'Без формата', format: null, base_url: 'https://x.example' }),
     ]);
     srv = await startServer({
       root: null,
@@ -294,7 +295,8 @@ describe('the translator in the server (T-139)', () => {
       writeProviders(settings, [
         provider({ base_url: fake.base }),
         provider({ id: 'resp0001', name: 'Фейк Responses', format: 'openai-responses', base_url: fake.base, service: 'openai', sticky: true, body: {}, headers: {} }),
-        provider({ id: 'anth0001', name: 'Anthropic-вид', format: 'anthropic', base_url: 'https://x.example' }),
+        provider({ id: 'anth0001', name: 'Anthropic-вид', format: 'anthropic', base_url: fake.base.replace(/\/v1$/, '') }),
+        provider({ id: 'noft0001', name: 'Без формата', format: null, base_url: 'https://x.example' }),
       ]);
     }
   });
@@ -435,7 +437,7 @@ describe('the translator in the server (T-139)', () => {
     expect(fake.closed).toBe(1);
   });
 
-  it('refusals before the service: a page of a site, no key, a token of Anthropic, a provider gone or of Anthropic’s format; the address check and the estimate', async () => {
+  it('refusals before the service: a page of a site, no key, a token of Anthropic, a provider gone or without format; the address check and the estimate', async () => {
     const err = async (url: string, headers: Record<string, string>, status: number, words: RegExp) => {
       const a = await post(url, ask(), headers);
       expect(a.status).toBe(status);
@@ -445,7 +447,7 @@ describe('the translator in the server (T-139)', () => {
     await err(`${llm}/chat0001/v1/messages`, {}, 401, /ключ не пришёл/);
     await err(`${llm}/chat0001/v1/messages`, { authorization: 'Bearer sk-ant-oat01-xyz' }, 401, /ключ Anthropic/);
     await err(`${llm}/gone0000/v1/messages`, { 'x-api-key': 'k' }, 404, /провайдера нет/);
-    await err(`${llm}/anth0001/v1/messages`, { 'x-api-key': 'k' }, 400, /только сервисам формата OpenAI/);
+    await err(`${llm}/noft0001/v1/messages`, { 'x-api-key': 'k' }, 400, /формат не определён/);
     expect(fake.seen).toHaveLength(0);
     const head = await new Promise<number>((resolve) => http.request(`${llm}/chat0001/api/hello`, { method: 'HEAD' }, (res) => resolve(res.statusCode ?? 0)).end());
     expect(head).toBe(200);

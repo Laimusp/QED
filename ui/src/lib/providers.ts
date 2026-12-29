@@ -11,6 +11,7 @@ import {
   PROVIDER_EXTRA_MAX,
   THINK_LEVELS,
   choosableLevels,
+  effectiveKeys,
   profileAgent,
   profileLayoutSwitch,
   profilePromptMode,
@@ -31,12 +32,16 @@ import {
   type ProfileLevel,
   type Provider,
   type ProviderEndpoint,
+  type ProviderKeyMeta,
+  type ProviderKeyRuntime,
   type ProviderModel,
+  type ProviderPoolSnapshot,
   type ProviderRoute,
+  type ProviderUsageWindow,
   type ThinkLevel,
   providerModelProfiles,
 } from '@shared/api';
-import { AGENT_LABEL, PROFILE_PROMPT_MODE_LABEL, PROFILE_SEND_MODE_LABEL, THINK_LEVEL_LABEL, modelLabel, moneyLabel, plural, profileLevelLabel, tokensLabel } from '@shared/labels';
+import { AGENT_LABEL, PROFILE_PROMPT_MODE_LABEL, PROFILE_SEND_MODE_LABEL, PROVIDER_KEY_STATUS_LABEL, THINK_LEVEL_LABEL, modelLabel, moneyLabel, plural, profileLevelLabel, tokensLabel } from '@shared/labels';
 import { agyModelGroupsOf, agyModelOf, agyProviderGroups } from './agy';
 import { codexModelOf, codexProviderGroups } from './codex';
 import { clock } from './time';
@@ -660,4 +665,155 @@ export function formLevels(found: readonly ThinkLevel[] | null | 'reading', save
     ? `${left.length > 1 ? `Уровней ${left.join(', ')}` : `Уровня ${left[0]}`} у сервиса нет → ${left.length > 1 ? 'сними их' : 'сними его'}.`
     : 'Только уровни, что дал сервис; снятый не попадёт в выбор уровня.';
   return { steps, hint };
+}
+
+// ---------- token pool formatting & UI helpers (T-417) -----------------------------------------------------------
+
+/** «5 ключей», «1 ключ», «Нет ключей» */
+export const keysCount = (n: number): string => (n <= 0 ? 'Нет ключей' : `${n} ${plural(n, ['ключ', 'ключа', 'ключей'])}`);
+
+/** Counts total, enabled, and currently usable (active/ready) keys of a provider. */
+export function availableKeysCount(
+  p: Pick<Provider, 'keys' | 'key_hint' | 'checked_at'>,
+  runtime?: ProviderPoolSnapshot | null,
+  now = Date.now(),
+): { available: number; enabled: number; total: number; blocked: number } {
+  const metas = effectiveKeys(p);
+  const byId = new Map((runtime?.keys ?? []).map((k) => [k.id, k]));
+  let enabled = 0;
+  let available = 0;
+  let blocked = 0;
+  for (const m of metas) {
+    if (!m.enabled) continue;
+    enabled++;
+    const rt = byId.get(m.id);
+    if (!rt) {
+      available++;
+      continue;
+    }
+    const cdActive = rt.cooldown_until ? Date.parse(rt.cooldown_until) > now : false;
+    if (rt.status === 'invalid' || ((rt.status === 'cooldown' || rt.status === 'exhausted') && cdActive)) {
+      blocked++;
+    } else {
+      available++;
+    }
+  }
+  return { available, enabled, total: metas.length, blocked };
+}
+
+/** Formats remaining cooldown time compactly: «45 с», «3 мин», «1 ч 20 мин»; '' when expired/missing. */
+export function formatCooldownShort(iso: string | null | undefined, now = Date.now()): string {
+  if (!iso) return '';
+  const diff = Date.parse(iso) - now;
+  if (!Number.isFinite(diff) || diff <= 0) return '';
+  const sec = Math.ceil(diff / 1000);
+  if (sec < 60) return `${sec} с`;
+  const min = Math.ceil(sec / 60);
+  if (min < 60) return `${min} мин`;
+  const h = Math.floor(min / 60);
+  const rem = min % 60;
+  return rem ? `${h} ч ${rem} мин` : `${h} ч`;
+}
+
+/** Compact live quota string for OpenCode Go windows or remaining USD balance. */
+export function keyUsageNote(rt?: ProviderKeyRuntime): string | null {
+  if (!rt) return null;
+  if (rt.usage?.length) {
+    const shortWin = (w: ProviderUsageWindow): string => {
+      const name = w.kind === 'five_hour' ? '5 ч' : w.kind === 'weekly' ? 'нед' : w.kind === 'monthly' ? 'мес' : w.kind;
+      return `${name} ${Math.round(w.used)}%`;
+    };
+    return rt.usage.slice(0, 2).map(shortWin).join(' · ');
+  }
+  if (typeof rt.remaining_usd === 'number' && Number.isFinite(rt.remaining_usd)) {
+    return `остаток $${rt.remaining_usd.toFixed(2)}`;
+  }
+  return null;
+}
+
+export interface KeyStatusDisplay {
+  label: string;
+  tone: 'ok' | 'warn' | 'err' | 'plain';
+  title: string;
+  usageNote: string | null;
+}
+
+/** Computes the status chip label, tone, tooltip, and optional quota summary for one key row. */
+export function keyStatusInfo(
+  meta: ProviderKeyMeta,
+  rt: ProviderKeyRuntime | undefined,
+  opts: { isSessionMode?: boolean; now?: number } = {},
+): KeyStatusDisplay {
+  const now = opts.now ?? Date.now();
+  const usageNote = keyUsageNote(rt);
+  if (!meta.enabled) {
+    return { label: PROVIDER_KEY_STATUS_LABEL.disabled, tone: 'plain', title: 'Выключен пользователем', usageNote };
+  }
+  const st = rt?.status ?? 'ready';
+  const wait = formatCooldownShort(rt?.cooldown_until, now);
+  if (st === 'invalid') {
+    return {
+      label: PROVIDER_KEY_STATUS_LABEL.invalid,
+      tone: 'err',
+      title: rt?.last_error ? `Ошибка: ${rt.last_error}` : 'Ключ не принят сервисом',
+      usageNote,
+    };
+  }
+  if (st === 'exhausted' && (!rt?.cooldown_until || wait)) {
+    return {
+      label: wait ? `Исчерпан` : PROVIDER_KEY_STATUS_LABEL.exhausted,
+      tone: 'err',
+      title: [rt?.last_error || 'Исчерпан баланс или окно подписки', wait ? `до сброса ${wait}` : ''].filter(Boolean).join(' · '),
+      usageNote,
+    };
+  }
+  if (st === 'cooldown' && wait) {
+    return {
+      label: `Пауза ${wait}`,
+      tone: 'warn',
+      title: [rt?.last_error || 'Временная пауза по лимиту', `повтор через ${wait}`].filter(Boolean).join(' · '),
+      usageNote,
+    };
+  }
+  if (opts.isSessionMode && rt?.sessions && rt.sessions > 0) {
+    const label = `${rt.sessions} ${plural(rt.sessions, ['сессия', 'сессии', 'сессий'])}`;
+    return { label, tone: 'ok', title: `Закреплено: ${label}`, usageNote };
+  }
+  if (st === 'active') {
+    return { label: PROVIDER_KEY_STATUS_LABEL.active, tone: 'ok', title: 'Текущий активный ключ', usageNote };
+  }
+  return { label: PROVIDER_KEY_STATUS_LABEL.ready, tone: 'plain', title: 'В резерве, готов к работе', usageNote };
+}
+
+/** Splits a masked hint (`sk-or-v1-…a1b2`) into prefix and tail so narrow phones can hide the prefix cleanly. */
+export function splitHint(hint: string): { prefix: string; tail: string } {
+  const idx = hint.indexOf('…');
+  if (idx <= 0) return { prefix: '', tail: hint };
+  return { prefix: hint.slice(0, idx), tail: hint.slice(idx) };
+}
+
+/** Counts non-empty lines in the bulk key input textarea before submission. */
+export function countBulkKeyLines(text: string): number {
+  return text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean).length;
+}
+
+/** Computes header status dot and short warning text for a collapsed provider row. */
+export function providerRowStatus(
+  p: Provider,
+  runtime?: ProviderPoolSnapshot | null,
+  going = false,
+  now = Date.now(),
+): { dot: 'ok' | 'down' | 'empty'; problem: string | null } {
+  const counts = availableKeysCount(p, runtime, now);
+  if (going) return { dot: counts.available > 0 ? 'ok' : 'empty', problem: 'Нейросеть настраивает…' };
+  if (p.pending) return { dot: counts.available > 0 ? 'ok' : 'empty', problem: 'Настроила нейросеть → открой и сохрани' };
+  if (!p.format) return { dot: 'down', problem: 'Формат не определён' };
+  if (!sessionReady(p)) return { dot: 'down', problem: 'Сессии не поддерживаются' };
+  if (counts.total === 0) return { dot: 'empty', problem: 'Нет ключей' };
+  if (counts.available === 0) return { dot: 'down', problem: 'Нет доступных ключей' };
+  if (p.error) return { dot: 'down', problem: sentence(p.error) };
+  return { dot: 'ok', problem: null };
 }

@@ -206,6 +206,7 @@ import { isCompaction } from './hooks.js';
 import { CODEX_RENEW_TIMEOUT_MS, VoiceService } from './voice/service.js';
 import { ProvidersService } from './providers/service.js';
 import { Bridge } from './providers/bridge/server.js';
+import { loadOrCreateBridgeSecret } from './providers/bridge-token.js';
 import { bridgeBase } from './providers/launch.js';
 import { agyEffortsOf, agyTarget, providerAgyModels } from './providers/agy.js';
 import { codexTarget, providerCodexModels } from './providers/codex.js';
@@ -1082,19 +1083,20 @@ export class App extends EventEmitter {
           return typeof r?.authToken === 'string' && r.authToken ? r.authToken : null;
         },
       });
+    loadOrCreateBridgeSecret(this.settingsFile);
     this.providers =
       opts.providers ??
       new ProvidersService({
         settingsFile: this.settingsFile,
         log: this.log,
-        // «Пояснить нейронке» ended (T-143): the settings may be closed — a toast on every board and the phone's notice
+        // «Пояснить нейронке» ended (T-143) / key pool alerts (T-417): toast on every board + phone notice
         notify: (level, text, tag) => {
           this.toast(level, text);
           this.emit('notice', { tag, body: text, url: '/' });
         },
         onKeyChange: (id) => this.bridge?.agy.invalidateKey(id),
       });
-    this.bridge = new Bridge({ settingsFile: this.settingsFile, log: this.log });
+    this.bridge = new Bridge({ settingsFile: this.settingsFile, log: this.log, pool: this.providers.pool });
     // sessions on the OpenAI formats go through this server's translator: its port is known once it listens
     this.providers.useBridge(() => (this.port > 0 ? bridgeBase(this.port) : null));
     this.drafts = new DraftStore(readSettings(this.settingsFile).draft_sync);

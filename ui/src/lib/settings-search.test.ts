@@ -379,4 +379,37 @@ describe('settings live search (T-385)', () => {
     );
     expect(oldIndex.some((h) => h.key === 'subagentMaxPerParent')).toBe(false);
   });
+
+  it('T-417: indexes provider key pool, rotation modes, subsection expand targets, and hides sticky for OpenCode Go', () => {
+    const goProv: Provider = {
+      id: 'go1',
+      name: 'OpenCode Go',
+      base_url: 'https://opencode.ai/inference/go/anthropic',
+      service: 'opencode-go',
+      format: 'anthropic',
+      key_hint: 'oc_sk_…1111',
+      keys: [
+        { id: 'k1', label: 'Рабочий Go', hint: 'oc_sk_…1111', enabled: true, added_at: '2026-12-30T00:00:00Z' },
+        { id: 'k2', label: 'Резерв Go', hint: 'oc_sk_…2222', enabled: true, added_at: '2026-12-30T00:00:00Z' },
+      ],
+      pool: { mode: 'session', return_to_primary: false, fallback_on_error: true },
+      currency: 'USD',
+      proxy: false,
+      sticky: true,
+      strict: false,
+      body: {},
+      headers: {},
+      models: [],
+      missing: [],
+      notes: [],
+      checked_at: null,
+    };
+    const index = buildSettingsSearchIndex(makeCtx({ providers: [goProv] }));
+    const rot = searchSettings(index, 'ротация по сессиям');
+    expect(rot[0]).toMatchObject({ key: 'provider:go1:key', expand: { kind: 'provider', id: 'go1', part: 'keys' } });
+    const strict = searchSettings(index, 'OpenCode Go строгий режим');
+    expect(strict[0]).toMatchObject({ key: 'provider:go1:strict', expand: { kind: 'provider', id: 'go1', part: 'extra' } });
+    // Mandatory sticky is hidden for OpenCode Go
+    expect(index.some((h) => h.key === 'provider:go1:sticky')).toBe(false);
+  });
 });

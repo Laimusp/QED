@@ -2283,12 +2283,133 @@ export function providerModelProfiles(providers: readonly Provider[]): ModelProf
 }
 
 /**
+ * Token pool rotation modes for a model provider (T-417):
+ * - `failover`: keep one active key until rate-limit/quota/auth failure, then switch to the next healthy key;
+ * - `session`: pin each chat/subagent session to the least-loaded healthy key (preserves prompt cache), failover on error;
+ * - `round-robin`: advance to the next healthy key on every request (breaks per-key prompt cache).
+ */
+export const POOL_MODES = ['failover', 'session', 'round-robin'] as const;
+export type PoolMode = (typeof POOL_MODES)[number];
+export const isPoolMode = (v: unknown): v is PoolMode => typeof v === 'string' && (POOL_MODES as readonly string[]).includes(v);
+
+/** Metadata of one API key in a provider's pool (stored in `~/.qed/settings.json`; secrets stay in KeyStore). */
+export interface ProviderKeyMeta {
+  /** Stable id: `default` for a legacy key or 8 hex chars `[a-z0-9-]{1,20}` */
+  id: string;
+  /** Optional human label («Основной», «Рабочий», …), ≤ 40 chars */
+  label: string;
+  /** Masked tail (`sk-or-v1-…a1b2`) */
+  hint: string;
+  /** Manual on/off switch (disabled keys are skipped without deleting secrets) */
+  enabled: boolean;
+  /** ISO time added */
+  added_at: string;
+  /** True when the secret lives at the legacy Credential Manager target `qed:provider:<providerId>` */
+  legacy?: true;
+}
+
+/** Rotation configuration of a provider's key pool (stored in `~/.qed/settings.json`). */
+export interface ProviderPoolConfig {
+  mode: PoolMode;
+  /** For `failover`: false (default) stays on the new active key; true returns to the first healthy key in order after cooldown */
+  return_to_primary: boolean;
+  /** For `round-robin` and `session`: automatically retry on the next healthy key upon key/quota error (default true) */
+  fallback_on_error: boolean;
+  /** Optional custom cooldown in minutes after 429 when upstream gives no Retry-After (1..1440; null/absent = adaptive backoff) */
+  cooldown_minutes?: number | null;
+}
+
+export const DEFAULT_POOL_CONFIG: ProviderPoolConfig = {
+  mode: 'failover',
+  return_to_primary: false,
+  fallback_on_error: true,
+};
+
+/** Live runtime status of a key in `TokenPoolManager` (in-memory only, never written to settings.json). */
+export type ProviderKeyStatus = 'active' | 'ready' | 'cooldown' | 'exhausted' | 'invalid' | 'disabled';
+
+export interface ProviderKeyRuntime {
+  id: string;
+  status: ProviderKeyStatus;
+  /** ISO time cooldown/exhaustion ends, or null */
+  cooldown_until: string | null;
+  /** Last scrubbed error text, or null */
+  last_error: string | null;
+  last_error_status: number | null;
+  last_used_at: string | null;
+  requests: number;
+  errors: number;
+  in_flight: number;
+  /** Number of active sessions pinned to this key (in `session` mode) */
+  sessions?: number;
+  /** Live subscription usage windows for this key (OpenCode Go) */
+  usage?: ProviderUsageWindow[];
+  /** Remaining balance in USD if reported by key check (OpenRouter) */
+  remaining_usd?: number | null;
+}
+
+export interface ProviderPoolEvent {
+  at: string;
+  kind: 'switch' | 'cooldown' | 'exhausted' | 'invalid' | 'recovered' | 'all_blocked';
+  from_key?: string;
+  to_key?: string;
+  status?: number;
+  reason: string;
+}
+
+/** Live runtime state of one provider's key pool (`GET /api/providers/:id/keys/status`). */
+export interface ProviderPoolSnapshot {
+  provider: string;
+  active_key: string | null;
+  keys: ProviderKeyRuntime[];
+  events: ProviderPoolEvent[];
+}
+
+export const PROVIDER_KEYS_MAX = 100;
+export const PROVIDER_KEY_LABEL_MAX = 40;
+export const POOL_EVENTS_MAX = 50;
+
+/**
+ * Effective key list for any provider (T-417): explicit `p.keys` when present, else a synthesized single legacy entry
+ * from `p.key_hint` so pre-pool providers work seamlessly without migrating `settings.json` on startup.
+ */
+export function effectiveKeys(p: Pick<Provider, 'key_hint' | 'keys' | 'checked_at'>): ProviderKeyMeta[] {
+  if (p.keys && p.keys.length > 0) return p.keys;
+  if (p.key_hint) {
+    return [{ id: 'default', label: '', hint: p.key_hint, enabled: true, added_at: p.checked_at ?? '', legacy: true }];
+  }
+  return [];
+}
+
+/** Effective pool configuration with defaults applied. */
+export function effectivePool(p: Pick<Provider, 'pool'>): ProviderPoolConfig {
+  const c = p.pool;
+  const mins = typeof c?.cooldown_minutes === 'number' && Number.isInteger(c.cooldown_minutes) && c.cooldown_minutes >= 1 && c.cooldown_minutes <= 1440 ? c.cooldown_minutes : null;
+  return {
+    mode: c?.mode && isPoolMode(c.mode) ? c.mode : DEFAULT_POOL_CONFIG.mode,
+    return_to_primary: c?.return_to_primary === true,
+    fallback_on_error: c?.fallback_on_error !== false,
+    ...(mins !== null ? { cooldown_minutes: mins } : {}),
+  };
+}
+
+/** Derives backwards-compatible `Provider.key_hint` from the first enabled key in the pool (or null when none enabled). */
+export function syncKeyHint(keys: readonly ProviderKeyMeta[]): string | null {
+  return keys.find((k) => k.enabled)?.hint ?? null;
+}
+
+/** KeyStore slot identifier: legacy key stays `<providerId>`, pool keys use `<providerId>:<keyId>`. */
+export function keyStoreSlot(providerId: string, key: Pick<ProviderKeyMeta, 'id' | 'legacy'>): string {
+  return key.legacy ? providerId : `${providerId}:${key.id}`;
+}
+
+/**
  * A model provider (T-134, D-2026-10-31-T133): the person gives the address and the key only; the rest comes from the
  * three levels — a known service by its address, the requests of the check, the documentation parsed by Claude. Kept in
- * `~/.qed/settings.json` (`providers`), the key — in the Windows Credential Manager, never in a file.
+ * `~/.qed/settings.json` (`providers`), the keys — in the Windows Credential Manager, never in a file.
  */
 export interface Provider {
-  /** 8 of [a-z0-9]: the name of its key in the Credential Manager (`qed:provider:<id>`) */
+  /** 8 of [a-z0-9]: the prefix of its keys in the Credential Manager (`qed:provider:<id>[:<kid>]`) */
   id: string;
   /** what the settings and the menus show: the service's name, else the host */
   name: string;
@@ -2301,8 +2422,12 @@ export interface Provider {
   service: string | null;
   /** null — the check found none of the three */
   format: ProviderFormat | null;
-  /** the key as the board may see it: `sk-or-v1-…a1b2`; null — no key kept */
+  /** the key as the board may see it: `sk-or-v1-…a1b2`; derived from the first enabled pool key; null — no active key */
   key_hint: string | null;
+  /** Pool of API keys in priority order (T-417); absent on legacy single-key providers */
+  keys?: ProviderKeyMeta[];
+  /** Key rotation settings (T-417); absent → `DEFAULT_POOL_CONFIG` */
+  pool?: ProviderPoolConfig;
   currency: PriceCurrency;
   /** require the shared network proxy for this provider, even when the global route permits a direct fallback */
   proxy: boolean;
@@ -2404,6 +2529,8 @@ export interface ProvidersResponse {
   providers: Provider[];
   /** the active network proxy, one line without the password; null — none set */
   proxy: string | null;
+  /** live runtime state of each provider's token pool (T-417) */
+  runtime?: Record<string, ProviderPoolSnapshot>;
 }
 
 /** POST /api/providers — «Подключить»: the address and the key; the server finds the rest (levels 1–2). */
@@ -2423,6 +2550,8 @@ export interface ProviderReport {
 /** PATCH /api/providers/:id — the fields to change; `key` — a new key (kept in the Credential Manager, never echoed). */
 export interface ProviderPatch {
   name?: string;
+  base_url?: string;
+  format?: ProviderFormat;
   key?: string;
   currency?: PriceCurrency;
   proxy?: boolean;
@@ -2430,6 +2559,67 @@ export interface ProviderPatch {
   strict?: boolean;
   body?: Record<string, unknown>;
   headers?: Record<string, string>;
+  pool?: Partial<ProviderPoolConfig>;
+}
+
+/** POST /api/providers/:id/keys — add one or many keys (single items or multiline `bulk` text). */
+export interface ProviderKeyAddItem {
+  key: string;
+  label?: string;
+}
+
+export interface ProviderKeysAddRequest {
+  keys?: ProviderKeyAddItem[];
+  bulk?: string;
+}
+
+export interface ProviderKeysAddResponse {
+  provider: Provider;
+  added: number;
+  skipped_duplicates: number;
+  errors: string[];
+  runtime?: ProviderPoolSnapshot;
+}
+
+/** PATCH /api/providers/:id/keys — edit one key (label, enabled, secret, make active) or reorder the pool. */
+export interface ProviderKeysPatchRequest {
+  id?: string;
+  label?: string;
+  enabled?: boolean;
+  key?: string;
+  /** Make this key the current active key immediately (failover mode). */
+  active?: boolean;
+  /** Reorder keys by id list. */
+  order?: string[];
+}
+
+/** POST /api/providers/:id/keys/check — test one key or all enabled keys in the pool. */
+export interface ProviderKeysCheckRequest {
+  key?: string;
+}
+
+export interface ProviderKeyCheckResult {
+  id: string;
+  ok: boolean;
+  status: ProviderKeyStatus;
+  message: string;
+  usage?: ProviderUsageWindow[];
+  remaining_usd?: number | null;
+}
+
+export interface ProviderKeysCheckResponse {
+  provider: Provider;
+  results: ProviderKeyCheckResult[];
+  runtime: ProviderPoolSnapshot;
+}
+
+/** POST /api/providers/:id/keys/reset — clear cooldown/exhausted/invalid state for one key or the whole pool. */
+export interface ProviderKeysResetRequest {
+  key?: string;
+}
+
+export interface ProviderKeysResetResponse {
+  runtime: ProviderPoolSnapshot;
 }
 
 /** GET /api/providers/:id/catalog — the service's models for «Добавить модель». */

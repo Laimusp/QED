@@ -525,12 +525,17 @@ const BRIDGE_RE = /^http:\/\/127\.0\.0\.1:\d{1,5}\/llm$/;
  * that runs `qed agent` (env QED_PORT), the one an agent was given (`QED_BRIDGE` — an agent of an agent), else the
  * default port — the board on this PC.
  */
-export function agentBridge(env: NodeJS.ProcessEnv): string {
+/** Explicit bridge URL when QED server is known to be running (`QED_PORT` / `QED_BRIDGE`); null in standalone CLI. */
+export function liveAgentBridge(env: NodeJS.ProcessEnv): string | null {
   const port = Number(env.QED_PORT);
   if (Number.isInteger(port) && port > 0 && port < 65536) return bridgeBase(port);
   const given = env[AGENT_BRIDGE_ENV];
   if (given && BRIDGE_RE.test(given)) return given;
-  return bridgeBase(DEFAULT_PORT);
+  return null;
+}
+
+export function agentBridge(env: NodeJS.ProcessEnv): string {
+  return liveAgentBridge(env) ?? bridgeBase(DEFAULT_PORT);
 }
 
 /** The flags and the environment of an agent on `c`, or why it cannot start («что не так → что сделать»). */
@@ -565,6 +570,7 @@ export function agentLaunch(c: AgentChoice, o: AgentLaunchOptions): AgentLaunch 
       env: o.env,
       keyCommand: o.keyCommand,
       bridge: agentBridge(o.env),
+      anthropicBridge: liveAgentBridge(o.env) !== null,
       strictEffort: Boolean(o.effort),
     });
     if (launch && 'problem' in launch) return launch;

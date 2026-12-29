@@ -223,7 +223,7 @@ export function providerEnv(o: {
   bridge?: string | null;
 }): ProviderLaunch | { problem: string } {
   const { provider: p, modelId, model, service } = o;
-  const viaBridge = p.format !== 'anthropic';
+  const viaBridge = p.format !== 'anthropic' || !!o.bridge;
   const unset = o.configuredNetwork || o.proxy ? [...PROVIDER_UNSET, ...PROXY_ENV_VARS] : PROVIDER_UNSET;
   if (viaBridge && !o.bridge) return { problem: `${p.name}: сессии формата OpenAI идут через переходник сервера QED → запусти доску` };
   const env: Record<string, string> = {
@@ -246,14 +246,18 @@ export function providerEnv(o: {
   if (model?.context) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(model.context);
   if (model?.output) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(Math.min(model.output, UNKNOWN_MODEL_OUTPUT_CAP));
   if (viaBridge) {
+    if (p.format === 'anthropic' && (p.strict || service?.strict)) env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS = '1';
     if (o.level) {
-      const send = levelSend(o.level, null);
+      // Anthropic passthrough forwards the service's own level fields; OpenAI translation maps standard Anthropic effort
+      const send = levelSend(o.level, p.format === 'anthropic' ? service : null);
       Object.assign(env, send.env ?? {});
       if (send.body) env.CLAUDE_CODE_EXTRA_BODY = JSON.stringify(send.body);
     }
-    // For services that mandate a session marker (T-371, e.g. OpenCode Go), pass the QED session id to the local
-    // bridge so auxiliary requests without Claude Code's native session header still keep a stable x-opencode-session.
-    if (service?.sticky?.required && o.session) env.ANTHROPIC_CUSTOM_HEADERS = `x-qed-session: ${o.session}`;
+    // Pass the QED session id to the local bridge when required by mandatory stickiness (T-371),
+    // when routing Anthropic passthrough, or when a key pool / session rotation is configured (T-417).
+    const needSessionHeader =
+      !!o.session && (service?.sticky?.required || p.format === 'anthropic' || p.pool?.mode === 'session' || (p.keys?.length ?? 0) > 1);
+    if (needSessionHeader) env.ANTHROPIC_CUSTOM_HEADERS = `x-qed-session: ${o.session}`;
     // a proxy of the server's environment must not take the request to the translator on this machine
     env.NO_PROXY = env.no_proxy = [o.configuredNetwork ? '' : process.env.NO_PROXY ?? process.env.no_proxy, '127.0.0.1', 'localhost'].filter(Boolean).join(',');
     return { env, unset, keyHelper: o.keyHelper };
@@ -310,7 +314,7 @@ export function withKeyHelper(settingsJson: string, keyHelper: string): string {
 export function launchForProfile(
   p: Pick<ModelProfile, 'provider' | 'model' | 'name' | 'level'>,
   session: string,
-  o: { settingsFile: string; env?: NodeJS.ProcessEnv; keyCommand?: (id: string) => string; bridge?: string | null; strictEffort?: boolean },
+  o: { settingsFile: string; env?: NodeJS.ProcessEnv; keyCommand?: (id: string) => string; bridge?: string | null; anthropicBridge?: boolean; strictEffort?: boolean },
 ): ProviderLaunch | { problem: string } | null {
   const t = profileTarget(p, readProviders(o.settingsFile), (sid) => serviceById(sid, o.env ?? process.env));
   if (!t) return null;
@@ -325,6 +329,9 @@ export function launchForProfile(
   } catch (e) {
     return { problem: (e as Error).message };
   }
+  const useBridge = t.provider.format !== 'anthropic' ? (o.bridge ?? null) : (o.anthropicBridge ?? true) ? (o.bridge ?? null) : null;
+  const viaBridge = t.provider.format !== 'anthropic' || !!useBridge;
+  const defaultKeyCmd = (id: string) => selfCommandLine([viaBridge ? 'bridge-token' : 'provider-key', id]);
   return providerEnv({
     provider: t.provider,
     modelId: p.model,
@@ -332,9 +339,9 @@ export function launchForProfile(
     service: t.service,
     level: sessionLevel(p.level ? profileThinkLevel(p.level) : undefined, t.model),
     session,
-    keyHelper: (o.keyCommand ?? ((id: string) => selfCommandLine(['provider-key', id])))(t.provider.id),
-    proxy: t.provider.format === 'anthropic' ? network.proxy : null,
+    keyHelper: (o.keyCommand ?? defaultKeyCmd)(t.provider.id),
+    proxy: viaBridge ? null : network.proxy,
     configuredNetwork: network.configured,
-    bridge: o.bridge ?? null,
+    bridge: useBridge,
   });
 }

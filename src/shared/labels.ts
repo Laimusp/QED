@@ -44,11 +44,14 @@ import type {
   ModelField,
   ModelOption,
   ModelsProblem,
+  PoolMode,
   PriceCurrency,
   ProfileLevel,
   ProfilePromptMode,
   ProfileSendMode,
   ProviderFormat,
+  ProviderKeyStatus,
+  ProviderPoolEvent,
   ProviderUsageWindowKind,
   ThinkLevel,
   PairState,
@@ -942,11 +945,45 @@ export function modelLabel(value: string, models: readonly ModelOption[]): strin
 
 // ---------- провайдеры моделей (T-134) ----------------------------------------
 
-/** Формат API сервиса. К формату Anthropic сессии ходят напрямую, к формату OpenAI — через переходник сервера (T-139). */
+/** Формат API сервиса. Сессии доски ходят через локальный переходник сервера (T-139, T-417). */
 export const PROVIDER_FORMAT_LABEL: Record<ProviderFormat, string> = {
   anthropic: 'формат Anthropic',
   'openai-chat': 'формат OpenAI Chat',
   'openai-responses': 'формат OpenAI Responses',
+};
+
+/** Режимы ротации пула ключей провайдера (T-417). */
+export const POOL_MODE_LABEL: Record<PoolMode, string> = {
+  failover: 'До ошибки',
+  session: 'По сессиям',
+  'round-robin': 'Каждый запрос',
+};
+
+/** Короткая честная подсказка под выбранным режимом ротации пула (T-417). */
+export const POOL_MODE_HINT: Record<PoolMode, string> = {
+  failover: 'Все запросы идут через один ключ. Кэш сохраняется до смены ключа.',
+  session: 'Каждая сессия и субагент получают самый свободный ключ и сохраняют кэш до его смены.',
+  'round-robin': 'Ключи чередуются на каждый запрос. При смене ключа кэш подсказок теряется и расход может вырасти.',
+};
+
+/** Живое состояние одного ключа в пуле (T-417). */
+export const PROVIDER_KEY_STATUS_LABEL: Record<ProviderKeyStatus, string> = {
+  active: 'Активен',
+  ready: 'В резерве',
+  cooldown: 'Пауза',
+  exhausted: 'Исчерпан',
+  invalid: 'Ошибка',
+  disabled: 'Выключен',
+};
+
+/** Вид события в журнале переключений пула (T-417). */
+export const PROVIDER_POOL_EVENT_LABEL: Record<ProviderPoolEvent['kind'], string> = {
+  switch: 'Переключение',
+  cooldown: 'Пауза',
+  exhausted: 'Исчерпан',
+  invalid: 'Не принят',
+  recovered: 'Восстановлен',
+  all_blocked: 'Все ключи заняты',
 };
 
 /** Окна лимитов подписки провайдера (T-371, OpenCode Go: 5 часов, неделя, месяц). */

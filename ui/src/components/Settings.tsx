@@ -1961,7 +1961,7 @@ export const SETTINGS_THEMES: SettingsTheme[] = [
     scope: 'app',
     icon: IcModels,
     sections: [
-      { id: 'providers', title: 'Провайдеры', Body: ProvidersSettings },
+      { id: 'providers', title: 'Провайдеры', Body: ProvidersSettings, bare: true },
       { id: 'profiles', title: 'Профили', Body: ProfilesSettings },
       { id: 'agy-bridge', Body: AgyBridgeFamilyRow, useShown: useAgyBridgeShown },
     ],

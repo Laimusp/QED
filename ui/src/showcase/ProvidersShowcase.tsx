@@ -12,12 +12,13 @@ import { AI_SETUPS, DOCS_RUNNING, PROVIDER_PROFILE, PROVIDER_SAMPLES } from './p
 
 setState({
   providers: PROVIDER_SAMPLES,
+  providerRuntime: PROVIDER_SAMPLES.runtime ?? {},
   docsJobs: { [DOCS_RUNNING.provider]: DOCS_RUNNING },
   aiSetups: AI_SETUPS,
   profiles: { dir: 'C:\\Users\\dev\\.qed\\profiles', profiles: [...(getState().profiles?.profiles ?? []).filter((p) => p.id !== PROVIDER_PROFILE.id), PROVIDER_PROFILE] },
 });
 
-const section = (id: string, open: string | null = null): SettingsSection[] => [{ id, title: 'Провайдеры', Body: () => <ProvidersSettings open={open} /> }];
+const section = (id: string, open: string | null = null): SettingsSection[] => [{ id, Body: () => <ProvidersSettings open={open} />, bare: true }];
 const PROFILES: SettingsSection[] = [{ id: 'profiles', title: 'Профили', Body: ProfilesSettings }];
 
 export function ProvidersSheet() {

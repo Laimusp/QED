@@ -63,10 +63,19 @@ import {
   type ProviderCheckRequest,
   type ProviderConnect,
   type ProviderEndpointsResponse,
+  type ProviderKeysAddRequest,
+  type ProviderKeysAddResponse,
+  type ProviderKeysCheckRequest,
+  type ProviderKeysCheckResponse,
+  type ProviderKeysPatchRequest,
+  type ProviderKeysResetRequest,
+  type ProviderKeysResetResponse,
   type ProviderModelEdit,
   type ProviderPatch,
   type ProviderPendingSettle,
+  type ProviderPoolSnapshot,
   type ProviderReport,
+  type ProviderUsageResponse,
   type ProvidersResponse,
   type RecentReposResponse,
   type ResizeRequest,
@@ -299,6 +308,20 @@ export const rest = {
   dropAiSetup: (id: string) => request<AiSetupsResponse>('DELETE', `${ROUTES.providers}/ai/${encodeURIComponent(id)}`),
   /** «Сохранить» (`keep`) or «Вернуть как было» of what the network set */
   settlePending: (id: string, body: ProviderPendingSettle) => request<ProvidersResponse>('POST', providerPath(id, '/pending'), body),
+  /** Key pool management (T-417): add 1 or many keys, patch/reorder, delete, check, reset pauses, read live status */
+  addProviderKeys: (id: string, body: ProviderKeysAddRequest) => request<ProviderKeysAddResponse>('POST', providerPath(id, '/keys'), body),
+  patchProviderKeys: (id: string, body: ProviderKeysPatchRequest) => request<Provider>('PATCH', providerPath(id, '/keys'), body),
+  removeProviderKey: (id: string, key: string) => request<Provider>('DELETE', `${providerPath(id, '/keys')}?key=${encodeURIComponent(key)}`),
+  checkProviderKeys: (id: string, body: ProviderKeysCheckRequest = {}) => request<ProviderKeysCheckResponse>('POST', providerPath(id, '/keys/check'), body),
+  resetProviderKeys: (id: string, body: ProviderKeysResetRequest = {}) => request<ProviderKeysResetResponse>('POST', providerPath(id, '/keys/reset'), body),
+  providerKeysStatus: (id: string) => request<ProviderPoolSnapshot>('GET', providerPath(id, '/keys/status')),
+  providerUsage: (id: string, opts?: { refresh?: boolean; key?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts?.refresh) qs.set('refresh', '1');
+    if (opts?.key) qs.set('key', opts.key);
+    const tail = qs.toString();
+    return request<ProviderUsageResponse>('GET', `${providerPath(id, '/usage')}${tail ? `?${tail}` : ''}`);
+  },
   /** The conversation goes on with another profile in a new Claude Code (a few seconds); 409 — not now, with the reason. */
   sessionProfile: (id: string, body: SessionProfileRequest) => request<CreateSessionResponse>('POST', `${ROUTES.sessions}/${encodeURIComponent(id)}/profile`, body),
   /** The conversation goes on in another style of answers in a new Claude Code (T-223, a few seconds); 409 — not now, with the reason. */

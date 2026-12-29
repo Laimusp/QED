@@ -728,10 +728,21 @@ describe('OpenCode Go end-to-end: connect, catalog, check, usage, learn, AI, and
       })),
     );
 
-    // 1. Claude Code direct Anthropic
-    const ccDirect = srv.app.providers.launchFor({ provider: anthProv.id, model: 'deepseek-v4.1-flash', name: 'Go' }, 'ses-cc-direct');
-    if (!ccDirect || 'problem' in ccDirect) throw new Error(ccDirect?.problem ?? 'no launch');
-    expect(ccDirect.env.ANTHROPIC_CUSTOM_HEADERS).toBe('x-opencode-session: ses-cc-direct\nX-Team: qed');
+    // 1. Claude Code Anthropic through QED Bridge (T-417: passes x-qed-session, bridge injects x-opencode-session + X-Team and strips x-qed-session)
+    const ccAnth = srv.app.providers.launchFor({ provider: anthProv.id, model: 'deepseek-v4.1-flash', name: 'Go' }, 'ses-cc-direct');
+    if (!ccAnth || 'problem' in ccAnth) throw new Error(ccAnth?.problem ?? 'no launch');
+    expect(ccAnth.env.ANTHROPIC_BASE_URL).toBe(`${srv.url}/llm/${anthProv.id}`);
+    expect(ccAnth.env.ANTHROPIC_CUSTOM_HEADERS).toBe('x-qed-session: ses-cc-direct');
+
+    const anthRes = await fetch(`${srv.url}/llm/${anthProv.id}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': fake.key, 'x-qed-session': 'ses-cc-direct' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', max_tokens: 64, stream: false, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    expect(anthRes.status).toBe(200);
+    expect(fake.seen.at(-1)?.headers['x-opencode-session']).toBe('ses-cc-direct');
+    expect(fake.seen.at(-1)?.headers['x-qed-session']).toBeUndefined();
+    expect(fake.seen.at(-1)?.headers['x-team']).toBe('qed');
 
     // 2. Claude Code through QED Bridge (openai-chat): M5 consistent session across differing headers + reasoning_content round-trip
     const ccBridge = srv.app.providers.launchFor({ provider: chatProv.id, model: 'deepseek-v4.1-flash', name: 'Go Chat' }, 'ses-cc-bridge');

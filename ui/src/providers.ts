@@ -7,7 +7,26 @@
  * reads the providers again when one ends. The service's model list is kept here for a while — it is long and the
  * server may ask the service for it.
  */
-import type { AiSetup, AiSetupRequest, AiSetupsResponse, DocsJob, Provider, ProviderCatalogResponse, ProviderConnect, ProviderEndpointsResponse, ProviderModelEdit, ProviderPatch, ProviderReport, ProvidersResponse } from '@shared/api';
+import type {
+  AiSetup,
+  AiSetupRequest,
+  AiSetupsResponse,
+  DocsJob,
+  Provider,
+  ProviderCatalogResponse,
+  ProviderConnect,
+  ProviderEndpointsResponse,
+  ProviderKeysAddRequest,
+  ProviderKeysAddResponse,
+  ProviderKeysCheckResponse,
+  ProviderKeysPatchRequest,
+  ProviderKeysResetResponse,
+  ProviderModelEdit,
+  ProviderPatch,
+  ProviderPoolSnapshot,
+  ProviderReport,
+  ProvidersResponse,
+} from '@shared/api';
 import { ApiError, rest } from './api';
 import { getState, setState } from './store';
 
@@ -32,7 +51,7 @@ let inflight: Promise<void> | null = null;
 export function loadProviders(): Promise<void> {
   inflight ??= rest
     .providers()
-    .then((r) => setState({ providers: r, providersError: null }))
+    .then((r) => setState({ providers: r, ...(r.runtime ? { providerRuntime: r.runtime } : {}), providersError: null }))
     .catch((e) => setState({ providersError: e instanceof ApiError && e.status === 404 ? PROVIDERS_OLD : `Список провайдеров не прочитан: ${words(e)}` }))
     .finally(() => (inflight = null));
   return inflight;
@@ -45,13 +64,21 @@ export async function providersNow(): Promise<readonly Provider[] | undefined> {
 }
 
 /** The provider as the server answered it, in its place of the list (a new one — at the end). */
-function put(p: Provider): void {
+function put(p: Provider, runtime?: ProviderPoolSnapshot): void {
   setState((s) => {
     const list = s.providers?.providers ?? [];
     const at = list.findIndex((x) => x.id === p.id);
     const next = at < 0 ? [...list, p] : list.map((x, i) => (i === at ? p : x));
-    return { providers: { proxy: s.providers?.proxy ?? null, providers: next } };
+    return {
+      providers: { proxy: s.providers?.proxy ?? null, providers: next, ...(s.providers?.runtime ? { runtime: s.providers.runtime } : {}) },
+      ...(runtime ? { providerRuntime: { ...s.providerRuntime, [p.id]: runtime } } : {}),
+    };
   });
+}
+
+function withoutRuntime(rt: Readonly<Record<string, ProviderPoolSnapshot>>, id: string): Record<string, ProviderPoolSnapshot> {
+  const { [id]: _gone, ...restMap } = rt;
+  return restMap;
 }
 
 export type Outcome<T> = { ok: true; value: T } | { ok: false; error: string };
@@ -82,8 +109,77 @@ export async function patchProvider(id: string, patch: ProviderPatch): Promise<O
 export async function deleteProvider(id: string): Promise<Outcome<ProvidersResponse>> {
   try {
     const r = await rest.deleteProvider(id);
-    setState((s) => ({ providers: r, docsJobs: withoutJob(s.docsJobs, id) }));
+    setState((s) => ({
+      providers: r,
+      providerRuntime: r.runtime ?? withoutRuntime(s.providerRuntime, id),
+      docsJobs: withoutJob(s.docsJobs, id),
+    }));
     catalogs.delete(id);
+    return { ok: true, value: r };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+// ---------- token pool (T-417) ------------------------------------------------------------------------------------
+
+export async function loadProviderKeysStatus(id: string): Promise<Outcome<ProviderPoolSnapshot>> {
+  try {
+    const rt = await rest.providerKeysStatus(id);
+    setState((s) => ({ providerRuntime: { ...s.providerRuntime, [id]: rt } }));
+    return { ok: true, value: rt };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function addProviderKeys(id: string, body: ProviderKeysAddRequest): Promise<Outcome<ProviderKeysAddResponse>> {
+  try {
+    const r = await rest.addProviderKeys(id, body);
+    put(r.provider);
+    void loadProviderKeysStatus(id);
+    return { ok: true, value: r };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function patchProviderKeys(id: string, body: ProviderKeysPatchRequest): Promise<Outcome<Provider>> {
+  try {
+    const p = await rest.patchProviderKeys(id, body);
+    put(p);
+    void loadProviderKeysStatus(id);
+    return { ok: true, value: p };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function removeProviderKey(id: string, keyId: string): Promise<Outcome<Provider>> {
+  try {
+    const p = await rest.removeProviderKey(id, keyId);
+    put(p);
+    void loadProviderKeysStatus(id);
+    return { ok: true, value: p };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function checkProviderKeys(id: string, keyId?: string): Promise<Outcome<ProviderKeysCheckResponse>> {
+  try {
+    const r = await rest.checkProviderKeys(id, keyId ? { key: keyId } : {});
+    put(r.provider, r.runtime);
+    return { ok: true, value: r };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function resetProviderKeys(id: string, keyId?: string): Promise<Outcome<ProviderKeysResetResponse>> {
+  try {
+    const r = await rest.resetProviderKeys(id, keyId ? { key: keyId } : {});
+    setState((s) => ({ providerRuntime: { ...s.providerRuntime, [id]: r.runtime } }));
     return { ok: true, value: r };
   } catch (e) {
     return fail(e);
@@ -286,7 +382,11 @@ export async function settlePending(id: string, keep: boolean): Promise<Outcome<
   try {
     const r = await rest.settlePending(id, { keep });
     const gone = !r.providers.some((p) => p.id === id);
-    setState((s) => ({ providers: r, ...(gone ? { docsJobs: withoutJob(s.docsJobs, id) } : {}) }));
+    setState((s) => ({
+      providers: r,
+      ...(r.runtime ? { providerRuntime: r.runtime } : gone ? { providerRuntime: withoutRuntime(s.providerRuntime, id) } : {}),
+      ...(gone ? { docsJobs: withoutJob(s.docsJobs, id) } : {}),
+    }));
     catalogs.delete(id);
     return { ok: true, value: r };
   } catch (e) {

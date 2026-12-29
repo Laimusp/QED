@@ -1,19 +1,13 @@
 /**
- * The Antigravity translator in QED's server (T-303): `http://127.0.0.1:<port>/llm/agy/<sessionId>` is
+ * The Antigravity translator in QED's server (T-303, T-417): `http://127.0.0.1:<port>/llm/agy/<sessionId>` is
  * `GOOGLE_GEMINI_BASE_URL` of a board session on Antigravity. When the session runs on a QED provider
  * (`SessionInfo.agy_provider`), `agy` authenticates in-band via ACP `authenticate({ methodId: 'gemini-api-key', _meta: { apiKey: bridgeToken } })`
  * and sends Gemini Developer API requests here (`POST .../v1beta/models/<m>:streamGenerateContent?alt=sse`,
  * `:generateContent`, `:countTokens`).
  *
- * This relay:
- * 1. Verifies no browser `Origin` header and verifies `X-Goog-Api-Key` against the session's derived `agyBridgeToken`
- *    in constant time (the real provider API key NEVER reaches `agy`, its TUI, its journal, or its subprocesses).
- * 2. Resolves the session's live `(providerId, modelId, effort)` — enabling live mid-conversation switching between
- *    providers and models without restarting `agy`.
- * 3. Reads the real provider key from `KeyStore` once and caches it in memory (invalidated on provider key edit/delete).
- * 4. Translates Gemini ↔ Anthropic / OpenAI Chat / OpenAI Responses (reusing `chatBody`/`ChatTranslator` and
- *    `responsesBody`/`ResponsesTranslator`), honoring provider proxy (SOCKS too), suppliers, custom body/headers,
- *    stickiness, thinking levels, and 400/422 optional-field retry.
+ * Uses the shared `TokenPoolManager` across all three environments: keys rotate and fail over identically to Claude
+ * Code and Codex, real keys never reach `agy`, `scrubPoolKeys` strips all pool secrets, and `sticky` sessions are
+ * isolated per key when the pool has ≥ 2 keys.
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type http from 'node:http';
@@ -23,6 +17,13 @@ import { agyProviderProblem } from '../agy.js';
 import { defaultKeyStore, type KeyStore } from '../keys.js';
 import { deepMerge, effectiveSticky, mergeHeaders, withRoute, withSession } from '../launch.js';
 import { netStream, NetError, savedProxy, type NetStreamAnswer, type NetStreamRequest } from '../net.js';
+import {
+  classifyUpstreamError,
+  poolSessionId,
+  scrubPoolKeys,
+  TokenPoolManager,
+  type KeyLease,
+} from '../pool.js';
 import { serviceById } from '../services.js';
 import { hostOf, readProviders } from '../store.js';
 import type { ServiceInfo } from '../types.js';
@@ -48,6 +49,7 @@ import {
   anthropicUpstreamRequest,
   type AnthropicDropField,
 } from './gemini.js';
+import { acquireOrWait, anthropicAuthHeaders, detectJsonError } from './pool-exec.js';
 import { responsesBody, ResponsesTranslator } from './responses.js';
 import { SseReader } from './sse.js';
 
@@ -85,6 +87,8 @@ export interface AgyBridgeOptions {
   settingsFile: string;
   log: (line: string) => void;
   env?: NodeJS.ProcessEnv;
+  /** Shared token pool manager (T-417). When omitted (unit tests), an internal pool is created over `keys`. */
+  pool?: TokenPoolManager;
   keys?: KeyStore;
   send?: (r: NetStreamRequest) => Promise<NetStreamAnswer>;
   idleMs?: number;
@@ -208,14 +212,6 @@ function refusedOpenAiField(
   );
 }
 
-/** Auth headers for an Anthropic-format upstream: Ollama cloud accepts Bearer without x-api-key; others take both. */
-function anthropicAuthHeaders(p: Pick<Provider, 'base_url'>, key: string): Record<string, string> {
-  const host = hostOf(p.base_url);
-  const base: Record<string, string> = { authorization: `Bearer ${key}`, 'anthropic-version': '2023-06-01', accept: 'text/event-stream' };
-  if (host !== 'ollama.com') base['x-api-key'] = key;
-  return base;
-}
-
 interface ResolvedTarget {
   provider: Provider;
   model: ProviderModel | null;
@@ -225,10 +221,7 @@ interface ResolvedTarget {
 }
 
 export class AgyBridge {
-  private readonly keys: KeyStore;
-  /** In-memory cache of provider API keys read from Credential Manager (invalidated on key update/delete). */
-  private readonly keyCache = new Map<string, string>();
-  private readonly keyInflight = new Map<string, Promise<string | null>>();
+  private readonly pool: TokenPoolManager;
   /** Learned rejected optional fields per `<provider>\0<model>`. */
   private readonly learnedOpenAi = new Map<string, Set<DropField>>();
   private readonly learnedAnthropic = new Map<string, Set<AnthropicDropField>>();
@@ -236,7 +229,8 @@ export class AgyBridge {
   private resolver: ((sessionId: string) => AgySessionTarget | null) | null;
 
   constructor(private readonly o: AgyBridgeOptions) {
-    this.keys = o.keys ?? defaultKeyStore(o.env);
+    const keys = o.keys ?? defaultKeyStore(o.env);
+    this.pool = o.pool ?? new TokenPoolManager({ keys, log: o.log });
     this.resolver = o.session ?? null;
   }
 
@@ -247,32 +241,11 @@ export class AgyBridge {
 
   /** Clears cached provider key(s) when a provider's key is edited or the provider is deleted. */
   invalidateKey(providerId?: string): void {
-    if (providerId) {
-      this.keyCache.delete(providerId);
-      this.keyInflight.delete(providerId);
-    } else {
-      this.keyCache.clear();
-      this.keyInflight.clear();
-    }
+    this.pool.invalidate(providerId);
   }
 
-  private async getProviderKey(providerId: string): Promise<string | null> {
-    const cached = this.keyCache.get(providerId);
-    if (cached) return cached;
-    let load = this.keyInflight.get(providerId);
-    if (!load) {
-      load = this.keys
-        .get(providerId)
-        .then((k) => {
-          if (k) this.keyCache.set(providerId, k);
-          return k;
-        })
-        .finally(() => {
-          this.keyInflight.delete(providerId);
-        });
-      this.keyInflight.set(providerId, load);
-    }
-    return load;
+  private scrub(pid: string, text: string, key: string): string {
+    return withoutKey(scrubPoolKeys(text, this.pool.cachedSecrets(pid)), key);
   }
 
   /** Handles `/llm/agy/<sessionId><rest>`. */
@@ -340,16 +313,6 @@ export class AgyBridge {
     const resolved = this.resolveProvider(target);
     if ('problem' in resolved) return sendGeminiError(res, resolved.status, resolved.problem);
 
-    let key: string | null;
-    try {
-      key = await this.getProviderKey(resolved.provider.id);
-    } catch (e) {
-      this.o.log(`переходник Antigravity ${resolved.provider.name}: ключ не прочитан: ${(e as Error).message}`);
-      return sendGeminiError(res, 500, `${resolved.provider.name}: ключ не прочитан из хранилища (${(e as Error).message})`);
-    }
-    if (!key) return sendGeminiError(res, 401, `${resolved.provider.name}: ключ не задан → впиши ключ в настройках провайдера`);
-    if (key.startsWith('sk-ant-')) return sendGeminiError(res, 401, `${resolved.provider.name}: ключ Anthropic чужому сервису не уходит → проверь ключ провайдера`);
-
     const parsed = readGeminiRequest(json, {
       model: resolved.modelId,
       level: resolved.effort ?? resolved.model?.default_level ?? null,
@@ -358,7 +321,7 @@ export class AgyBridge {
     });
     if (typeof parsed === 'string') return sendGeminiError(res, 400, parsed);
 
-    await this.forward(resolved, parsed, key, sessionId, res);
+    await this.forward(resolved, parsed, sessionId, res);
   }
 
   private resolveProvider(target: AgySessionTarget): ResolvedTarget | { problem: string; status: number } {
@@ -378,6 +341,7 @@ export class AgyBridge {
     r: ARequest,
     drop: ReadonlySet<DropField>,
     session: string,
+    keyId: string,
   ): { url: string; body: Json; headers: Record<string, string> } {
     const p = t.provider;
     const effort = effortFor(r.level, t.model ? t.model.levels : null);
@@ -398,7 +362,7 @@ export class AgyBridge {
       delete body.max_tokens;
     }
     const sticky = effectiveSticky(p, t.service);
-    const effectiveSession = session || (sticky?.required ? `qed-agy-${p.id}` : '');
+    const effectiveSession = sticky ? poolSessionId(p, session || (sticky.required ? `qed-agy-${p.id}` : ''), keyId) : '';
     if (sticky && effectiveSession) {
       body = deepMerge(body, withSession(sticky.body ?? {}, effectiveSession) as Json);
       headers = mergeHeaders([headers, withSession(sticky.headers ?? {}, effectiveSession) as Record<string, string>]);
@@ -408,7 +372,7 @@ export class AgyBridge {
     return { url: `${base}${p.format === 'openai-responses' ? '/responses' : '/chat/completions'}`, body, headers };
   }
 
-  private async forward(t: ResolvedTarget, r: ARequest, key: string, session: string, res: http.ServerResponse): Promise<void> {
+  private async forward(t: ResolvedTarget, r: ARequest, session: string, res: http.ServerResponse): Promise<void> {
     const p = t.provider;
     const fmt = p.format!;
     const learnKey = `${p.id}\0${r.model}`;
@@ -443,73 +407,146 @@ export class AgyBridge {
     }
 
     const send = this.o.send ?? netStream;
-    let ans: NetStreamAnswer | null = null;
+    const tried = new Set<string>();
+    let attemptsFast = 0;
+    let attemptsServer = 0;
+    const startedAt = Date.now();
+    let prevKeyId: string | null = null;
+    let prevFailStatus: number | undefined;
+    let prevFailReason = '';
 
-    for (let attempt = 0; ; attempt++) {
-      const up =
-        fmt === 'anthropic'
-          ? anthropicUpstreamRequest(r, { provider: p, model: t.model, service: t.service, level: r.level, drop: dropAnthropic, src, session })
-          : this.buildOpenAi(t, r, dropOpenAi, session);
-      const authHeaders =
-        fmt === 'anthropic'
-          ? anthropicAuthHeaders(p, key)
-          : { authorization: `Bearer ${key}`, accept: 'text/event-stream' };
-      touch();
+    for (;;) {
+      let pick: Awaited<ReturnType<typeof acquireOrWait>>;
       try {
-        ans = await send({ url: up.url, headers: mergeHeaders([up.headers, authHeaders]), body: up.body, proxy, signal: ctl.signal });
+        pick = await acquireOrWait(this.pool, p, { sessionId: session, exclude: tried, signal: ctl.signal });
       } catch (e) {
         stopIdle();
+        this.o.log(`переходник Antigravity ${p.name}: ключ не прочитан: ${(e as Error).message}`);
+        return sendGeminiError(res, 500, `${p.name}: ключ не прочитан из хранилища (${(e as Error).message})`);
+      }
+      if (!pick.ok) {
+        stopIdle();
         if (ctl.signal.aborted && res.destroyed) return;
-        const words = withoutKey(
-          e instanceof NetError ? e.message : ctl.signal.aborted ? `${hostOf(p.base_url)} не ответил за ${Math.round(idleMs / 60000)} мин` : (e as Error).message,
-          key,
-        );
-        this.o.log(`переходник Antigravity ${p.name}: ${words}`);
-        return sendGeminiError(res, 502, `${p.name}: ${words}`);
+        const hdrs: Record<string, string> = {};
+        if (pick.retryAfterMs !== null) hdrs['retry-after'] = String(Math.max(1, Math.ceil(pick.retryAfterMs / 1000)));
+        return sendGeminiError(res, pick.status, pick.message, hdrs);
       }
-      if (ans.status >= 200 && ans.status < 300) break;
+      const lease = pick.lease;
+      if (lease.secret.startsWith('sk-ant-')) {
+        lease.release();
+        stopIdle();
+        return sendGeminiError(res, 401, `${p.name}: ключ Anthropic чужому сервису не уходит → проверь ключ провайдера`);
+      }
+      if (prevKeyId && prevKeyId !== lease.keyId) {
+        this.pool.recordSwitch(p.id, prevKeyId, lease.keyId, prevFailStatus, prevFailReason);
+      }
 
-      const text = await readText(ans.body, 256 * 1024).catch(() => '');
-      let ej: unknown = null;
-      try {
-        ej = JSON.parse(text);
-      } catch {
-        ej = null;
-      }
-      const words = withoutKey(upstreamWords(ej, text), key) || `ответ ${ans.status}`;
-      if ((ans.status === 400 || ans.status === 422) && attempt < MAX_RETRIES) {
-        if (fmt === 'anthropic') {
-          const f = refusedAnthropicField(words, up.body, dropAnthropic);
-          if (f) {
-            dropAnthropic.add(f);
-            this.learnedAnthropic.set(learnKey, dropAnthropic);
-            this.o.log(`переходник Antigravity ${p.name}: ${r.model} не принимает поле «${f}» — дальше без него`);
-            continue;
-          }
-        } else {
-          const dialect = dialectOf(p);
-          const f = refusedOpenAiField(words, dropOpenAi, fmt, this.longField.has(learnKey) ? 'max_completion_tokens' : dialect.maxField);
-          if (f === 'max_completion_tokens') {
-            this.longField.add(learnKey);
-            this.o.log(`переходник Antigravity ${p.name}: ${r.model} берёт длину ответа полем max_completion_tokens`);
-            continue;
-          }
-          if (f) {
-            dropOpenAi.add(f);
-            this.learnedOpenAi.set(learnKey, dropOpenAi);
-            this.o.log(`переходник Antigravity ${p.name}: ${r.model} не принимает поле «${f}» — дальше без него`);
-            continue;
+      let ans: NetStreamAnswer | null = null;
+      let fieldRetryDone = false;
+
+      for (let attempt = 0; ; attempt++) {
+        const effSession = poolSessionId(p, session, lease.keyId);
+        const up =
+          fmt === 'anthropic'
+            ? anthropicUpstreamRequest(r, { provider: p, model: t.model, service: t.service, level: r.level, drop: dropAnthropic, src, session: effSession })
+            : this.buildOpenAi(t, r, dropOpenAi, session, lease.keyId);
+        const authHeaders =
+          fmt === 'anthropic'
+            ? anthropicAuthHeaders(p, lease.secret)
+            : { authorization: `Bearer ${lease.secret}`, accept: 'text/event-stream' };
+        touch();
+        try {
+          ans = await send({ url: up.url, headers: mergeHeaders([up.headers, authHeaders]), body: up.body, proxy, signal: ctl.signal });
+        } catch (e) {
+          lease.release();
+          stopIdle();
+          if (ctl.signal.aborted && res.destroyed) return;
+          const words = this.scrub(
+            p.id,
+            e instanceof NetError ? e.message : ctl.signal.aborted ? `${hostOf(p.base_url)} не ответил за ${Math.round(idleMs / 60000)} мин` : (e as Error).message,
+            lease.secret,
+          );
+          this.o.log(`переходник Antigravity ${p.name}: ${words}`);
+          return sendGeminiError(res, 502, `${p.name}: ${words}`);
+        }
+        if (ans.status >= 200 && ans.status < 300) {
+          fieldRetryDone = true;
+          break;
+        }
+
+        const text = await readText(ans.body, 256 * 1024).catch(() => '');
+        let ej: unknown = null;
+        try {
+          ej = JSON.parse(text);
+        } catch {
+          ej = null;
+        }
+        const words = this.scrub(p.id, upstreamWords(ej, text), lease.secret) || `ответ ${ans.status}`;
+        if ((ans.status === 400 || ans.status === 422) && attempt < MAX_RETRIES) {
+          if (fmt === 'anthropic') {
+            const f = refusedAnthropicField(words, up.body, dropAnthropic);
+            if (f) {
+              dropAnthropic.add(f);
+              this.learnedAnthropic.set(learnKey, dropAnthropic);
+              this.o.log(`переходник Antigravity ${p.name}: ${r.model} не принимает поле «${f}» — дальше без него`);
+              continue;
+            }
+          } else {
+            const dialect = dialectOf(p);
+            const f = refusedOpenAiField(words, dropOpenAi, fmt, this.longField.has(learnKey) ? 'max_completion_tokens' : dialect.maxField);
+            if (f === 'max_completion_tokens') {
+              this.longField.add(learnKey);
+              this.o.log(`переходник Antigravity ${p.name}: ${r.model} берёт длину ответа полем max_completion_tokens`);
+              continue;
+            }
+            if (f) {
+              dropOpenAi.add(f);
+              this.learnedOpenAi.set(learnKey, dropOpenAi);
+              this.o.log(`переходник Antigravity ${p.name}: ${r.model} не принимает поле «${f}» — дальше без него`);
+              continue;
+            }
           }
         }
-      }
-      stopIdle();
-      this.o.log(`переходник Antigravity ${p.name}: ${ans.status} ${words.slice(0, 300)}`);
-      const status = ans.status === 422 ? 400 : ans.status >= 400 && ans.status < 600 ? ans.status : 502;
-      const retry = ans.headers['retry-after'];
-      return sendGeminiError(res, status, `${p.name}: ${words}`, typeof retry === 'string' ? { 'retry-after': retry } : {});
-    }
+        const cls = classifyUpstreamError({ status: ans.status, words, bodyText: text, json: ej, headers: ans.headers });
+        lease.reportFailure(cls, ans.status, words);
+        lease.release();
 
-    await this.relay(t, r, ans, res, ctl, touch, stopIdle, key, src);
+        if (this.pool.canFailover(p, cls, attemptsFast, attemptsServer, startedAt)) {
+          tried.add(lease.keyId);
+          if (cls.kind === 'server_error') attemptsServer++;
+          else attemptsFast++;
+          prevKeyId = lease.keyId;
+          prevFailStatus = ans.status;
+          prevFailReason = cls.reason;
+          break;
+        }
+
+        stopIdle();
+        this.o.log(`переходник Antigravity ${p.name}: ${ans.status} ${words.slice(0, 300)}`);
+        const status = ans.status === 422 ? 400 : ans.status >= 400 && ans.status < 600 ? ans.status : 502;
+        const retry = ans.headers['retry-after'];
+        return sendGeminiError(res, status, `${p.name}: ${words}`, typeof retry === 'string' ? { 'retry-after': retry } : {});
+      }
+
+      if (!fieldRetryDone || !ans) continue;
+
+      const relayRes = await this.relay(t, r, ans, res, ctl, touch, stopIdle, lease, src);
+      if (relayRes.retry) {
+        const cls = relayRes.cls;
+        if (this.pool.canFailover(p, cls, attemptsFast, attemptsServer, startedAt)) {
+          tried.add(lease.keyId);
+          if (cls.kind === 'server_error') attemptsServer++;
+          else attemptsFast++;
+          prevKeyId = lease.keyId;
+          prevFailStatus = relayRes.status;
+          prevFailReason = cls.reason;
+          continue;
+        }
+        stopIdle();
+        return sendGeminiError(res, relayRes.status, `${p.name}: ${relayRes.words}`);
+      }
+      return;
+    }
   }
 
   private async relay(
@@ -520,9 +557,9 @@ export class AgyBridge {
     ctl: AbortController,
     touch: () => void,
     stopIdle: () => void,
-    key: string,
+    lease: KeyLease,
     src: string,
-  ): Promise<void> {
+  ): Promise<{ retry: false } | { retry: true; status: number; words: string; cls: ReturnType<typeof classifyUpstreamError> }> {
     const fmt = t.provider.format!;
     const streaming = r.stream;
     let headersWritten = false;
@@ -546,7 +583,7 @@ export class AgyBridge {
     const resp = fmt === 'openai-responses' ? new ResponsesTranslator(out!, src) : null;
 
     const ct = String(ans.headers['content-type'] ?? '').toLowerCase();
-    let failure: { status: number; words: string } | null = null;
+    let failure: { status: number; words: string; json?: unknown } | null = null;
     try {
       ans.body.setEncoding('utf8');
       if (ct.includes('json') && !ct.includes('event-stream')) {
@@ -557,7 +594,10 @@ export class AgyBridge {
         } catch {
           throw new StreamFailure('сервис прислал ответ, который не читается как JSON', 502);
         }
-        if (anth) anth.whole(v);
+        const inBand = detectJsonError(v, text);
+        if (inBand) {
+          failure = { status: inBand.status, words: inBand.message, json: inBand.json };
+        } else if (anth) anth.whole(v);
         else if (chat) {
           chat.chunk(v);
           chat.done();
@@ -585,41 +625,63 @@ export class AgyBridge {
         }
         reader.end();
       }
-      const complete = anth ? anth.complete : chat ? chat.complete : resp!.complete;
-      if (!complete) throw new StreamFailure('ответ сервиса оборвался до конца', 502);
-      if (chat) chat.end();
-      else if (resp) resp.end();
-      else if (!gemini.ended) gemini.finish();
+      if (!failure) {
+        const complete = anth ? anth.complete : chat ? chat.complete : resp!.complete;
+        if (!complete) throw new StreamFailure('ответ сервиса оборвался до конца', 502);
+        if (chat) chat.end();
+        else if (resp) resp.end();
+        else if (!gemini.ended) gemini.finish();
+      }
     } catch (e) {
       if (e instanceof StreamFailure) failure = { status: e.status, words: e.message };
       else if (ctl.signal.aborted && res.destroyed) failure = null;
       else if (ctl.signal.aborted) failure = { status: 504, words: `${hostOf(t.provider.base_url)} замолчал на ${Math.round((this.o.idleMs ?? AGY_IDLE_MS) / 60000)} мин` };
       else failure = { status: 502, words: `связь с ${hostOf(t.provider.base_url)} оборвалась: ${(e as Error).message}` };
-    } finally {
+    }
+
+    if (failure) {
+      failure.words = this.scrub(t.provider.id, failure.words, lease.secret);
+      const cls = classifyUpstreamError({ status: failure.status, words: failure.words, json: failure.json, headers: ans.headers });
+      lease.reportFailure(cls, failure.status, failure.words);
+      lease.release();
+      if (!headersWritten && cls.failover) {
+        ans.body.destroy();
+        return { retry: true, status: failure.status, words: failure.words, cls };
+      }
+      stopIdle();
+      this.o.log(`переходник Antigravity ${t.provider.name}: ${failure.words.slice(0, 300)}`);
+    } else {
+      if (!(ctl.signal.aborted && res.destroyed)) lease.reportSuccess();
+      lease.release();
       stopIdle();
     }
 
-    if (failure) {
-      failure.words = withoutKey(failure.words, key);
-      this.o.log(`переходник Antigravity ${t.provider.name}: ${failure.words.slice(0, 300)}`);
-    }
-
     if (!streaming) {
-      if (failure) return sendGeminiError(res, failure.status, `${t.provider.name}: ${failure.words}`);
-      if (gemini.error) return sendGeminiError(res, 500, `${t.provider.name}: ${gemini.error.message}`);
+      if (failure) {
+        sendGeminiError(res, failure.status, `${t.provider.name}: ${failure.words}`);
+        return { retry: false };
+      }
+      if (gemini.error) {
+        sendGeminiError(res, 500, `${t.provider.name}: ${gemini.error.message}`);
+        return { retry: false };
+      }
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.end(JSON.stringify(gemini.result()));
-      return;
+      return { retry: false };
     }
 
     if (failure) {
-      if (!headersWritten) return sendGeminiError(res, failure.status, `${t.provider.name}: ${failure.words}`);
+      if (!headersWritten) {
+        sendGeminiError(res, failure.status, `${t.provider.name}: ${failure.words}`);
+        return { retry: false };
+      }
       if (!res.destroyed) {
         // Mid-stream failure after SSE headers sent: emit Gemini in-band SSE error (agy decodes `{"error":…}` in SSE)
         res.write(`data: ${JSON.stringify({ error: { code: failure.status, message: `${t.provider.name}: ${failure.words}`, status: geminiGrpcStatus(failure.status) } })}\n\n`);
       }
     }
     if (!res.destroyed) res.end();
+    return { retry: false };
   }
 }

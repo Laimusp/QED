@@ -155,7 +155,7 @@ export function codexProviderArgs(
       '-c',
       `${k}.auth.command=${toml(cmd)}`,
       '-c',
-      `${k}.auth.args=[${[...pre, 'provider-key', p.id].map(toml).join(', ')}]`,
+      `${k}.auth.args=[${[...pre, 'bridge-token', p.id].map(toml).join(', ')}]`,
       '-c',
       `${k}.auth.timeout_ms=${CODEX_KEY_TIMEOUT_MS}`,
     );

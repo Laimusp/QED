@@ -11,6 +11,8 @@ import {
   CORE_SKILLS,
   LAUNCH_AGENT_SETTINGS,
   OPTIONAL_SKILLS,
+  hasRequiredSticky,
+  effectiveKeys,
   formatVoiceHotkey,
   type AccountsResponse,
   type AgentKind,
@@ -56,7 +58,7 @@ import { chatPick, linkAgentShown, linkPick } from '../settings';
 /** Target collapsible section to auto-expand when jumping to a search result. */
 export type SettingsExpandTarget =
   | { kind: 'agent-summary'; id: AgentKind | 'link' }
-  | { kind: 'provider'; id: string }
+  | { kind: 'provider'; id: string; part?: 'keys' | 'models' | 'extra' }
   | { kind: 'account-agent'; id: AgentKind; rules?: boolean }
   | { kind: 'limits' }
   | { kind: 'role-context' }
@@ -364,24 +366,28 @@ export function buildSettingsSearchIndex(ctx: SettingsSearchContext): SettingsSe
   if (hasApp('providers')) {
     for (const p of ctx.providers ?? []) {
       const expand: SettingsExpandTarget = { kind: 'provider', id: p.id };
+      const expandKeys: SettingsExpandTarget = { kind: 'provider', id: p.id, part: 'keys' };
+      const expandModels: SettingsExpandTarget = { kind: 'provider', id: p.id, part: 'models' };
+      const expandExtra: SettingsExpandTarget = { kind: 'provider', id: p.id, part: 'extra' };
       const modelWords = p.models.map((m) => `${m.name} ${m.id}`).join(' ');
+      const keyLabels = effectiveKeys(p).map((k) => k.label).join(' ');
       push({
         key: `provider:${p.id}`,
         themeId: 'providers',
         label: p.name,
         hint: p.base_url,
-        syn: `провайдер API ${modelWords}`,
+        syn: `провайдер API ${modelWords} ${keyLabels}`,
         sectionExtra: 'Провайдеры',
         expand,
       });
       push({
         key: `provider:${p.id}:key`,
         themeId: 'providers',
-        label: 'Ключ API',
+        label: 'Ключи и ротация',
         context: p.name,
-        syn: `${p.name} токен подключение ключ нейросеть`,
+        syn: `${p.name} ключ API токен пул токенов ротация до ошибки по сессиям каждый запрос failover round-robin добавить списком ${keyLabels}`,
         sectionExtra: 'Провайдеры',
-        expand,
+        expand: expandKeys,
       });
       for (const m of p.models) {
         push({
@@ -392,63 +398,66 @@ export function buildSettingsSearchIndex(ctx: SettingsSearchContext): SettingsSe
           hint: m.id,
           syn: `${p.name} модель модели цены поставщики`,
           sectionExtra: 'Провайдеры',
-          expand,
+          expand: expandModels,
         });
       }
-      push({
-        key: `provider:${p.id}:sticky`,
-        themeId: 'providers',
-        label: 'Держать сессию у одного поставщика',
-        context: p.name,
-        syn: `${p.name} один поставщик на сессию закрепить sticky`,
-        sectionExtra: 'Провайдеры',
-        expand,
-      });
+      if (!hasRequiredSticky(p)) {
+        push({
+          key: `provider:${p.id}:sticky`,
+          themeId: 'providers',
+          label: 'Держать сессию у одного поставщика',
+          context: p.name,
+          syn: `${p.name} один поставщик на сессию закрепить sticky дополнительно`,
+          sectionExtra: 'Провайдеры',
+          expand: expandExtra,
+        });
+      }
       push({
         key: `provider:${p.id}:strict`,
         themeId: 'providers',
         label: 'Строгий режим',
         context: p.name,
         hint: 'Для сервисов, которые отвергают незнакомые поля',
-        syn: `${p.name} strict`,
+        syn: `${p.name} strict дополнительно`,
         sectionExtra: 'Провайдеры',
-        expand,
+        expand: expandExtra,
       });
       push({
         key: `provider:${p.id}:proxy`,
         themeId: 'providers',
         label: 'Требовать прокси',
         context: p.name,
-        syn: `${p.name} proxy socks5 прокси`,
+        syn: `${p.name} proxy socks5 прокси дополнительно`,
         sectionExtra: 'Провайдеры',
-        expand,
+        expand: expandExtra,
       });
       push({
         key: `provider:${p.id}:extra`,
         themeId: 'providers',
         label: 'Свои параметры запроса',
         context: p.name,
-        syn: `${p.name} json тело заголовки body headers`,
+        syn: `${p.name} json тело заголовки body headers дополнительно`,
         sectionExtra: 'Провайдеры',
-        expand,
+        expand: expandExtra,
       });
       push({
         key: `provider:${p.id}:currency`,
         themeId: 'providers',
         label: 'Валюта цен',
         context: p.name,
-        syn: `${p.name} доллары рубли юани usd rub cny валюта`,
+        syn: `${p.name} доллары рубли юани usd rub cny валюта дополнительно`,
         sectionExtra: 'Провайдеры',
-        expand,
+        expand: expandExtra,
       });
       push({
         key: `provider:${p.id}:delete`,
         themeId: 'providers',
         label: 'Удалить провайдера',
         context: p.name,
-        syn: `${p.name} удалить удаление`,
+        syn: `${p.name} удалить удаление дополнительно`,
         sectionExtra: 'Провайдеры',
-        expand,
+        expand: expandExtra,
+        demoteUnlessDirect: true,
       });
     }
     push({

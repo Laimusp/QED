@@ -1041,7 +1041,7 @@ describe('the chat of a session over HTTP and WebSocket: lifecycle and profiles'
     expect(flag(next.args, '--model')).toBe(model.id);
     expect(JSON.parse(flag(next.args, '--settings')!).apiKeyHelper).toBe('qed-test-key or000001');
     expect(next.env).toMatchObject({
-      ANTHROPIC_BASE_URL: 'https://openrouter.ai/api',
+      ANTHROPIC_BASE_URL: `${base}/llm/or000001`,
       ANTHROPIC_API_KEY: '',
       ANTHROPIC_DEFAULT_SONNET_MODEL: model.id,
       CLAUDE_CODE_SUBAGENT_MODEL: model.id,
@@ -1054,7 +1054,8 @@ describe('the chat of a session over HTTP and WebSocket: lifecycle and profiles'
     expect(next.env.CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL).toBeUndefined();
     // a profile without instructions: its subagents get none
     expect((await api(base, 'POST', '/hook/subagent', { session_id: id, hook_event_name: 'SubagentStart', agent_type: 'Explore' }, { [CHAT_SESSION_HEADER]: id })).text).toBe('{}');
-    expect(JSON.parse(next.env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ provider: { order: ['wafer'] }, session_id: id });
+    // T-417: Anthropic provider routes through QED's local Bridge, which injects body/sticky server-side
+    expect(next.env.ANTHROPIC_CUSTOM_HEADERS).toBe(`x-qed-session: ${id}`);
     await hook('session-start', { source: 'resume' }, 'running');
     await hook('stop', { last_assistant_message: 'Ок.' }, 'waiting');
 

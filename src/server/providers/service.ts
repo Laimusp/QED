@@ -18,19 +18,27 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import {
   AI_SETUP_TEXT_MAX,
   BRIDGE_UNFIT_SERVICES,
+  effectiveKeys,
+  effectivePool,
   isAgyEffort,
+  isPoolMode,
   isPriceCurrency,
+  isProviderFormat,
   isThinkLevel,
+  keyStoreSlot,
   MODEL_FIELDS,
   profileAgent,
   profileCodexEffort,
   profileThinkLevel,
   PROVIDER_EXTRA_MAX,
+  PROVIDER_KEY_LABEL_MAX,
+  PROVIDER_KEYS_MAX,
   PROVIDER_MODELS_MAX,
   PROVIDER_NAME_MAX,
   PROVIDER_ROUTE_MAX,
   PROVIDERS_MAX,
   ROUTE_TAG_RE,
+  syncKeyHint,
   choosableLevels,
   foundLevels,
   hasEndpoints,
@@ -50,8 +58,15 @@ import {
   type ProviderEndpoint,
   type ProviderEndpointsResponse,
   type ProviderFormat,
+  type ProviderKeyCheckResult,
+  type ProviderKeyMeta,
+  type ProviderKeysAddResponse,
+  type ProviderKeysCheckResponse,
+  type ProviderKeysResetResponse,
   type ProviderModel,
   type ProviderPending,
+  type ProviderPoolConfig,
+  type ProviderPoolSnapshot,
   type ProviderReport,
   type ProviderRoute,
   type ProviderUsageResponse,
@@ -68,12 +83,13 @@ import { networkFile, networkFromRaw } from '../voice/network.js';
 import { proxyLine, proxyView } from '../voice/proxy.js';
 import { completeModel, fillFrom, modelsDevIndex, readCatalog, readEndpoints, type ListedModel, type ModelsDevIndex } from './catalog.js';
 import { AI_TIMEOUT_MS, aiPrompt, runDocs, docsPrompt, type DocsModel, type DocsResult, type DocsRunning, type DocsRunOptions } from './docs.js';
-import { defaultKeyStore, keyHint, type KeyStore } from './keys.js';
+import { defaultKeyStore, deleteKeysByPrefix, deleteKeysMany, getKeysMany, keyHint, setKeysMany, type KeyStore } from './keys.js';
 import { effectiveSticky, launchForProfile, withRoute, withSession, type ProviderLaunch } from './launch.js';
 import { configuredProxy, netRequest, proxyUrl, savedAgentNetwork, savedNetwork, savedProxy } from './net.js';
-import { checkModel, detectFormat, openaiHeaders, parseOpenCodeGoUsage, stopWords } from './probe.js';
+import { TokenPoolManager } from './pool.js';
+import { anthropicHeaders, checkModel, detectFormat, keyLine, openaiHeaders, parseOpenCodeGoUsage, refusalWords, stopWords } from './probe.js';
 import { saveLearned, serviceById, serviceOfUrl } from './services.js';
-import { hostOf, orderLevels, priceFromRaw, PROVIDER_MODEL_RE, readProviders, writeProviders } from './store.js';
+import { hostOf, orderLevels, priceFromRaw, PROVIDER_KEY_ID_RE, PROVIDER_MODEL_RE, readProviders, writeProviders } from './store.js';
 import type { GetJson, ServiceInfo } from './types.js';
 import { NO_PRICE } from './types.js';
 import { freshNotes } from './known.js';
@@ -136,6 +152,8 @@ export interface ProvidersOptions {
   notify?: (level: 'info' | 'warn', text: string, tag: string) => void;
   /** T-303: called whenever a provider key is written or deleted (invalidates in-memory key caches such as `AgyBridge`). */
   onKeyChange?: (id: string) => void;
+  /** T-417: optional shared token pool manager (created internally over `keys` when omitted). */
+  pool?: TokenPoolManager;
 }
 
 const obj = (v: unknown): Record<string, unknown> | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
@@ -263,6 +281,7 @@ function headersOf(v: unknown): Record<string, string> {
 export class ProvidersService {
   private readonly o: ProvidersOptions;
   private readonly keys: KeyStore;
+  readonly pool: TokenPoolManager;
   private readonly env: NodeJS.ProcessEnv;
   private readonly catalogs = new Map<string, { at: number; resp: ProviderCatalogResponse; models: ListedModel[] }>();
   private readonly jobs = new Map<string, Job>();
@@ -277,38 +296,83 @@ export class ProvidersService {
   private devRetryAt = 0;
   /** the suppliers of `<provider>\n<model>` as last read */
   private readonly endpointLists = new Map<string, { at: number; resp: ProviderEndpointsResponse }>();
-  /** subscription usage limits of `<provider>` (`GET /api/providers/:id/usage`, T-371) */
+  /** subscription usage limits of `<provider>` or `<provider>:<keyId>` (`GET /api/providers/:id/usage`, T-371, T-417) */
   private readonly usageLists = new Map<string, { at: number; resp: ProviderUsageResponse }>();
   /** monotonic revision per provider: incremented on key/proxy/service/base_url change or removal so stale inflight usage writes are discarded (M6, T-371) */
   private readonly usageRev = new Map<string, number>();
-  /** inflight usage fetches per provider: coalesces concurrent calls on empty/stale cache */
+  /** inflight usage fetches per cache key: coalesces concurrent calls on empty/stale cache */
   private readonly usageInflight = new Map<string, { rev: number; run: Promise<ProviderUsageResponse> }>();
   /** one check of a provider at a time: a second press waits for the first */
   private readonly checking = new Map<string, Promise<ProviderReport>>();
 
   private invalidateUsage(id: string): void {
     this.usageRev.set(id, (this.usageRev.get(id) ?? 0) + 1);
-    this.usageLists.delete(id);
-    this.usageInflight.delete(id);
+    for (const k of [...this.usageLists.keys()]) if (k === id || k.startsWith(`${id}:`)) this.usageLists.delete(k);
+    for (const k of [...this.usageInflight.keys()]) if (k === id || k.startsWith(`${id}:`)) this.usageInflight.delete(k);
+  }
+
+  private notifyKeyChange(slotOrPid: string): void {
+    const pid = slotOrPid.includes(':') ? slotOrPid.slice(0, slotOrPid.indexOf(':')) : slotOrPid;
+    this.pool.invalidate(pid);
+    this.o.onKeyChange?.(pid);
   }
 
   constructor(o: ProvidersOptions) {
     this.o = o;
     const base = o.keys ?? defaultKeyStore(o.env);
-    this.keys = o.onKeyChange
-      ? {
-          get: (id) => base.get(id),
-          set: async (id, key) => {
-            await base.set(id, key);
-            o.onKeyChange?.(id);
-          },
-          delete: async (id) => {
-            await base.delete(id);
-            o.onKeyChange?.(id);
-          },
-        }
-      : base;
     this.env = o.env ?? process.env;
+    this.pool =
+      o.pool ??
+      new TokenPoolManager({
+        keys: base,
+        log: o.log,
+        now: () => this.now().getTime(),
+        notify: o.notify ? (level, text, tag) => o.notify?.(level, text, tag) : undefined,
+        onExhausted: (provider, keyId, secret) => {
+          if (hasUsage(provider)) void this.refreshExhaustedKeyUsage(provider, keyId, secret);
+        },
+      });
+    this.keys = {
+      get: (id) => base.get(id),
+      set: async (id, key) => {
+        await base.set(id, key);
+        this.notifyKeyChange(id);
+      },
+      delete: async (id) => {
+        await base.delete(id);
+        this.notifyKeyChange(id);
+      },
+      getMany: (ids) => getKeysMany(base, ids),
+      setMany: async (entries) => {
+        const pairs = entries instanceof Map ? [...entries.entries()] : [...entries];
+        await setKeysMany(base, pairs);
+        const pids = new Set(pairs.map(([slot]) => (slot.includes(':') ? slot.slice(0, slot.indexOf(':')) : slot)));
+        for (const pid of pids) this.notifyKeyChange(pid);
+      },
+      deleteMany: async (ids) => {
+        await deleteKeysMany(base, ids);
+        const pids = new Set(ids.map((slot) => (slot.includes(':') ? slot.slice(0, slot.indexOf(':')) : slot)));
+        for (const pid of pids) this.notifyKeyChange(pid);
+      },
+      deleteByPrefix: async (prefix) => {
+        await deleteKeysByPrefix(base, prefix);
+        this.notifyKeyChange(prefix);
+      },
+    };
+  }
+
+  /** Background OpenCode Go usage lookup after a key hits 402/quota so cooldown aligns with exact `resets_at`. */
+  private async refreshExhaustedKeyUsage(provider: Provider, keyId: string, secret: string): Promise<void> {
+    const service = this.service(provider);
+    if (!service?.usage_url) return;
+    try {
+      const a = await netRequest({ url: service.usage_url, headers: openaiHeaders(secret), proxy: this.proxyFor(provider), timeoutMs: 15_000 });
+      if (a.status !== 200) return;
+      const windows = parseOpenCodeGoUsage(a.json);
+      if (windows) this.pool.applyUsage(provider.id, keyId, windows);
+    } catch {
+      // best-effort background refinement
+    }
   }
 
   private now(): Date {
@@ -323,7 +387,10 @@ export class ProvidersService {
       // A broken route must not hide the list or prevent fixing the settings.
       proxy = null;
     }
-    return { providers: this.read(), proxy: proxy ? proxyLabel(proxyView(proxy)) : null };
+    const providers = this.read();
+    const runtime: Record<string, ProviderPoolSnapshot> = {};
+    for (const p of providers) runtime[p.id] = this.pool.snapshot(p);
+    return { providers, proxy: proxy ? proxyLabel(proxyView(proxy)) : null, runtime };
   }
 
   private get(id: string): Provider {
@@ -377,11 +444,24 @@ export class ProvidersService {
     return this.networkFor(p).proxy;
   }
 
-  private async keyOf(p: Provider): Promise<string> {
-    let key: string | null;
+  private async keyOf(p: Provider, keyId?: string): Promise<string> {
+    const metas = effectiveKeys(p);
+    let key: string | null = null;
     try {
-      key = await this.keys.get(p.id);
+      if (keyId) {
+        const meta = metas.find((k) => k.id === keyId);
+        if (!meta) throw new ProviderRefusal(404, `${p.name}: ключа «${keyId}» нет в пуле`);
+        key = await this.keys.get(keyStoreSlot(p.id, meta));
+      } else if (metas.length) {
+        const secrets = await this.pool.loadSecrets(p);
+        const snap = this.pool.snapshot(p);
+        const preferred = snap.active_key ?? metas.find((k) => k.enabled && secrets.has(k.id))?.id ?? metas.find((k) => secrets.has(k.id))?.id;
+        key = (preferred ? secrets.get(preferred) : null) ?? null;
+      } else {
+        key = await this.keys.get(p.id);
+      }
     } catch (e) {
+      if (e instanceof ProviderRefusal) throw e;
       throw new ProviderRefusal(500, `ключ не прочитан: ${(e as Error).message}`);
     }
     if (!key) throw new ProviderRefusal(409, `${p.name}: ключа нет в диспетчере учётных данных Windows → впиши ключ заново`);
@@ -597,6 +677,13 @@ export class ProvidersService {
         const name = typeof v === 'string' ? v.trim() : '';
         if (!name || name.length > PROVIDER_NAME_MAX) throw new ProviderRefusal(400, `название — от 1 до ${PROVIDER_NAME_MAX} знаков`);
         set.name = name;
+      } else if (k === 'base_url') {
+        const url = normalizeUrl(v);
+        if (typeof url !== 'string') throw new ProviderRefusal(400, url.error);
+        set.base_url = url;
+      } else if (k === 'format') {
+        if (!isProviderFormat(v)) throw new ProviderRefusal(400, 'формат — anthropic, openai-chat или openai-responses');
+        set.format = v;
       } else if (k === 'currency') {
         if (!isPriceCurrency(v)) throw new ProviderRefusal(400, 'валюта — USD, RUB или CNY');
         set.currency = v;
@@ -610,6 +697,34 @@ export class ProvidersService {
         set.body = bodyOf(v);
       } else if (k === 'headers') {
         set.headers = headersOf(v);
+      } else if (k === 'pool') {
+        const po = obj(v);
+        if (!po) throw new ProviderRefusal(400, 'pool — объект настроек ротации');
+        const cur = effectivePool(p);
+        const nextPool: ProviderPoolConfig = { ...cur };
+        for (const [pk, pv] of Object.entries(po)) {
+          if (pk === 'mode') {
+            if (!isPoolMode(pv)) throw new ProviderRefusal(400, 'режим ротации — failover, session или round-robin');
+            nextPool.mode = pv;
+          } else if (pk === 'return_to_primary') {
+            if (typeof pv !== 'boolean') throw new ProviderRefusal(400, 'return_to_primary — true или false');
+            nextPool.return_to_primary = pv;
+          } else if (pk === 'fallback_on_error') {
+            if (typeof pv !== 'boolean') throw new ProviderRefusal(400, 'fallback_on_error — true или false');
+            nextPool.fallback_on_error = pv;
+          } else if (pk === 'cooldown_minutes') {
+            if (pv === null) {
+              delete nextPool.cooldown_minutes;
+            } else if (typeof pv === 'number' && Number.isInteger(pv) && pv >= 1 && pv <= 1440) {
+              nextPool.cooldown_minutes = pv;
+            } else {
+              throw new ProviderRefusal(400, 'пауза после ошибки — целое число от 1 до 1440 минут или пусто');
+            }
+          } else {
+            throw new ProviderRefusal(400, `неизвестное поле ротации ${pk}`);
+          }
+        }
+        set.pool = nextPool;
       } else if (k === 'key') {
         const key = typeof v === 'string' ? v.trim() : '';
         if (!KEY_RE.test(key)) throw new ProviderRefusal(400, 'ключ — строка без пробелов, как её дал сервис → скопируй его целиком');
@@ -619,21 +734,414 @@ export class ProvidersService {
       } else throw new ProviderRefusal(400, `неизвестное поле ${k}`);
     }
     if (set.proxy) this.proxyFor({ proxy: true, name: p.name });
+    let updatedKeyId: string | null = null;
     if (newKey !== null) {
+      const existing = p.keys;
+      const target = existing?.find((x) => x.id === 'default') ?? existing?.[0] ?? null;
+      const slot = target ? keyStoreSlot(id, target) : id;
       try {
-        await this.keys.set(id, newKey);
+        await this.keys.set(slot, newKey);
       } catch (e) {
         throw new ProviderRefusal(500, `ключ не сохранён в диспетчере учётных данных Windows: ${(e as Error).message}`);
       }
+      if (existing) {
+        const hint = keyHint(newKey);
+        if (target) {
+          updatedKeyId = target.id;
+          const nextKeys = existing.map((x) => (x.id === target.id ? { ...x, hint } : x));
+          set.keys = nextKeys;
+          set.key_hint = syncKeyHint(nextKeys);
+        } else {
+          updatedKeyId = 'default';
+          const nextKeys: ProviderKeyMeta[] = [{ id: 'default', label: 'Основной', hint, enabled: true, added_at: this.now().toISOString(), legacy: true }];
+          set.keys = nextKeys;
+          set.key_hint = hint;
+        }
+      } else {
+        updatedKeyId = 'default';
+      }
     }
     const next = this.mutate(id, (x) => ({ ...x, ...set }));
-    if (set.proxy !== undefined || set.key_hint) {
+    if (updatedKeyId) this.pool.resetKey(id, updatedKeyId);
+    if (set.proxy !== undefined || set.key_hint !== undefined || set.base_url !== undefined) {
       this.catalogs.delete(id);
       this.invalidateUsage(id);
     }
     for (const l of log) this.o.log(l);
     if (Object.keys(set).some((k) => k !== 'key_hint')) this.o.log(`провайдер «${next.name}» изменён: ${Object.keys(set).filter((k) => k !== 'key_hint').join(', ')}`);
     return next;
+  }
+
+  // ---------- token pool keys (T-417) ----------
+
+  /** Materializes legacy single key as an explicit `ProviderKeyMeta[]` list without modifying its Credential Manager slot. */
+  private materializeKeys(p: Provider): ProviderKeyMeta[] {
+    if (p.keys) return p.keys.map((k) => ({ ...k }));
+    if (p.key_hint) {
+      return [
+        {
+          id: 'default',
+          label: 'Основной',
+          hint: p.key_hint,
+          enabled: true,
+          added_at: p.checked_at ?? this.now().toISOString(),
+          legacy: true,
+        },
+      ];
+    }
+    return [];
+  }
+
+  /** Parses one line of bulk key input: `key`, `Label | key`, `Label: key`, `Label = key`. */
+  private parseBulkLine(raw: string): { label: string; key: string } {
+    const line = raw.trim();
+    const pipe = line.indexOf('|');
+    if (pipe > 0) {
+      return { label: line.slice(0, pipe).trim(), key: line.slice(pipe + 1).trim() };
+    }
+    const eq = /^([^:=]{1,40}?)\s*(?:=|:)\s+([^\s]+)$/.exec(line);
+    if (eq && !/^https?$/i.test(eq[1].trim())) {
+      return { label: eq[1].trim(), key: eq[2].trim() };
+    }
+    const colon = /^([^:\s][^:]{0,39}):([^\s]{8,})$/.exec(line);
+    if (colon && !/^https?$/i.test(colon[1].trim())) {
+      return { label: colon[1].trim(), key: colon[2].trim() };
+    }
+    return { label: '', key: line };
+  }
+
+  /** `POST /api/providers/:id/keys` — add one or many keys with in-memory deduplication and single batch KeyStore write. */
+  async addKeys(id: string, body: unknown): Promise<ProviderKeysAddResponse> {
+    const b = obj(body);
+    if (!b) throw new ProviderRefusal(400, 'тело должно быть JSON-объектом');
+    const p = this.get(id);
+
+    const parsed: Array<{ key: string; label: string; line?: number }> = [];
+    const errors: string[] = [];
+
+    if (Array.isArray(b.keys)) {
+      for (let i = 0; i < b.keys.length; i++) {
+        const item = obj(b.keys[i]);
+        const key = typeof item?.key === 'string' ? item.key.trim() : '';
+        const label = typeof item?.label === 'string' ? item.label.trim() : '';
+        if (!KEY_RE.test(key)) {
+          errors.push(`строка ${i + 1}: ключ должен быть без пробелов (от 8 знаков)`);
+          continue;
+        }
+        if (label.length > PROVIDER_KEY_LABEL_MAX) {
+          errors.push(`строка ${i + 1}: метка длиннее ${PROVIDER_KEY_LABEL_MAX} знаков`);
+          continue;
+        }
+        parsed.push({ key, label, line: i + 1 });
+      }
+    }
+    if (typeof b.bulk === 'string') {
+      const lines = b.bulk.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        if (!lines[i].trim()) continue;
+        const { label, key } = this.parseBulkLine(lines[i]);
+        if (!KEY_RE.test(key)) {
+          errors.push(`строка ${i + 1}: проверь формат — нужен ключ или «Метка | ключ»`);
+          continue;
+        }
+        if (label.length > PROVIDER_KEY_LABEL_MAX) {
+          errors.push(`строка ${i + 1}: метка длиннее ${PROVIDER_KEY_LABEL_MAX} знаков`);
+          continue;
+        }
+        parsed.push({ key, label, line: i + 1 });
+      }
+    }
+    if (!parsed.length && !errors.length) {
+      throw new ProviderRefusal(400, 'добавь хотя бы один ключ');
+    }
+    if (!parsed.length && errors.length) {
+      throw new ProviderRefusal(400, errors[0]);
+    }
+
+    const existing = this.materializeKeys(p);
+    const existingSecrets = await this.pool.loadSecrets(p);
+    const knownSecrets = new Set<string>(existingSecrets.values());
+    const usedIds = new Set<string>(existing.map((k) => k.id));
+    const usedLabels = new Set<string>(existing.map((k) => k.label.toLowerCase()).filter(Boolean));
+
+    let skippedDuplicates = 0;
+    const toWrite: Array<[string, string]> = [];
+    const addedMetas: ProviderKeyMeta[] = [];
+    const nowIso = this.now().toISOString();
+
+    for (const item of parsed) {
+      if (knownSecrets.has(item.key)) {
+        skippedDuplicates++;
+        continue;
+      }
+      if (existing.length + addedMetas.length >= PROVIDER_KEYS_MAX) {
+        errors.push(`достигнут предел ${PROVIDER_KEYS_MAX} ключей на провайдера`);
+        break;
+      }
+      knownSecrets.add(item.key);
+      let kid = newId();
+      while (usedIds.has(kid)) kid = newId();
+      usedIds.add(kid);
+      let label = item.label;
+      if (!label) {
+        let num = existing.length + addedMetas.length + 1;
+        label = `Ключ ${num}`;
+        while (usedLabels.has(label.toLowerCase())) {
+          num++;
+          label = `Ключ ${num}`;
+        }
+      }
+      usedLabels.add(label.toLowerCase());
+      const meta: ProviderKeyMeta = {
+        id: kid,
+        label,
+        hint: keyHint(item.key),
+        enabled: true,
+        added_at: nowIso,
+      };
+      addedMetas.push(meta);
+      toWrite.push([keyStoreSlot(id, meta), item.key]);
+    }
+
+    if (!addedMetas.length) {
+      if (skippedDuplicates > 0 && !errors.length) {
+        return { provider: p, added: 0, skipped_duplicates: skippedDuplicates, errors, runtime: this.pool.snapshot(p) };
+      }
+      throw new ProviderRefusal(400, errors[0] ?? 'новые ключи не добавлены');
+    }
+
+    try {
+      await setKeysMany(this.keys, toWrite);
+    } catch (e) {
+      throw new ProviderRefusal(500, `ключи не сохранены в диспетчере учётных данных Windows: ${(e as Error).message}`);
+    }
+
+    const next = this.mutate(id, (x) => {
+      const baseList = this.materializeKeys(x);
+      const keys = [...baseList, ...addedMetas];
+      return { ...x, keys, key_hint: syncKeyHint(keys) };
+    });
+    this.invalidateUsage(id);
+    this.o.log(`провайдер «${p.name}»: добавлено ключей ${addedMetas.length}${skippedDuplicates ? ` (пропущено дублей: ${skippedDuplicates})` : ''}`);
+    return {
+      provider: next,
+      added: addedMetas.length,
+      skipped_duplicates: skippedDuplicates,
+      errors,
+      runtime: this.pool.snapshot(next),
+    };
+  }
+
+  /** `PATCH /api/providers/:id/keys` — edit one key (`label`, `enabled`, `key`, `active`) or reorder keys (`order`). */
+  async patchKeys(id: string, body: unknown): Promise<Provider> {
+    const b = obj(body);
+    if (!b) throw new ProviderRefusal(400, 'тело должно быть JSON-объектом');
+    const p = this.get(id);
+    const list = this.materializeKeys(p);
+
+    if (Array.isArray(b.order)) {
+      const byId = new Map(list.map((k) => [k.id, k]));
+      const reordered: ProviderKeyMeta[] = [];
+      for (const rawKid of b.order) {
+        if (typeof rawKid !== 'string') continue;
+        const found = byId.get(rawKid);
+        if (found) {
+          reordered.push(found);
+          byId.delete(rawKid);
+        }
+      }
+      for (const rest of byId.values()) reordered.push(rest);
+      const next = this.mutate(id, (x) => ({ ...x, keys: reordered, key_hint: syncKeyHint(reordered) }));
+      this.o.log(`провайдер «${p.name}»: изменён порядок ключей`);
+      return next;
+    }
+
+    const kid = typeof b.id === 'string' ? b.id.trim() : '';
+    if (!PROVIDER_KEY_ID_RE.test(kid)) throw new ProviderRefusal(400, 'нужен id ключа');
+    const target = list.find((k) => k.id === kid);
+    if (!target) throw new ProviderRefusal(404, 'ключа нет в пуле — обнови окно настроек');
+
+    let nextLabel: string | undefined;
+    let nextEnabled: boolean | undefined;
+    let nextSecret: string | undefined;
+    let makeActive = false;
+
+    if (b.label !== undefined) {
+      if (typeof b.label !== 'string' || b.label.trim().length > PROVIDER_KEY_LABEL_MAX) {
+        throw new ProviderRefusal(400, `метка — до ${PROVIDER_KEY_LABEL_MAX} знаков`);
+      }
+      nextLabel = b.label.trim();
+    }
+    if (b.enabled !== undefined) {
+      if (typeof b.enabled !== 'boolean') throw new ProviderRefusal(400, 'enabled — true или false');
+      nextEnabled = b.enabled;
+    }
+    if (b.key !== undefined) {
+      const secret = typeof b.key === 'string' ? b.key.trim() : '';
+      if (!KEY_RE.test(secret)) throw new ProviderRefusal(400, 'ключ — строка без пробелов, как её дал сервис → скопируй его целиком');
+      nextSecret = secret;
+    }
+    if (b.active !== undefined) {
+      if (typeof b.active !== 'boolean') throw new ProviderRefusal(400, 'active — true или false');
+      makeActive = b.active;
+    }
+
+    if (nextSecret !== undefined) {
+      try {
+        await this.keys.set(keyStoreSlot(id, target), nextSecret);
+      } catch (e) {
+        throw new ProviderRefusal(500, `ключ не сохранён в диспетчере учётных данных Windows: ${(e as Error).message}`);
+      }
+    }
+
+    const next = this.mutate(id, (x) => {
+      const keys = this.materializeKeys(x).map((k) => {
+        if (k.id !== kid) return k;
+        return {
+          ...k,
+          ...(nextLabel !== undefined ? { label: nextLabel } : {}),
+          ...(nextEnabled !== undefined ? { enabled: nextEnabled } : {}),
+          ...(nextSecret !== undefined ? { hint: keyHint(nextSecret) } : {}),
+        };
+      });
+      return { ...x, keys, key_hint: syncKeyHint(keys) };
+    });
+
+    if (nextSecret !== undefined) {
+      this.pool.resetKey(id, kid);
+      this.invalidateUsage(id);
+    }
+    if (makeActive) {
+      const updated = effectiveKeys(next).find((k) => k.id === kid);
+      if (updated && updated.enabled) {
+        this.pool.resetKey(id, kid);
+        this.pool.setActiveKey(id, kid);
+      }
+    }
+    if (nextEnabled !== undefined) {
+      this.invalidateUsage(id);
+    }
+    return next;
+  }
+
+  /** `DELETE /api/providers/:id/keys?key=<keyId>` — remove one key from settings and Credential Manager. */
+  async removeKey(id: string, keyId: string): Promise<Provider> {
+    const p = this.get(id);
+    const list = this.materializeKeys(p);
+    const target = list.find((k) => k.id === keyId);
+    if (!target) throw new ProviderRefusal(404, 'ключа нет в пуле — обнови окно настроек');
+    const next = this.mutate(id, (x) => {
+      const keys = this.materializeKeys(x).filter((k) => k.id !== keyId);
+      return { ...x, keys, key_hint: syncKeyHint(keys) };
+    });
+    await this.keys.delete(keyStoreSlot(id, target)).catch((e: Error) => {
+      this.o.log(`провайдер «${p.name}»: ключ ${keyId} не убран из диспетчера — ${e.message}`);
+    });
+    this.invalidateUsage(id);
+    this.o.log(`провайдер «${p.name}»: удалён ключ ${target.label || target.hint}`);
+    return next;
+  }
+
+  /** `POST /api/providers/:id/keys/reset` — clear temporary pauses/errors for one key or the whole pool. */
+  resetKeys(id: string, body: unknown): ProviderKeysResetResponse {
+    const p = this.get(id);
+    const b = obj(body) ?? {};
+    const keyId = typeof b.key === 'string' && b.key.trim() ? b.key.trim() : undefined;
+    this.pool.resetKey(id, keyId);
+    return { runtime: this.pool.snapshot(p) };
+  }
+
+  /** `GET /api/providers/:id/keys/status` — live runtime status of all keys and recent switch events. */
+  keysStatus(id: string): ProviderPoolSnapshot {
+    return this.pool.snapshot(this.get(id));
+  }
+
+  /** `POST /api/providers/:id/keys/check` — test one key or all enabled keys (bounded concurrency = 3, zero paid generation). */
+  async checkKeys(id: string, body: unknown): Promise<ProviderKeysCheckResponse> {
+    const p = this.get(id);
+    const b = obj(body) ?? {};
+    const onlyKeyId = typeof b.key === 'string' && b.key.trim() ? b.key.trim() : undefined;
+    const metas = effectiveKeys(p);
+    const targets = onlyKeyId ? metas.filter((k) => k.id === onlyKeyId) : metas.filter((k) => k.enabled);
+    if (onlyKeyId && !targets.length) throw new ProviderRefusal(404, 'ключа нет в пуле — обнови окно настроек');
+    const secrets = await this.pool.loadSecrets(p);
+    const service = this.service(p);
+    const proxy = this.proxyFor(p);
+    const results: ProviderKeyCheckResult[] = new Array(targets.length);
+
+    const checkOneKey = async (meta: ProviderKeyMeta): Promise<ProviderKeyCheckResult> => {
+      const secret = secrets.get(meta.id);
+      if (!secret) {
+        this.pool.applyCheckResult(id, meta.id, { ok: false, status: 401, message: 'ключа нет в диспетчере учётных данных' });
+        const rt = this.pool.snapshot(p).keys.find((x) => x.id === meta.id);
+        return { id: meta.id, ok: false, status: rt?.status ?? 'invalid', message: 'ключа нет в диспетчере учётных данных' };
+      }
+      const host = hostOf(p.base_url);
+      let url: string;
+      let headers: Record<string, string>;
+      if (service?.key_url) {
+        url = service.key_url;
+        headers = openaiHeaders(secret);
+      } else if (p.format === 'anthropic') {
+        url = `${p.base_url.replace(/\/+$/, '')}/v1/models`;
+        headers = host === 'ollama.com' ? openaiHeaders(secret) : anthropicHeaders(secret);
+      } else {
+        url = `${p.base_url.replace(/\/+$/, '')}/models`;
+        headers = openaiHeaders(secret);
+      }
+      let a: Awaited<ReturnType<typeof netRequest>>;
+      try {
+        a = await netRequest({ url, headers, proxy, timeoutMs: 20_000 });
+      } catch (e) {
+        const msg = (e as Error).message;
+        return { id: meta.id, ok: false, status: this.pool.snapshot(p).keys.find((x) => x.id === meta.id)?.status ?? 'ready', message: msg };
+      }
+      const stop = stopWords(a, host, secret);
+      if (stop) {
+        this.pool.applyCheckResult(id, meta.id, { ok: false, status: a.status, message: stop });
+        const rt = this.pool.snapshot(p).keys.find((x) => x.id === meta.id);
+        return { id: meta.id, ok: false, status: rt?.status ?? 'invalid', message: stop };
+      }
+      if (a.status === 429) {
+        const msg = `${host}: лимит запросов (429)`;
+        this.pool.applyCheckResult(id, meta.id, { ok: false, status: 429, message: msg });
+        const rt = this.pool.snapshot(p).keys.find((x) => x.id === meta.id);
+        return { id: meta.id, ok: false, status: rt?.status ?? 'cooldown', message: msg };
+      }
+      if (a.status >= 200 && a.status < 300) {
+        const usage = hasUsage(p) ? (parseOpenCodeGoUsage(a.json) ?? undefined) : undefined;
+        const d = obj(obj(a.json)?.data);
+        const remainingUsd = typeof d?.limit_remaining === 'number' && Number.isFinite(d.limit_remaining) ? d.limit_remaining : undefined;
+        this.pool.applyCheckResult(id, meta.id, { ok: true, usage, remainingUsd });
+        const rt = this.pool.snapshot(p).keys.find((x) => x.id === meta.id);
+        const msg = service?.key_url ? keyLine(a.json) : 'ключ подошёл';
+        return {
+          id: meta.id,
+          ok: rt?.status !== 'exhausted',
+          status: rt?.status ?? 'ready',
+          message: msg,
+          ...(usage ? { usage } : {}),
+          ...(remainingUsd !== undefined ? { remaining_usd: remainingUsd } : {}),
+        };
+      }
+      const tail = refusalWords(a, secret);
+      const msg = `${host}: сервис ответил ${a.status}${tail ? ` (${tail})` : ''}`;
+      return { id: meta.id, ok: false, status: this.pool.snapshot(p).keys.find((x) => x.id === meta.id)?.status ?? 'ready', message: msg };
+    };
+
+    // Bounded concurrency = 3 to avoid triggering IP-level rate limits
+    const concurrency = Math.min(3, Math.max(1, targets.length));
+    let cursor = 0;
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (cursor < targets.length) {
+          const i = cursor++;
+          results[i] = await checkOneKey(targets[i]);
+        }
+      }),
+    );
+
+    return { provider: this.get(id), results, runtime: this.pool.snapshot(this.get(id)) };
   }
 
   private profilesOn(id: string, model?: string): ModelProfile[] {
@@ -655,7 +1163,12 @@ export class ProvidersService {
     this.invalidateUsage(id);
     this.drafts.delete(id);
     this.jobs.delete(id);
-    // the entry is gone; a key left in the Credential Manager is only a leftover
+    this.pool.pruneProvider(id);
+    // Clean up both legacy single-key slot (`qed:provider:<id>`) and all pool key slots (`qed:provider:<id>:*`)
+    const knownSlots = effectiveKeys(p).map((k) => keyStoreSlot(id, k));
+    await deleteKeysByPrefix(this.keys, `${id}:`, knownSlots).catch((e: Error) =>
+      this.o.log(`провайдер «${p.name}»: ключи пула не убраны из диспетчера учётных данных — ${e.message}`),
+    );
     await this.keys.delete(id).catch((e: Error) => this.o.log(`провайдер «${p.name}»: ключ не убран из диспетчера учётных данных — ${e.message}`));
     this.o.log(`провайдер «${p.name}» удалён`);
     return this.list();
@@ -862,25 +1375,26 @@ export class ProvidersService {
     return resp;
   }
 
-  /** Live subscription usage limits of a provider (T-371, OpenCode Go `GET /inference/go/v1/usage`): cached `USAGE_TTL_MS`, coalesced and version-guarded (M6). */
-  async usage(id: string, refresh = false): Promise<ProviderUsageResponse> {
+  /** Live subscription usage limits of a provider or specific pool key (T-371, T-417): cached `USAGE_TTL_MS`, coalesced and version-guarded (M6). */
+  async usage(id: string, refresh = false, keyId?: string): Promise<ProviderUsageResponse> {
     const p = this.get(id);
     const service = this.service(p);
     if (!hasUsage(p) || !service?.usage_url) throw new ProviderRefusal(404, `у ${p.name} нет чтения лимитов подписки`);
+    const cacheKey = keyId ? `${id}:${keyId}` : id;
     const rev = this.usageRev.get(id) ?? 0;
-    const kept = this.usageLists.get(id);
+    const kept = this.usageLists.get(cacheKey);
     if (!refresh && kept && Date.now() - kept.at < USAGE_TTL_MS) return kept.resp;
-    const active = this.usageInflight.get(id);
+    const active = this.usageInflight.get(cacheKey);
     if (!refresh && active && active.rev === rev) return active.run;
-    const run = this.fetchUsage(p, service.usage_url, rev).finally(() => {
-      if (this.usageInflight.get(id)?.run === run) this.usageInflight.delete(id);
+    const run = this.fetchUsage(p, service.usage_url, rev, keyId, cacheKey).finally(() => {
+      if (this.usageInflight.get(cacheKey)?.run === run) this.usageInflight.delete(cacheKey);
     });
-    this.usageInflight.set(id, { rev, run });
+    this.usageInflight.set(cacheKey, { rev, run });
     return run;
   }
 
-  private async fetchUsage(p: Provider, url: string, rev: number): Promise<ProviderUsageResponse> {
-    const key = await this.keyOf(p);
+  private async fetchUsage(p: Provider, url: string, rev: number, keyId: string | undefined, cacheKey: string): Promise<ProviderUsageResponse> {
+    const key = await this.keyOf(p, keyId);
     let a: Awaited<ReturnType<typeof netRequest>>;
     try {
       a = await netRequest({ url, headers: openaiHeaders(key), proxy: this.proxyFor(p), timeoutMs: 15_000 });
@@ -894,8 +1408,10 @@ export class ProvidersService {
     const windows = parseOpenCodeGoUsage(a.json);
     if (!windows) throw new ProviderRefusal(502, `${p.name}: ответ лимитов не читается`);
     const resp: ProviderUsageResponse = { windows, fetched_at: this.now().toISOString() };
+    const effectiveKid = keyId ?? this.pool.snapshot(p).active_key ?? effectiveKeys(p)[0]?.id;
+    if (effectiveKid) this.pool.applyUsage(p.id, effectiveKid, windows);
     if ((this.usageRev.get(p.id) ?? 0) === rev && this.read().some((x) => x.id === p.id)) {
-      this.usageLists.set(p.id, { at: Date.now(), resp });
+      this.usageLists.set(cacheKey, { at: Date.now(), resp });
     }
     return resp;
   }
@@ -1622,8 +2138,14 @@ export class ProvidersService {
     const gone = p.models.filter((m) => !before.models.some((x) => x.id === m.id)).map((m) => m.id);
     const on = this.profilesOn(id).find((x) => gone.includes(x.model));
     if (on) throw new ProviderRefusal(409, `на модели ${on.model} профиль «${on.name}» → сначала смени в нём модель`);
-    // the key in the Credential Manager is the current one: its hint stays
-    this.mutate(id, (x) => ({ ...before, id: x.id, key_hint: x.key_hint }));
+    // the keys & pool config stay as the person currently has them
+    this.mutate(id, (x) => ({
+      ...before,
+      id: x.id,
+      key_hint: x.key_hint,
+      ...(x.keys ? { keys: x.keys } : {}),
+      ...(x.pool ? { pool: x.pool } : {}),
+    }));
     this.catalogs.delete(id);
     this.invalidateUsage(id);
     this.drafts.delete(id);

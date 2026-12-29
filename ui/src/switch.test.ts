@@ -89,10 +89,12 @@ describe('Switch & row toggle rules (T-370)', () => {
     });
 
     const provClosed = renderToStaticMarkup(createElement(ProvidersSettings));
-    expect(provClosed).toContain('Открыть');
+    expect(provClosed).toContain('aria-expanded="false"');
+    expect(provClosed).toContain('1 ключ');
     expect(provClosed).not.toContain('>Удалить<');
 
     const provOpen = renderToStaticMarkup(createElement(ProvidersSettings, { open: 'p1' }));
+    expect(provOpen).toContain('aria-expanded="true"');
     expect(provOpen).toContain('Удалить провайдера');
     expect(provOpen).toContain('>Удалить<');
     expect(provOpen).toMatch(/role="switch" aria-checked="true" aria-label="Держать сессию у одного поставщика"/);

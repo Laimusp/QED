@@ -16,7 +16,7 @@ import { ValidationFailure } from '../cli.js';
 import { isEffortLevel, profileThinkLevel, profileUsesBackgroundPrompt, type EffortLevel, type ModelLaunch, type ThinkLevel } from '../shared/api.js';
 import { profileFile, profilesDir, settingsPath } from '../shared/settings.js';
 import { callerProvider, PROVIDER_SET } from '../shared/callerenv.js';
-import { agentBridge, agentChoices } from './agentrun.js';
+import { agentBridge, agentChoices, liveAgentBridge } from './agentrun.js';
 import { launchForProfile, profileTarget } from './providers/launch.js';
 import { serviceById } from './providers/services.js';
 import { readProviders } from './providers/store.js';
@@ -52,7 +52,13 @@ export function modelLaunch(id: string, o: ModelLaunchOptions): ModelLaunch | { 
   const none = !!t && !('problem' in t) && !!t.model && !t.model.levels.length;
   const ownLevel = p.level ? profileThinkLevel(p.level) : undefined;
   const level: ThinkLevel | undefined = none ? ownLevel : (o.effort ?? ownLevel ?? o.fallback ?? undefined);
-  const l = launchForProfile({ ...p, level }, randomUUID(), { settingsFile: o.settingsFile, env: o.env, keyCommand: o.keyCommand, bridge: agentBridge(o.env) });
+  const l = launchForProfile({ ...p, level }, randomUUID(), {
+    settingsFile: o.settingsFile,
+    env: o.env,
+    keyCommand: o.keyCommand,
+    bridge: agentBridge(o.env),
+    anthropicBridge: liveAgentBridge(o.env) !== null,
+  });
   if (!l) return { problem: `у «${c.name}» нет провайдера → выбери другую модель` };
   if ('problem' in l) return l;
   const unset = new Set([...strip, ...l.unset]);

@@ -2680,6 +2680,8 @@ function mkProvider(o) {
     service: o.service ?? null,
     format: o.format ?? 'anthropic',
     key_hint: o.key_hint ?? null,
+    ...(o.keys ? { keys: o.keys } : {}),
+    ...(o.pool ? { pool: o.pool } : {}),
     currency: o.currency ?? 'USD',
     proxy: o.proxy ?? false,
     sticky: o.sticky ?? false,
@@ -2692,6 +2694,43 @@ function mkProvider(o) {
     checked_at: o.checked_at ?? null,
     ...(o.error ? { error: o.error } : {}),
   };
+}
+
+/** T-417: mock in-memory runtime snapshots for token pool testing in browser & showcase. */
+const mockPoolRuntime = new Map();
+function ensureMockRuntime(pv) {
+  let rt = mockPoolRuntime.get(pv.id);
+  const metas = pv.keys ?? (pv.key_hint ? [{ id: 'default', label: 'Основной', hint: pv.key_hint, enabled: true, added_at: pv.checked_at ?? nowIso(), legacy: true }] : []);
+  if (!rt) {
+    rt = {
+      provider: pv.id,
+      active_key: metas.find((k) => k.enabled)?.id ?? null,
+      keys: metas.map((k, i) => ({
+        id: k.id,
+        status: !k.enabled ? 'disabled' : i === 0 ? 'active' : 'ready',
+        cooldown_until: null,
+        last_error: null,
+        last_error_status: null,
+        last_used_at: null,
+        requests: 0,
+        errors: 0,
+        in_flight: 0,
+      })),
+      events: [],
+    };
+    mockPoolRuntime.set(pv.id, rt);
+  }
+  const byId = new Map(rt.keys.map((x) => [x.id, x]));
+  const mode = pv.pool?.mode ?? 'failover';
+  const active = mode === 'failover' ? (metas.find((k) => k.id === rt.active_key && k.enabled)?.id ?? metas.find((k) => k.enabled)?.id ?? null) : null;
+  rt.active_key = active;
+  rt.keys = metas.map((k) => {
+    const prev = byId.get(k.id);
+    if (!k.enabled) return { ...(prev ?? { cooldown_until: null, last_error: null, last_error_status: null, last_used_at: null, requests: 0, errors: 0, in_flight: 0 }), id: k.id, status: 'disabled' };
+    if (prev && (prev.status === 'cooldown' || prev.status === 'exhausted' || prev.status === 'invalid')) return prev;
+    return { ...(prev ?? { cooldown_until: null, last_error: null, last_error_status: null, last_used_at: null, requests: 0, errors: 0, in_flight: 0 }), id: k.id, status: k.id === active ? 'active' : 'ready' };
+  });
+  return clone(rt);
 }
 
 /** `--providers some`: OpenRouter, DeepSeek, Mistral (format OpenAI Chat), ProxyAPI (prices and levels missing) */
@@ -2713,6 +2752,13 @@ const providers =
             base_url: 'https://openrouter.ai/api',
             service: 'openrouter',
             key_hint: 'sk-or-v1-…a1b2',
+            keys: [
+              { id: 'k1a1b2', label: 'Основной', hint: 'sk-or-v1-…a1b2', enabled: true, added_at: agoIso(300), legacy: true },
+              { id: 'k2c3d4', label: 'Рабочий', hint: 'sk-or-v1-…c3d4', enabled: true, added_at: agoIso(240) },
+              { id: 'k3e5f6', label: 'Резерв', hint: 'sk-or-v1-…e5f6', enabled: true, added_at: agoIso(180) },
+              { id: 'k4g7h8', label: 'Запасной', hint: 'sk-or-v1-…g7h8', enabled: false, added_at: agoIso(90) },
+            ],
+            pool: { mode: 'failover', return_to_primary: false, fallback_on_error: true },
             sticky: true,
             body: { provider: { order: ['wafer'], allow_fallbacks: false } },
             notes: ['скидка за кэш — только у поставщиков, которые его держат', 'бесплатные модели (:free) отвечают медленнее'],
@@ -2790,6 +2836,29 @@ const providers =
             notes: ['адреса формата Anthropic у сервиса нет'],
             checked_at: agoIso(180),
             models: [pmodel('mistral-large-3', 'Mistral Large 3', 131072, 32768, pprice(2, 6), [], null, 'service')],
+          }),
+          mkProvider({
+            id: 'og9x4m2p',
+            name: 'OpenCode Go',
+            base_url: 'https://opencode.ai/inference/go/anthropic',
+            service: 'opencode-go',
+            format: 'anthropic',
+            key_hint: 'oc_sk_…1001',
+            keys: Array.from({ length: 12 }, (_, idx) => ({
+              id: `go${String(idx + 1).padStart(2, '0')}`,
+              label: `Аккаунт ${idx + 1}`,
+              hint: `oc_sk_…${String(1001 + idx)}`,
+              enabled: idx !== 11,
+              added_at: agoIso(500 - idx * 20),
+            })),
+            pool: { mode: 'session', return_to_primary: false, fallback_on_error: true },
+            sticky: true,
+            notes: ['обязательная метка сессии x-opencode-session ставится автоматически'],
+            checked_at: agoIso(15),
+            models: [
+              pmodel('deepseek-v4.1-flash', 'DeepSeek V4.1 Flash', 1048576, 131072, pprice(0, 0), ['off', 'high'], 'high', 'service'),
+              pmodel('glm-5', 'GLM-5', 204800, 131072, pprice(0, 0), ['off', 'high'], 'high', 'service'),
+            ],
           }),
           mkProvider({
             id: 'px4h6j2k',
@@ -2978,7 +3047,39 @@ function startAi(b) {
   }, 6000);
   return job;
 }
-const providersAnswer = () => ({ providers: providers.map(providerView), proxy: PROVIDER_PROXY });
+const providersAnswer = () => {
+  const runtime = {};
+  for (const pv of providers) runtime[pv.id] = ensureMockRuntime(pv);
+  return { providers: providers.map(providerView), proxy: PROVIDER_PROXY, runtime };
+};
+if (PROVIDERS_MODE === 'some') {
+  mockPoolRuntime.set('or7k2m9q', {
+    provider: 'or7k2m9q',
+    active_key: 'k1a1b2',
+    keys: [
+      { id: 'k1a1b2', status: 'active', cooldown_until: null, last_error: null, last_error_status: null, last_used_at: agoIso(2), requests: 48, errors: 0, in_flight: 0, remaining_usd: 14.5 },
+      { id: 'k2c3d4', status: 'ready', cooldown_until: null, last_error: null, last_error_status: null, last_used_at: agoIso(30), requests: 12, errors: 0, in_flight: 0, remaining_usd: 8.2 },
+      { id: 'k3e5f6', status: 'cooldown', cooldown_until: new Date(Date.now() + 4 * 60_000).toISOString(), last_error: 'лимит запросов (429)', last_error_status: 429, last_used_at: agoIso(1), requests: 9, errors: 1, in_flight: 0 },
+      { id: 'k4g7h8', status: 'disabled', cooldown_until: null, last_error: null, last_error_status: null, last_used_at: null, requests: 0, errors: 0, in_flight: 0 },
+    ],
+    events: [{ at: agoIso(1), kind: 'switch', from_key: 'k3e5f6', to_key: 'k1a1b2', status: 429, reason: 'лимит запросов (429)' }],
+  });
+  mockPoolRuntime.set('og9x4m2p', {
+    provider: 'og9x4m2p',
+    active_key: null,
+    keys: Array.from({ length: 12 }, (_, idx) => {
+      const id = `go${String(idx + 1).padStart(2, '0')}`;
+      if (idx === 11) return { id, status: 'disabled', cooldown_until: null, last_error: null, last_error_status: null, last_used_at: null, requests: 0, errors: 0, in_flight: 0 };
+      if (idx === 3) return { id, status: 'exhausted', cooldown_until: new Date(Date.now() + 85 * 60_000).toISOString(), last_error: 'исчерпано окно подписки', last_error_status: 429, last_used_at: agoIso(5), requests: 44, errors: 1, in_flight: 0, usage: [{ kind: 'five_hour', used: 100, resets_at: new Date(Date.now() + 85 * 60_000).toISOString(), status: 'rate-limited' }, { kind: 'weekly', used: 62, resets_at: null, status: 'ok' }] };
+      if (idx === 4) return { id, status: 'invalid', cooldown_until: null, last_error: 'ключ не принят (401)', last_error_status: 401, last_used_at: agoIso(12), requests: 3, errors: 1, in_flight: 0 };
+      return { id, status: 'ready', cooldown_until: null, last_error: null, last_error_status: null, last_used_at: idx < 2 ? agoIso(1) : null, requests: idx < 2 ? 18 : 0, errors: 0, in_flight: 0, sessions: idx < 2 ? 2 : 0, usage: [{ kind: 'five_hour', used: (idx * 13) % 75, resets_at: null, status: 'ok' }, { kind: 'weekly', used: (idx * 9 + 10) % 60, resets_at: null, status: 'ok' }] };
+    }),
+    events: [
+      { at: agoIso(5), kind: 'exhausted', from_key: 'go04', status: 429, reason: 'Аккаунт 4: исчерпано окно подписки' },
+      { at: agoIso(12), kind: 'invalid', from_key: 'go05', status: 401, reason: 'Аккаунт 5: ключ не принят (401)' },
+    ],
+  });
+}
 
 /** `set` of a model checked as the real server does it: { set } normalized, or { error } in words. */
 function modelSet(set, m) {
@@ -3154,11 +3255,12 @@ async function providerRoute(req, res, url) {
     } else aiRuns.delete(ai[1]);
     return json(res, 200, aiAnswer()), true;
   }
-  const mm = /^\/api\/providers\/([^/]+)(?:\/(check|catalog|models|docs|endpoints|pending))?$/.exec(p);
+  const mm = /^\/api\/providers\/([^/]+)(?:\/(check|catalog|models|docs|endpoints|pending|keys(?:\/(check|reset|status))?))?$/.exec(p);
   if (!mm) return refuse(404, `маршрут ${m} ${p} не найден`);
   const pv = providers.find((x) => x.id === decodeURIComponent(mm[1]));
   if (!pv) return refuse(404, 'провайдера нет — его удалили, открой настройки заново');
   const sub = mm[2];
+  const keySub = mm[3];
 
   if (!sub) {
     if (m === 'DELETE') {
@@ -3207,10 +3309,143 @@ async function providerRoute(req, res, url) {
       if (JSON.stringify(b.headers).length > PROVIDER_EXTRA_MAX) return refuse(400, `заголовки длиннее ${PROVIDER_EXTRA_MAX} знаков → сократи`);
       next.headers = clone(b.headers);
     }
+    if ('base_url' in b && typeof b.base_url === 'string' && b.base_url.trim()) {
+      next.base_url = b.base_url.trim().replace(/\/+$/, '');
+    }
+    if ('format' in b && ['anthropic', 'openai-chat', 'openai-responses'].includes(b.format)) {
+      next.format = b.format;
+    }
+    if ('pool' in b && isObj(b.pool)) {
+      next.pool = { mode: 'failover', return_to_primary: false, fallback_on_error: true, ...(pv.pool ?? {}), ...b.pool };
+    }
     if (LATENCY_MS) await wait(LATENCY_MS);
     Object.assign(pv, next);
     log('provider', 'изменён', pv.name, Object.keys(next).join(', '));
     return json(res, 200, providerView(pv)), true;
+  }
+
+  if (sub && sub.startsWith('keys')) {
+    const syncHint = () => {
+      const list = pv.keys ?? [];
+      pv.key_hint = list.find((k) => k.enabled)?.hint ?? null;
+    };
+    const ensureList = () => {
+      if (!pv.keys) {
+        pv.keys = pv.key_hint ? [{ id: 'default', label: 'Основной', hint: pv.key_hint, enabled: true, added_at: pv.checked_at ?? nowIso(), legacy: true }] : [];
+      }
+      return pv.keys;
+    };
+    if (keySub === 'status') {
+      if (m !== 'GET') return refuse(405, 'только GET');
+      return json(res, 200, ensureMockRuntime(pv)), true;
+    }
+    if (keySub === 'reset') {
+      if (m !== 'POST') return refuse(405, 'только POST');
+      const b = await readBody(req);
+      const rt = ensureMockRuntime(pv);
+      for (const k of rt.keys) {
+        if (b.key && k.id !== b.key) continue;
+        if (k.status === 'cooldown' || k.status === 'exhausted' || k.status === 'invalid') {
+          k.status = 'ready';
+          k.cooldown_until = null;
+          k.last_error = null;
+          k.last_error_status = null;
+        }
+      }
+      mockPoolRuntime.set(pv.id, rt);
+      return json(res, 200, { runtime: ensureMockRuntime(pv) }), true;
+    }
+    if (keySub === 'check') {
+      if (m !== 'POST') return refuse(405, 'только POST');
+      const b = await readBody(req);
+      await wait(400);
+      const rt = ensureMockRuntime(pv);
+      const targets = ensureList().filter((k) => (b.key ? k.id === b.key : k.enabled));
+      const results = targets.map((k) => {
+        const entry = rt.keys.find((x) => x.id === k.id);
+        const ok = k.id !== 'go05';
+        if (entry) {
+          entry.status = ok ? (k.id === rt.active_key ? 'active' : 'ready') : 'invalid';
+          entry.cooldown_until = null;
+          entry.last_error = ok ? null : 'ключ не принят (401)';
+          entry.last_error_status = ok ? null : 401;
+        }
+        return { id: k.id, ok, status: entry?.status ?? 'ready', message: ok ? 'отвечает' : 'ключ не принят (401)' };
+      });
+      mockPoolRuntime.set(pv.id, rt);
+      return json(res, 200, { provider: providerView(pv), results, runtime: ensureMockRuntime(pv) }), true;
+    }
+    if (m === 'POST') {
+      const b = await readBody(req);
+      const list = ensureList();
+      const rawItems = [];
+      if (typeof b.bulk === 'string') {
+        for (const line of b.bulk.split(/\r?\n/)) {
+          const t = line.trim();
+          if (!t) continue;
+          const sep = t.includes('|') ? '|' : t.includes(':') && !t.startsWith('http') ? ':' : null;
+          if (sep) {
+            const i = t.indexOf(sep);
+            rawItems.push({ label: t.slice(0, i).trim(), key: t.slice(i + 1).trim() });
+          } else rawItems.push({ label: '', key: t });
+        }
+      } else if (Array.isArray(b.items)) {
+        for (const it of b.items) if (isObj(it) && typeof it.key === 'string') rawItems.push({ label: typeof it.label === 'string' ? it.label.trim() : '', key: it.key.trim() });
+      }
+      let added = 0;
+      let skipped_duplicates = 0;
+      const errors = [];
+      for (const it of rawItems) {
+        if (!it.key || it.key.length < 4) {
+          errors.push('короткий ключ');
+          continue;
+        }
+        const hint = `${it.key.slice(0, Math.min(6, Math.max(3, it.key.length - 4)))}…${it.key.slice(-4)}`;
+        if (list.some((x) => x.hint === hint && it.key.length < 16)) {
+          skipped_duplicates++;
+          continue;
+        }
+        list.push({ id: randomProviderId(), label: it.label || `Ключ ${list.length + 1}`, hint, enabled: true, added_at: nowIso() });
+        added++;
+      }
+      syncHint();
+      ensureMockRuntime(pv);
+      return json(res, 200, { provider: providerView(pv), added, skipped_duplicates, errors }), true;
+    }
+    if (m === 'PATCH') {
+      const b = await readBody(req);
+      const list = ensureList();
+      if (Array.isArray(b.order)) {
+        const byId = new Map(list.map((k) => [k.id, k]));
+        pv.keys = b.order.map((id) => byId.get(id)).filter(Boolean);
+        for (const k of list) if (!pv.keys.includes(k)) pv.keys.push(k);
+      } else if (typeof b.id === 'string') {
+        const k = list.find((x) => x.id === b.id);
+        if (!k) return refuse(404, 'ключ не найден');
+        if (typeof b.label === 'string') k.label = b.label.trim();
+        if (typeof b.enabled === 'boolean') k.enabled = b.enabled;
+        if (typeof b.key === 'string' && b.key.trim()) k.hint = `${b.key.trim().slice(0, 3)}…${b.key.trim().slice(-4)}`;
+        if (b.active === true) {
+          const rt = ensureMockRuntime(pv);
+          rt.active_key = k.id;
+          mockPoolRuntime.set(pv.id, rt);
+        }
+      }
+      syncHint();
+      ensureMockRuntime(pv);
+      return json(res, 200, providerView(pv)), true;
+    }
+    if (m === 'DELETE') {
+      const kid = url.searchParams.get('key');
+      const list = ensureList();
+      const idx = list.findIndex((k) => k.id === kid);
+      if (idx < 0) return refuse(404, 'ключ не найден');
+      list.splice(idx, 1);
+      syncHint();
+      ensureMockRuntime(pv);
+      return json(res, 200, providerView(pv)), true;
+    }
+    return refuse(405, 'метод не поддерживается');
   }
 
   if (sub === 'check') {

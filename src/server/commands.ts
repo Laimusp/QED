@@ -82,10 +82,19 @@ export function register(program: Command): void {
   // the key of a model provider for Claude Code of a board's session (T-134): its `apiKeyHelper`, not for people
   program
     .command('provider-key <id>', { hidden: true })
-    .description('ключ провайдера моделей для Claude Code сессии доски (apiKeyHelper)')
+    .description('ключ провайдера моделей для автономного запуска без сервера доски (apiKeyHelper)')
     .action(async (id: string) => {
       const m = await import('./providers/cli.js');
       await m.printProviderKey(id);
+    });
+
+  // opaque local bridge token for Claude Code / Codex talking to QED's local proxy (T-417): real keys stay on the server
+  program
+    .command('bridge-token <id>', { hidden: true })
+    .description('локальный токен переходника провайдера моделей для Claude Code и Codex')
+    .action(async (id: string) => {
+      const m = await import('./providers/cli.js');
+      await m.printBridgeToken(id);
     });
 
   // the API key of a saved official Claude Code API-key account (T-418): `apiKeyHelper`, not for people
