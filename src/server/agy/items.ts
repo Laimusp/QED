@@ -89,9 +89,63 @@ function pick(o: Obj, ...keys: string[]): string {
   return '';
 }
 
+/** The first of the keys that holds a positive finite number (1-indexed line/page bounds). */
+function posNum(o: Obj, ...keys: string[]): number | undefined {
+  for (const k of keys) {
+    const raw = o[k];
+    const v = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : undefined;
+    if (v !== undefined && Number.isFinite(v) && v > 0) return v;
+  }
+  return undefined;
+}
+
 /** The file of a call: its `locations`, else its arguments. */
 function fileOf(c: AgyCall): string {
-  return c.locations[0] || osPath(pick(c.args, 'AbsolutePath', 'TargetFile', 'Path', 'File', 'FilePath', 'path', 'file_path'));
+  return (
+    c.locations[0] ||
+    osPath(pick(c.args, 'AbsolutePath', 'TargetFile', 'Path', 'File', 'FilePath', 'path', 'file_path', 'AbsolutePathUri', 'absolutePathUri', 'AbsoluteUri', 'absoluteUri', 'Uri', 'uri'))
+  );
+}
+
+/** `DocumentOptions` page bounds (`StartPage` / `EndPage`) → compact range label for `toolDetail('Read', ...)`. */
+function pageRange(doc: Obj): string {
+  const a = posNum(doc, 'StartPage', 'startPage', 'start_page');
+  const b = posNum(doc, 'EndPage', 'endPage', 'end_page');
+  if (a !== undefined && b !== undefined) return a === b ? String(a) : `${a}–${b}`;
+  if (a !== undefined) return `${a}–`;
+  if (b !== undefined) return `1–${b}`;
+  return '';
+}
+
+/** Normalizes agy's read arguments (`StartLine`/`EndLine`, `offset`/`limit`, `DocumentOptions`) to Claude Code's `Read` input. */
+function readInput(c: AgyCall): Obj {
+  const input: Obj = { file_path: fileOf(c) };
+  const start = posNum(c.args, 'StartLine', 'startLine', 'start_line', 'offset', 'Offset');
+  const end = posNum(c.args, 'EndLine', 'endLine', 'end_line');
+  const limit = posNum(c.args, 'limit', 'Limit');
+  if (start !== undefined) input.offset = start;
+  if (end !== undefined) {
+    if (start !== undefined) {
+      if (end >= start) input.limit = end - start + 1;
+    } else {
+      input.limit = end;
+    }
+  } else if (limit !== undefined) {
+    input.limit = limit;
+  }
+  const doc = isObj(c.args.DocumentOptions) ? c.args.DocumentOptions : isObj(c.args.documentOptions) ? c.args.documentOptions : null;
+  const pages = pick(c.args, 'pages', 'Pages') || (doc ? pageRange(doc) : '');
+  if (pages) input.pages = pages;
+  return input;
+}
+
+const STEP_OUTPUT_PREFIX_RE = /^(?:(?:Created At|Completed At): \d{4}-\d{2}-\d{2}T\S+(?:\r?\n|$)|Duration: (?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h))+(?:\r?\n|$))+(?:\r?\n)?/;
+
+/** Strips agy's leading `Created At` / `Completed At` / `Duration` metadata lines from tool output. */
+export function stripStepOutputPrefixes(raw: string): string {
+  if (!STEP_OUTPUT_PREFIX_RE.test(raw)) return raw;
+  const cleaned = raw.replace(STEP_OUTPUT_PREFIX_RE, '');
+  return cleaned.trim() ? cleaned : '';
 }
 
 /**
@@ -124,7 +178,7 @@ function diffsOf(c: AgyCall): Array<{ path: string; oldText: string | null; newT
 /** The names of agy's tools as the board knows Claude Code's. */
 const WRITE = new Set(['write_file', 'write_to_file', 'create_file']);
 const EDIT = new Set(['edit_file', 'replace_file_content', 'multi_replace_file_content', 'apply_patch']);
-const READ = new Set(['view_file', 'read_file', 'view_file_outline', 'view_code_item', 'read_resource']);
+export const READ_TOOLS: ReadonlySet<string> = new Set(['view_file', 'read_file', 'view_file_outline', 'view_code_item', 'read_resource']);
 const COMMAND_OUT = new Set(['command_status', 'send_command_input', 'read_terminal']);
 const AGENTS = new Set(['invoke_subagent', 'browser_subagent']);
 
@@ -178,10 +232,10 @@ export function mapCall(c: AgyCall, ctx: ItemContext): ChatItem[] {
   if (WRITE.has(name) || EDIT.has(name) || name === 'delete_file' || (c.kind === 'edit' && diffsOf(c).length)) {
     return editItems(c, ctx, status).map(withMs);
   }
-  if (READ.has(name) || c.kind === 'read') {
-    const input = { file_path: fileOf(c) };
+  if (READ_TOOLS.has(name) || c.kind === 'read') {
+    const input = readInput(c);
     const t: ChatToolItem = { kind: 'tool', id: c.id, at, name: 'Read', title: toolTitle('Read', input, ctx.cwd), status, ...toolDetail('Read', input, ctx.cwd) };
-    return [withMs(t)];
+    return [withMs(resultOf(t, c))];
   }
   if (name === 'grep_search' || name === 'search_in_file' || name === 'codebase_search') {
     const pattern = pick(c.args, 'Query', 'Pattern', 'query', 'pattern');
@@ -249,7 +303,8 @@ export function mapCall(c: AgyCall, ctx: ItemContext): ChatItem[] {
 /** A call's result text (not a command's): its `content` text, else `rawOutput.output`. */
 function resultOf(t: ChatToolItem, c: AgyCall): ChatToolItem {
   if (t.status === 'running') return t;
-  const out = contentText(c) || str(c.rawOutput.output) || str(c.rawOutput.error);
+  const raw = contentText(c) || str(c.rawOutput.output) || str(c.rawOutput.error);
+  const out = raw ? stripStepOutputPrefixes(raw) : '';
   return out.trim() ? { ...t, result: clip(out) } : t;
 }
 

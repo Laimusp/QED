@@ -53,7 +53,10 @@ describe('AgySubagentReader over live files of agy 1.5.14', () => {
     expect(lister.items.find((i) => i.kind === 'tool' && i.name === 'SendMessage')).toMatchObject({ status: 'ok', title: 'Список файлов:' });
     const reader = kids[1];
     expect(reader.result).toContain('ВТОРОЙ-22');
-    expect(reader.items.some((i) => i.kind === 'tool' && i.name === 'Read' && i.status === 'ok')).toBe(true);
+    expect(reader.items.find((i) => i.kind === 'tool' && i.name === 'Read')).toMatchObject({
+      status: 'ok',
+      result: 'Showing lines 1-1 of 1\n1: alpha',
+    });
   });
 
   it('a subagent with a background command of its own: the command is done once its end came, the subagent once it reported', () => {
@@ -125,7 +128,10 @@ describe('AgySubagentReader over live files of agy 1.5.14', () => {
     expect(k.state).toBe('running');
     expect(k.ended).toBeUndefined();
     expect(k.steps).toBe(1);
-    expect(k.items.find((i) => i.kind === 'tool' && i.name === 'Read')).toMatchObject({ status: 'error' });
+    expect(k.items.find((i) => i.kind === 'tool' && i.name === 'Read')).toMatchObject({
+      status: 'error',
+      result: 'Encountered error in step execution: file does not exist',
+    });
     // next planner step continues counting normally
     fs.appendFileSync(file, JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T13:53:02Z', tool_calls: [{ name: 'write_file', args: { Path: JSON.stringify('a.txt'), Content: JSON.stringify('ok') } }] }) + '\n');
     k = r.read(TWO).find((x) => x.conversation === LISTER)!;
@@ -202,6 +208,52 @@ describe('AgySubagentReader over live files of agy 1.5.14', () => {
     expect(r.read(TWO).find((x) => x.conversation === LISTER)?.state).toBe('running');
     now = Date.now() + CHILD_IDLE_MS + 1_000;
     expect(r.read(TWO).find((x) => x.conversation === LISTER)).toMatchObject({ state: 'failed', result: 'API error (attempt 6): 502' });
+  });
+
+  it('T-414: subagent read_file includes line range and falls back to error when content only has timestamps', () => {
+    const data = copy('subagents');
+    const file = path.join(sys(data, LISTER), 'logs', 'transcript.jsonl');
+    const report = path.join(sys(data, TWO), 'messages', 'dddddddd-0000-4000-8000-000000000015.json');
+    fs.rmSync(report);
+    const lines = [
+      JSON.stringify({ step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-29T05:00:00Z', content: `<SYSTEM_MESSAGE>\n[Message] sender=${TWO} content=прочитай\n</SYSTEM_MESSAGE>` }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-29T05:00:01Z',
+        tool_calls: [
+          { name: 'read_file', args: { Path: JSON.stringify('C:\\work\\demo\\src\\a.ts'), StartLine: '5', EndLine: '8' } },
+          { name: 'read_file', args: { Path: JSON.stringify('C:\\work\\demo\\missing.ts') } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-29T05:00:02Z',
+        content: 'Created At: 2026-12-29T05:00:01Z\nCompleted At: 2026-12-29T05:00:02Z\nDuration: 4ms\n\nShowing lines 5-8 of 20\n5: export const n = 1;',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'ERROR',
+        error: 'ENOENT: missing.ts',
+        created_at: '2026-12-29T05:00:03Z',
+        content: 'Created At: 2026-12-29T05:00:02Z\nCompleted At: 2026-12-29T05:00:03Z\n',
+      }),
+    ];
+    fs.writeFileSync(file, lines.join('\n') + '\n');
+    const r = new AgySubagentReader({ data, cwd: CWD });
+    const k = r.read(TWO).find((x) => x.conversation === LISTER)!;
+    const reads = k.items.filter((i) => i.kind === 'tool' && i.name === 'Read');
+    expect(reads).toMatchObject([
+      { title: 'src/a.ts', detail: 'src/a.ts\nстроки 5–8', result: 'Showing lines 5-8 of 20\n5: export const n = 1;', status: 'ok' },
+      { title: 'missing.ts', detail: 'missing.ts', result: 'ENOENT: missing.ts', status: 'error' },
+    ]);
   });
 
   it('no folder of the conversation, a bad id: nothing, no throw', () => {

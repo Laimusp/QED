@@ -12,6 +12,7 @@
  * with Codex's PowerShell around it (`"C:\\…\\powershell.exe" -Command '…'`), the diff of an edit a unified diff
  * without file headers, the token counts cumulative per thread.
  */
+import path from 'node:path';
 import type {
   ChatAgentItem,
   ChatAgentState,
@@ -262,14 +263,18 @@ export function cleanOutput(s: string): string {
   return s.replace(ANSI_RE, '').replace(/\r\n?/g, '\n').trim();
 }
 
+/** Resolves a read action's relative `path` against `commandExecution.cwd` when `cwd` is absolute. */
+function resolveReadPath(file: string, itemCwd: string, sessionCwd: string): string {
+  const lib = /^[A-Za-z]:[\\/]|^\\\\/.test(itemCwd || sessionCwd || file) ? path.win32 : path.posix;
+  if (!itemCwd || !lib.isAbsolute(itemCwd) || lib.isAbsolute(file)) return file;
+  return lib.resolve(itemCwd, file);
+}
+
 function commandItem(raw: Obj, id: string, at: string, ctx: MapContext): ChatToolItem {
   const script = unwrapShell(str(raw.command));
-  // the command as Codex parsed it (`cd x && …` without the `cd`); several parts — the script itself
-  const parsed = (Array.isArray(raw.commandActions) ? raw.commandActions : [])
-    .filter(isObj)
-    .map((a) => str(a.command))
-    .filter((c) => c.trim());
-  const shown = parsed.length === 1 ? parsed[0] : script;
+  const rawActions = Array.isArray(raw.commandActions) ? raw.commandActions : [];
+  const actions = rawActions.filter(isObj);
+  const readPath = rawActions.length === 1 && actions.length === 1 && actions[0].type === 'read' ? str(actions[0].path).trim() : '';
   let status: ChatToolStatus;
   const exit = num(raw.exitCode);
   switch (raw.status) {
@@ -286,10 +291,19 @@ function commandItem(raw: Obj, id: string, at: string, ctx: MapContext): ChatToo
     default:
       status = ctx.done ? 'ok' : 'running';
   }
-  const t: ChatToolItem = { kind: 'tool', id, at, name: 'Bash', title: toolTitle('Bash', { command: shown }, ctx.cwd), status };
-  const where = str(raw.cwd) ? relPath(str(raw.cwd), ctx.cwd) : '';
-  const detail = clip(`${script}${where && where !== '.' ? `\n\nв ${where}` : ''}`);
-  if (detail.trim()) t.detail = detail;
+  let t: ChatToolItem;
+  if (readPath) {
+    const input = { file_path: resolveReadPath(readPath, str(raw.cwd), ctx.cwd) };
+    t = { kind: 'tool', id, at, name: 'Read', title: toolTitle('Read', input, ctx.cwd), status, ...toolDetail('Read', input, ctx.cwd) };
+  } else {
+    // the command as Codex parsed it (`cd x && …` without the `cd`); several parts — the script itself
+    const parsed = actions.map((a) => str(a.command)).filter((c) => c.trim());
+    const shown = parsed.length === 1 ? parsed[0] : script;
+    t = { kind: 'tool', id, at, name: 'Bash', title: toolTitle('Bash', { command: shown }, ctx.cwd), status };
+    const where = str(raw.cwd) ? relPath(str(raw.cwd), ctx.cwd) : '';
+    const detail = clip(`${script}${where && where !== '.' ? `\n\nв ${where}` : ''}`);
+    if (detail.trim()) t.detail = detail;
+  }
   if (status !== 'running') {
     let out = cleanOutput(typeof raw.aggregatedOutput === 'string' ? raw.aggregatedOutput : (ctx.output ?? ''));
     if (exit !== undefined && exit !== 0) out = out ? `${out}\n(код выхода ${exit})` : `код выхода ${exit}`;

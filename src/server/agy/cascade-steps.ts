@@ -1,7 +1,7 @@
 /** Translate agy 1.6's indexed, cumulative steps into the existing chat journal vocabulary.
  * Only keep rendered state. Configs, model signatures, binary media and raw server frames stay out of the journal. */
 import { clip } from '../chat/parse.js';
-import { isObj, str } from './items.js';
+import { READ_TOOLS, isObj, num, str, stripStepOutputPrefixes } from './items.js';
 import type { AgyStep } from './ls.js';
 import { stepChange } from './undo.js';
 
@@ -56,17 +56,23 @@ export function approval(step: AgyStep): Obj | null {
   return null;
 }
 
-const STEP_OUTPUT_PREFIX_RE = /^(?:(?:Created At|Completed At): \d{4}-\d{2}-\d{2}T\S+\r?\n|Duration: (?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h))+\r?\n)+(?:\r?\n)?/;
-
-function stripStepOutputPrefixes(raw: string): string {
-  const cleaned = raw.replace(STEP_OUTPUT_PREFIX_RE, '');
-  return cleaned || raw;
-}
-
 function stepErrorText(step: AgyStep): string {
   const err = step.error;
   if (!err) return '';
+  if (typeof err === 'string') return err;
   return str(err.userErrorMessage) || str(err.shortError) || str(err.modelErrorMessage) || str(err.fullError);
+}
+
+function genericStepResult(step: AgyStep): string {
+  const result = step.generic?.result;
+  if (typeof result === 'string' && result) return stripStepOutputPrefixes(result);
+  if (isObj(result)) {
+    const inline = str(result.result);
+    if (inline) return stripStepOutputPrefixes(inline);
+    const uri = str(result.fullOutputUri);
+    if (uri) return `The output was large and was saved to: ${uri}`;
+  }
+  return '';
 }
 
 /** Extracts text output from agy 1.6 MCP steps (`CORTEX_STEP_TYPE_MCP_TOOL` or `CORTEX_STEP_TYPE_GENERIC` `call_mcp_tool` / `mcp_*`). */
@@ -79,15 +85,27 @@ function mcpStepOutput(step: AgyStep, toolName: string): string {
     if (uri) return `The output was large and was saved to: ${uri}`;
   }
   if (toolName !== 'call_mcp_tool' && !toolName.startsWith('mcp_')) return '';
-  const result = step.generic?.result;
-  if (typeof result === 'string' && result) return stripStepOutputPrefixes(result);
-  if (isObj(result)) {
-    const inline = str(result.result);
+  return genericStepResult(step);
+}
+
+/** Extracts text output for READ tools (`viewFile`, `viewFileOutline`, or `generic.result` of `READ_TOOLS`). Never opens non-READ generic steps such as `invoke_subagent`. */
+function readStepOutput(step: AgyStep, toolName: string): string {
+  if (toolName === 'invoke_subagent' || toolName === 'browser_subagent') return '';
+  const vf = step.viewFile;
+  if (vf) {
+    const inline = str(vf.content) || str(vf.rawContent);
     if (inline) return stripStepOutputPrefixes(inline);
-    const uri = str(result.fullOutputUri);
-    if (uri) return `The output was large and was saved to: ${uri}`;
   }
-  return '';
+  const vfo = step.viewFileOutline;
+  if (vfo) {
+    const inline =
+      str(vfo.contents) ||
+      str(vfo.rawContent) ||
+      (Array.isArray(vfo.outlineItems) ? vfo.outlineItems.filter((x): x is string => typeof x === 'string' && !!x).join('\n') : '');
+    if (inline) return stripStepOutputPrefixes(inline);
+  }
+  if (!READ_TOOLS.has(toolName)) return '';
+  return genericStepResult(step);
 }
 
 function tool(step: AgyStep, index: number, status: string): Obj | null {
@@ -107,6 +125,36 @@ function tool(step: AgyStep, index: number, status: string): Obj | null {
     const args = JSON.parse(argsJson || '{}');
     if (isObj(args)) rawInput = args;
   } catch { /* a partial argument */ }
+  const vf = step.viewFile;
+  if (vf) {
+    if (!rawInput.AbsolutePath && !rawInput.Path && !rawInput.file_path && str(vf.absolutePathUri)) {
+      rawInput.AbsolutePath = vf.absolutePathUri;
+    }
+    if (
+      rawInput.StartLine === undefined &&
+      rawInput.startLine === undefined &&
+      rawInput.start_line === undefined &&
+      rawInput.offset === undefined &&
+      rawInput.Offset === undefined
+    ) {
+      const s = num(vf.startLine);
+      if (s !== undefined && s > 0) rawInput.StartLine = s;
+    }
+    if (
+      rawInput.EndLine === undefined &&
+      rawInput.endLine === undefined &&
+      rawInput.end_line === undefined &&
+      rawInput.limit === undefined &&
+      rawInput.Limit === undefined
+    ) {
+      const e = num(vf.endLine);
+      if (e !== undefined && e > 0) rawInput.EndLine = e;
+    }
+  }
+  const vfo = step.viewFileOutline;
+  if (vfo && !rawInput.AbsolutePath && !rawInput.Path && !rawInput.file_path && str(vfo.absolutePathUri)) {
+    rawInput.AbsolutePath = vfo.absolutePathUri;
+  }
   const questions: Question[] = step.askQuestion?.questions ?? [];
   const answers: Record<string, string> = {};
   if (questions.length) {
@@ -130,6 +178,7 @@ function tool(step: AgyStep, index: number, status: string): Obj | null {
     str(command?.output) ||
     (isObj(combined) ? str(combined.full) || str(combined.truncated) : str(combined)) ||
     mcpStepOutput(step, cleanName) ||
+    readStepOutput(step, cleanName) ||
     str(step.generic?.output) ||
     str(step.metadata?.toolCallOutput) ||
     (status === 'failed' ? stepErrorText(step) : '')

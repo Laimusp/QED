@@ -34,7 +34,7 @@ import path from 'node:path';
 import type { ChatItem, ChatToolItem } from '../../shared/api.js';
 import { shorten, toolLabel } from '../../shared/labels.js';
 import { CHAT_MESSAGE_MAX, TITLE_MAX, clip } from '../chat/parse.js';
-import { isObj, mapCall, num, str, type AgyCall } from './items.js';
+import { isObj, mapCall, num, str, stripStepOutputPrefixes, type AgyCall } from './items.js';
 
 type Obj = Record<string, unknown>;
 
@@ -332,7 +332,7 @@ export function childRows(
         byTask.set(task, call);
         continue;
       }
-      const text = s.content || s.error || '';
+      const text = (s.content ? stripStepOutputPrefixes(s.content) : '') || s.error || '';
       const exit = /Command exited with code (-?\d+)/.exec(text);
       const failed = STEP_ERROR_RE.test(s.status) || (exit !== null && exit[1] !== '0');
       put({ ...call, status: failed ? 'failed' : 'completed', content: [{ type: 'content', content: { type: 'text', text } }], rawOutput: { output: text, ...(exit ? { exit_code: Number(exit[1]) } : {}) }, endMs: s.at || call.startMs });

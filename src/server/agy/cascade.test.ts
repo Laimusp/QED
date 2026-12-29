@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { SessionInfo } from '../../shared/api.js';
+import { CHAT_TEXT_MAX, type SessionInfo } from '../../shared/api.js';
 import { AGY_APP_DATA_DIR, agyMainData } from '../../shared/agypaths.js';
 import { awaitedWork, stopAsk, stopState } from '../../shared/schema.js';
 import { AgyChat, AgyConversation } from './chat.js';
@@ -332,14 +332,14 @@ describe('agy server run', () => {
       rawOutput: { output: 'файл не найден' },
     });
 
-    // 5) Non-MCP generic steps (read_file, invoke_subagent) must NOT dump generic.result.result into the journal
+    // 5) Non-MCP / non-READ generic steps (invoke_subagent, write_file, etc.) must NOT dump generic.result.result into the journal
     j.apply(6, {
       type: 'CORTEX_STEP_TYPE_GENERIC',
       status: 'CORTEX_STEP_STATUS_DONE',
-      metadata: { toolCall: { id: 'read-1', name: 'read_file', argumentsJson: '{"Path":"/work/a.ts"}' } },
-      generic: { result: { result: 'huge file body that should not bloat journal' } },
+      metadata: { toolCall: { id: 'write-1', name: 'write_file', argumentsJson: '{"Path":"/work/a.ts","Content":"hi"}' } },
+      generic: { result: { result: 'Wrote file successfully' } },
     }, false);
-    expect(rows.at(-1)).toMatchObject({ toolCallId: 'read-1', content: [], rawOutput: { output: '' } });
+    expect(rows.at(-1)).toMatchObject({ toolCallId: 'write-1', content: [], rawOutput: { output: '' } });
 
     j.apply(7, {
       type: 'CORTEX_STEP_TYPE_GENERIC',
@@ -348,6 +348,132 @@ describe('agy server run', () => {
       generic: { result: { result: 'Launched subagent background id' } },
     }, false);
     expect(rows.at(-1)).toMatchObject({ toolCallId: 'sub-1', content: [], rawOutput: { output: '' } });
+  });
+
+  it('T-414: extracts clipped read_file / viewFile outputs and errors while keeping invoke_subagent hidden', () => {
+    const rows: Array<Record<string, unknown>> = [];
+    const j = new StepJournal(r => rows.push(r));
+    const readArgs = JSON.stringify({ Path: '/work/src/a.ts', StartLine: 10, EndLine: 20 });
+
+    // 1) read_file in progress keeps output hidden
+    j.apply(1, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_RUNNING',
+      metadata: { toolCall: { id: 'read-1', name: 'default_api:read_file', argumentsJson: readArgs } },
+      generic: { result: { result: 'partial body' } },
+    }, false);
+    expect(rows.at(-1)).toMatchObject({ sessionUpdate: 'tool_call', toolCallId: 'read-1', status: 'in_progress', content: [], rawOutput: { output: '' } });
+
+    // 2) read_file done strips Created At / Completed At / Duration prefixes and clips to CHAT_TEXT_MAX
+    const bigBody = `Showing lines 10-20 of 500\nSTART_${'x'.repeat(CHAT_TEXT_MAX + 500)}_END`;
+    j.apply(1, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'read-1', name: 'default_api:read_file', argumentsJson: readArgs } },
+      generic: {
+        result: {
+          result: `Created At: 2026-12-29T05:00:00.123Z\nCompleted At: 2026-12-29T05:00:00.456Z\nDuration: 333ms\n\n${bigBody}`,
+        },
+      },
+    }, false);
+    const doneRead = rows.at(-1) as { content: Array<{ content?: { text?: string } }>; rawOutput: { output: string } };
+    expect(doneRead).toMatchObject({ sessionUpdate: 'tool_call_update', toolCallId: 'read-1', name: 'read_file', status: 'completed' });
+    expect(doneRead.rawOutput.output.length).toBeLessThanOrEqual(CHAT_TEXT_MAX);
+    expect(doneRead.rawOutput.output.startsWith('Showing lines 10-20 of 500\nSTART_')).toBe(true);
+    expect(doneRead.rawOutput.output.endsWith('_END')).toBe(true);
+    expect(doneRead.rawOutput.output).not.toContain('Created At:');
+    expect(doneRead.content[0]?.content?.text).toBe(doneRead.rawOutput.output);
+
+    // 3) read_file with string generic.result and fullOutputUri fallback
+    j.apply(2, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'read-2', name: 'read_file', argumentsJson: '{"Path":"/work/b.ts"}' } },
+      generic: { result: 'Created At: 2026-12-29T05:00:00Z\nCompleted At: 2026-12-29T05:00:01Z\nline 1\nline 2' },
+    }, false);
+    expect(rows.at(-1)).toMatchObject({ toolCallId: 'read-2', rawOutput: { output: 'line 1\nline 2' } });
+
+    j.apply(3, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'read-3', name: 'read_resource', argumentsJson: '{"Uri":"mcp://docs/spec"}' } },
+      generic: { result: { fullOutputUri: 'file:///tmp/read-out.txt' } },
+    }, false);
+    expect(rows.at(-1)).toMatchObject({ toolCallId: 'read-3', rawOutput: { output: 'The output was large and was saved to: file:///tmp/read-out.txt' } });
+
+    // 4) step.viewFile fills content and missing path/line range
+    j.apply(4, {
+      type: 'CORTEX_STEP_TYPE_VIEW_FILE',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'vf-1', name: 'view_file', argumentsJson: '{}' } },
+      viewFile: { absolutePathUri: 'file:///work/c.ts', startLine: 5, endLine: 12, content: '5: const a = 1;' },
+    }, false);
+    expect(rows.at(-1)).toMatchObject({
+      toolCallId: 'vf-1',
+      name: 'view_file',
+      rawInput: { AbsolutePath: 'file:///work/c.ts', StartLine: 5, EndLine: 12 },
+      rawOutput: { output: '5: const a = 1;' },
+    });
+
+    // 5) Failed read_file with timestamps-only result falls back to step.error
+    j.apply(5, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_ERROR',
+      metadata: { toolCall: { id: 'read-err', name: 'read_file', argumentsJson: '{"Path":"/work/missing.ts"}' } },
+      generic: { result: { result: 'Created At: 2026-12-29T05:00:00Z\nCompleted At: 2026-12-29T05:00:00Z\n' } },
+      error: { shortError: 'file does not exist' },
+    }, false);
+    expect(rows.at(-1)).toMatchObject({
+      toolCallId: 'read-err',
+      status: 'failed',
+      content: [{ type: 'content', content: { type: 'text', text: 'file does not exist' } }],
+      rawOutput: { output: 'file does not exist' },
+    });
+
+    // 6) End-to-end StepJournal -> AgyConversation(diskAgents: true): Read shows range & text, invoke_subagent stays running
+    const chat = new AgyConversation({ cwd: '/work', files: () => [], diskAgents: true });
+    let seq = 0;
+    const put = (d: 'h' | 'a', m: Record<string, unknown>) => chat.apply({ s: ++seq, t: 1_000 + seq, d, m }, []);
+    const emit = (update: Record<string, unknown>) => put('a', { method: 'session/update', params: { sessionId: 's1', update } });
+    const live = new StepJournal(emit);
+    put('h', { method: 'session/new', id: 'open' });
+    put('a', { id: 'open', result: { sessionId: 's1' } });
+    live.apply(1, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'r-e2e', name: 'read_file', argumentsJson: readArgs } },
+      generic: { result: { result: 'Created At: 2026-12-29T05:00:00Z\nCompleted At: 2026-12-29T05:00:01Z\nDuration: 12ms\n\nShowing lines 10-20 of 50\n10: hello' } },
+    }, false);
+    live.apply(2, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_ERROR',
+      metadata: { toolCall: { id: 'r-fail', name: 'read_file', argumentsJson: '{"Path":"/work/nope.ts"}' } },
+      error: { userErrorMessage: 'Нет доступа к файлу' },
+      generic: {},
+    }, false);
+    live.apply(3, {
+      type: 'CORTEX_STEP_TYPE_GENERIC',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { toolCall: { id: 'sub-e2e', name: 'invoke_subagent', argumentsJson: '{"Prompt":"проверь тесты"}' } },
+      generic: { result: { result: 'Launched subagent background id' } },
+    }, false);
+    expect(chat.items().find(i => i.id === 'r-e2e')).toMatchObject({
+      kind: 'tool',
+      name: 'Read',
+      title: 'src/a.ts',
+      detail: 'src/a.ts\nстроки 10–20',
+      result: 'Showing lines 10-20 of 50\n10: hello',
+      status: 'ok',
+    });
+    expect(chat.items().find(i => i.id === 'r-fail')).toMatchObject({
+      kind: 'tool',
+      name: 'Read',
+      title: 'nope.ts',
+      detail: 'nope.ts',
+      result: 'Нет доступа к файлу',
+      status: 'error',
+    });
+    expect(chat.agents()).toEqual([expect.objectContaining({ id: 'sub-e2e', state: 'running' })]);
   });
 
   it('updates the correct indexed text and thought across steering, late edits, self turns and replay', () => {

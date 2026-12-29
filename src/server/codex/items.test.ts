@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import type { ChatAgentItem, ChatTextItem, ChatToolItem, ChatUserItem } from '../../shared/api.js';
+import { CHAT_TEXT_MAX, type ChatAgentItem, type ChatTextItem, type ChatToolItem, type ChatUserItem } from '../../shared/api.js';
 import { formatCodexQuestionReply } from '../../shared/quick-reply.js';
 import { COMPACT_TEXT, INTERRUPTED_TEXT, agentTaskName, cleanOutput, collabState, lastLine, mapItem, parseDiff, shellSplit, tokenCount, turnNote, unwrapShell, type MapContext } from './items.js';
 
@@ -64,9 +64,58 @@ describe('commands', () => {
   });
 
   it('a command → Bash: its line, the whole script, its output, its time', () => {
-    const t = one<ChatToolItem>(completed('exec-dddddddd-0000-4000-8000-000000500007'));
-    expect(t).toMatchObject({ kind: 'tool', id: 'exec-dddddddd-0000-4000-8000-000000500007', name: 'Bash', title: 'Get-Content -Raw -LiteralPath probe.txt', status: 'ok', detail: 'Get-Content -Raw -LiteralPath probe.txt', result: 'world', ms: 0 });
-    expect(t.at).toBe(new Date(1794981910533).toISOString());
+    const t = one<ChatToolItem>(completed('exec-dddddddd-0000-4000-8000-000000500071', turn1), ctx({ cwd: 'C:\\Users\\dev\\qed\\.qed\\wt\\T-229' }));
+    expect(t).toMatchObject({ kind: 'tool', id: 'exec-dddddddd-0000-4000-8000-000000500071', name: 'Bash', title: 'echo qed-probe', status: 'ok', detail: 'echo qed-probe', result: 'qed-probe', ms: 0 });
+  });
+
+  it('T-414: single commandAction type=read with path renders as Read with relative path, clipped output and error status', () => {
+    const running = one<ChatToolItem>(started('exec-dddddddd-0000-4000-8000-000000500007'), ctx({ done: false }));
+    expect(running).toMatchObject({ kind: 'tool', id: 'exec-dddddddd-0000-4000-8000-000000500007', name: 'Read', title: 'probe.txt', detail: 'probe.txt', status: 'running' });
+    expect(running.result).toBeUndefined();
+
+    const ok = one<ChatToolItem>(completed('exec-dddddddd-0000-4000-8000-000000500007'));
+    expect(ok).toMatchObject({ kind: 'tool', id: 'exec-dddddddd-0000-4000-8000-000000500007', name: 'Read', title: 'probe.txt', detail: 'probe.txt', status: 'ok', result: 'world', ms: 0 });
+    expect(ok.at).toBe(new Date(1794981910533).toISOString());
+    expect(lastLine(ok)).toBe('Чтение · probe.txt');
+
+    // Relative read path resolves against command cwd; long read output clips to CHAT_TEXT_MAX
+    const big = `START_${'x'.repeat(CHAT_TEXT_MAX + 500)}_END`;
+    const nested = one<ChatToolItem>({
+      ...completed('exec-dddddddd-0000-4000-8000-000000500007'),
+      id: 'exec-read-sub',
+      cwd: `${CWD}\\src`,
+      commandActions: [{ type: 'read', command: 'Get-Content app.ts', name: 'app.ts', path: 'app.ts' }],
+      aggregatedOutput: big,
+    });
+    expect(nested).toMatchObject({ name: 'Read', title: 'src/app.ts', detail: 'src/app.ts', status: 'ok' });
+    expect(nested.result?.length).toBeLessThanOrEqual(CHAT_TEXT_MAX);
+    expect(nested.result?.startsWith('START_')).toBe(true);
+    expect(nested.result?.endsWith('_END')).toBe(true);
+
+    // Multi-action commands, non-read action types, or read without path stay Bash
+    const multi = one<ChatToolItem>({
+      ...completed('exec-dddddddd-0000-4000-8000-000000500007'),
+      id: 'exec-multi',
+      commandActions: [
+        { type: 'read', command: 'cat a.txt', name: 'a.txt', path: `${CWD}\\a.txt` },
+        { type: 'read', command: 'cat b.txt', name: 'b.txt', path: `${CWD}\\b.txt` },
+      ],
+    });
+    expect(multi.name).toBe('Bash');
+
+    const nonRead = one<ChatToolItem>({
+      ...completed('exec-dddddddd-0000-4000-8000-000000500007'),
+      id: 'exec-search',
+      commandActions: [{ type: 'search', command: 'rg foo', query: 'foo', path: `${CWD}\\src` }],
+    });
+    expect(nonRead.name).toBe('Bash');
+
+    const noPath = one<ChatToolItem>({
+      ...completed('exec-dddddddd-0000-4000-8000-000000500007'),
+      id: 'exec-nopath',
+      commandActions: [{ type: 'read', command: 'cat', name: '', path: '' }],
+    });
+    expect(noPath.name).toBe('Bash');
   });
 
   it('started → running, no output yet; a command that printed nothing has no result', () => {
@@ -94,6 +143,7 @@ describe('commands', () => {
 
   it('a non-zero exit code → error, the code told', () => {
     const t = one<ChatToolItem>({ ...completed('exec-dddddddd-0000-4000-8000-000000500007'), exitCode: 1 });
+    expect(t.name).toBe('Read');
     expect(t.status).toBe('error');
     expect(t.result).toBe('world\n(код выхода 1)');
   });

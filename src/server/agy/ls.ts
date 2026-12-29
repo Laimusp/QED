@@ -228,10 +228,29 @@ export interface AgyGenericStepResult {
   fullOutputUri?: string;
 }
 
-/** Generic tool step payload of a `CORTEX_STEP_TYPE_GENERIC` step (agy 1.6 — used by `call_mcp_tool`). */
+/** Generic tool step payload of a `CORTEX_STEP_TYPE_GENERIC` step (agy 1.6 — used by `call_mcp_tool`, `read_file`, etc.). */
 export interface AgyGenericStep {
   output?: string;
   result?: (AgyGenericStepResult & Record<string, unknown>) | string;
+}
+
+/** View-file tool payload of a `CORTEX_STEP_TYPE_VIEW_FILE` step (agy 1.6). */
+export interface AgyViewFileStep {
+  absolutePathUri?: string;
+  startLine?: number;
+  endLine?: number;
+  content?: string;
+  rawContent?: string;
+  numLines?: number;
+  numBytes?: number;
+}
+
+/** View-file-outline tool payload of a `CORTEX_STEP_TYPE_VIEW_FILE_OUTLINE` step (agy 1.6). */
+export interface AgyViewFileOutlineStep {
+  absolutePathUri?: string;
+  contents?: string;
+  rawContent?: string;
+  outlineItems?: string[];
 }
 
 /** One step of agy's conversation as `GetCascadeTrajectory` gives it (what the rewind reads). */
@@ -239,7 +258,7 @@ export interface AgyStep {
   type?: string;
   status?: string;
   metadata?: { toolCall?: AgyPlannerToolCall; modifiedToolCall?: AgyPlannerToolCall } & Record<string, unknown>;
-  error?: AgyErrorDetails & Record<string, unknown>;
+  error?: (AgyErrorDetails & Record<string, unknown>) | string;
   userInput?: { items?: Array<Record<string, unknown>>; userResponse?: string; media?: unknown[] } & Record<string, unknown>;
   plannerResponse?: AgyPlannerResponse & Record<string, unknown>;
   codeAction?: Record<string, unknown>;
@@ -247,7 +266,9 @@ export interface AgyStep {
   askQuestion?: AgyAskQuestion & Record<string, unknown>;
   invokeSubagent?: Record<string, unknown>;
   runCommand?: Record<string, unknown>;
-  viewFile?: Record<string, unknown>;
+  viewFile?: AgyViewFileStep & Record<string, unknown>;
+  viewFileOutline?: AgyViewFileOutlineStep & Record<string, unknown>;
+  viewCodeItem?: Record<string, unknown>;
   mcpTool?: AgyMcpTool & Record<string, unknown>;
   generic?: AgyGenericStep & Record<string, unknown>;
   errorMessage?: { error?: AgyErrorDetails };

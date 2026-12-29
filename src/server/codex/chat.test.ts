@@ -143,8 +143,10 @@ describe('the live recording replayed (rich.jsonl)', () => {
     for (const id of sub) expect(h.chat.items().find((i) => i.id === id)).toBeUndefined();
     const edit = h.chat.items().find((i) => i.id === 'exec-dddddddd-0000-4000-8000-000000500006') as ChatToolItem;
     expect(edit).toMatchObject({ name: 'Edit', title: 'probe.txt', diff: { removed: 'hello', added: 'world' }, status: 'ok' });
+    const read = h.chat.items().find((i) => i.id === 'exec-dddddddd-0000-4000-8000-000000500007') as ChatToolItem;
+    expect(read).toMatchObject({ name: 'Read', title: 'probe.txt', detail: 'probe.txt', result: 'world', status: 'ok' });
     const ping = h.chat.items().find((i) => i.id === 'exec-dddddddd-0000-4000-8000-000000500020') as ChatToolItem;
-    expect(ping).toMatchObject({ title: 'ping -n 8 127.0.0.1', status: 'ok', ms: 7046 });
+    expect(ping).toMatchObject({ name: 'Bash', title: 'ping -n 8 127.0.0.1', status: 'ok', ms: 7046 });
   });
 
   it('a text being written: put (live) → append per delta → put of the whole text', async () => {

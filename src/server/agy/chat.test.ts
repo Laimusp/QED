@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ChatItem, ChatOp } from '../../shared/api.js';
+import { CHAT_TEXT_MAX, type ChatItem, type ChatOp } from '../../shared/api.js';
 import { AgyChat, AgyConversation, INTERRUPTED_TEXT, NEW_CONVERSATION_TEXT, THOUGHT_TOOL, promptText, usageCount } from './chat.js';
 import { parseEntries, qedContextPart, type AgyEntry } from './journal.js';
 import { AgySubagentReader, CHILD_LINK_MS } from './subagents.js';
@@ -179,6 +179,99 @@ describe('AgyConversation, made-up lines', () => {
     expect(text.map((o) => o.op)).toEqual(['put', 'append', 'put']);
     expect(conv.items().find((i) => i.kind === 'text')).toEqual({ kind: 'text', id: 't:4', at: expect.any(String), text: 'Hello' });
     expect(conv.items().at(-1)).toMatchObject({ kind: 'tool', name: 'Read', title: 'src/a.ts', status: 'running' });
+  });
+
+  it('T-414: Read rows show line/page ranges, stripped read text up to CHAT_TEXT_MAX, and errors', () => {
+    const big = `HEAD_${'a'.repeat(CHAT_TEXT_MAX + 500)}_TAIL`;
+    const list = [
+      ...start(),
+      entry(3, 'a', {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'r1',
+            name: 'read_file',
+            args: { Path: 'C:\\work\\demo\\src\\a.ts', StartLine: 10, EndLine: 25 },
+            status: 'completed',
+            content: [{ type: 'content', content: { type: 'text', text: `Created At: 2026-12-29T05:00:00+03:00\nCompleted At: 2026-12-29T05:00:01+03:00\nDuration: 5ms\n\n${big}` } }],
+          },
+        },
+      }),
+      entry(4, 'a', {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'r2',
+            name: 'view_file',
+            args: { AbsolutePath: 'C:\\work\\demo\\src\\b.ts', StartLine: 40 },
+            status: 'completed',
+            rawOutput: { output: '40: const x = 1;' },
+          },
+        },
+      }),
+      entry(5, 'a', {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'r3',
+            name: 'read_file',
+            args: { Path: 'C:\\work\\demo\\src\\c.ts', EndLine: 15 },
+            status: 'completed',
+            rawOutput: { output: '1: top' },
+          },
+        },
+      }),
+      entry(6, 'a', {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'r4',
+            name: 'read_file',
+            args: { Path: 'C:\\work\\demo\\doc.pdf', DocumentOptions: { StartPage: 2, EndPage: 5 } },
+            status: 'failed',
+            rawOutput: { error: 'PDF повреждён' },
+          },
+        },
+      }),
+      entry(7, 'a', {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'r5',
+            name: 'read_resource',
+            args: { ServerName: 'docs', Uri: 'mcp://docs/guide' },
+            status: 'completed',
+            rawOutput: { output: 'guide body' },
+          },
+        },
+      }),
+    ];
+    const { conv } = build(list);
+    const byId = (id: string) => conv.items().find((i) => i.id === id);
+    const r1 = byId('r1');
+    expect(r1).toMatchObject({ kind: 'tool', name: 'Read', title: 'src/a.ts', detail: 'src/a.ts\nстроки 10–25', status: 'ok' });
+    expect(r1 && r1.kind === 'tool' ? r1.result?.length : 0).toBeLessThanOrEqual(CHAT_TEXT_MAX);
+    expect(r1 && r1.kind === 'tool' ? r1.result?.startsWith('HEAD_') : false).toBe(true);
+    expect(r1 && r1.kind === 'tool' ? r1.result?.endsWith('_TAIL') : false).toBe(true);
+    expect(byId('r2')).toMatchObject({ kind: 'tool', name: 'Read', title: 'src/b.ts', detail: 'src/b.ts\nс 40-й строки', result: '40: const x = 1;', status: 'ok' });
+    expect(byId('r3')).toMatchObject({ kind: 'tool', name: 'Read', title: 'src/c.ts', detail: 'src/c.ts\nпервые 15 строк', result: '1: top', status: 'ok' });
+    expect(byId('r4')).toMatchObject({ kind: 'tool', name: 'Read', title: 'doc.pdf', detail: 'doc.pdf\nстраницы 2–5', result: 'PDF повреждён', status: 'error' });
+    expect(byId('r5')).toMatchObject({ kind: 'tool', name: 'Read', title: 'mcp://docs/guide', detail: 'mcp://docs/guide', result: 'guide body', status: 'ok' });
   });
 
   it('a subagent: an agent row and an agent in the list that takes its end', () => {

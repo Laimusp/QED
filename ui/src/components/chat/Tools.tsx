@@ -115,16 +115,27 @@ export function DiffView({ removed, added }: { removed: string; added: string })
   );
 }
 
+/** Detail text shown inside an expanded row: omitted when empty or identical to the row's own title. */
+export function visibleDetail(item: Pick<ChatToolItem, 'title' | 'detail'>): string {
+  const detail = item.detail?.trim() ? item.detail : '';
+  return detail && detail.trim() !== item.title.trim() ? detail : '';
+}
+
+function visibleResult(item: Pick<ChatToolItem, 'result'>): string {
+  return item.result?.trim() ? item.result : '';
+}
+
 function Details({ item }: { item: ChatToolItem }) {
-  const detail = item.detail && item.detail.trim() !== item.title.trim() ? item.detail : '';
+  const detail = visibleDetail(item);
+  const result = visibleResult(item);
   return (
     <div className="ct-details">
       {detail && <pre className="ct-pre">{detail}</pre>}
       {item.diff && <DiffView removed={item.diff.removed} added={item.diff.added} />}
-      {item.result && (
+      {result && (
         <div className={`ct-result${item.status === 'error' ? ' err' : ''}`}>
           {item.status === 'error' && <div className="ct-k">Ошибка</div>}
-          <pre className="ct-pre out">{item.result}</pre>
+          <pre className="ct-pre out">{result}</pre>
         </div>
       )}
     </div>
@@ -170,7 +181,7 @@ export const ToolRow = memo(function ToolRow({ item, defaultOpen = false }: { it
   const [open, setOpen] = useState(defaultOpen);
   const Ic = toolIcon(item.name);
   const kind = toolKind(item.name);
-  const can = !!(item.detail || item.diff || item.result);
+  const can = !!(visibleDetail(item) || item.diff || visibleResult(item));
   const label = toolLabel(item.name);
   const inner = (
     <>
