@@ -552,6 +552,8 @@ interface SubagentRun {
   deferredTurnEnd?: DeferredChildTurnEnd;
   /** T-410: active soft loop / no-progress warning (cleared on genuine progress or turn boundary) */
   stallWarning?: SubagentStallWarning;
+  /** Last observed `SessionInfo.state` to distinguish real `-> running` transitions from metadata-only `publish()` calls (e.g. async `onPtyPid`). */
+  lastSessionState?: SessionInfo['state'];
 }
 
 /** A call by a role (T-293): what its line in `~/.qed/roles-log.jsonl` says. */
@@ -1935,6 +1937,7 @@ export class SubagentManager {
       ...(roleName ? { role: { id: '', name: roleName, mode: 'edit' as const, reason: '', project: '', task: null, logged: true } } : {}),
       pendingSteers: 0,
       queuedSteers: [],
+      lastSessionState: info.state,
     };
     this.runs.set(info.session_id, run);
     this.app.chat.hydrateLiveAgent(run.parent, saved?.agent ?? this.buildChatAgent(run), [...run.toolUses]);
@@ -2149,6 +2152,8 @@ export class SubagentManager {
   onSessionChanged(info: SessionInfo): void {
     const run = this.runs.get(info.session_id);
     if (!run) return;
+    const prevSessionState = run.lastSessionState;
+    run.lastSessionState = info.state;
     const nextModel = this.modelLabelOf(info, run.agent);
     let dirty = false;
     let wake = false;
@@ -2194,7 +2199,13 @@ export class SubagentManager {
         delete run.permission;
         delete run.needsInputReason;
         dirty = true;
-      } else if (info.state === 'running' && (run.status !== 'running' || run.phase === 'waiting_parent' || run.phase === 'waiting_children')) {
+      } else if (
+        info.state === 'running' &&
+        prevSessionState !== 'running' &&
+        this.app.pty.isLive(info.session_id) &&
+        !this.app.pty.wasKilled(info.session_id) &&
+        (run.status !== 'running' || run.phase === 'waiting_parent' || run.phase === 'waiting_children')
+      ) {
         const wasEnded = run.status !== 'running';
         run.status = 'running';
         run.phase = 'running';
@@ -2956,6 +2967,7 @@ export class SubagentManager {
         toolUses: new Set(req.tool_use_id ? [req.tool_use_id] : []),
         pendingSteers: 0,
         queuedSteers: [],
+        lastSessionState: info.state,
       };
       this.runs.set(id, run);
     } else {
@@ -2984,6 +2996,7 @@ export class SubagentManager {
       run.turnGen++;
       run.status = 'running';
       run.phase = 'running';
+      run.lastSessionState = info.state;
       delete run.statusBeforeInput;
       delete run.permission;
       delete run.needsInputReason;
@@ -3850,6 +3863,7 @@ export class SubagentManager {
       ...(role ? { role } : {}),
       pendingSteers: 0,
       queuedSteers: [],
+      lastSessionState: info.state,
     };
     this.runs.set(info.session_id, run);
     onClaimed?.();
@@ -4115,6 +4129,8 @@ export class SubagentManager {
    */
   private completeChildTurn(run: SubagentRun, answer: string): void {
     if (!isActiveSubagentStatus(run.status) || this.runs.get(run.id) !== run) return;
+    const curState = this.app.sessions.get(run.id)?.state;
+    if (curState) run.lastSessionState = curState;
     if (run.pendingQuestion?.waitReply) {
       delete run.pendingAgyAnswer;
       delete run.pendingStop;
@@ -4397,6 +4413,8 @@ export class SubagentManager {
     run.stopSeq++;
     run.status = status;
     run.phase = 'finalizing';
+    const curState = this.app.sessions.get(run.id)?.state;
+    if (curState) run.lastSessionState = curState;
     run.endedMs = Date.now();
     run.endedIso = new Date(run.endedMs).toISOString();
     run.result = result;

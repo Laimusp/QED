@@ -347,4 +347,14 @@ describe('T-184: putting the build back', () => {
     expect(lastLine('::note Перезапусти QED')).toBe('Перезапусти QED');
     expect(lastLine('')).toBe('без вывода');
   });
+
+  it('T-424: makeFolder clones with core.autocrlf=false so untouched files stay LF and git status stays clean', () => {
+    const dir = makeFolder(makeOrigin({ dep: '2.0.0' }));
+    expect(sh(dir, 'config', '--local', 'core.autocrlf')).toBe('false');
+    for (const file of ['.gitignore', 'README.md', 'package.json', 'package-lock.json']) {
+      const content = fs.readFileSync(path.join(dir, file), 'utf8');
+      expect(content, `${file} must not contain CRLF`).not.toContain('\r');
+    }
+    expect(sh(dir, 'status', '--porcelain')).toBe('');
+  });
 });

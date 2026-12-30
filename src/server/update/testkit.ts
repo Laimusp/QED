@@ -97,7 +97,9 @@ export function makeFolder(origin: string, o: { github?: boolean } = {}): string
   copyCachedRepo(
     key,
     (tpl) => {
-      sh(path.dirname(tpl), 'clone', '-q', origin, tpl);
+      // Disable autocrlf DURING clone so untouched files (.gitignore, README.md) are checked out with LF instead of
+      // staying CRLF across `reset --hard` whenever a 1 s stat-cache tick separates checkout from index write.
+      sh(path.dirname(tpl), 'clone', '-q', '-c', 'core.autocrlf=false', origin, tpl);
       sh(tpl, 'config', 'user.name', 'qed-test');
       sh(tpl, 'config', 'user.email', 'qed@test.local');
       sh(tpl, 'config', 'core.autocrlf', 'false');

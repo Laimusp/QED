@@ -2082,4 +2082,85 @@ describe('live inter-environment subagents (T-274, T-275)', () => {
       if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
     }
   }, 30_000);
+
+  it('T-424: late onPtyPid / metadata publish never resurrects a finished or stopped subagent, while real waiting->running follow-up still resumes', async () => {
+    const parentId = await openParent();
+    const agyDriver = srv.app.agents.get('antigravity')!;
+    const availSpy = vi.spyOn(srv.app.agents, 'available').mockReturnValue(true);
+    const spawnSpy = vi.spyOn(agyDriver, 'spawn').mockImplementation(async (app, r, info) => {
+      info.agent = 'antigravity';
+      info.state = 'running';
+      app.sessions.register(info, r);
+      app.pty.spawn({ id: info.session_id, file: process.execPath, args: ['-e', 'setInterval(()=>{},60000)'], cwd: info.cwd, env: process.env, cols: 80, rows: 24 });
+      return true;
+    });
+
+    try {
+      // 1) Finished child whose info.state is still `running`: late `pid` event + `pty.kill` must preserve `done` and `result`
+      const startRes = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, {
+        parent_session: parentId,
+        agent: 'antigravity',
+        detach: true,
+        prompt: 'задача 1',
+      });
+      expect(startRes.status, startRes.text).toBe(201);
+      const childId = startRes.body.session_id;
+
+      srv.app.subagents.onAgyTurnEnded(childId, { status: 'completed', answer: 'итоговый ответ Б' });
+      expect(srv.app.subagents.status(childId)).toMatchObject({ status: 'done', result: 'итоговый ответ Б' });
+
+      // Simulate async ConPTY PID resolution arriving right after turn end (before kill)
+      srv.app.pty.emit('pid', childId, 987654);
+      expect(srv.app.subagents.status(childId)).toMatchObject({ status: 'done', result: 'итоговый ответ Б' });
+
+      // Kill PTY and also simulate a late PID event arriving while killOnPid is pending
+      srv.app.pty.kill(childId);
+      srv.app.pty.emit('pid', childId, 987655);
+      await vi.waitFor(() => expect(srv.app.pty.isLive(childId)).toBe(false), { timeout: 5000 });
+      expect(srv.app.subagents.status(childId)).toMatchObject({ status: 'done', result: 'итоговый ответ Б' });
+      expect(srv.app.subagents.status(childId).error).toBeUndefined();
+
+      // 2) Real waiting -> running state transition on a live finished child STILL resumes a new turn
+      const startRes2 = await api<SubagentStartResponse>(base, 'POST', ROUTES.subagents, {
+        parent_session: parentId,
+        agent: 'antigravity',
+        detach: true,
+        prompt: 'задача 2',
+      });
+      expect(startRes2.status, startRes2.text).toBe(201);
+      const childId2 = startRes2.body.session_id;
+      const info2 = srv.app.sessions.get(childId2)!;
+      info2.state = 'waiting';
+      srv.app.publish(info2);
+      srv.app.subagents.onAgyTurnEnded(childId2, { status: 'completed', answer: 'ответ 2' });
+      expect(srv.app.subagents.status(childId2)).toMatchObject({ status: 'done', result: 'ответ 2' });
+
+      info2.state = 'running';
+      srv.app.publish(info2);
+      expect(srv.app.subagents.status(childId2).status).toBe('running');
+
+      // 3) Interrupted/stopped child must NOT be resurrected by a stale `running` publish before PTY exits
+      srv.app.subagents.onInterrupted(childId2);
+      expect(srv.app.subagents.status(childId2).status).toBe('interrupted');
+      info2.state = 'running';
+      srv.app.publish(info2);
+      expect(srv.app.subagents.status(childId2).status).toBe('interrupted');
+
+      // Re-open childId2 via real waiting->running, then stopChild (which removes the run and kills PTY)
+      info2.state = 'waiting';
+      srv.app.publish(info2);
+      info2.state = 'running';
+      srv.app.publish(info2);
+      expect(srv.app.subagents.status(childId2).status).toBe('running');
+      srv.app.subagents.stopChild(parentId, childId2, 'больше не нужно');
+      info2.state = 'running';
+      srv.app.publish(info2);
+      expect(srv.app.subagents.statusOrPersisted(childId2, parentId).status).toBe('stopped');
+      await vi.waitFor(() => expect(srv.app.pty.isLive(childId2)).toBe(false), { timeout: 5000 });
+    } finally {
+      spawnSpy.mockRestore();
+      availSpy.mockRestore();
+      if (srv.app.sessions.get(parentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${parentId}`);
+    }
+  }, 30_000);
 });

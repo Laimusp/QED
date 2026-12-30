@@ -4257,7 +4257,7 @@ export class App extends EventEmitter {
     const info = this.sessions.get(id);
     if (!info || info.pid === pid) return;
     info.pid = pid;
-    if (info.exit_code === undefined) {
+    if (info.exit_code === undefined && !this.pty.wasKilled(id)) {
       this.persistSession(info);
       this.publish(info);
     }
