@@ -34,6 +34,7 @@ export {
   VOICE_CHUNK_TARGET_RE,
   VOICE_FALLBACK_OUTCOMES,
   VOICE_TAIL_SKIP_REASONS,
+  chunkBaseFromId,
   chunkIdOf,
   chunkIndexFromId,
   isDefaultVoiceChunking,
@@ -51,6 +52,31 @@ export {
   type VoiceFallbackOutcome,
   type VoiceTailSkipReason,
 } from './voice-chunking.js';
+import type { VoiceArchiveStatus, VoiceArchiveUpdate } from './voice-archive.js';
+export {
+  DEFAULT_VOICE_ARCHIVE,
+  DEFAULT_VOICE_ARCHIVE_MAX_MB,
+  VOICE_ARCHIVE_BASE_RE,
+  VOICE_ARCHIVE_MAX_MB,
+  VOICE_ARCHIVE_MIN_MB,
+  VOICE_ARCHIVE_MODES,
+  formatVoiceArchiveBytes,
+  formatVoiceArchiveCount,
+  isDefaultVoiceArchive,
+  isValidVoiceArchiveMaxMb,
+  normalizeVoiceArchive,
+  parseVoiceArchiveChunkList,
+  parseVoiceArchiveMaxMbInput,
+  validateVoiceArchiveMaxMb,
+  validateVoiceArchiveUpdate,
+  type VoiceArchiveEntry,
+  type VoiceArchiveInfo,
+  type VoiceArchiveMode,
+  type VoiceArchiveSaveResponse,
+  type VoiceArchiveSettings,
+  type VoiceArchiveStatus,
+  type VoiceArchiveUpdate,
+} from './voice-archive.js';
 
 /**
  * Models QED runs for review through the program's own login: Codex, Antigravity and Claude Code.
@@ -166,6 +192,8 @@ export const ROUTES = {
   voiceLocalCancel: '/api/voice/local/cancel',
   voiceTranscribe: '/api/voice/transcribe', // POST the recording (audio/*) [?id=] → TranscribeResponse
   voiceChunkEvent: '/api/voice/chunk-event', // POST VoiceChunkLogEvent → { ok: true }: chunking diagnostics to server.log without text/audio (T-388)
+  voiceArchive: '/api/voice/archive', // GET → VoiceArchiveInfo (fresh disk stats & local folder); DELETE → VoiceArchiveInfo (clears archive; settings permission) (T-421)
+  voiceArchiveSave: '/api/voice/archive/save', // POST full WAV of a completed chunked dictation (?id=&target=&chunks=) → VoiceArchiveSaveResponse (T-421)
   // /api/tasks/:id/review POST ReviewRequest → 202 ReviewStartResponse («Ревью» on live subagents: queued automatically if task session is busy, else running); DELETE → { ok: true } («Отменить» / «Остановить»)
   // ---- commands of the project's config.yaml allowed on this PC (T-185, src/shared/trust.ts) ----
   trust: '/api/trust', // POST TrustRequest → TrustResponse (PC): the commands of the open project the person allowed
@@ -2854,6 +2882,8 @@ export interface VoiceStatus {
    * Present when `chunking.enabled`, the selected engine is ready and (for online engines) network config is valid.
    */
   chunk_target?: string;
+  /** Local voice recording archive settings & cached stats (T-421); absent on servers older than T-421. */
+  archive?: VoiceArchiveStatus;
 }
 
 /**
@@ -2861,7 +2891,8 @@ export interface VoiceStatus {
  * it first with POST /api/voice/check); `proxy` — the line as pasted from a site (any of the forms `parseProxy` reads),
  * `proxy_kind` — the kind the check found, for a line that does not say it; `model` — an id of GET /api/voice/models;
  * `engine` — who recognizes (the other's settings are kept: switching back needs nothing new); `hotkey` — canonical chat
- * recording shortcut or null / `'off'` to disable (T-346); `chunking` — optional chunked dictation settings (T-359).
+ * recording shortcut or null / `'off'` to disable (T-346); `chunking` — optional chunked dictation settings (T-359);
+ * `archive` — optional local voice recording archive settings (T-421).
  */
 export interface VoiceUpdate {
   network_mode?: NetworkMode;
@@ -2876,6 +2907,7 @@ export interface VoiceUpdate {
   engine?: VoiceEngine;
   hotkey?: string | null;
   chunking?: VoiceChunkingUpdate;
+  archive?: VoiceArchiveUpdate;
 }
 
 /**

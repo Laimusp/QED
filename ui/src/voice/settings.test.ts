@@ -1,8 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { DEFAULT_VOICE_CHUNKING, DEFAULT_VOICE_HOTKEY, parseVoiceChunkSecondsInput, type VoiceStatus } from '@shared/api';
-import { ChunkingRows, HotkeyRow, ProxyRow, VoiceSettings } from '../components/VoiceSettings';
+import {
+  DEFAULT_VOICE_ARCHIVE,
+  DEFAULT_VOICE_CHUNKING,
+  DEFAULT_VOICE_HOTKEY,
+  formatVoiceArchiveBytes,
+  formatVoiceArchiveCount,
+  parseVoiceArchiveMaxMbInput,
+  parseVoiceChunkSecondsInput,
+  type VoiceStatus,
+} from '@shared/api';
+import { ArchiveRows, ChunkingRows, HotkeyRow, ProxyRow, VoiceSettings } from '../components/VoiceSettings';
 import { VoiceBar } from '../components/chat/Voice';
 import { getState, resetStore, setState } from '../store';
 import { rest } from '../api';
@@ -282,5 +291,51 @@ describe('speech settings', () => {
     );
     expect(barLocal).toContain('передаю · 0:12');
     expect(barLocal).toContain('без отправки в облако');
+  });
+
+  it('renders voice archive toggle, stats, clear button, MB limit and old-server fallback (T-421)', () => {
+    // Off & empty: compact single switch row, no sub-rows
+    setState({ voice: { ...status, archive: { ...DEFAULT_VOICE_ARCHIVE, count: 0, bytes: 0 } } });
+    const offEmpty = renderToStaticMarkup(createElement(VoiceSettings));
+    expect(offEmpty).toContain('Сохранять записи диктовки');
+    expect(offEmpty).not.toContain('Архив записей');
+    expect(offEmpty).not.toContain('Ограничение объёма, МБ');
+
+    // Off & non-empty: stats and enabled Clear button stay visible while limit row stays hidden
+    setState({ voice: { ...status, archive: { enabled: false, max_mb: 500, count: 3, bytes: 1_572_864 } } });
+    const offNonEmpty = renderToStaticMarkup(createElement(ArchiveRows));
+    expect(offNonEmpty).toContain('Архив записей');
+    expect(offNonEmpty).toContain('3 записи · 1,5 МБ');
+    expect(offNonEmpty).toContain('Очистить');
+    expect(offNonEmpty).not.toContain('Ограничение объёма, МБ');
+
+    // On & empty: shows stats («Пока нет записей», Clear disabled) and MB limit input
+    setState({ voice: { ...status, archive: { enabled: true, max_mb: 750, count: 0, bytes: 0 } } });
+    const onEmpty = renderToStaticMarkup(createElement(ArchiveRows));
+    expect(onEmpty).toContain('Пока нет записей');
+    expect(onEmpty).toContain('Ограничение объёма, МБ');
+    expect(onEmpty).toContain('value="750"');
+    expect(onEmpty).toMatch(/disabled=""[^>]*>Очистить/);
+
+    // Older server without archive field shows warning
+    const { archive: _a, ...oldStatus } = status;
+    setState({ voice: oldStatus });
+    expect(renderToStaticMarkup(createElement(ArchiveRows))).toContain('Сервер старой версии');
+
+    // Pluralization, byte formatting and strict MB validation
+    expect(formatVoiceArchiveCount(0)).toBe('0 записей');
+    expect(formatVoiceArchiveCount(1)).toBe('1 запись');
+    expect(formatVoiceArchiveCount(2)).toBe('2 записи');
+    expect(formatVoiceArchiveCount(5)).toBe('5 записей');
+    expect(formatVoiceArchiveCount(21)).toBe('21 запись');
+    expect(formatVoiceArchiveBytes(512)).toBe('512 Б');
+    expect(formatVoiceArchiveBytes(1536)).toBe('1,5 КБ');
+    expect(formatVoiceArchiveBytes(1024 * 1024 * 2.5)).toBe('2,5 МБ');
+    expect(parseVoiceArchiveMaxMbInput('50')).toEqual({ ok: true, value: 50 });
+    expect(parseVoiceArchiveMaxMbInput('10240')).toEqual({ ok: true, value: 10240 });
+    expect(parseVoiceArchiveMaxMbInput('49').ok).toBe(false);
+    expect(parseVoiceArchiveMaxMbInput('10241').ok).toBe(false);
+    expect(parseVoiceArchiveMaxMbInput('500.5').ok).toBe(false);
+    expect(parseVoiceArchiveMaxMbInput('').ok).toBe(false);
   });
 });

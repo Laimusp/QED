@@ -980,13 +980,14 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
   if (isVoicePath(p)) {
     if (device && p === ROUTES.voiceImport) throw pcOnly();
     const recording = (p === ROUTES.voiceTranscribe || p === ROUTES.voiceLocalTranscribe) && method === 'POST';
+    const archiveSave = p === ROUTES.voiceArchiveSave && method === 'POST';
     const importing = p === ROUTES.voiceImport && method === 'POST';
     const cancel = new AbortController();
     if (importing) res.once('close', () => cancel.abort());
     const isVoiceAction = recording || (p === ROUTES.voice && method === 'GET' && url.searchParams.get('warm') === '1');
     if (isVoiceAction) noteBoard('voice');
     const body =
-      importing ? undefined : recording ? await readBytes(req, VOICE_AUDIO_BYTES_MAX) : method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
+      importing ? undefined : recording || archiveSave ? await readBytes(req, VOICE_AUDIO_BYTES_MAX) : method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
     const r = await voiceRoute(app.voice, {
       client: device ? 'device:' + originId() : 'pc',
       upload: importing ? { stream: req, signal: cancel.signal, name: String(req.headers['x-gguf-name'] ?? '') } : undefined,
@@ -999,6 +1000,7 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
       chunk: url.searchParams.get('chunk') === '1',
       fallback: url.searchParams.get('fallback') === '1',
       target: url.searchParams.get('target'),
+      chunks: url.searchParams.get('chunks'),
     });
     sendJson(res, r.status, r.body);
     return;
@@ -1404,7 +1406,7 @@ function pcOnlyRoute(p: string): boolean {
 
 /** Routes that change program settings or start an update: allowed on a device only with the «Настройки» right (T-341). */
 function settingsRoute(p: string, method: string): boolean {
-  if (p === ROUTES.voiceLocal) return true; // catalog may include user-supplied filenames
+  if (p === ROUTES.voiceLocal || p === ROUTES.voiceArchive) return true; // catalog & voice archive path/clear require «Настройки»
   if (method === 'GET' || method === 'HEAD') return false;
   return (
     p === ROUTES.settings ||
@@ -1412,7 +1414,12 @@ function settingsRoute(p: string, method: string): boolean {
     isAccountsPath(p) ||
     isHelpersPath(p) ||
     isProvidersPath(p) ||
-    (isVoicePath(p) && p !== ROUTES.voiceTranscribe && p !== ROUTES.voiceLocalTranscribe && p !== ROUTES.voiceLocalCancel && p !== ROUTES.voiceChunkEvent) ||
+    (isVoicePath(p) &&
+      p !== ROUTES.voiceTranscribe &&
+      p !== ROUTES.voiceLocalTranscribe &&
+      p !== ROUTES.voiceLocalCancel &&
+      p !== ROUTES.voiceChunkEvent &&
+      p !== ROUTES.voiceArchiveSave) ||
     p === ROUTES.roles ||
     p.startsWith(`${ROUTES.roles}/`) ||
     p === ROUTES.profiles ||

@@ -2,25 +2,32 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   AGENT_KINDS,
+  DEFAULT_VOICE_ARCHIVE_MAX_MB,
   DEFAULT_VOICE_CHUNK_SECONDS,
   NETWORK_AGENT_MODES,
   NETWORK_MODES,
   NETWORK_SCOPES,
+  VOICE_ARCHIVE_MAX_MB,
+  VOICE_ARCHIVE_MIN_MB,
   VOICE_CHUNK_MAX_SECONDS,
   VOICE_CHUNK_MIN_SECONDS,
   VOICE_ENGINES,
   VOICE_HOTKEY_OFF,
   VOICE_HOTKEY_PRESETS,
   captureVoiceHotkey,
+  formatVoiceArchiveBytes,
+  formatVoiceArchiveCount,
   formatVoiceHotkey,
   formatVoiceHotkeyModifiers,
   isVoiceHotkeyPreset,
+  parseVoiceArchiveMaxMbInput,
   parseVoiceChunkSecondsInput,
   type AgentKind,
   type NetworkAgentMode,
   type NetworkAgents,
   type NetworkMode,
   type NetworkScope,
+  type VoiceArchiveUpdate,
   type VoiceCheckResponse,
   type VoiceChunkingUpdate,
   type VoiceEngine,
@@ -41,7 +48,7 @@ import { loadProviders } from '../providers';
 import { OLD_SERVER } from '../settings';
 import { useStore } from '../store';
 import { setVoiceHotkeyCapturing } from '../voice/hotkey';
-import { voiceReady, checkVoice, loadVoice, loadVoiceModels, notReadyWords, saveVoice } from '../voice/settings';
+import { voiceReady, checkVoice, clearVoiceArchive, loadVoice, loadVoiceArchive, loadVoiceModels, notReadyWords, saveVoice } from '../voice/settings';
 import { LocalVoice } from './LocalVoice';
 import { SettingRow } from './Settings';
 import { Switch } from './Switch';
@@ -916,6 +923,161 @@ export function ChunkingRows() {
   );
 }
 
+/** Optional local WAV + JSONL dictation archive for recognition quality metrics and ASR fine-tuning (T-421). */
+export function ArchiveRows() {
+  const status = useStore((s) => s.voice);
+  const old = !!status && status.archive === undefined;
+  const archive = status?.archive ?? { enabled: false, max_mb: DEFAULT_VOICE_ARCHIVE_MAX_MB, count: 0, bytes: 0 };
+  const [limitText, setLimitText] = useState(String(archive.max_mb));
+  const [dir, setDir] = useState<string | null>(null);
+  const [busy, setBusy] = useState<'toggle' | 'limit' | 'clear' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [limitError, setLimitError] = useState<string | null>(null);
+  const [clearError, setClearError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLimitText(String(archive.max_mb));
+  }, [archive.max_mb]);
+
+  useEffect(() => {
+    if (!status || old) return;
+    let alive = true;
+    void loadVoiceArchive().then((info) => {
+      if (alive && info?.dir) setDir(info.dir);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [old, Boolean(status)]);
+
+  if (!status) return null;
+
+  const commit = async (patch: VoiceArchiveUpdate, kind: 'toggle' | 'limit', setTargetError: (msg: string | null) => void) => {
+    setBusy(kind);
+    setTargetError(null);
+    const why = await saveVoice({ archive: patch });
+    setBusy(null);
+    if (why) setTargetError(why);
+    return !why;
+  };
+
+  const submitLimit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || old) return;
+    const checked = parseVoiceArchiveMaxMbInput(limitText);
+    if (!checked.ok) {
+      setLimitError(checked.error);
+      return;
+    }
+    if (checked.value === archive.max_mb) {
+      setLimitError(null);
+      setLimitText(String(checked.value));
+      return;
+    }
+    const ok = await commit({ max_mb: checked.value }, 'limit', setLimitError);
+    if (ok) setLimitText(String(checked.value));
+  };
+
+  const onClear = async () => {
+    if (busy || old || archive.count === 0) return;
+    if (!window.confirm('Удалить все сохранённые записи диктовки и файл с текстами?')) return;
+    setBusy('clear');
+    setClearError(null);
+    const res = await clearVoiceArchive();
+    setBusy(null);
+    if (!res.ok) {
+      setClearError(res.error);
+      return;
+    }
+    if (res.info.dir) setDir(res.info.dir);
+  };
+
+  const dirty = limitText.trim() !== String(archive.max_mb);
+  const showDetails = !old && (archive.enabled || archive.count > 0);
+  const mainHint = old ? (
+    <Err text={OLD_SERVER} />
+  ) : error ? (
+    <Err text={error} />
+  ) : (
+    'Сохраняет звук WAV 16 кГц и распознанный текст в папку на ПК для оценки качества'
+  );
+  const statsSummary =
+    archive.count > 0
+      ? `${formatVoiceArchiveCount(archive.count)} · ${formatVoiceArchiveBytes(archive.bytes)}`
+      : 'Пока нет записей';
+  const statsHint = clearError ? (
+    <Err text={clearError} />
+  ) : dir ? (
+    <>
+      {statsSummary}
+      <span className="voice-archive-dir">{dir}</span>
+    </>
+  ) : (
+    statsSummary
+  );
+  const limitHint = limitError ? (
+    <Err text={limitError} />
+  ) : (
+    `Целое число от ${VOICE_ARCHIVE_MIN_MB} до ${VOICE_ARCHIVE_MAX_MB} МБ. Старые записи удаляются автоматически. По умолчанию — ${DEFAULT_VOICE_ARCHIVE_MAX_MB} МБ`
+  );
+
+  return (
+    <>
+      <SettingRow
+        label="Сохранять записи диктовки"
+        rowKey="voiceArchive"
+        hint={mainHint}
+        className="has-switch"
+        onToggle={!busy && !old ? () => void commit({ enabled: !archive.enabled }, 'toggle', setError) : undefined}
+      >
+        <Switch
+          checked={old ? null : archive.enabled}
+          label="Сохранять записи диктовки"
+          disabled={!!busy || old}
+          onChange={(next) => void commit({ enabled: next }, 'toggle', setError)}
+        />
+      </SettingRow>
+      {showDetails && (
+        <div className="set-sub">
+          <SettingRow label="Архив записей" rowKey="voiceArchiveStats" hint={statsHint}>
+            <button
+              className="btn danger framed"
+              type="button"
+              disabled={!!busy || archive.count === 0}
+              onClick={() => void onClear()}
+            >
+              {busy === 'clear' ? 'Очищаю…' : 'Очистить'}
+            </button>
+          </SettingRow>
+          {archive.enabled && (
+            <SettingRow label="Ограничение объёма, МБ" rowKey="voiceArchiveLimit" hint={limitHint}>
+              <form className="voice-chunk-len" onSubmit={(e) => void submitLimit(e)}>
+                <input
+                  className="input voice-archive-input"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  spellCheck={false}
+                  aria-label="Ограничение объёма, МБ"
+                  value={limitText}
+                  disabled={!!busy}
+                  onChange={(e) => {
+                    setLimitText(e.target.value);
+                    if (limitError) setLimitError(null);
+                  }}
+                />
+                <button className="btn" type="submit" disabled={!!busy || (!dirty && !limitError)}>
+                  Сохранить
+                </button>
+              </form>
+            </SettingRow>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
 /** Speech recognition provider & engine-specific rows (first card of «Голосовой ввод»). */
 export function VoiceRecognitionRows() {
   const engine = useStore((s) => s.voice?.engine);
@@ -943,6 +1105,9 @@ export function VoiceSettings() {
       <VoiceRecognitionRows />
       <section className="set-list">
         <ChunkingRows />
+      </section>
+      <section className="set-list">
+        <ArchiveRows />
       </section>
       <HotkeyRow />
     </>

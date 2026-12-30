@@ -17,6 +17,7 @@ function bench() {
   const calls: Call[] = [];
   const cancelledLocal: string[] = [];
   const events: VoiceChunkLogEvent[] = [];
+  const archived: Array<{ baseId: string; target: string; chunks: number[]; audio: Blob }> = [];
   const page = { hidden: false, onVisibility: null as (() => void) | null };
   const waits: number[] = [];
   let n = 0;
@@ -46,6 +47,7 @@ function bench() {
     newId: () => `rec-${String(++n).padStart(8, '0')}`,
     now: () => now,
     onChunkEvent: (ev) => void events.push(ev),
+    onArchiveChunked: (payload) => void archived.push(payload),
   });
   const got: Array<[string, VoiceThen]> = [];
   const field = (w: string, then: VoiceThen) => void got.push([w, then]);
@@ -58,7 +60,7 @@ function bench() {
   const advance = (ms: number) => {
     now += ms;
   };
-  return { jobs, calls, cancelledLocal, events, waits, got, field, kept, keep, setHidden, advance };
+  return { jobs, calls, cancelledLocal, events, archived, waits, got, field, kept, keep, setHidden, advance };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -1239,5 +1241,73 @@ describe('chunked voice dictation jobs (T-359)', () => {
     b.jobs.retryWhole('chat:loc4', b.keep);
     await tick();
     expect(b.calls.at(-1)!.chunk).toEqual(localWhole);
+  });
+
+  it('commits full WAV via onArchiveChunked only when archive is enabled and chunked dictation succeeds (T-421)', async () => {
+    const b = bench();
+    const target = '03bbbbbbbbbbbbbbbbbbbbbb';
+
+    // 1. Archive disabled: successful chunked dictation does NOT call onArchiveChunked
+    const aOff = speechStream(12);
+    const hOff = b.jobs.beginChunked('chat:arch-off', { seconds: 10, pauseSplit: false, target, archive: false }, b.keep);
+    aOff.pushUpTo(10.5);
+    hOff.feed(aOff.source);
+    hOff.finish(aOff.fullBlob(), 'field', b.keep);
+    await tick();
+    b.calls[0].answer('первая');
+    b.calls[1].answer('вторая');
+    await tick();
+    expect(b.kept.at(-1)).toEqual(['первая вторая', 'field']);
+    expect(b.archived).toHaveLength(0);
+
+    // 2. Archive enabled with silent middle chunk skipped: commits full 15 s WAV with dispatched indices [0, 2]
+    const aOn = customStream(15.0, (buf, rate) => {
+      addTone(buf, rate, 0.2, 4.8, -22, 220);
+      addTone(buf, rate, 10.2, 14.8, -22, 260);
+    });
+    const cStart = b.calls.length;
+    const hOn = b.jobs.beginChunked('chat:arch-on', { seconds: 5, pauseSplit: false, target, archive: true }, b.keep);
+    aOn.pushUpTo(5.1);
+    hOn.feed(aOn.source);
+    aOn.pushUpTo(10.1);
+    hOn.feed(aOn.source);
+    hOn.finish(aOn.fullBlob(), 'send', b.keep);
+    await tick();
+    expect(b.calls.length - cStart).toBe(2);
+    b.calls[cStart].answer('начало');
+    b.calls[cStart + 1].answer('конец');
+    await tick();
+    expect(b.kept.at(-1)).toEqual(['начало конец', 'send']);
+    expect(b.archived).toHaveLength(1);
+    expect(b.archived[0].target).toBe(target);
+    expect(b.archived[0].chunks).toEqual([0, 2]);
+    expect(wavSampleCount(await b.archived[0].audio.arrayBuffer())).toBe(15 * 16_000);
+
+    // 3. Cancelled chunked dictation never invokes onArchiveChunked
+    const aCancel = speechStream(12);
+    const hCancel = b.jobs.beginChunked('chat:arch-cancel', { seconds: 10, pauseSplit: false, target, archive: true }, b.keep);
+    aCancel.pushUpTo(10.5);
+    hCancel.feed(aCancel.source);
+    await tick();
+    b.jobs.cancel('chat:arch-cancel');
+    await tick();
+    expect(b.archived).toHaveLength(1);
+
+    // 4. Auto-fallback does NOT invoke onArchiveChunked (server archives ?fallback=1 directly once)
+    const aFb = speechStream(12);
+    const fbStart = b.calls.length;
+    const hFb = b.jobs.beginChunked('chat:arch-fb', { seconds: 10, pauseSplit: false, target, archive: true }, b.keep);
+    aFb.pushUpTo(10.5);
+    hFb.feed(aFb.source);
+    hFb.finish(aFb.fullBlob(), 'field', b.keep);
+    await tick();
+    b.calls[fbStart].answer('');
+    await tick();
+    const fbReq = b.calls.at(-1)!;
+    expect(fbReq.chunk?.fallback).toBe(true);
+    fbReq.answer('распознано целиком');
+    await tick();
+    expect(b.kept.at(-1)).toEqual(['распознано целиком', 'field']);
+    expect(b.archived).toHaveLength(1);
   });
 });

@@ -5055,6 +5055,20 @@ body.card-drag.card-drag-no * {
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
+/* «Голосовой ввод» → «Сохранять записи диктовки» (T-421): MB cap input and local folder hint */
+.voice-archive-input {
+  width: 84px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.voice-archive-dir {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--mono);
+  font-size: var(--fs-mono);
+  color: var(--fg-2);
+  word-break: break-all;
+}
 
 /* ---------- the edit window (EditTask.tsx, ui/design/task-edit.md): the task, its text, what saving does -------------------------- */
 .edit-body {

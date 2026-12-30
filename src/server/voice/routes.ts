@@ -4,7 +4,15 @@
  * (T-195). No project needed: the key and the model belong to the person.
  * Devices may dictate. The HTTP device gate reserves changes and network checks for the PC.
  */
-import { ROUTES, VOICE_CHUNK_TARGET_RE, VOICE_ID_RE, type VoiceCheckRequest, type VoiceUpdate } from '../../shared/api.js';
+import {
+  ROUTES,
+  VOICE_ARCHIVE_BASE_RE,
+  VOICE_CHUNK_TARGET_RE,
+  VOICE_ID_RE,
+  parseVoiceArchiveChunkList,
+  type VoiceCheckRequest,
+  type VoiceUpdate,
+} from '../../shared/api.js';
 import { HttpError } from '../app.js';
 import { AsrError } from './asr-bridge.js';
 import type { Upload } from './asr-install.js';
@@ -29,6 +37,8 @@ export interface VoiceRequest {
   fallback?: boolean;
   /** `?target=` fingerprint confirming engine, account and route match the dictation start (T-359) */
   target?: string | null;
+  /** `?chunks=` comma-separated ascending chunk indices for `POST /api/voice/archive/save` (T-421) */
+  chunks?: string | null;
 }
 
 /** true — one of these routes (http.ts reads the body and calls `voiceRoute`). */
@@ -53,7 +63,7 @@ export async function voiceRoute(voice: VoiceService, r: VoiceRequest): Promise<
   }
 }
 
-async function route(voice: VoiceService, { method, path: p, body, type, id, warm, chunk, fallback, target, client = 'pc', upload }: VoiceRequest): Promise<{ status: number; body: unknown }> {
+async function route(voice: VoiceService, { method, path: p, body, type, id, warm, chunk, fallback, target, chunks, client = 'pc', upload }: VoiceRequest): Promise<{ status: number; body: unknown }> {
   if (p === ROUTES.voice) {
     if (method === 'GET') {
       if (warm) void voice.warm();
@@ -74,6 +84,20 @@ async function route(voice: VoiceService, { method, path: p, body, type, id, war
     if (method !== 'POST') throw new HttpError(405, { error: 'только POST' });
     voice.logChunkEvent(asObject(body));
     return { status: 200, body: { ok: true } };
+  }
+  if (p === ROUTES.voiceArchive) {
+    if (method === 'GET') return { status: 200, body: voice.archiveInfo() };
+    if (method === 'DELETE') return { status: 200, body: voice.clearArchive() };
+    throw new HttpError(405, { error: 'только GET или DELETE' });
+  }
+  if (p === ROUTES.voiceArchiveSave) {
+    if (method !== 'POST') throw new HttpError(405, { error: 'только POST' });
+    if (!Buffer.isBuffer(body)) throw new HttpError(400, { error: 'тело — сама запись' });
+    if (!id || !VOICE_ARCHIVE_BASE_RE.test(id)) throw new HttpError(400, { error: 'для сохранения записи нужен корректный id' });
+    if (!target || !VOICE_CHUNK_TARGET_RE.test(target)) throw new HttpError(400, { error: 'для сохранения записи не указана цель распознавания' });
+    const list = parseVoiceArchiveChunkList(chunks);
+    if (!list) throw new HttpError(400, { error: 'для сохранения записи нужен список номеров частей' });
+    return { status: 200, body: voice.saveChunkedArchive(client, body, id, target, list) };
   }
   if (p === ROUTES.voiceLocal) {
     if (method === 'GET') return { status: 200, body: await voice.local.settings() };

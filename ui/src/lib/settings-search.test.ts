@@ -412,4 +412,26 @@ describe('settings live search (T-385)', () => {
     // Mandatory sticky is hidden for OpenCode Go
     expect(index.some((h) => h.key === 'provider:go1:sticky')).toBe(false);
   });
+
+  it('T-421: indexes voice dictation archive toggle, stats and MB limit with conditional parentKey', () => {
+    const offIndex = buildSettingsSearchIndex(makeCtx());
+    expect(searchSettings(offIndex, 'архив диктовки')[0]).toMatchObject({ key: 'voiceArchive', themeId: 'voice' });
+    expect(searchSettings(offIndex, 'jsonl')[0]).toMatchObject({ key: 'voiceArchive', themeId: 'voice' });
+    expect(searchSettings(offIndex, 'ограничение объёма')[0]).toMatchObject({
+      key: 'voiceArchiveLimit',
+      themeId: 'voice',
+      parentKey: 'voiceArchive',
+    });
+
+    const onVoice: VoiceStatus = {
+      ...makeCtx().voice!,
+      archive: { enabled: true, max_mb: 500, count: 4, bytes: 2048 },
+    };
+    const onIndex = buildSettingsSearchIndex(makeCtx({ voice: onVoice }));
+    expect(searchSettings(onIndex, 'ограничение объёма')[0]).toMatchObject({
+      key: 'voiceArchiveLimit',
+      themeId: 'voice',
+    });
+    expect(searchSettings(onIndex, 'ограничение объёма')[0]?.parentKey).toBeUndefined();
+  });
 });

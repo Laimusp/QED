@@ -3,7 +3,7 @@
  * when a chat field or the settings window first needs them, PATCH on a change; the check (POST /api/voice/check) and the model list (GET /api/voice/models) are asked
  * by the settings rows themselves. The status lives in the store: the microphone of every chat field reads it.
  */
-import type { VoiceCheckRequest, VoiceCheckResponse, VoiceStatus, VoiceUpdate } from '@shared/api';
+import type { VoiceArchiveInfo, VoiceCheckRequest, VoiceCheckResponse, VoiceStatus, VoiceUpdate } from '@shared/api';
 import { ApiError, rest } from '../api';
 import { getState, setState } from '../store';
 
@@ -107,5 +107,33 @@ export async function checkVoice(req: VoiceCheckRequest): Promise<VoiceCheckResp
     return await rest.checkVoice(req);
   } catch (e) {
     return { proxy: null, ok: false, latency_ms: null, error: (e as Error).message };
+  }
+}
+
+/** Refreshes local voice archive disk stats and folder path, syncing store counts. */
+export async function loadVoiceArchive(): Promise<VoiceArchiveInfo | null> {
+  try {
+    const info = await rest.voiceArchive();
+    const cur = getState().voice;
+    if (cur?.archive && (cur.archive.count !== info.count || cur.archive.bytes !== info.bytes)) {
+      setState({ voice: { ...cur, archive: { ...cur.archive, count: info.count, bytes: info.bytes } } });
+    }
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+/** Clears all saved WAV files and manifest.jsonl in the local voice archive. */
+export async function clearVoiceArchive(): Promise<{ ok: true; info: VoiceArchiveInfo } | { ok: false; error: string }> {
+  try {
+    const info = await rest.clearVoiceArchive();
+    const cur = getState().voice;
+    if (cur?.archive) {
+      setState({ voice: { ...cur, archive: { ...cur.archive, count: info.count, bytes: info.bytes } } });
+    }
+    return { ok: true, info };
+  } catch (e) {
+    return { ok: false, error: (e as Error).message };
   }
 }

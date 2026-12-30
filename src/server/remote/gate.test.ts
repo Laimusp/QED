@@ -651,6 +651,8 @@ describe('the device listener', () => {
       ['POST', '/api/voice/check'],
       ['POST', '/api/voice/local'],
       ['POST', '/api/voice/local/import'],
+      ['GET', '/api/voice/archive'],
+      ['DELETE', '/api/voice/archive'],
       ['POST', '/api/update'],
       ['POST', '/api/providers'],
       ['POST', '/api/roles'],
@@ -679,10 +681,13 @@ describe('the device listener', () => {
       const paired = await dreq(r.port, 'POST', url, { cookie, body: { id: 'voice-123' } });
       expect(paired.status).toBe(action === 'cancel' ? 200 : 409);
     }
-    // Chunked voice diagnostics are allowed from paired devices without the settings right (T-388); unpaired → 401
+    // Chunked voice diagnostics & archive commit are allowed from paired devices without the settings right (T-388, T-421); unpaired → 401
     const chunkEv = { kind: 'tail_skipped', chunk_index: 1, duration_ms: 250, pause_split: true, reason: 'noise' };
     expect((await dreq(r.port, 'POST', '/api/voice/chunk-event', { cookie, body: chunkEv })).status).toBe(200);
     expect((await dreq(r.port, 'POST', '/api/voice/chunk-event', { body: chunkEv })).status).toBe(401);
+    const archiveSaveUrl = '/api/voice/archive/save?id=dict-1234&target=01aaaaaaaaaaaaaaaaaaaaaa&chunks=0';
+    expect((await dreq(r.port, 'POST', archiveSaveUrl, { cookie, body: 'RIFF' })).status).toBe(200);
+    expect((await dreq(r.port, 'POST', archiveSaveUrl, { body: 'RIFF' })).status).toBe(401);
     // the server still runs and no pairing window was opened by any of it
     const after = await pc<RemoteStatus>(r.srv.url, 'GET', '/api/remote');
     expect(after.status).toBe(200);
@@ -734,6 +739,8 @@ describe('the device listener', () => {
         ['PATCH', '/api/helpers/codex', {}],
         ['POST', '/api/providers', {}],
         ['PATCH', '/api/voice', {}],
+        ['GET', '/api/voice/archive', undefined],
+        ['DELETE', '/api/voice/archive', undefined],
         ['POST', '/api/roles', {}],
         ['POST', '/api/roles/rules', {}],
         ['POST', '/api/profiles', {}],

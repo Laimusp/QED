@@ -22,6 +22,7 @@
  */
 import {
   VOICE_CHUNK_MAX_INFLIGHT,
+  chunkBaseFromId,
   chunkIdOf,
   type VoiceChunkErrorCode,
   type VoiceChunkLogEvent,
@@ -76,6 +77,8 @@ export interface ChunkedConfig {
   whole?: WholeTarget;
   /** True when chunked recognition stays on the local QED ASR route (T-413). */
   local?: boolean;
+  /** True when local voice dictation archiving was enabled at dictation start (T-421). */
+  archive?: boolean;
   seconds: number;
   pauseSplit: boolean;
   target: string;
@@ -109,6 +112,8 @@ export interface VoiceJobsDeps {
   now?(): number;
   /** Optional privacy-safe chunking diagnostics hook (no speech text or audio; T-388). */
   onChunkEvent?(event: VoiceChunkLogEvent): void;
+  /** Optional fire-and-forget commit of full WAV after a completed chunked dictation when archiving is enabled (T-421). */
+  onArchiveChunked?(payload: { baseId: string; target: string; chunks: number[]; audio: Blob }): void;
 }
 
 /** A connection broken while the page was hidden is tried again this many times… */
@@ -180,6 +185,7 @@ interface ChunkEntry {
 interface ChunkedJob {
   whole?: WholeTarget;
   local: boolean;
+  archive: boolean;
   kind: 'chunked';
   /** Attempt generation bumped on halt, abortOthers and retry so stale deferred loops never fire into a new attempt. */
   gen: number;
@@ -737,9 +743,19 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
       .filter(Boolean)
       .join(' ');
     emitChunkedSummary(j, assembled ? 'ok' : 'empty', false);
+    const fullWav = j.fullWav;
+    const chunkBase = j.chunks.length > 0 ? (chunkBaseFromId(j.chunks[0].id) ?? j.baseId) : j.baseId;
+    const chunkIndices = j.chunks.map((c) => c.index).sort((a, b) => a - b);
     s.keptChunked = null;
     s.keptWhole = null;
     deliverWords(key, s, j, assembled);
+    if (j.archive && assembled && fullWav && chunkIndices.length > 0) {
+      try {
+        d.onArchiveChunked?.({ baseId: chunkBase, target: j.target, chunks: chunkIndices, audio: fullWav });
+      } catch {
+        // Archiving must never interrupt voice delivery.
+      }
+    }
   };
 
   const scheduleFromSource = (j: ChunkedJob, source: ChunkedSource) => {
@@ -983,6 +999,7 @@ export function createVoiceJobs(d: VoiceJobsDeps) {
         baseId: d.newId(),
         target: config.target,
         local: Boolean(config.local ?? config.whole?.local),
+        archive: Boolean(config.archive),
         whole: config.whole,
         sampleRate,
         pauseSplit: config.pauseSplit,

@@ -4,6 +4,8 @@
  * one recognition and can recover the transcript for VOICE_KEEP_MS after a dropped connection.
  */
 import { createHash } from 'node:crypto';
+import path from 'node:path';
+import { VoiceArchiveStore } from './archive.js';
 import { LocalVoice, selection } from './local.js';
 import { AsrError, type Bridge } from './asr-bridge.js';
 import {
@@ -15,22 +17,29 @@ import {
   VOICE_CHUNK_MAX_INFLIGHT,
   VOICE_HOTKEY_OFF,
   VOICE_KEEP_MS,
+  chunkBaseFromId,
   chunkIndexFromId,
   formatVoiceHotkey,
   isAgentKind,
+  isDefaultVoiceArchive,
   isDefaultVoiceChunking,
   isNetworkAgentMode,
   isNetworkMode,
   isNetworkScope,
   isProxyKind,
   isVoiceEngine,
+  normalizeVoiceArchive,
   normalizeVoiceChunking,
+  validateVoiceArchiveUpdate,
   validateVoiceChunkLogEvent,
   validateVoiceChunkingUpdate,
   validateVoiceHotkey,
   type NetworkAgents,
   type ProxyKind,
   type TranscribeResponse,
+  type VoiceArchiveInfo,
+  type VoiceArchiveSaveResponse,
+  type VoiceArchiveSettings,
   type VoiceCheckRequest,
   type VoiceCheckResponse,
   type VoiceChunkErrorCode,
@@ -123,6 +132,10 @@ export interface VoiceOptions {
    * no login. Absent — a lapsed token is sent as it is and ChatGPT's refusal says to log in again.
    */
   codexRenew?: () => Promise<string | null>;
+  /** Local folder for saved voice dictations (defaults to `<dirname(settingsFile)>/voice-archive`). */
+  archiveDir?: string;
+  /** Bytes per MB in archive quota checks (defaults to 1024 * 1024; tests may override for small fixtures). */
+  archiveBytesPerMb?: number;
 }
 
 interface Saved extends Network {
@@ -133,9 +146,21 @@ interface Saved extends Network {
   engine: VoiceEngine;
   hotkey: string | null;
   chunking: VoiceChunking;
+  archive: VoiceArchiveSettings;
 }
 
-type Patch = { local?: LocalSelection } & Omit<VoiceUpdate, 'openai' | 'chunking'> & { openai?: OpenAiSpeech; chunking?: VoiceChunking };
+type Patch = { local?: LocalSelection } & Omit<VoiceUpdate, 'openai' | 'chunking' | 'archive'> & {
+  openai?: OpenAiSpeech;
+  chunking?: VoiceChunking;
+  archive?: VoiceArchiveSettings;
+};
+
+interface ChunkArchiveSession {
+  at: number;
+  engine: VoiceEngine;
+  model: string;
+  chunks: Map<number, string>;
+}
 
 interface ChunkDispatchMode {
   kind: 'chunk' | 'fallback';
@@ -330,12 +355,22 @@ export class VoiceService {
   private renewing: Promise<string | null> | null = null;
   /** shared concurrency cap for chunked recognition requests across engines (T-359, T-413) */
   private readonly chunkLimiter = new UpstreamLimiter(VOICE_CHUNK_MAX_INFLIGHT);
+  /** local WAV + JSONL archive for dictation quality evaluation (T-421; untouched while disabled) */
+  private readonly archiveStore: VoiceArchiveStore;
+  /** server-verified chunk transcripts awaiting full-WAV archive commit on chunked completion (T-421) */
+  private readonly chunkArchiveSessions = new Map<string, ChunkArchiveSession>();
 
   readonly local: LocalVoice;
   private runningLocal = new Map<string, AbortController>();
 
   constructor(o: VoiceOptions) {
     this.o = o;
+    this.archiveStore = new VoiceArchiveStore({
+      dir: o.archiveDir ?? path.join(path.dirname(o.settingsFile), 'voice-archive'),
+      log: o.log,
+      now: o.now,
+      bytesPerMb: o.archiveBytesPerMb,
+    });
     this.local = new LocalVoice({ ...o.asr, read: () => this.read(), write: local => this.write({ local }) });
   }
 
@@ -370,7 +405,8 @@ export class VoiceService {
       hotkey = checked.ok ? checked.value : DEFAULT_VOICE_HOTKEY;
     }
     const chunking = normalizeVoiceChunking(voice.chunking);
-    return { local: selection(voice.local), key, ...networkFromRaw(raw), model, engine, openai, hotkey, chunking };
+    const archive = normalizeVoiceArchive(voice.archive);
+    return { local: selection(voice.local), key, ...networkFromRaw(raw), model, engine, openai, hotkey, chunking, archive };
   }
 
   /** Merge a validated patch without changing unrelated settings or dropping another engine's key. */
@@ -444,6 +480,10 @@ export class VoiceService {
     if (patch.chunking !== undefined) {
       if (isDefaultVoiceChunking(patch.chunking)) delete voice.chunking;
       else voice.chunking = { ...patch.chunking };
+    }
+    if (patch.archive !== undefined) {
+      if (isDefaultVoiceArchive(patch.archive)) delete voice.archive;
+      else voice.archive = { ...patch.archive };
     }
     if (Object.keys(or).length) raw.openrouter = or;
     else delete raw.openrouter;
@@ -540,6 +580,7 @@ export class VoiceService {
       hotkey: s.hotkey,
       chunking: { ...s.chunking },
       ...(chunkTarget ? { chunk_target: chunkTarget } : {}),
+      archive: { ...s.archive, ...this.archiveStore.cachedStats() },
     };
   }
 
@@ -628,6 +669,7 @@ export class VoiceService {
       patch.hotkey = checked.value;
       log.push(checked.value ? `голосовой ввод: клавиши записи ${formatVoiceHotkey(checked.value)}` : 'голосовой ввод: клавиши записи выключены');
     }
+    let pruneLimit: number | null = null;
     if (u.chunking !== undefined) {
       const checked = validateVoiceChunkingUpdate(u.chunking, this.read().chunking);
       if (!checked.ok) throw new VoiceRefusal(400, checked.error);
@@ -638,10 +680,23 @@ export class VoiceService {
           : `голосовой ввод: по частям выкл (${checked.value.seconds} с, ${checked.value.pause_split ? 'на паузах' : 'строго по времени'})`,
       );
     }
+    if (u.archive !== undefined) {
+      const prevArchive = this.read().archive;
+      const checked = validateVoiceArchiveUpdate(u.archive, prevArchive);
+      if (!checked.ok) throw new VoiceRefusal(400, checked.error);
+      patch.archive = checked.value;
+      if (checked.value.max_mb < prevArchive.max_mb) pruneLimit = checked.value.max_mb;
+      log.push(
+        checked.value.enabled
+          ? `голосовой ввод: сохранение записей вкл (до ${checked.value.max_mb} МБ)`
+          : `голосовой ввод: сохранение записей выкл (до ${checked.value.max_mb} МБ)`,
+      );
+    }
     if (Object.keys(patch).length) {
       try {
         this.write(patch);
         if (patch.engine && patch.engine !== 'local') this.local.close();
+        if (pruneLimit !== null) this.archiveStore.prune(pruneLimit);
       } catch (e) {
         if (e instanceof VoiceRefusal) throw e;
         throw new VoiceRefusal(500, `настройки не сохранены: ${(e as Error).message}`);
@@ -806,6 +861,107 @@ export class VoiceService {
     }
   }
 
+  /** GET /api/voice/archive: fresh disk stats and local folder path (never creates folder when absent). */
+  archiveInfo(): VoiceArchiveInfo {
+    return this.archiveStore.refreshStats();
+  }
+
+  /** DELETE /api/voice/archive: removes all saved WAV files and manifest.jsonl. */
+  clearArchive(): VoiceArchiveInfo {
+    this.chunkArchiveSessions.clear();
+    return this.archiveStore.clear();
+  }
+
+  /**
+   * POST /api/voice/archive/save: commits the full unbroken WAV of a completed chunked dictation
+   * using server-verified chunk transcripts (no forged text, idempotent per baseId, no-op when disabled).
+   */
+  saveChunkedArchive(
+    client: string,
+    audio: Buffer,
+    baseId: string,
+    target: string,
+    chunkIndices: number[],
+  ): VoiceArchiveSaveResponse {
+    const archiveCfg = this.read().archive;
+    if (!archiveCfg.enabled) return { saved: false };
+    const now = this.now();
+    for (const [k, v] of this.chunkArchiveSessions) {
+      if (now - v.at >= VOICE_KEEP_MS) this.chunkArchiveSessions.delete(k);
+    }
+    const sessionKey = JSON.stringify([client, baseId, target]);
+    const session = this.chunkArchiveSessions.get(sessionKey);
+    if (!session) return { saved: false };
+    if (!chunkIndices.every((idx) => session.chunks.has(idx))) return { saved: false };
+    const text = chunkIndices
+      .map((idx) => session.chunks.get(idx) ?? '')
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+    this.chunkArchiveSessions.delete(sessionKey);
+    if (!text) return { saved: false };
+    const saved = this.archiveStore.save({
+      audio,
+      text,
+      engine: session.engine,
+      model: session.model,
+      mode: 'chunked',
+      maxMb: archiveCfg.max_mb,
+    });
+    return saved ? { saved: true, ...this.archiveStore.cachedStats() } : { saved: false };
+  }
+
+  private recordArchivedResult(
+    client: string | undefined,
+    audio: Buffer,
+    text: string,
+    engine: VoiceEngine,
+    model: string,
+    mode?: ChunkDispatchMode,
+  ): void {
+    if (!client) return;
+    let archiveCfg: VoiceArchiveSettings;
+    try {
+      archiveCfg = this.read().archive;
+    } catch {
+      return;
+    }
+    if (!archiveCfg.enabled) return;
+    if (mode?.kind === 'chunk') {
+      const baseId = chunkBaseFromId(mode.id);
+      const idx = chunkIndexFromId(mode.id);
+      if (!baseId || idx === null || !mode.target) return;
+      const now = this.now();
+      for (const [k, v] of this.chunkArchiveSessions) {
+        if (now - v.at >= VOICE_KEEP_MS) this.chunkArchiveSessions.delete(k);
+      }
+      const sessionKey = JSON.stringify([client, baseId, mode.target]);
+      let session = this.chunkArchiveSessions.get(sessionKey);
+      if (!session) {
+        while (this.chunkArchiveSessions.size >= VOICE_KEEP_MAX) {
+          this.chunkArchiveSessions.delete(this.chunkArchiveSessions.keys().next().value as string);
+        }
+        session = { at: now, engine, model, chunks: new Map() };
+        this.chunkArchiveSessions.set(sessionKey, session);
+      } else {
+        session.at = now;
+        session.engine = engine;
+        session.model = model;
+      }
+      session.chunks.set(idx, text);
+      return;
+    }
+    if (!text) return;
+    this.archiveStore.save({
+      audio,
+      text,
+      engine,
+      model,
+      mode: mode?.kind === 'fallback' ? 'fallback' : 'whole',
+      maxMb: archiveCfg.max_mb,
+    });
+  }
+
   /**
    * POST /api/voice/chunk-event: writes privacy-safe chunking diagnostics (tail skipped, empty chunk, auto-fallback)
    * directly to server.log without any speech text or audio bytes (T-388).
@@ -860,7 +1016,7 @@ export class VoiceService {
         }
       } catch (e) { return Promise.reject(e); }
     }
-    if (!id) return this.recognize(saved, audio, type, mode);
+    if (!id) return this.recognize(saved, audio, type, mode, request.client);
     const key = JSON.stringify([request.client, id, mode?.kind ?? 'whole', target]);
     const now = this.now();
     for (const [k, v] of this.asked) if (now - v.at >= VOICE_KEEP_MS) this.asked.delete(k);
@@ -868,8 +1024,8 @@ export class VoiceService {
     if (had) return had.answer;
     while (this.asked.size >= VOICE_KEEP_MAX) this.asked.delete(this.asked.keys().next().value as string);
     const job = { at: now, answer: request.local
-      ? this.recognizeLocal(audio, type, JSON.stringify([request.client, id]), mode)
-      : this.recognize(saved, audio, type, mode) };
+      ? this.recognizeLocal(audio, type, JSON.stringify([request.client, id]), request.client, mode)
+      : this.recognize(saved, audio, type, mode, request.client) };
     this.asked.set(key, job);
     job.answer.catch(() => {
       if (this.asked.get(key) === job) this.asked.delete(key);
@@ -962,7 +1118,7 @@ export class VoiceService {
     }
   }
 
-  private async recognizeLocal(audio: Buffer, type: string | undefined, key: string, mode?: ChunkDispatchMode) {
+  private async recognizeLocal(audio: Buffer, type: string | undefined, key: string, client: string, mode?: ChunkDispatchMode): Promise<TranscribeResponse> {
     if (audioFormat(type) !== 'wav' || audio.length <= 44 || audio.toString('ascii', 0, 4) !== 'RIFF' ||
         audio.toString('ascii', 8, 12) !== 'WAVE' || audio.readUInt32LE(4) !== audio.length - 8 ||
         audio.readUInt16LE(20) !== 1 || audio.readUInt16LE(22) !== 1 || audio.readUInt32LE(24) !== 16000 ||
@@ -974,9 +1130,16 @@ export class VoiceService {
     this.runningLocal.set(key, controller);
     const started = performance.now();
     try {
+      const wantModelName = (() => {
+        try {
+          return this.read().archive.enabled;
+        } catch {
+          return false;
+        }
+      })();
       const result = await this.withChunkLimit(mode, controller.signal, TRANSCRIBE_TIMEOUT_MS, async () => {
         if (mode) this.verifyChunkTarget(mode.target, true);
-        return this.local.recognize(audio, controller.signal);
+        return this.local.recognize(audio, controller.signal, wantModelName);
       });
       const ms = Math.round(performance.now() - started);
       if (mode?.kind === 'chunk' && !result.text) {
@@ -989,7 +1152,8 @@ export class VoiceService {
           `голосовой ввод (по частям): автооткат целиком — ${result.text ? 'слова получены' : 'снова пустой ответ'} (${fmtAudioMeta(audio)}, ответ ${fmtDuration(ms)})`,
         );
       }
-      return result;
+      this.recordArchivedResult(client, audio, result.text, 'local', result.model, mode);
+      return { text: result.text };
     } catch (e) {
       if (mode?.kind === 'fallback') {
         const status = e instanceof VoiceRefusal || e instanceof AsrError ? e.status : 503;
@@ -1005,13 +1169,13 @@ export class VoiceService {
     } finally { this.runningLocal.delete(key); }
   }
 
-  private async recognize(saved: Saved, audio: Buffer, type: string | undefined, mode?: ChunkDispatchMode): Promise<TranscribeResponse> {
+  private async recognize(saved: Saved, audio: Buffer, type: string | undefined, mode?: ChunkDispatchMode, client?: string): Promise<TranscribeResponse> {
     if (saved.engine === 'local') {
       if (mode) throw new VoiceRefusal(409, 'служба распознавания изменилась → ранняя отправка остановлена', { code: 'chunk_engine_changed' });
       throw new VoiceRefusal(409, 'Для локальной диктовки обнови страницу');
     }
-    if (saved.engine === 'codex') return this.codexRecognize(audio, type, mode);
-    if (saved.engine === 'openai') return this.openaiRecognize(saved, audio, type, TRANSCRIBE_TIMEOUT_MS, mode);
+    if (saved.engine === 'codex') return this.codexRecognize(audio, type, mode, client);
+    if (saved.engine === 'openai') return this.openaiRecognize(saved, audio, type, TRANSCRIBE_TIMEOUT_MS, mode, client);
     if (!saved.key) throw new VoiceRefusal(409, 'голосовой ввод не настроен → вставь ключ OpenRouter: Настройки → Голосовой ввод');
     const format = audioFormat(type);
     if (!format) throw new VoiceRefusal(415, `запись ${type ? `вида ${type.split(';')[0]}` : 'без вида'} OpenRouter не примет → нужен звук wav, webm, ogg, mp4 или mp3`);
@@ -1069,6 +1233,7 @@ export class VoiceService {
           `голосовой ввод (по частям): автооткат целиком — ${trimmed ? 'слова получены' : 'снова пустой ответ'} (${fmtAudioMeta(audio)}, ответ ${fmtDuration(answer.ms)})`,
         );
       }
+      this.recordArchivedResult(client, audio, trimmed, 'openrouter', model, mode);
       return { text: trimmed };
     }
     const said = orMessage(answer.json);
@@ -1083,14 +1248,16 @@ export class VoiceService {
     throw new VoiceRefusal(answer.status >= 500 ? 502 : answer.status === 401 || answer.status === 402 ? 409 : 400, words);
   }
 
-  private async openaiRecognize(saved: Saved, audio: Buffer, type: string | undefined, timeoutMs: number, mode?: ChunkDispatchMode): Promise<TranscribeResponse> {
+  private async openaiRecognize(saved: Saved, audio: Buffer, type: string | undefined, timeoutMs: number, mode?: ChunkDispatchMode, client?: string): Promise<TranscribeResponse> {
     const format = audioFormat(type);
     if (!format || !CODEX_AUDIO[format]) throw new VoiceRefusal(415, 'нужен звук wav, webm, ogg, mp4 или mp3');
     if (!audio.length) throw new VoiceRefusal(400, 'запись пустая → скажи что-нибудь');
     if (!saved.openai.url || !saved.openai.model) throw new VoiceRefusal(409, 'укажи адрес и модель в настройках голосового ввода');
+    let usedModel = saved.openai.model;
     try {
       const { text, ms } = await this.withChunkLimit(mode, undefined, timeoutMs, async () => {
         const fresh = mode ? this.verifyChunkTarget(mode.target, false) : saved;
+        usedModel = fresh.openai.model;
         const route = activeProxy(fresh);
         const proxy = route ? withKind(route, route.kind ?? 'http') : null;
         return speechRequest(fresh.openai, audio, format, proxy, timeoutMs);
@@ -1105,6 +1272,7 @@ export class VoiceService {
           `голосовой ввод (по частям): автооткат целиком — ${text ? 'слова получены' : 'снова пустой ответ'} (${fmtAudioMeta(audio)}, ответ ${fmtDuration(ms)})`,
         );
       }
+      this.recordArchivedResult(client, audio, text, 'openai', usedModel, mode);
       return { text };
     } catch (e) {
       if (e instanceof VoiceRefusal) {
@@ -1258,7 +1426,7 @@ export class VoiceService {
     return send(fresh);
   }
 
-  private async codexRecognize(audio: Buffer, type: string | undefined, mode?: ChunkDispatchMode): Promise<TranscribeResponse> {
+  private async codexRecognize(audio: Buffer, type: string | undefined, mode?: ChunkDispatchMode, client?: string): Promise<TranscribeResponse> {
     const fmt = audioFormat(type);
     const format = fmt ? CODEX_AUDIO[fmt] : undefined;
     if (!format) throw new VoiceRefusal(415, `запись ${type ? `вида ${type.split(';')[0]}` : 'без вида'} ChatGPT не примет → нужен звук wav, webm, ogg, mp4 или mp3`);
@@ -1293,6 +1461,7 @@ export class VoiceService {
           `голосовой ввод (по частям): автооткат целиком — ${trimmed ? 'слова получены' : 'снова пустой ответ'} (${fmtAudioMeta(audio)}, ответ ${fmtDuration(answer.ms)})`,
         );
       }
+      this.recordArchivedResult(client, audio, trimmed, 'codex', 'chatgpt-transcribe', mode);
       return { text: trimmed };
     }
     const said = codexMessage(answer.json);

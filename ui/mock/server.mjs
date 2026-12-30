@@ -3645,6 +3645,7 @@ const voice = {
   engine: arg('--voice-engine', 'openrouter'),
   codex: VOICE_CODEX === 'ready' ? { login: 'ready', plan: 'plus', email: 'me@example.com' } : { login: VOICE_CODEX, plan: '', email: '' },
   hotkey: 'Alt+KeyQ',
+  archive: { enabled: false, max_mb: 500, count: 0, bytes: 0 },
 };
 const CODEX_NOT_READY =
   VOICE_CODEX === 'api-key'
@@ -3681,6 +3682,12 @@ async function voiceRoute(req, res, url) {
     if ('key' in b) voice.key = b.key ? `${String(b.key).slice(0, 9)}…${String(b.key).slice(-4)}` : null;
     if ('model' in b) voice.model = b.model || null;
     if ('hotkey' in b) voice.hotkey = b.hotkey === null || b.hotkey === '' || b.hotkey === 'off' ? null : String(b.hotkey);
+    if ('archive' in b && b.archive && typeof b.archive === 'object') {
+      if (typeof b.archive.enabled === 'boolean') voice.archive.enabled = b.archive.enabled;
+      if (typeof b.archive.max_mb === 'number' && Number.isInteger(b.archive.max_mb) && b.archive.max_mb >= 50 && b.archive.max_mb <= 10240) {
+        voice.archive.max_mb = b.archive.max_mb;
+      }
+    }
     if ('engine' in b) {
       if (b.engine !== 'openrouter' && b.engine !== 'codex') return json(res, 400, { error: `распознавание ${JSON.stringify(b.engine)} — нужно одно из: openrouter, codex` }), true;
       voice.engine = b.engine;
@@ -3714,6 +3721,19 @@ async function voiceRoute(req, res, url) {
       }
     }
     return json(res, 200, voice), true;
+  }
+  if (p === '/api/voice/archive') {
+    if (m === 'GET') return json(res, 200, { count: voice.archive.count, bytes: voice.archive.bytes, dir: 'C:\\Users\\dev\\.qed\\voice-archive' }), true;
+    if (m === 'DELETE') {
+      voice.archive.count = 0;
+      voice.archive.bytes = 0;
+      return json(res, 200, { count: 0, bytes: 0, dir: 'C:\\Users\\dev\\.qed\\voice-archive' }), true;
+    }
+    return json(res, 405, { error: 'только GET или DELETE' }), true;
+  }
+  if (p === '/api/voice/archive/save') {
+    if (m !== 'POST') return json(res, 405, { error: 'только POST' }), true;
+    return json(res, 200, { saved: voice.archive.enabled, count: voice.archive.count, bytes: voice.archive.bytes }), true;
   }
   if (p === '/api/voice/check') {
     if (m !== 'POST') return json(res, 405, { error: 'только POST' }), true;

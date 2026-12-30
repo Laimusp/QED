@@ -234,6 +234,13 @@ export function chunkIndexFromId(id: string | null | undefined): number | null {
   return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
+/** Extracts the base dictation id before `_c000` from a `chunkIdOf()` id, or null if absent. */
+export function chunkBaseFromId(id: string | null | undefined): string | null {
+  if (!id) return null;
+  const m = /^([A-Za-z0-9_-]{4,60})_c\d{3,}$/.exec(id);
+  return m ? m[1] : null;
+}
+
 const MAX_DIAG_DURATION_MS = 600_000;
 const MAX_DIAG_BYTES = 16 * 1024 * 1024;
 

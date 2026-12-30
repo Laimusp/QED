@@ -48,6 +48,7 @@ export class LocalVoice {
   private active = 0;
   private pendingRetain = false;
   private discovered = false;
+  private modelNames = new Map<string, string>([[GIGA, 'GigaAM-Dev-Q8_0.gguf']]);
 
   constructor(private options: Options) {}
 
@@ -108,6 +109,7 @@ export class LocalVoice {
       for (const row of m.models) {
         if (label(row?.id) && hash.test(row.id) && label(row.name) && Array.isArray(row.languages) && row.languages.every(label)) {
           state.models.push({ id: row.id, name: row.name, languages: row.languages });
+          this.modelNames.set(row.id, row.name);
         }
       }
       for (const row of d.devices) {
@@ -210,7 +212,7 @@ export class LocalVoice {
     } finally { this.changing = false; }
   }
 
-  async recognize(audio: Buffer, signal: AbortSignal) {
+  async recognize(audio: Buffer, signal: AbortSignal, wantModelName = false) {
     if (this.changing || this.active >= 4) throw new AsrError('Движок занят → повтори позже', 429);
     const epoch = this.epoch;
     const s = this.current(epoch).local;
@@ -224,11 +226,23 @@ export class LocalVoice {
       const status = await b.request('status', fields(s));
       if (status.verbaConnected !== true && !this.consent && await (this.options.legacy ?? runningVerba)()) throw blocked();
       if (JSON.stringify(this.current(epoch).local) !== JSON.stringify(s)) throw changed();
+      if (wantModelName && !this.modelNames.has(s.model)) {
+        try {
+          const m = await b.request('models');
+          if (Array.isArray(m.models)) {
+            for (const row of m.models) {
+              if (label(row?.id) && hash.test(row.id) && label(row.name)) this.modelNames.set(row.id, row.name);
+            }
+          }
+        } catch {
+          // Fall back to the model hash if metadata lookup fails.
+        }
+      }
       if (signal.aborted) throw new AsrError('Запись отменена', 499);
       const result = await b.request('transcribe', fields(s), audio, signal);
       if (typeof result.text !== 'string' || result.truncated) throw new AsrError('Не удалось распознать всю запись');
       this.pendingRetain = true;
-      return { text: result.text.trim() };
+      return { text: result.text.trim(), model: this.modelNames.get(s.model) ?? s.model };
     } finally {
       // Defer retain/release until the last concurrent recognition finishes so `idle: 0` never unloads under another chunk.
       if (this.active === 1 && this.pendingRetain) {

@@ -100,6 +100,8 @@ import {
   type UpdateState,
   type LocalVoiceAction,
   type LocalVoiceStatus,
+  type VoiceArchiveInfo,
+  type VoiceArchiveSaveResponse,
   type VoiceCheckRequest,
   type VoiceCheckResponse,
   type VoiceChunkLogEvent,
@@ -410,6 +412,26 @@ export const rest = {
    * (the dev server, the remote access) that lost the server: the server's own refusals are JSON with `error`.
    */
   voiceChunkEvent: (event: VoiceChunkLogEvent) => request<{ ok: boolean }>('POST', ROUTES.voiceChunkEvent, event),
+  voiceArchive: () => request<VoiceArchiveInfo>('GET', ROUTES.voiceArchive),
+  clearVoiceArchive: () => request<VoiceArchiveInfo>('DELETE', ROUTES.voiceArchive),
+  saveVoiceArchive: async (audio: Blob, baseId: string, target: string, chunks: number[]): Promise<VoiceArchiveSaveResponse> => {
+    const params = new URLSearchParams({ id: baseId, target, chunks: chunks.join(',') });
+    const res = await fetch(`${ROUTES.voiceArchiveSave}?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'content-type': audio.type || 'audio/wav' },
+      body: audio,
+      redirect: 'error',
+    });
+    const text = await res.text();
+    let data: unknown = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (!res.ok) throw new ApiError(res.status, (data as { error?: string } | null)?.error || `HTTP ${res.status}`, [], data);
+    return (data as VoiceArchiveSaveResponse) ?? { saved: false };
+  },
   transcribe: async (audio: Blob, signal?: AbortSignal, id?: string, chunk?: { target: string; chunk?: boolean; fallback?: boolean; local?: boolean }): Promise<TranscribeResponse> => {
     let res: Response;
     let text: string;

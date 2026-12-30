@@ -63,6 +63,9 @@ const jobs = createVoiceJobs({
       void rest.voiceChunkEvent(ev).catch(() => undefined);
     }
   },
+  onArchiveChunked: ({ baseId, target, chunks, audio }) => {
+    void rest.saveVoiceArchive(audio, baseId, target, chunks).catch(() => undefined);
+  },
 });
 blockBoardReload(jobs.blocksReload);
 
@@ -221,6 +224,7 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
             pauseSplit: confirmed.chunking.pause_split,
             target: confirmed.chunk_target,
             local: confirmed.engine === 'local',
+            archive: Boolean(confirmed.archive?.enabled),
             whole,
             sampleRate: p.rec.pcm.sampleRate,
           },

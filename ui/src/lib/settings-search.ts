@@ -857,6 +857,33 @@ export function buildSettingsSearchIndex(ctx: SettingsSearchContext): SettingsSe
       ...chunkCond,
     });
     push({
+      key: 'voiceArchive',
+      themeId: 'voice',
+      label: 'Сохранять записи диктовки',
+      syn: 'архив аудио wav jsonl манифест метрики качество речи дообучение датасет голос',
+    });
+    const archiveStatsCond =
+      v.archive?.enabled || (v.archive?.count ?? 0) > 0
+        ? {}
+        : { parentKey: 'voiceArchive', reason: 'Включите сохранение записей диктовки' };
+    const archiveLimitCond = v.archive?.enabled
+      ? {}
+      : { parentKey: 'voiceArchive', reason: 'Включите сохранение записей диктовки' };
+    push({
+      key: 'voiceArchiveStats',
+      themeId: 'voice',
+      label: 'Архив записей',
+      syn: 'очистить удалить объём счётчик место диск аудио wav jsonl диктовка',
+      ...archiveStatsCond,
+    });
+    push({
+      key: 'voiceArchiveLimit',
+      themeId: 'voice',
+      label: 'Ограничение объёма, МБ',
+      syn: `лимит объём архив записей диск мегабайты мб ${v.archive?.max_mb ?? ''}`,
+      ...archiveLimitCond,
+    });
+    push({
       key: 'voiceHotkey',
       themeId: 'voice',
       label: 'Клавиши записи',
