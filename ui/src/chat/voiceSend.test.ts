@@ -601,15 +601,23 @@ describe('T-343: board-wired background voice delivery (away sessions, parked ch
       ['report.html', 'file'],
     ]);
 
-    // Failure puts both shots back
+    // Failure puts both shots back and reports 'error' outcome (T-422)
     setShotDrafts('s-mix', [imgShot, docShot]);
     mockChat.mockRejectedValueOnce(new ApiError(500, 'fail'));
-    await handleChatVoiceKeep('s-mix', 'повтор', 'send', {
+    const errOutcome = await handleChatVoiceKeep('s-mix', 'повтор', 'send', {
       startAsk: null,
       startLabel: 'чат',
       toBase64: async (f) => `b64:${(f as File).name}`,
     });
+    expect(errOutcome).toBe('error');
     expect(getShotDrafts('s-mix')).toEqual([imgShot, docShot]);
+
+    const draftOutcome = await handleChatVoiceKeep('s-mix', 'в черновик', 'field', {
+      startAsk: null,
+      startLabel: 'чат',
+      toBase64: async (f) => `b64:${(f as File).name}`,
+    });
+    expect(draftOutcome).toBe('draft');
     clearComposerSession('s-mix');
   });
 });

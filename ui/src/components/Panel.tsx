@@ -41,6 +41,7 @@ import { LATER_OFF_LABEL, LATER_OFF_SUB, laterAt } from '../lib/later';
 import { LaterChip } from './Later';
 import { Markdown, useRefs } from './Markdown';
 import { ChatMarkdown } from './chat/ChatMarkdown';
+import { FloatingChatVoice } from './chat/Voice';
 import { TaskPictures } from './TaskPictures';
 import { TaskSummary, usePreview } from './TaskSummary';
 import { RecordView } from './RecordView';
@@ -130,6 +131,9 @@ export function Panel({ fixed = false }: { fixed?: boolean }) {
   const context = useStore((s) => fixed ? s.dock.active : s.repo?.root);
   const savedWidth = useStore((s) => s.sessPanelWidth);
   const listWidth = useStore((s) => s.sessListWidth);
+  const dockOpen = useStore((s) => s.dock.open);
+  const statsOpen = useStore((s) => s.statsOpen);
+  const phone = useMedia(PHONE_QUERY);
   const windowWidth = useWindowWidth();
   /** opened from the number over a phone's session (T-135): no entrance — fading in, it would show the board through */
   const instant = useStore((s) => s.panelInstant);
@@ -156,6 +160,7 @@ export function Panel({ fixed = false }: { fixed?: boolean }) {
           <TaskPages key={context} task={task} fixed={fixed} />
         </Activity>
       )}
+      {phone && !dockOpen && !statsOpen && <FloatingChatVoice />}
     </aside>
   );
 }

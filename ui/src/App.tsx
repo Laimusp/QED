@@ -17,6 +17,7 @@ import { StatsView } from './components/StatsView';
 import { TaskInput } from './components/TaskInput';
 import { TerminalDock } from './components/TerminalDock';
 import { Toasts } from './components/Toasts';
+import { FloatingChatVoice, useChatVoiceEscape } from './components/chat/Voice';
 import { BuildCard } from './components/BuildCard';
 import { TrustCard } from './components/TrustCard';
 import { UpdateOutcome } from './components/UpdateButton';
@@ -174,6 +175,7 @@ export function App() {
   const stored = useStore((s) => s.view);
   const place = useStore((s) => s.dock.place);
   const dockOpen = useStore((s) => s.dock.open);
+  const hasTabs = useStore((s) => s.dock.tabs.length > 0);
   const hasTasks = useStore((s) => s.tasks.length > 0);
   const dockWidth = useStore((s) => s.dock.width);
   const selected = useStore((s) => s.selected);
@@ -193,6 +195,7 @@ export function App() {
   const view = stored === 'graph' ? 'graph' : 'board';
   const layout = dockLayout(place, { phone, sessions, wide, open: dockOpen });
   useShortcuts();
+  useChatVoiceEscape();
   // the window grew out of the phone layout with the sheet open: the sheet goes with the layout, not to come back later;
   // into it — the search goes: the phone has no field to see or clear it, and it would empty every tab
   useEffect(() => {
@@ -231,8 +234,22 @@ export function App() {
   }
   // «Сессии» lies over the board (ui/design/sessions.md): the board stays laid out under it — its columns keep their scroll for
   // the way back — and the panel of the task moves into «Сессии», beside the session
-  const app = ['app', layout !== 'phone' && `dock-${layout}`, panelFloats(layout, width, dockWidth) && 'panel-float', statsOpen && 'stats-open'].filter(Boolean).join(' ');
+  const floatsPanel = panelFloats(layout, width, dockWidth);
+  const app = ['app', layout !== 'phone' && `dock-${layout}`, floatsPanel && 'panel-float', statsOpen && 'stats-open'].filter(Boolean).join(' ');
   const style = layout === 'right' ? ({ '--dock-w': `${clampDockWidth(dockWidth, width)}px` } as CSSProperties) : undefined;
+  const dockShown = layout === 'sessions' || (layout !== 'tab' && dockOpen && (!phone || hasTabs));
+  const showFallbackVoice = statsOpen || (!dockShown && !(phone && selected));
+  const fallbackVoiceClass = statsOpen
+    ? 'in-float in-stats'
+    : phone
+      ? `in-float in-phone-board${view === 'board' || !hasTasks ? ' above-fab' : ''}`
+      : [
+          'in-float',
+          selected && !sessions && !floatsPanel && width >= 1100 ? 'beside-panel' : '',
+          layout === 'bottom' && !dockOpen ? 'over-dock' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
   return (
     <div className={app} style={style}>
       <Header />
@@ -245,6 +262,7 @@ export function App() {
         {phone && (view === 'board' || !hasTasks) && <NewTaskButton />}
       </main>
       <TerminalDock layout={layout} />
+      {showFallbackVoice && <FloatingChatVoice className={fallbackVoiceClass} />}
       {/* the menu of the right mouse button on a card: in the window's layer, never clipped by a column */}
       <CardActions />
       {/* the end of an update of QED (T-184): the reload and its toast — on the picker too, a server may come up without a project */}

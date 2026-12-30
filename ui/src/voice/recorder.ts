@@ -63,6 +63,8 @@ export interface StartRecordingOptions {
   signal?: AbortSignal;
   /** Safety timeout (ms) while waiting for the first non-zero sample (hardware-muted microphone). */
   signalTimeoutMs?: number;
+  /** Called once if the underlying audio track ends unexpectedly (device unplugged / OS revoked mic) while recording. */
+  onEnded?: () => void;
 }
 
 /** Safety timeout while waiting for the first non-zero mic sample before starting anyway (ms). */
@@ -533,12 +535,42 @@ async function resumeEngine(engine: AudioEngine, signal?: AbortSignal): Promise<
   return retryResult === 'ok' && state() === 'running';
 }
 
+function watchTrackEnd(stream: MediaStream, onEnded?: () => void): () => void {
+  if (!onEnded) return () => {};
+  let fired = false;
+  const handler = () => {
+    if (fired) return;
+    fired = true;
+    onEnded();
+  };
+  const tracks = typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks() : stream.getTracks();
+  const attached: MediaStreamTrack[] = [];
+  for (const t of tracks) {
+    if (typeof t.addEventListener === 'function') {
+      t.addEventListener('ended', handler);
+      attached.push(t);
+    }
+  }
+  return () => {
+    fired = true;
+    for (const t of attached) {
+      t.removeEventListener?.('ended', handler);
+    }
+  };
+}
+
+function hasEndedTrack(stream: MediaStream): boolean {
+  const tracks = typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks() : stream.getTracks();
+  return tracks.some((t) => (t as { readyState?: string }).readyState === 'ended');
+}
+
 async function tryStartWorklet(
   ctx: AudioContext,
   stream: MediaStream,
   signalTimeoutMs: number,
   onRelease: () => void,
   signal?: AbortSignal,
+  onEnded?: () => void,
 ): Promise<Recording | null> {
   const g = globals();
   const WorkletNodeCtor = g.AudioWorkletNode;
@@ -589,11 +621,14 @@ async function tryStartWorklet(
   let lastLevelAt = 0;
   let flushDone: (() => void) | null = null;
   let onReady: (() => void) | null = null;
+  let detachTrackEnd: (() => void) | null = null;
   const dataListeners = new Set<() => void>();
 
   const release = () => {
     if (ended) return;
     ended = true;
+    detachTrackEnd?.();
+    detachTrackEnd = null;
     dataListeners.clear();
     const done = flushDone;
     flushDone = null;
@@ -707,6 +742,13 @@ async function tryStartWorklet(
     release();
     throw abortError();
   }
+  if (hasEndedTrack(stream)) {
+    release();
+    throw new MicError('busy', 'Микрофон отключился → проверь подключение');
+  }
+  detachTrackEnd = watchTrackEnd(stream, () => {
+    if (!ended) onEnded?.();
+  });
 
   const workletNode = node;
   const pcmSource: PcmCaptureSource = {
@@ -800,6 +842,7 @@ async function startMediaRecorder(
   signalTimeoutMs: number,
   onRelease: () => void,
   signal?: AbortSignal,
+  onEnded?: () => void,
 ): Promise<Recording> {
   const g = globals();
   const ctx = engine?.ctx ?? null;
@@ -869,9 +912,12 @@ async function startMediaRecorder(
     }
   }
   let ended = false;
+  let detachTrackEnd: (() => void) | null = null;
   const release = () => {
     if (ended) return;
     ended = true;
+    detachTrackEnd?.();
+    detachTrackEnd = null;
     try {
       src?.disconnect();
     } catch {
@@ -903,8 +949,20 @@ async function startMediaRecorder(
     release();
     throw abortError();
   }
+  if (hasEndedTrack(stream)) {
+    release();
+    throw new MicError('busy', 'Микрофон отключился → проверь подключение');
+  }
 
   const t0 = performance.now();
+  let trackLostFired = false;
+  const notifyLost = () => {
+    if (ended || trackLostFired) return;
+    trackLostFired = true;
+    onEnded?.();
+  };
+  detachTrackEnd = watchTrackEnd(stream, notifyLost);
+  rec.onerror = () => notifyLost();
   rec.start(250);
   return {
     level: () => {
@@ -1057,6 +1115,7 @@ export function audioConstraints(env?: RecorderEnv | null, deviceId?: string | n
 export async function startRecording(options?: StartRecordingOptions): Promise<Recording> {
   const signal = options?.signal;
   const signalTimeoutMs = options?.signalTimeoutMs ?? SIGNAL_WAIT_MS;
+  const onEnded = options?.onEnded;
   if (signal?.aborted) throw abortError();
   const g = globals();
   if (!g.isSecureContext) throw new MicError('insecure', 'Микрофон работает только по https или на самом ПК');
@@ -1138,7 +1197,7 @@ export async function startRecording(options?: StartRecordingOptions): Promise<R
     if (!resumed) return { ok: false, resumed: false, broken: true };
     const canWorklet = await raceAbort(eng.worklet, signal);
     if (!canWorklet) return { ok: false, resumed: true, broken: eng.workletFailed };
-    const workletRec = await tryStartWorklet(eng.ctx, stream, signalTimeoutMs, releaseOwned, signal);
+    const workletRec = await tryStartWorklet(eng.ctx, stream, signalTimeoutMs, releaseOwned, signal, onEnded);
     if (workletRec) return { ok: true, rec: workletRec };
     return { ok: false, resumed: true, broken: true };
   };
@@ -1180,7 +1239,7 @@ export async function startRecording(options?: StartRecordingOptions): Promise<R
     throw e;
   }
 
-  return startMediaRecorder(engine, resumed, stream, signalTimeoutMs, releaseOwned, signal);
+  return startMediaRecorder(engine, resumed, stream, signalTimeoutMs, releaseOwned, signal, onEnded);
 }
 
 /**

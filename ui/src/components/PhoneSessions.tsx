@@ -15,6 +15,8 @@ import { glyphTitle } from '../lib/agent';
 import { ANALYSIS_HINT } from './Kind';
 import { PastChats } from './PastChats';
 import { PhoneNewChatButton } from './PhoneNewChatButton';
+import { useLiveChatVoice } from './chat/Voice';
+import { clock as voiceClock } from '../voice/audio';
 
 /**
  * The glyph's state of a tab's session: a live one's own (asleep at the limit — the limit), an ended one's end.
@@ -192,6 +194,20 @@ export function SessionPicker({ top }: { top: boolean }) {
   const sessionOrder = useStore((s) => s.sessionOrder);
   const chatOpening = useStore((s) => s.busy.has(CHAT_BUSY));
   const busy = useStore((s) => s.busy);
+  const liveVoice = useLiveChatVoice();
+  const liveVoiceSessionId = liveVoice.phase !== 'idle' ? (liveVoice.source?.sessionId ?? null) : null;
+  const liveVoiceInfo =
+    liveVoiceSessionId !== null
+      ? {
+          label:
+            liveVoice.phase === 'recording'
+              ? 'Идёт запись'
+              : liveVoice.showStartingLabel
+                ? 'Включаю микрофон…'
+                : 'Микрофон',
+          clock: liveVoice.phase === 'recording' ? voiceClock(liveVoice.secs) : '',
+        }
+      : null;
   /** the session whose row asks «Остановить …?» — one at a time */
   const [asking, setAsking] = useState<string | null>(null);
   const askingRef = useRef(asking);
@@ -254,6 +270,7 @@ export function SessionPicker({ top }: { top: boolean }) {
         analysis={t?.kind === 'analysis'}
         hold={taskHoldOf(s, holds)}
         on={id === dock.active}
+        voiceLive={id === liveVoiceSessionId ? liveVoiceInfo : null}
         end={busy.has(stopBusy(id)) ? null : kind}
         asking={asking === id && kind === 'stop'}
         onX={() => (kind === 'stop' ? setAsking(id) : stopRow(id))}
@@ -317,6 +334,7 @@ export function SessionPicker({ top }: { top: boolean }) {
                     hold={taskHoldOf(a)}
                     on={false}
                     project={g.kind === 'waiting' ? a.repo_name : undefined}
+                    voiceLive={a.session_id === liveVoiceSessionId ? liveVoiceInfo : null}
                     onGrab={awayRoot !== undefined && awayIds && awayIds.length > 1 ? (e) => drag.down(e, awayRoot, awayIds, idx) : undefined}
                     swallowed={drag.clicked}
                   />
@@ -357,6 +375,8 @@ interface RowEndProps {
   onGrab?: (e: ReactPointerEvent<HTMLElement>) => void;
   /** true right after a drag ends: suppresses accidental tap */
   swallowed?: () => boolean;
+  /** Active dictation status for this session row (T-422). */
+  voiceLive?: { label: string; clock: string } | null;
 }
 
 /**
@@ -381,6 +401,7 @@ function PickRow({
   onKeep,
   onGrab,
   swallowed,
+  voiceLive,
 }: { s: SessionInfo | AwaySession; title: string | null; analysis?: boolean; hold?: TaskHold; on: boolean; project?: string } & RowEndProps) {
   const what = whatOf(s, hold);
   const st = stateOf(s, hold);
@@ -432,10 +453,19 @@ function PickRow({
         )}
         {name}
       </span>
-      <span className={`ps-l2${what.ask ? ' ask' : ''}`}>
-        {what.text}
-        {project && <span className="ps-pj"> · {project}</span>}
-      </span>
+      {voiceLive ? (
+        <span className="ps-l2 live-hint">
+          <i className="kid-dot" aria-hidden="true" />
+          <span>{voiceLive.label}</span>
+          {voiceLive.clock && <span className="kid-clock">{voiceLive.clock}</span>}
+          {project && <span className="ps-pj"> · {project}</span>}
+        </span>
+      ) : (
+        <span className={`ps-l2${what.ask ? ' ask' : ''}`}>
+          {what.text}
+          {project && <span className="ps-pj"> · {project}</span>}
+        </span>
+      )}
     </button>
   );
   if (!end && !onGrab) return row;

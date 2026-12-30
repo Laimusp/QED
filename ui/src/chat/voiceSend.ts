@@ -230,6 +230,9 @@ export function decideVoiceAsk(startAsk: VoiceAskContext | null, currentAsk: Voi
   return { mode: 'draft', reason: 'вопрос из нескольких шагов — текст сохранён в черновике' };
 }
 
+/** Real outcome of off-field voice delivery (T-422): distinguishes draft save, successful send, safety fallback to draft, error and empty text. */
+export type VoiceDeliverOutcome = 'draft' | 'sent' | 'fallback_draft' | 'error' | 'empty';
+
 /**
  * Delivers recognized speech when the chat's field is no longer on screen (`keep` callback of `voice/jobs.ts`):
  * - `then === 'field'` (■ or leaving during recording): appends words to the session's draft without sending.
@@ -241,17 +244,17 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
   then: VoiceThen,
   startAsk: VoiceAskContext | null,
   d: VoiceSendDeps<S>,
-): Promise<void> {
+): Promise<VoiceDeliverOutcome> {
   if (then !== 'send') {
     const next = joinWords(d.getDraft(sid), words);
     d.markUserEdited(sid);
     d.setDraft(sid, next);
-    return;
+    return 'draft';
   }
 
   const combined = joinWords(d.getDraft(sid), words);
   const text = combined.trim();
-  if (!text) return;
+  if (!text) return 'empty';
 
   const chat = d.peekChat(sid);
   const currentAsk = chat ? voiceAskOf(chat.items) : null;
@@ -261,7 +264,7 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
     d.markUserEdited(sid);
     d.setDraft(sid, combined);
     d.toast('info', `${d.who(sid)}: ${decision.reason}`);
-    return;
+    return 'fallback_draft';
   }
 
   const refused = d.refusal(sid);
@@ -269,7 +272,7 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
     d.markUserEdited(sid);
     d.setDraft(sid, combined);
     d.toast('info', `${d.who(sid)}: ${refused}`);
-    return;
+    return 'fallback_draft';
   }
 
   const putBack = (t: string, shots: readonly S[] = [], pastes: readonly DraftPaste[] = []) => {
@@ -306,11 +309,11 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
     const ok = await d.rejectPlan(sid, decision.ask, text);
     if (!ok) {
       putBack(text);
-      return;
+      return 'error';
     }
     d.markStarted(sid);
     restoreStash(true);
-    return;
+    return 'sent';
   }
 
   if (decision.mode === 'question') {
@@ -319,11 +322,11 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
     const ok = await d.answerQuestion(sid, decision.ask, { [decision.question]: text });
     if (!ok) {
       putBack(text);
-      return;
+      return 'error';
     }
     d.markStarted(sid);
     restoreStash(true);
-    return;
+    return 'sent';
   }
 
   const sent = [...d.getShots(sid)];
@@ -348,7 +351,7 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
   } catch {
     putBack(text, sent, sentPastes);
     d.toast('error', `${d.who(sid)}: вложение не прочиталось — сообщение сохранено в черновике`);
-    return;
+    return 'error';
   }
 
   const pasteInputs: ChatPasteInput[] = sentPastes.map((p) => ({ token: p.token, name: p.name, text: p.text }));
@@ -359,7 +362,7 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
       : await d.sendMessage(sid, text, pictures);
   if (!ok) {
     putBack(text, sent, sentPastes);
-    return;
+    return 'error';
   }
 
   d.markStarted(sid);
@@ -371,6 +374,7 @@ export async function deliverVoiceOutOfField<S extends ComposerShot>(
   });
   for (const s of sent) d.revokeUrl(s.url);
   restoreStash(false);
+  return 'sent';
 }
 
 export interface ChatVoiceKeepContext {
@@ -379,16 +383,16 @@ export interface ChatVoiceKeepContext {
   toBase64: (file: Blob) => Promise<string>;
 }
 
-/** Board-wired `keep` handler for chat `Composer` (T-343). */
+/** Board-wired `keep` handler for chat `Composer` (T-343, T-422). */
 export async function handleChatVoiceKeep(
   sid: string,
   words: string,
   then: VoiceThen,
   ctx: ChatVoiceKeepContext,
-): Promise<void> {
+): Promise<VoiceDeliverOutcome> {
   inFlightVoiceSends++;
   try {
-    await deliverVoiceOutOfField<ComposerShot>(sid, words, then, ctx.startAsk, {
+    return await deliverVoiceOutOfField<ComposerShot>(sid, words, then, ctx.startAsk, {
       getDraft: (id) => drafts.text(id),
       setDraft: (id, text, pastes) => {
         drafts.edit(id, text, pastes);

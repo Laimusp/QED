@@ -33,6 +33,8 @@ import { useNow } from './Board';
 import { ANALYSIS_HINT } from './Kind';
 import { PastChats } from './PastChats';
 import { WinterWorld } from './Winter';
+import { useLiveChatVoice } from './chat/Voice';
+import { clock as voiceClock } from '../voice/audio';
 import { useWindowWidth } from './useMedia';
 
 /** Empty area of the «Сессии» list (T-304): anywhere in `.sess-rows` except a session row or a group heading. */
@@ -71,6 +73,17 @@ export function SessionList() {
   const pinned = useStore((s) => s.projects.pinned);
   const sessionOrder = useStore((s) => s.sessionOrder);
   const settings = useStore((s) => s.settings);
+  const liveVoice = useLiveChatVoice();
+  const liveVoiceSessionId = liveVoice.phase !== 'idle' ? (liveVoice.source?.sessionId ?? null) : null;
+  const liveVoiceLabel =
+    liveVoice.phase === 'recording'
+      ? 'Идёт запись'
+      : liveVoice.phase === 'starting'
+        ? liveVoice.showStartingLabel
+          ? 'Включаю микрофон…'
+          : 'Микрофон'
+        : '';
+  const liveVoiceClock = liveVoice.phase === 'recording' ? voiceClock(liveVoice.secs) : '';
   const looseNew = settings?.settings.chat_loose === true;
   const chatChoices = useMemo(() => chatAgentChoices(settings, looseNew), [settings, looseNew]);
   const windowWidth = useWindowWidth();
@@ -196,6 +209,7 @@ export function SessionList() {
                   flash={r.id === flash}
                   named={list.named}
                   now={now}
+                  voiceLive={r.id === liveVoiceSessionId ? { label: liveVoiceLabel, clock: liveVoiceClock } : null}
                   hint={hint}
                   grab={canDrag ? (e) => drag.down(e, r, b, idx, canMoveChat) : undefined}
                   step={canDrag ? (dir) => stepRow(r, b, idx, list.blocks, dir, canMoveChat) : undefined}
@@ -236,6 +250,8 @@ interface RowProps {
   flash: boolean;
   named: boolean;
   now: number;
+  /** Active dictation status for this session row (T-422). */
+  voiceLive?: { label: string; clock: string } | null;
   /** drag/keyboard hint appended to the row tooltip */
   hint?: string;
   /** a row that may be reordered (or a chat dragged onto another project): pointer down handler */
@@ -251,7 +267,7 @@ interface RowProps {
  * project first, as a row of «Ждут тебя» — `goToSession`; no ×, it is stopped from its own project). `named` — no
  * project's head over the rows (by state, in one run) and other projects among them: the second line names the project.
  */
-function Row({ r, on, flash, named, now, hint, grab, step, swallowed }: RowProps) {
+function Row({ r, on, flash, named, now, voiceLive, hint, grab, step, swallowed }: RowProps) {
   const s = r.session;
   const own = r.tab !== null;
   // a chat (no task) by the name Claude Code gave it, else by the time it began — as its tab
@@ -293,7 +309,15 @@ function Row({ r, on, flash, named, now, hint, grab, step, swallowed }: RowProps
         )}
         {age && <span className="sess-age">{age}</span>}
       </span>
-      {what && <span className={`sess-what${waits ? ' ask' : ''}`}>{what}</span>}
+      {voiceLive ? (
+        <span className="sess-what live-hint">
+          <i className="kid-dot" aria-hidden="true" />
+          <span>{named ? `${r.project} · ${voiceLive.label}` : voiceLive.label}</span>
+          {voiceLive.clock && <span className="kid-clock">{voiceLive.clock}</span>}
+        </span>
+      ) : (
+        what && <span className={`sess-what${waits ? ' ask' : ''}`}>{what}</span>
+      )}
     </>
   );
   const moveKeys = (e: ReactKeyboardEvent<HTMLElement>): boolean => {

@@ -1,20 +1,43 @@
 /**
- * The voice input of the chat field (T-105, ui/design/voice.md): a microphone at «Отправить»; pressed — the field turns
- * into a bar: × (drop it), the wave of the voice running in from the right, the time, ■ (stop: the words go into the
- * field) and ↑ (stop and send them at once). The server sends the recording to OpenRouter or, by the login of Codex, to
- * ChatGPT (T-169) and gives the words back; a recording that did not go (no network, the service down) is kept for
- * «Повторить» until the next one.
- * The field of a new task (T-120) takes the same microphone, bar and line: its words go into the title, no ↑.
- * The recognition lives outside the field (T-166, T-343, voice/jobs.ts): the chat's field going away (another session's
- * tab, the other view, another project) leaves it going — `keep(words, then)` puts ■ words into the session's draft and
- * sends ↑ words in the background; the bar is back with the field.
+ * The voice input of the chat field (T-105, T-422, ui/design/voice.md): a microphone at «Отправить»; pressed — the
+ * field turns into a bar: × (drop it), the wave of the voice running in from the right, the time, ■ (stop: the words
+ * go into the field) and ↑ (stop and send them at once). The server sends the recording to the configured engine and
+ * gives the words back; a recording that did not go is kept for «Повторить» until the next one.
+ *
+ * The field of a new task (T-120) and provider forms keep local component-bound recording (`useVoice`), no ↑.
+ * Chat dictation (`useChatVoice`, backed by `voice/chatSession.ts`) lives above session/view/project switches: one
+ * microphone keeps recording for the original session while switching chats, tasks, projects, terminals or opening a
+ * phone task card, showing a compact floating recorder (`FloatingChatVoice`) and a real-status notice after stop.
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { VOICE_MAX_SECONDS } from '@shared/api';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
+import { VOICE_MAX_SECONDS, type VoiceChunkLogEvent, type VoiceChunking, type VoiceStatus } from '@shared/api';
+import { goToSession, openRepo, showSession } from '../../actions';
 import { rest } from '../../api';
 import { blockBoardReload } from '../../boardreload';
-import { IcArrowUp, IcClose, IcMic, IcSpinner, IcStop } from '../../icons2';
-import { getState, setSettingsOpen } from '../../store';
+import { drafts } from '../../chat/store';
+import {
+  clearVoiceSendAsk,
+  handleChatVoiceKeep,
+  setVoiceSendAsk,
+  type VoiceAskContext,
+} from '../../chat/voiceSend';
+import { IcArrowUp, IcCheck, IcChevronRight, IcClose, IcMic, IcSpinner, IcStop, IcWarning } from '../../icons2';
+import { PHONE_QUERY, matches } from '../../lib/mobile';
+import { sameRoot } from '../../lib/projects';
+import {
+  addToast,
+  getState,
+  selectTask,
+  sessionsById,
+  setPickerOpen,
+  setSettingsOpen,
+  setStatsOpen,
+  setTabView,
+  subscribe,
+  tabDropped,
+  tasksById,
+  useStore,
+} from '../../store';
 import {
   WAVE_TICK_MS,
   clock,
@@ -26,12 +49,30 @@ import {
   waveSlotValue,
   type WaveState,
 } from '../../voice/audio';
-import { createVoiceJobs, type WholeTarget, type ChunkedHandle, type OnWords, type VoiceChunkProgress, type VoiceProblem, type VoiceThen } from '../../voice/jobs';
+import {
+  CHAT_STARTING_DELAY_MS,
+  chatVoiceKey,
+  createChatVoice,
+  voiceSourceTitle,
+  type ChatVoiceSnapshot,
+  type ChatVoiceSource,
+} from '../../voice/chatSession';
+import { isVoiceHotkeyCapturing } from '../../voice/hotkey';
+import {
+  createVoiceJobs,
+  type ChunkedHandle,
+  type OnWords,
+  type VoiceChunkProgress,
+  type VoiceProblem,
+  type VoiceThen,
+  type WholeTarget,
+} from '../../voice/jobs';
 import { startRecording, toWav, type Recording } from '../../voice/recorder';
 import { fetchFreshVoiceStatus, freshVoiceStatus, notReadyWords, voiceReady, voiceStatus, warmVoice } from '../../voice/settings';
-import type { VoiceChunkLogEvent, VoiceChunking, VoiceStatus } from '@shared/api';
+import { toBase64 } from '../Shots';
 
 export type { VoiceProblem, VoiceThen } from '../../voice/jobs';
+export type { ChatVoiceSnapshot, ChatVoiceSource } from '../../voice/chatSession';
 
 /** Decides which chunking diagnostic events are forwarded to `POST /api/voice/chunk-event` without duplicating server-logged outcomes (T-388, T-411). */
 export function shouldForwardVoiceChunkEvent(ev: VoiceChunkLogEvent): boolean {
@@ -67,39 +108,9 @@ const jobs = createVoiceJobs({
     void rest.saveVoiceArchive(audio, baseId, target, chunks).catch(() => undefined);
   },
 });
-blockBoardReload(jobs.blocksReload);
 
-type Local = { kind: 'idle' } | { kind: 'starting' } | { kind: 'recording'; rec: Recording; whole: WholeTarget; chunkHandle?: ChunkedHandle; offPcm?: () => void };
-type Phase = Exclude<Local, { kind: 'recording' }> | { kind: 'recording'; rec: Recording } | { kind: 'busy'; then: VoiceThen };
-
-/** Which field records. */
-export interface VoiceField {
-  /** the same key after the field comes back (the chat of a session: `chat:<id>`) finds its recognition going */
-  key: string;
-  /** Enables optional server-confirmed chunked dictation across ready engines (chat composer only; T-359, T-413). */
-  chunked?: boolean;
-  /** Called synchronously when stopping (■ or ↑) so callers can snapshot question/plan context at press time. */
-  onStop?: (then: VoiceThen) => void;
-  /**
-   * Where the words go when the field is away: for the chat — into its draft (■) or sent to its session (↑). None — the
-   * field going away drops its recording and its recognition (a new task's title, a form: their text goes with them).
-   */
-  keep?: OnWords;
-}
-
-export interface VoiceInput {
-  phase: Phase;
-  /** seconds of the recording, ticking while it goes */
-  secs: number;
-  problem: VoiceProblem | null;
-  chunked: VoiceChunkProgress | null;
-  start: () => void;
-  stop: (then: VoiceThen) => void;
-  cancel: () => void;
-  retry: () => void;
-  retryWhole: () => void;
-  dismiss: () => void;
-}
+/** Non-chat microphone cancellers so starting a chat recording never leaves two microphones open simultaneously. */
+const otherMicCancels = new Set<() => void>();
 
 /** Confirms server-verified chunked dictation for the pinned engine and AudioWorklet stream (T-359, T-413). */
 export function canAttachChunking(
@@ -121,7 +132,322 @@ export function canAttachChunking(
   );
 }
 
-/** The microphone's state machine; `onWords` gets the words of each recording that went while the field is on screen. */
+/** Single shared chat dictation controller surviving session, view and project switches (T-422). */
+export const chatVoice = createChatVoice({
+  jobs,
+  startRecording,
+  getVoiceStatus: () => getState().voice,
+  voiceReady,
+  notReadyWords,
+  voiceStatus,
+  freshVoiceStatus,
+  fetchFreshVoiceStatus,
+  warmVoice,
+  canAttachChunking,
+  beforeStart: () => {
+    for (const cancel of [...otherMicCancels]) cancel();
+  },
+  onStop: (sessionId, then, ask) => {
+    if (then === 'send') setVoiceSendAsk(sessionId, ask);
+    else clearVoiceSendAsk(sessionId);
+  },
+  deliverAway: (source, words, then) =>
+    handleChatVoiceKeep(source.sessionId, words, then, {
+      startAsk: source.startAsk,
+      startLabel: source.label,
+      toBase64,
+    }),
+  toast: (level, message) => addToast(level, message),
+});
+
+blockBoardReload(() => jobs.blocksReload() || chatVoice.blocksReload());
+subscribe(() => chatVoice.syncStore(getState()));
+drafts.onForget((sessionId) => chatVoice.onSessionClosed(sessionId));
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => chatVoice.cancel());
+}
+
+/** Coordinates returning from/to a live child subagent layer inside ChatView when jumping via `.kid-jump`. */
+export type VoiceLayerJump = { kind: 'open'; childSessionId: string } | { kind: 'close-all' };
+const layerJumpListeners = new Map<string, Set<(cmd: VoiceLayerJump) => void>>();
+const pendingLayerJumps = new Map<string, VoiceLayerJump>();
+
+function dispatchLayerJump(parentSessionId: string, cmd: VoiceLayerJump): void {
+  const listeners = layerJumpListeners.get(parentSessionId);
+  if (listeners && listeners.size > 0) {
+    pendingLayerJumps.delete(parentSessionId);
+    for (const fn of [...listeners]) fn(cmd);
+    return;
+  }
+  pendingLayerJumps.set(parentSessionId, cmd);
+}
+
+export function subscribeVoiceLayerJump(sessionId: string, fn: (cmd: VoiceLayerJump) => void): () => void {
+  let set = layerJumpListeners.get(sessionId);
+  if (!set) layerJumpListeners.set(sessionId, (set = new Set()));
+  set.add(fn);
+  const pending = pendingLayerJumps.get(sessionId);
+  if (pending) {
+    pendingLayerJumps.delete(sessionId);
+    fn(pending);
+  }
+  return () => {
+    set.delete(fn);
+    if (!set.size && layerJumpListeners.get(sessionId) === set) layerJumpListeners.delete(sessionId);
+  };
+}
+
+/** Navigates back to the source chat/project/subagent of a live chat recording or away-notice (T-422). */
+export async function jumpToVoiceSource(source: ChatVoiceSource): Promise<boolean> {
+  const s = getState();
+  const select = !matches(PHONE_QUERY) && s.view === 'sessions';
+  const targetId = source.parentSessionId ?? source.sessionId;
+  if (s.pickerOpen) setPickerOpen(false);
+  if (s.statsOpen) setStatsOpen(false);
+  setTabView(targetId, 'chat');
+
+  const finishOpen = () => {
+    setTabView(targetId, 'chat');
+    if (source.parentSessionId) dispatchLayerJump(source.parentSessionId, { kind: 'open', childSessionId: source.sessionId });
+    else dispatchLayerJump(targetId, { kind: 'close-all' });
+    chatVoice.markSessionViewed(source.sessionId);
+  };
+
+  const here = sessionsById(s.sessions).get(targetId);
+  if (here && !tabDropped(here)) {
+    if (select) {
+      if (here.task && tasksById(s.tasks).has(here.task)) selectTask(here.task);
+      else selectTask(null);
+    }
+    showSession(targetId, true);
+    finishOpen();
+    return true;
+  }
+
+  if (s.away.some((a) => a.session_id === targetId)) {
+    if (await goToSession(targetId, select)) {
+      finishOpen();
+      return true;
+    }
+    return false;
+  }
+
+  // Fallback for an idle-asleep session in another project (kept in projectDocks, not listed in `away`).
+  if (source.repoRoot && !sameRoot(s.repo?.root, source.repoRoot)) {
+    if ((await openRepo(source.repoRoot)) === 'ok') {
+      const after = getState();
+      const found = sessionsById(after.sessions).get(targetId);
+      if (found && !tabDropped(found)) {
+        if (select) {
+          if (found.task && tasksById(after.tasks).has(found.task)) selectTask(found.task);
+          else selectTask(null);
+        }
+        showSession(targetId, true);
+        finishOpen();
+        return true;
+      }
+    }
+  }
+
+  addToast('info', 'Эта сессия уже закрыта.');
+  chatVoice.onSessionClosed(source.sessionId);
+  return false;
+}
+
+/** Subscribes a component to the single shared chat dictation snapshot. */
+export function useLiveChatVoice(): ChatVoiceSnapshot {
+  return useSyncExternalStore(chatVoice.subscribe, chatVoice.getSnapshot, chatVoice.getSnapshot);
+}
+
+/** Global Escape listener while any chat dictation is actively capturing (`starting` / `recording`). */
+export function useChatVoiceEscape(): void {
+  const snap = useLiveChatVoice();
+  const active = snap.phase !== 'idle';
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (isVoiceHotkeyCapturing()) return;
+      if (document.querySelector('dialog[open]')) return;
+      if (getState().pickerOpen) return;
+      if (document.querySelector('.menu:not(.chat-layer)')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      chatVoice.cancel();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [active]);
+}
+
+type Local = { kind: 'idle' } | { kind: 'starting' } | { kind: 'recording'; rec: Recording; whole: WholeTarget; chunkHandle?: ChunkedHandle; offPcm?: () => void };
+type Phase = Exclude<Local, { kind: 'recording' }> | { kind: 'recording'; rec: Recording } | { kind: 'busy'; then: VoiceThen };
+
+/** Which field records (non-chat fields: new task input, new task sheet, provider form). */
+export interface VoiceField {
+  key: string;
+  chunked?: boolean;
+  onStop?: (then: VoiceThen) => void;
+  keep?: OnWords;
+}
+
+export interface VoiceInput {
+  phase: Phase;
+  /** seconds of the recording, ticking while it goes */
+  secs: number;
+  problem: VoiceProblem | null;
+  chunked: VoiceChunkProgress | null;
+  /** Optional shared continuous wave state (chat dictation across session switches). */
+  wave?: WaveState;
+  onStepWave?: (nowMs: number, maxSlots: number) => void;
+  /** Optional pre-computed starting label flag so remounting mid-start never restarts the 150 ms delay. */
+  showStartingLabel?: boolean;
+  start: () => void;
+  stop: (then: VoiceThen) => void;
+  cancel: () => void;
+  retry: () => void;
+  retryWhole: () => void;
+  dismiss: () => void;
+}
+
+export interface ChatVoiceHookOptions {
+  sessionId: string;
+  repoRoot: string | null;
+  parentSessionId: string | null;
+  label: string;
+  startAsk: VoiceAskContext | null;
+  currentAskRef: RefObject<VoiceAskContext | null>;
+  onWords: OnWords;
+}
+
+export interface ChatVoiceHookResult {
+  voice: VoiceInput;
+  /** Another chat session currently holds the microphone (`starting` or `recording`). */
+  liveElsewhere: boolean;
+  liveSource: ChatVoiceSource | null;
+  livePhase: 'idle' | 'starting' | 'recording';
+  jumpToLive: () => void;
+  stopLive: (then: VoiceThen) => void;
+  cancelLive: () => void;
+}
+
+/** Chat composer hook wired to the shared `chatVoice` resource so switching chats/projects never drops dictation (T-422). */
+export function useChatVoice(opts: ChatVoiceHookOptions): ChatVoiceHookResult {
+  const { sessionId, repoRoot, parentSessionId, label, startAsk, currentAskRef, onWords } = opts;
+  const key = chatVoiceKey(sessionId);
+  const snap = useLiveChatVoice();
+  const slot = useSyncExternalStore(
+    useCallback((fn: () => void) => jobs.subscribe(key, fn), [key]),
+    () => jobs.slot(key),
+    () => jobs.slot(key),
+  );
+  const wordsRef = useRef(onWords);
+  wordsRef.current = onWords;
+  const metaRef = useRef({ sessionId, repoRoot, parentSessionId, label });
+  metaRef.current = { sessionId, repoRoot, parentSessionId, label };
+
+  useEffect(() => jobs.attach(key, (w, then) => wordsRef.current(w, then)), [key]);
+  useEffect(() => {
+    chatVoice.updateSourceAsk(sessionId, startAsk);
+  }, [sessionId, startAsk]);
+
+  const isMine = snap.phase !== 'idle' && snap.source?.sessionId === sessionId;
+  const liveElsewhere = snap.phase !== 'idle' && snap.source !== null && snap.source.sessionId !== sessionId;
+
+  const phase = useMemo<Phase>(() => {
+    if (isMine && snap.phase === 'recording' && snap.rec) return { kind: 'recording', rec: snap.rec };
+    if (isMine && snap.phase === 'starting') return { kind: 'starting' };
+    if (slot.busy) return { kind: 'busy', then: slot.busy };
+    return { kind: 'idle' };
+  }, [isMine, snap.phase, snap.rec, slot.busy]);
+
+  // Esc while inline VoiceBar shows «Распознаю…» cancels this session's transcription (live capture Esc is handled globally).
+  const busyHere = phase.kind === 'busy';
+  useEffect(() => {
+    if (!busyHere) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      e.stopPropagation();
+      chatVoice.cancel(sessionId);
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, [busyHere, sessionId]);
+
+  const buildSource = (): ChatVoiceSource => ({
+    sessionId: metaRef.current.sessionId,
+    repoRoot: metaRef.current.repoRoot,
+    parentSessionId: metaRef.current.parentSessionId,
+    label: metaRef.current.label,
+    startAsk: currentAskRef.current,
+  });
+
+  const start = () => {
+    const cur = chatVoice.getSnapshot();
+    if (cur.phase !== 'idle' && cur.source && cur.source.sessionId !== sessionId) {
+      void jumpToVoiceSource(cur.source);
+      return;
+    }
+    chatVoice.start(buildSource());
+  };
+
+  const stop = (then: VoiceThen) => {
+    const cur = chatVoice.getSnapshot();
+    if (cur.phase === 'recording' && cur.source?.sessionId === sessionId) {
+      chatVoice.stop(then, { ask: currentAskRef.current });
+    }
+  };
+
+  const cancel = () => {
+    chatVoice.cancel(sessionId);
+  };
+
+  const retry = () => {
+    chatVoice.retry(buildSource(), 'retry');
+  };
+
+  const retryWhole = () => {
+    chatVoice.retry(buildSource(), 'whole');
+  };
+
+  const dismiss = () => {
+    jobs.clear(key);
+    if (chatVoice.getSnapshot().notice?.source.sessionId === sessionId) chatVoice.clearNotice();
+  };
+
+  const voice: VoiceInput = {
+    phase,
+    secs: isMine ? snap.secs : 0,
+    problem: slot.problem,
+    chunked: slot.chunked ?? null,
+    wave: snap.wave,
+    onStepWave: chatVoice.stepLiveWave,
+    showStartingLabel: isMine ? snap.showStartingLabel : false,
+    start,
+    stop,
+    cancel,
+    retry,
+    retryWhole,
+    dismiss,
+  };
+
+  return {
+    voice,
+    liveElsewhere,
+    liveSource: snap.source,
+    livePhase: snap.phase,
+    jumpToLive: () => {
+      const s = chatVoice.getSnapshot().source;
+      if (s) void jumpToVoiceSource(s);
+    },
+    stopLive: (then) => chatVoice.stop(then),
+    cancelLive: () => chatVoice.cancel(),
+  };
+}
+
+/** The microphone's state machine for non-chat fields (`TaskInput`, `NewTask`, `ProvidersSettings`). */
 export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
   const { key } = field;
   const [local, setLocal] = useState<Local>({ kind: 'idle' });
@@ -132,9 +458,7 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
     () => jobs.slot(key),
   );
   const now = useRef<Local>(local);
-  /** bumped by every start and cancel: a microphone that opens for an older one is closed at once */
   const run = useRef(0);
-  /** aborts an in-flight microphone startup (getUserMedia, ctx.resume, first-sample wait) on cancel or unmount */
   const opening = useRef<AbortController | null>(null);
   const words = useRef(onWords);
   words.current = onWords;
@@ -147,10 +471,29 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
     setLocal(p);
   };
 
-  // the words of this key come here while the field is on screen
   useEffect(() => jobs.attach(key, (w, then) => words.current(w, then)), [key]);
-  // the field goes: a recording stops and is recognized into the draft (the microphone never stays on without its bar),
-  // a recognition goes on; a field without a draft takes both with it
+
+  const cancel = useCallback(() => {
+    run.current++;
+    opening.current?.abort();
+    opening.current = null;
+    const p = now.current;
+    if (p.kind === 'recording') {
+      p.offPcm?.();
+      p.rec.cancel();
+    }
+    go({ kind: 'idle' });
+    jobs.cancel(key);
+  }, [key]);
+
+  useEffect(() => {
+    if (local.kind === 'idle') return;
+    otherMicCancels.add(cancel);
+    return () => {
+      otherMicCancels.delete(cancel);
+    };
+  }, [local.kind, cancel]);
+
   useEffect(
     () => () => {
       run.current++;
@@ -167,7 +510,6 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
           p.rec.cancel();
         }
       }
-      // Reset local phase so `<Activity mode="hidden">` → `'visible'` never resumes with a stopped recorder handle
       if (p.kind !== 'idle') go({ kind: 'idle' });
       if (!k) jobs.forget(key);
     },
@@ -178,15 +520,14 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
 
   const start = () => {
     if (now.current.kind !== 'idle' || jobs.slot(key).busy) return;
+    // Never keep two microphones open: save any active chat dictation into its draft first.
+    chatVoice.yieldToOtherMic();
     jobs.clear(key);
-    // the board knows there is no key: say so before asking for the microphone; the login of Codex may have come since
-    // the board read it (made in «Второе мнение»), so that one is read again below
     const known = getState().voice;
     if (known && !voiceReady(known) && known.engine !== 'codex') {
       notSet(known);
       return;
     }
-    // Never infer the recipient from a later status response, even if it beats getUserMedia.
     if (!known?.voice_target) {
       void fetchFreshVoiceStatus();
       jobs.fail(key, { text: 'Не удалось подтвердить способ распознавания → обнови QED и повтори', retry: false, settings: true });
@@ -198,11 +539,19 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
     opening.current = ac;
     go({ kind: 'starting' });
     setSecs(0);
-    // the recording starts within the press (a phone lets the sound play only then); the key is asked meanwhile
-    const rec = startRecording({ signal: ac.signal });
+    const rec = startRecording({
+      signal: ac.signal,
+      onEnded: () => {
+        if (run.current !== mine || now.current.kind !== 'recording') return;
+        const p = now.current;
+        if (p.rec.seconds() >= 0.25) stop('field');
+        else {
+          cancel();
+          jobs.fail(key, { text: 'Микрофон отключился → проверь подключение и повтори', retry: false, settings: false });
+        }
+      },
+    });
     rec.catch(() => {});
-    // Chat composer fetches fresh server status to confirm optional chunked dictation without delaying the mic.
-    // Only Codex warms the remote ChatGPT socket; local stays strictly offline.
     const wantChunkConfirm = !!field.chunked;
     const confirmedPromise = wantChunkConfirm ? fetchFreshVoiceStatus(known.engine === 'codex') : null;
     if (!wantChunkConfirm && known.engine === 'codex') warmVoice();
@@ -237,7 +586,6 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
       }
     };
 
-    // Accept the open recorder immediately so Esc/×/unmount/max-duration timer never wait on a hanging status request.
     void (async () => {
       let r: Recording;
       try {
@@ -256,7 +604,6 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
       }
       setSecs(0);
       go({ kind: 'recording', rec: r, whole });
-      // Attach chunking if the server confirmation resolved before the microphone finished opening.
       tryAttachChunking();
     })();
 
@@ -287,7 +634,6 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
         return;
       }
       confirmed = confirmedStatus;
-      // Attach chunking if the microphone finished opening before the server confirmation resolved.
       tryAttachChunking();
     })();
   };
@@ -303,19 +649,6 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
     else jobs.begin(key, p.rec.stop(), then, keep.current, p.whole);
   };
 
-  const cancel = () => {
-    run.current++;
-    opening.current?.abort();
-    opening.current = null;
-    const p = now.current;
-    if (p.kind === 'recording') {
-      p.offPcm?.();
-      p.rec.cancel();
-    }
-    go({ kind: 'idle' });
-    jobs.cancel(key);
-  };
-
   const retry = () => {
     if (now.current.kind !== 'idle') return;
     jobs.retry(key, keep.current);
@@ -328,7 +661,6 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
 
   const phase = useMemo<Phase>(() => (local.kind === 'idle' && slot.busy ? { kind: 'busy', then: slot.busy } : local), [local, slot.busy]);
 
-  // the time, and the end at VOICE_MAX_SECONDS: the words go into the field
   useEffect(() => {
     if (phase.kind !== 'recording') return;
     const rec = phase.rec;
@@ -340,7 +672,6 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
     return () => clearInterval(t);
   }, [phase]);
 
-  // Esc drops the recording (and does not reach the chat, where it would stop Claude)
   const active = phase.kind !== 'idle';
   useEffect(() => {
     if (!active) return;
@@ -352,7 +683,7 @@ export function useVoice(field: VoiceField, onWords: OnWords): VoiceInput {
     };
     document.addEventListener('keydown', onKey, true);
     return () => document.removeEventListener('keydown', onKey, true);
-  }, [active]);
+  }, [active, cancel]);
 
   return { phase, secs, problem: slot.problem, chunked: slot.chunked ?? null, start, stop, cancel, retry, retryWhole, dismiss: () => jobs.clear(key) };
 }
@@ -363,11 +694,25 @@ const GAP = 3;
 
 /**
  * The wave: the newest bar at the right, older ones move left; the room not reached yet is a row of dots. Drawn on a
- * canvas in its CSS `color`; frozen and dimmed once the recording stops (OpenRouter listens).
+ * canvas in its CSS `color`; frozen and dimmed once the recording stops. When `sharedWave` is passed (chat dictation),
+ * history survives switching between the inline bar and the floating recorder without resetting.
  */
-function Wave({ level, live }: { level: (() => number) | null; live: boolean }) {
+function Wave({
+  level,
+  live,
+  sharedWave,
+  onStep,
+}: {
+  level: (() => number) | null;
+  live: boolean;
+  sharedWave?: WaveState;
+  onStep?: (nowMs: number, maxSlots: number) => void;
+}) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const wave = useRef<WaveState>(createWaveState());
+  const localWave = useRef<WaveState>(createWaveState());
+  const wave = sharedWave ?? localWave.current;
+  const ownsState = !sharedWave;
+
   useEffect(() => {
     const cv = ref.current;
     const g = cv?.getContext('2d');
@@ -375,7 +720,7 @@ function Wave({ level, live }: { level: (() => number) | null; live: boolean }) 
     const color = getComputedStyle(cv).color;
     let raf = 0;
     let lastSlots = 0;
-    if (live) resetWave(wave.current);
+    if (live && ownsState) resetWave(wave);
     const draw = (t: number) => {
       const w = cv.clientWidth;
       const h = cv.clientHeight;
@@ -386,14 +731,15 @@ function Wave({ level, live }: { level: (() => number) | null; live: boolean }) 
       }
       const n = Math.max(0, Math.floor((w + GAP) / (BAR + GAP)));
       lastSlots = n;
-      if (live && level) {
-        stepWave(wave.current, t, level(), n, WAVE_TICK_MS);
+      if (live) {
+        if (onStep) onStep(t, Math.max(n, 64));
+        else if (level) stepWave(wave, t, level(), n, WAVE_TICK_MS);
       }
       g.setTransform(dpr, 0, 0, dpr, 0, 0);
       g.clearRect(0, 0, w, h);
       g.fillStyle = color;
       for (let i = 0; i < n; i++) {
-        const v = waveSlotValue(wave.current, i, n);
+        const v = waveSlotValue(wave, i, n);
         const x = w - (n - i) * (BAR + GAP) + GAP;
         if (v === undefined) {
           g.globalAlpha = 0.3;
@@ -412,14 +758,14 @@ function Wave({ level, live }: { level: (() => number) | null; live: boolean }) 
     draw(performance.now());
     return () => {
       cancelAnimationFrame(raf);
-      if (live) freezeWave(wave.current, lastSlots);
+      if (live && ownsState) freezeWave(wave, lastSlots);
     };
-  }, [live, level]);
+  }, [live, level, wave, ownsState, onStep]);
   return <canvas ref={ref} className="vb-wave" aria-hidden />;
 }
 
 /** Delay before showing «Включаю микрофон…» while starting, preventing a text flash on fast (<150 ms) mic starts. */
-export const STARTING_LABEL_DELAY_MS = 150;
+export const STARTING_LABEL_DELAY_MS = CHAT_STARTING_DELAY_MS;
 
 export function voiceBarLabel(
   phase: VoiceInput['phase'],
@@ -435,6 +781,19 @@ export function voiceBarLabel(
     return `по частям · ${clock(secs)}`;
   }
   return clock(secs);
+}
+
+export function chunkedTooltip(chunked: VoiceChunkProgress | null): string | undefined {
+  if (!chunked) return undefined;
+  if (chunked.stoppedEarly) return 'Ранняя отправка остановлена — остаток сохраняется до остановки записи';
+  if (chunked.local) {
+    return chunked.sent > 0
+      ? 'Части распознаются на ПК с QED во время записи без отправки в облако'
+      : 'Режим по частям включён: части начнут распознаваться на ПК с QED после интервала или паузы';
+  }
+  return chunked.sent > 0
+    ? 'Звук уходит на распознавание во время записи. Отмена не вернёт переданные части'
+    : 'Режим по частям включён: звук начнёт уходить после интервала или паузы. Отмена не вернёт переданные части';
 }
 
 export interface MicPointerEventLike {
@@ -479,8 +838,6 @@ export function createMicPressController(
     const onEnd = () => {
       detachWin?.();
       detachWin = null;
-      // Clear in a macrotask so a paired click fired right after pointerup is still suppressed, while a release
-      // outside the button (no click event) does not swallow a later keyboard, touch, or mouse click.
       clearTimer = setTimeout(() => {
         clearTimer = null;
         skipClick = false;
@@ -527,7 +884,7 @@ export function createMicPressController(
 }
 
 /**
- * The bar in place of the field while recording or OpenRouter listens. `touch` — no focus moves (a phone's keyboard);
+ * The bar in place of the field while recording or recognizing. `touch` — no focus moves (a phone's keyboard);
  * `send` — ↑ (stop and send at once), the chat's; the field of a new task has ■ alone.
  */
 export function VoiceBar({ v, touch, send = true, hotkey = null, className = '' }: { v: VoiceInput; touch: boolean; send?: boolean; hotkey?: string | null; className?: string }) {
@@ -535,17 +892,20 @@ export function VoiceBar({ v, touch, send = true, hotkey = null, className = '' 
   const busy = phase.kind === 'busy';
   const starting = phase.kind === 'starting';
   const recording = phase.kind === 'recording';
-  const [showStartingLabel, setShowStartingLabel] = useState(false);
+  const [localStartingLabel, setLocalStartingLabel] = useState(false);
   const stopBtn = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
+    if (v.showStartingLabel !== undefined) return;
     if (!starting) {
-      setShowStartingLabel(false);
+      setLocalStartingLabel(false);
       return;
     }
-    const timer = setTimeout(() => setShowStartingLabel(true), STARTING_LABEL_DELAY_MS);
+    const timer = setTimeout(() => setLocalStartingLabel(true), STARTING_LABEL_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [starting]);
+  }, [starting, v.showStartingLabel]);
+
+  const showStartingLabel = v.showStartingLabel ?? localStartingLabel;
 
   // a computer: Enter or Space on ■ ends the recording into the field
   useLayoutEffect(() => {
@@ -556,24 +916,8 @@ export function VoiceBar({ v, touch, send = true, hotkey = null, className = '' 
       <button type="button" className="cmp-btn vb-x" title="Отменить запись (Esc)" aria-label="Отменить запись" onClick={v.cancel}>
         <IcClose size={16} />
       </button>
-      <Wave level={recording ? phase.rec.level : null} live={recording} />
-      <span
-        className="vb-time"
-        aria-live="polite"
-        title={
-          recording && v.chunked
-            ? v.chunked.stoppedEarly
-              ? 'Ранняя отправка остановлена — остаток сохраняется до остановки записи'
-              : v.chunked.local
-                ? v.chunked.sent > 0
-                  ? 'Части распознаются на ПК с QED во время записи без отправки в облако'
-                  : 'Режим по частям включён: части начнут распознаваться на ПК с QED после интервала или паузы'
-                : v.chunked.sent > 0
-                  ? 'Звук уходит на распознавание во время записи. Отмена не вернёт переданные части'
-                  : 'Режим по частям включён: звук начнёт уходить после интервала или паузы. Отмена не вернёт переданные части'
-            : undefined
-        }
-      >
+      <Wave level={recording ? phase.rec.level : null} live={recording} sharedWave={v.wave} onStep={v.onStepWave} />
+      <span className="vb-time" aria-live="polite" title={recording ? chunkedTooltip(v.chunked) : undefined}>
         {voiceBarLabel(phase, v.secs, v.chunked, showStartingLabel)}
       </span>
       <button
@@ -605,20 +949,214 @@ export function VoiceBar({ v, touch, send = true, hotkey = null, className = '' 
   );
 }
 
-/** The microphone at «Отправить»: an icon only, no frame and no fill (the person asked for it so). */
-export function MicButton({ onStart, disabled = false, hotkey = null, className = '' }: { onStart: () => void; disabled?: boolean; hotkey?: string | null; className?: string }) {
+/**
+ * Compact floating recorder (`.kid-live`) and post-stop status notice (`.kid-note`) shown when the user leaves the
+ * dictating chat for another chat, project, task card, terminal or board (T-422, approved v3).
+ */
+export function FloatingChatVoice({
+  currentSessionId = null,
+  onReserve,
+  className = '',
+}: {
+  /** Session id of the currently visible chat composer (hidden when matching source; null for non-chat hosts). */
+  currentSessionId?: string | null;
+  /** Reports reserved vertical pixels (`height + 12`) to the host chat so the feed never hides behind the overlay. */
+  onReserve?: (px: number) => void;
+  className?: string;
+}) {
+  const snap = useLiveChatVoice();
+  const boxRef = useRef<HTMLDivElement>(null);
+  const reserveRef = useRef(onReserve);
+  reserveRef.current = onReserve;
+
+  const activeSource = snap.phase !== 'idle' ? snap.source : null;
+  const showLive = activeSource !== null && activeSource.sessionId !== currentSessionId;
+  const activeNotice = !showLive && snap.phase === 'idle' ? snap.notice : null;
+  const showNotice = activeNotice !== null && activeNotice.source.sessionId !== currentSessionId;
+  const shownSource = showLive ? activeSource : showNotice ? activeNotice.source : null;
+
+  const title = useStore((s) => (shownSource ? voiceSourceTitle(s, shownSource) : ''));
+
+  useLayoutEffect(() => {
+    const cb = reserveRef.current;
+    if (!cb) return;
+    if (!showLive && !showNotice) {
+      cb(0);
+      return;
+    }
+    const el = boxRef.current;
+    if (!el) {
+      cb(0);
+      return;
+    }
+    const update = () => {
+      const h = el.offsetHeight;
+      cb(h > 0 ? h + 12 : 0);
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return () => cb(0);
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      cb(0);
+    };
+  }, [showLive, showNotice, activeNotice?.id]);
+
+  if (showLive && activeSource) {
+    const recording = snap.phase === 'recording';
+    const topLabel = recording ? 'Идёт запись' : snap.showStartingLabel ? 'Включаю…' : 'Микрофон';
+    const onJump = () => void jumpToVoiceSource(activeSource);
+    return (
+      <aside
+        ref={boxRef}
+        className={`kid-live${className ? ` ${className}` : ''}`}
+        aria-label={`Запись в ${title}`}
+      >
+        <div className="kid-top" onClick={onJump}>
+          <span className="kid-label" title={recording ? chunkedTooltip(snap.chunked) : undefined}>
+            <i className="kid-dot" aria-hidden="true" />
+            {topLabel}
+          </span>
+          <button
+            type="button"
+            className="kid-jump"
+            aria-label={`Перейти в ${title}`}
+            title={`Перейти в ${title}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onJump();
+            }}
+          >
+            <span>{title}</span>
+            <IcChevronRight size={16} />
+          </button>
+        </div>
+        <div className="cmp-voice" role="group" aria-label="Голосовой ввод">
+          <button
+            type="button"
+            className="cmp-btn vb-x"
+            title="Отменить запись (Esc)"
+            aria-label="Отменить запись"
+            onClick={() => chatVoice.cancel()}
+          >
+            <IcClose size={16} />
+          </button>
+          <Wave
+            level={recording && snap.rec ? snap.rec.level : null}
+            live={recording}
+            sharedWave={snap.wave}
+            onStep={chatVoice.stepLiveWave}
+          />
+          <span className="vb-time">{clock(snap.secs)}</span>
+          <button
+            type="button"
+            className="cmp-btn vb-stop"
+            title={`Остановить — слова встанут в черновик «${title}»`}
+            aria-label={`Остановить и оставить в черновике ${title}`}
+            aria-disabled={!recording}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => chatVoice.stop('field')}
+          >
+            <IcStop size={16} />
+          </button>
+          <button
+            type="button"
+            className="cmp-btn send ready"
+            title={`Остановить и отправить в ${title}`}
+            aria-label={`Остановить и отправить в ${title}`}
+            aria-disabled={!recording}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => chatVoice.stop('send')}
+          >
+            <IcArrowUp size={16} />
+          </button>
+        </div>
+      </aside>
+    );
+  }
+
+  if (showNotice && activeNotice) {
+    const onJump = () => void jumpToVoiceSource(activeNotice.source);
+    const icon =
+      activeNotice.tone === 'busy' ? (
+        <IcSpinner size={18} className="spin" />
+      ) : activeNotice.tone === 'ok' ? (
+        <IcCheck size={18} />
+      ) : (
+        <IcWarning size={18} />
+      );
+    return (
+      <div
+        ref={boxRef}
+        className={`kid-note${activeNotice.tone !== 'ok' ? ` is-${activeNotice.tone}` : ''}${className ? ` ${className}` : ''}`}
+        role="status"
+        aria-live="polite"
+        title={activeNotice.detail}
+      >
+        {icon}
+        <span>{activeNotice.text}</span>
+        <button
+          type="button"
+          className="kid-jump"
+          aria-label={`Перейти в ${title}`}
+          title={`Перейти в ${title}`}
+          onClick={onJump}
+        >
+          <span>{title}</span>
+          <IcChevronRight size={16} />
+        </button>
+      </div>
+    );
+  }
+
+  return null;
+}
+
+/** The microphone at «Отправить»: an icon only, no frame and no fill; red dot when another chat is recording. */
+export function MicButton({
+  onStart,
+  disabled = false,
+  hotkey = null,
+  busy = false,
+  title,
+  ariaLabel,
+  className = '',
+}: {
+  onStart: () => void;
+  disabled?: boolean;
+  hotkey?: string | null;
+  busy?: boolean;
+  title?: string;
+  ariaLabel?: string;
+  className?: string;
+}) {
   const press = useRef<MicPressController | null>(null);
   if (!press.current) press.current = createMicPressController();
   useEffect(() => () => press.current?.dispose(), []);
+  const tip = title ?? (hotkey ? `Сказать голосом (${hotkey})` : 'Сказать голосом');
+  const label = ariaLabel ?? 'Голосовой ввод';
   return (
     <button
       type="button"
-      className={`cmp-btn mic${className ? ` ${className}` : ''}`}
-      title={hotkey ? `Сказать голосом (${hotkey})` : 'Сказать голосом'}
-      aria-label="Голосовой ввод"
+      className={`cmp-btn mic${busy ? ' kid-mic-busy' : ''}${className ? ` ${className}` : ''}`}
+      title={tip}
+      aria-label={label}
       disabled={disabled}
-      onPointerDown={(e) => press.current?.onPointerDown(e, disabled, onStart)}
-      onClick={(e) => press.current?.onClick(e, disabled, onStart)}
+      onPointerDown={(e) => {
+        if (busy) {
+          e.preventDefault();
+          return;
+        }
+        press.current?.onPointerDown(e, disabled, onStart);
+      }}
+      onClick={(e) => {
+        if (busy) {
+          if (!disabled) onStart();
+          return;
+        }
+        press.current?.onClick(e, disabled, onStart);
+      }}
     >
       <IcMic size={18} />
     </button>

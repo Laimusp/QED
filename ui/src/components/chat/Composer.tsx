@@ -38,12 +38,10 @@ import {
   getLastSent,
   getShotDrafts,
   getVoiceSendAsk,
-  handleChatVoiceKeep,
   mergePutBackText,
   notifyComposerDraft,
   setLastSent,
   setShotDrafts,
-  setVoiceSendAsk,
   subscribeComposerDraft,
   type VoiceAskContext,
 } from '../../chat/voiceSend';
@@ -72,8 +70,9 @@ import { chosen, matchCommands, slashQuery } from './slash';
 import { SlashList, useSlashCommands } from './SlashList';
 import { StyleSwitch } from './StyleSwitch';
 import { useNow } from './useNow';
-import { MicButton, VoiceBar, VoiceWhy, useVoice } from './Voice';
+import { MicButton, VoiceBar, VoiceWhy, useChatVoice } from './Voice';
 import { joinWords } from '../../voice/audio';
+import { voiceSourceTitle } from '../../voice/chatSession';
 import { chatVoiceHotkeyAction, isExternalEditableTarget, isVoiceHotkeyCapturing } from '../../voice/hotkey';
 import { loadVoice } from '../../voice/settings';
 
@@ -782,6 +781,8 @@ export function Composer({
     if (!touch) field.current?.focus();
   };
   const startLabel = useStore((s) => sessionLabelFromState(s, sid));
+  const repoRoot = useStore((s) => (model.session.loose ? null : (s.repo?.root ?? null)));
+  const parentSessionId = model.session.parent_session ?? null;
   const startAsk: VoiceAskContext | null = pending
     ? pending.kind === 'plan'
       ? { kind: 'plan', ask: pending.ask }
@@ -789,60 +790,60 @@ export function Composer({
     : null;
   const currentAskRef = useRef<VoiceAskContext | null>(startAsk);
   currentAskRef.current = startAsk;
-  // the words of a recording: after what the field holds; ↑ sends them at once, ■ leaves them to be read over. The field
-  // away (another session's tab, the other view, another project) — ■ waits in the draft, ↑ sends in the background (T-343)
-  const voice = useVoice(
-    {
-      key: `chat:${sid}`,
-      chunked: true,
-      onStop: (then) => {
-        if (then === 'send') setVoiceSendAsk(sid, currentAskRef.current);
-        else clearVoiceSendAsk(sid);
-      },
-      keep: (words, then) => {
-        const askForSend = then === 'send' ? getVoiceSendAsk(sid) : undefined;
-        if (then === 'send') clearVoiceSendAsk(sid);
-        void handleChatVoiceKeep(sid, words, then, { startAsk: askForSend === undefined ? startAsk : askForSend, startLabel, toBase64 });
-      },
-    },
-    (words, then) => {
-    const next = joinWords(textNow.current, words);
-    edit(next);
-    if (then === 'send') {
-      const savedAsk = getVoiceSendAsk(sid);
-      clearVoiceSendAsk(sid);
-      const captured = savedAsk === undefined ? null : savedAsk;
-      const decision = decideVoiceAsk(captured, currentAskRef.current, true);
-      if (decision.mode === 'draft') {
-        addToast('info', `${sessionLabel(sid, startLabel)}: ${decision.reason}`);
-        return;
+  // Chat dictation lives above session/view/project switches (`voice/chatSession.ts`, T-422): words go into this field
+  // when shown, or into its draft (■) / background send (↑) when away. Another chat's active mic returns to it.
+  const chatVoiceHook = useChatVoice({
+    sessionId: sid,
+    repoRoot,
+    parentSessionId,
+    label: startLabel,
+    startAsk,
+    currentAskRef,
+    onWords: (words, then) => {
+      const next = joinWords(textNow.current, words);
+      edit(next);
+      if (then === 'send') {
+        const savedAsk = getVoiceSendAsk(sid);
+        clearVoiceSendAsk(sid);
+        const captured = savedAsk === undefined ? null : savedAsk;
+        const decision = decideVoiceAsk(captured, currentAskRef.current, true);
+        if (decision.mode === 'draft') {
+          addToast('info', `${sessionLabel(sid, startLabel)}: ${decision.reason}`);
+          return;
+        }
+        void submit(next);
+      } else if (!touch) {
+        requestAnimationFrame(() => {
+          const el = field.current;
+          if (!el) return;
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        });
       }
-      void submit(next);
-    } else if (!touch) {
-      requestAnimationFrame(() => {
-        const el = field.current;
-        if (!el) return;
-        el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
-      });
-    }
+    },
   });
+  const { voice, liveElsewhere, liveSource, livePhase, jumpToLive, stopLive, cancelLive } = chatVoiceHook;
+  const liveElsewhereTitle = useStore((s) => (liveElsewhere && liveSource ? voiceSourceTitle(s, liveSource) : ''));
   const recording = voice.phase.kind !== 'idle';
   /** Configured voice recording shortcut for open chat (T-346); null when disabled or on an older server. */
   const voiceHotkey = voiceSet?.hotkey ?? null;
   const voiceHotkeyLabel = !touch && voiceHotkey ? formatVoiceHotkey(voiceHotkey, MAC) : null;
+  const effectiveHotkeyPhase = liveElsewhere ? livePhase : voice.phase.kind;
   const voiceHotkeyCtx = useRef({
     active: false,
     shown: false,
     can: false,
     voiceEnabled: false,
     hotkey: null as string | null,
-    phase: voice.phase.kind,
+    phase: effectiveHotkeyPhase,
+    liveElsewhere: false,
     menu,
     rewinding: false,
     start: voice.start,
     stop: voice.stop,
     cancel: voice.cancel,
+    stopLive,
+    cancelLive,
   });
   voiceHotkeyCtx.current = {
     active: voiceHotkeyActive,
@@ -850,12 +851,15 @@ export function Composer({
     can,
     voiceEnabled: !!voiceSet,
     hotkey: voiceHotkey,
-    phase: voice.phase.kind,
+    phase: effectiveHotkeyPhase,
+    liveElsewhere,
     menu,
     rewinding: rewinding || !!rewindAt,
     start: voice.start,
     stop: voice.stop,
     cancel: voice.cancel,
+    stopLive,
+    cancelLive,
   };
   useEffect(() => {
     if (!voiceHotkeyActive || !voiceHotkey) return;
@@ -898,8 +902,8 @@ export function Composer({
       e.stopPropagation();
       if (e.repeat) return;
       if (action === 'start') cur.start();
-      else if (action === 'stop') cur.stop('field');
-      else if (action === 'cancel') cur.cancel();
+      else if (action === 'stop') (cur.liveElsewhere ? cur.stopLive('field') : cur.stop('field'));
+      else if (action === 'cancel') (cur.liveElsewhere ? cur.cancelLive() : cur.cancel());
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
@@ -1473,7 +1477,15 @@ export function Composer({
               />
             )}
             <span className="cmp-gap" />
-            {voiceSet && can && <MicButton onStart={voice.start} hotkey={voiceHotkeyLabel} />}
+            {voiceSet && can && (
+              <MicButton
+                onStart={liveElsewhere ? jumpToLive : voice.start}
+                hotkey={voiceHotkeyLabel}
+                busy={liveElsewhere}
+                title={liveElsewhere ? `Перейти к записи: ${liveElsewhereTitle}` : undefined}
+                ariaLabel={liveElsewhere ? `Перейти к записи: ${liveElsewhereTitle}` : undefined}
+              />
+            )}
             {canStop && (
               <button
                 type="button"

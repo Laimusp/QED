@@ -4,15 +4,18 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { ROUTES, type VoiceStatus } from '@shared/api';
 import { rest } from '../api';
 import {
+  FloatingChatVoice,
   MicButton,
   STARTING_LABEL_DELAY_MS,
   VoiceBar,
   canAttachChunking,
+  chatVoice,
   createMicPressController,
   shouldForwardVoiceChunkEvent,
   voiceBarLabel,
   type VoiceInput,
 } from '../components/chat/Voice';
+import { setState } from '../store';
 
 function makeFakeWindow() {
   const listeners = new Map<string, Set<EventListener>>();
@@ -246,5 +249,24 @@ describe('VoiceBar delayed «Включаю микрофон…» label (T-366)'
     expect(canAttachChunking(true, loc, cloud, true)).toBe(false);
     expect(canAttachChunking(true, loc, { ...loc, voice_target: 'other-local-target-12345' }, true)).toBe(false);
     expect(canAttachChunking(true, loc, { ...loc, local: { model: null, device: null, language: null, idle: 15 } }, true)).toBe(false);
+  });
+
+  it('renders MicButton busy indicator when another chat is recording and renders FloatingChatVoice cleanly (T-422)', () => {
+    const busyHtml = renderToStaticMarkup(
+      createElement(MicButton, {
+        onStart: () => {},
+        busy: true,
+        title: 'Перейти к записи: T-042 · Тест',
+        ariaLabel: 'Перейти к записи: T-042 · Тест',
+      }),
+    );
+    expect(busyHtml).toContain('kid-mic-busy');
+    expect(busyHtml).toContain('title="Перейти к записи: T-042 · Тест"');
+
+    // Idle chatVoice renders nothing in FloatingChatVoice
+    chatVoice.cancel();
+    chatVoice.clearNotice();
+    setState({ sessions: [], away: [], tasks: [] });
+    expect(renderToStaticMarkup(createElement(FloatingChatVoice, { currentSessionId: 'sess-other' }))).toBe('');
   });
 });

@@ -11,9 +11,11 @@ import { chatHub } from '../../chat/store';
 import { useChat } from '../../chat/useChat';
 import { IcArrowLeft, IcSpinner } from '../../icons2';
 import { terminals } from '../../terminals';
+import { useStore } from '../../store';
 import { AgentGlyph, AgentMeta, RoleBadge } from './Agents';
 import { ChatView } from './ChatView';
 import { ViewSwitch, type SessionView } from './ViewSwitch';
+import { FloatingChatVoice } from './Voice';
 import { agentTime, duration } from './feed';
 import { useAgentEscape } from './useAgentEscape';
 import { useNow } from './useNow';
@@ -72,6 +74,7 @@ export function LiveAgentLayer({
   // Only live Claude Code child subagents run in an interactive PTY; ended/historical and Codex/Antigravity children have no terminal
   const hasTerminal = program === 'claude' && sessionState !== 'ended' && sessionState !== 'crashed';
   const showTerm = hasTerminal && view === 'term';
+  const statsOpen = useStore((s) => s.statsOpen);
 
   const layerRef = useAgentEscape(onBack, canStop ? chat?.actions.stop : undefined, showTerm);
 
@@ -109,6 +112,7 @@ export function LiveAgentLayer({
           )}
         </div>
         {showTerm && <LiveAgentTerminal sessionId={sessionId} />}
+        {showTerm && !statsOpen && <FloatingChatVoice className="in-term" />}
       </div>
     </div>
   );

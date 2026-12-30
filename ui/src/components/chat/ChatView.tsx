@@ -12,7 +12,7 @@
  * Pure by props: the data side (`ui/src/chat/`) gives `model` and `actions`; the store is read only for names (the task's
  * title, Claude Code's model list) and the links of task numbers in the text.
  */
-import { Activity, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { Activity, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { AGENT_CAPS, agentOf, type ChatItem } from '@shared/api';
 import { RECORD_STATUS_LABEL, TASK_STATUS_LABEL } from '@shared/labels';
 import type { ChatActions, ChatModel } from '../../chat/types';
@@ -52,6 +52,7 @@ import { deriveQuickQuestionStates } from './quick';
 import { TOUCH_REWIND_SKIP, canRewindTo, currentConversation, rewindEntryItem, rewindOpen } from './rewind';
 import { RewindPoint, type RewindPointAt } from './RewindPoint';
 import { Scroller } from './Scroller';
+import { FloatingChatVoice, chatVoice, subscribeVoiceLayerJump, useLiveChatVoice } from './Voice';
 
 export interface ChatViewProps {
   model: ChatModel;
@@ -537,6 +538,51 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
 
   const layer = stack[stack.length - 1];
   const topAgent = layer ? model.agents.find((a) => a.id === layer) : undefined;
+  const statsOpen = useStore((s) => s.statsOpen);
+  const voiceSnap = useLiveChatVoice();
+  const [voiceReserve, setVoiceReserve] = useState(0);
+  const pendingChildJump = useRef<string | null>(null);
+
+  useEffect(
+    () =>
+      subscribeVoiceLayerJump(sid, (cmd) => {
+        if (cmd.kind === 'close-all') {
+          pendingChildJump.current = null;
+          for (const id of stackNow.current) {
+            if (!agentsNow.current.find((a) => a.id === id)?.session_id) stable.closeAgent(id);
+          }
+          if (stackNow.current.length) setStack([]);
+          return;
+        }
+        const hit = agentsNow.current.find((a) => a.session_id === cmd.childSessionId);
+        if (hit) {
+          pendingChildJump.current = null;
+          openAgent(hit.id);
+        } else {
+          pendingChildJump.current = cmd.childSessionId;
+        }
+      }),
+    [sid, openAgent, stable],
+  );
+  useEffect(() => {
+    const want = pendingChildJump.current;
+    if (!want) return;
+    const hit = model.agents.find((a) => a.session_id === want);
+    if (hit) {
+      pendingChildJump.current = null;
+      openAgent(hit.id);
+    }
+  }, [model.agents, openAgent]);
+
+  // Clear finished away-notice once the user is back on its source chat.
+  useEffect(() => {
+    if (visible && !layer && !statsOpen) chatVoice.markSessionViewed(sid);
+  }, [visible, layer, statsOpen, sid, voiceSnap.notice?.id]);
+
+  const showVoiceOverlay = visible && !layer && !statsOpen;
+  useEffect(() => {
+    if (!showVoiceOverlay) setVoiceReserve(0);
+  }, [showVoiceOverlay]);
 
   // OS file drag-and-drop into the chat (T-322): covers both the message feed and the composer area, ignores board
   // card/session drags and in-page drags, prevents flicker across descendants, and keeps the browser from navigating
@@ -763,6 +809,7 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
             <div
             ref={chatRef}
             className={`chat${phone ? ' phone' : ''}${touch ? ' touch' : ''}${dropState.phase !== 'idle' ? ' dropping' : ''}`}
+            style={voiceReserve > 0 ? ({ '--reserve': `${voiceReserve}px` } as CSSProperties) : undefined}
             data-session={sid}
             data-drop={dropState.phase !== 'idle' ? dropState.status : undefined}
             onContextMenu={onFeedMenu}
@@ -791,6 +838,7 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
               top={top}
               tail={<WorkingLine session={model.session} writing={writing} quietStart={quietStart} />}
               empty={empty}
+              overlay={showVoiceOverlay ? <FloatingChatVoice currentSessionId={sid} onReserve={setVoiceReserve} /> : null}
             />
             <Activity mode={visible ? 'visible' : 'hidden'}>
               <div className="chat-bottom" ref={bottomRef}>

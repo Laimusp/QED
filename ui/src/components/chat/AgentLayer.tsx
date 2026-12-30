@@ -3,16 +3,18 @@
  * read only. «←», Esc and Back on a phone return to the session (the layer is a `.menu` for the board: one Esc — one
  * layer, `App.tsx`, `boot.ts`).
  */
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type { ChatAgent } from '@shared/api';
 import { toolLabel } from '@shared/labels';
 import type { AgentConversation } from '../../chat/types';
 import { IcArrowLeft, IcSpinner } from '../../icons2';
+import { useStore } from '../../store';
 import { AgentGlyph, AgentMeta } from './Agents';
 import { QuickAnswersContext } from './env';
 import { agentTime, buildFeed, duration } from './feed';
 import { deriveQuickQuestionStates } from './quick';
 import { Scroller } from './Scroller';
+import { FloatingChatVoice } from './Voice';
 import { useAgentEscape } from './useAgentEscape';
 import { useNow } from './useNow';
 
@@ -28,6 +30,8 @@ export function AgentLayer({ id, agent, chat, agents, onBack, focus, nested = fa
   const running = agent?.state === 'running';
   const now = useNow(running);
   const ms = agent ? agentTime(agent, now) : 0;
+  const statsOpen = useStore((s) => s.statsOpen);
+  const [voiceReserve, setVoiceReserve] = useState(0);
 
   const layer = useAgentEscape(onBack);
   useEffect(() => {
@@ -45,7 +49,13 @@ export function AgentLayer({ id, agent, chat, agents, onBack, focus, nested = fa
 
   return (
     // `menu`: the board finds open layers by this class — Esc and Back close the top one (see the file header)
-    <div ref={layer} className="menu chat-layer" role="dialog" aria-label={`Разговор агента: ${agent?.description ?? ''}`}>
+    <div
+      ref={layer}
+      className="menu chat-layer"
+      style={voiceReserve > 0 ? ({ '--reserve': `${voiceReserve}px` } as CSSProperties) : undefined}
+      role="dialog"
+      aria-label={`Разговор агента: ${agent?.description ?? ''}`}
+    >
       <div className="cl-head">
         {/* with words: on a phone the dock's own «←» (to the board) stands right above */}
         <button ref={back} type="button" className="btn ghost cl-back" title={`${nested ? 'Назад' : 'Назад к чату'} (Esc)`} onClick={onBack}>
@@ -83,6 +93,7 @@ export function AgentLayer({ id, agent, chat, agents, onBack, focus, nested = fa
               <div className="cw idle" aria-hidden="true" />
             )
           }
+          overlay={!statsOpen ? <FloatingChatVoice onReserve={setVoiceReserve} /> : null}
         />
       </QuickAnswersContext.Provider>
     </div>

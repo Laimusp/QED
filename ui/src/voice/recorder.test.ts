@@ -19,19 +19,39 @@ import {
 
 interface FakeTrack {
   stopped: boolean;
+  readyState?: string;
+  listeners: Map<string, Set<() => void>>;
+  addEventListener: (type: string, fn: () => void) => void;
+  removeEventListener: (type: string, fn: () => void) => void;
+  fireEnded: () => void;
   stop: () => void;
 }
 
 function makeStream() {
+  const listeners = new Map<string, Set<() => void>>();
   const track: FakeTrack = {
     stopped: false,
+    readyState: 'live',
+    listeners,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    fireEnded() {
+      this.readyState = 'ended';
+      for (const fn of [...(listeners.get('ended') ?? [])]) fn();
+    },
     stop() {
       this.stopped = true;
+      this.readyState = 'ended';
     },
   };
   return {
     track,
-    stream: { getTracks: () => [track] } as unknown as MediaStream,
+    stream: { getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream,
   };
 }
 
@@ -1644,5 +1664,47 @@ describe('Safari 27+ raw capture and AudioContext/AudioWorklet reuse (T-366)', (
     const r2 = await p2;
     r2.cancel();
     expect(env.streams[1].track.stopped).toBe(true);
+  });
+
+  it('notifies onEnded on unexpected track loss in both AudioWorklet and MediaRecorder paths, and ignores intentional stop/cancel (T-422)', async () => {
+    // 1) AudioWorklet path: unexpected track ended fires onEnded once
+    {
+      const env = installEnv({ initialState: 'running' });
+      const onEnded = vi.fn();
+      const p = startRecording({ signalTimeoutMs: 1800, onEnded });
+      await flushMicrotasks();
+      env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.25), signal: true });
+      const rec = await p;
+
+      env.streams[0].track.fireEnded();
+      env.streams[0].track.fireEnded();
+      expect(onEnded).toHaveBeenCalledTimes(1);
+      rec.cancel();
+    }
+
+    // 2) AudioWorklet path: intentional stop/cancel detaches listener and never fires onEnded
+    {
+      const env = installEnv({ initialState: 'running' });
+      const onEnded = vi.fn();
+      const p = startRecording({ signalTimeoutMs: 1800, onEnded });
+      await flushMicrotasks();
+      env.nodes[0].port.emit({ type: 'pcm', samples: new Float32Array(300).fill(0.25), signal: true });
+      const rec = await p;
+      await rec.stop();
+      env.streams[0].track.fireEnded();
+      expect(onEnded).not.toHaveBeenCalled();
+    }
+
+    // 3) MediaRecorder fallback path: unexpected track ended fires onEnded once
+    {
+      const env = installEnv({ initialState: 'running', workletModule: 'missing', mediaRecorder: true });
+      const onEnded = vi.fn();
+      const p = startRecording({ signalTimeoutMs: 0, onEnded });
+      await flushMicrotasks(12);
+      const rec = await p;
+      env.streams[0].track.fireEnded();
+      expect(onEnded).toHaveBeenCalledTimes(1);
+      rec.cancel();
+    }
   });
 });

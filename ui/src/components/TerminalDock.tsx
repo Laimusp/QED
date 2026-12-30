@@ -18,6 +18,7 @@ import { noAnswerStyle } from '../settings';
 import { terminals } from '../terminals';
 import { AgentLaunchMenu, openAgentMenuFromEvent, type AgentMenuAt } from './AgentLaunchMenu';
 import { ChatView, StyleSwitch, TerminalAskBar, ViewSwitch } from './chat';
+import { FloatingChatVoice, useLiveChatVoice } from './chat/Voice';
 import { Panel } from './Panel';
 import { PastChats } from './PastChats';
 import { PhoneSessionBar, PhoneSummaryBar, SessionPicker } from './PhoneSessions';
@@ -129,6 +130,9 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
   const attention = useStore((s) => s.attention);
   const flash = useStore((s) => s.flash);
   const pickerOpen = useStore((s) => s.pickerOpen);
+  const statsOpen = useStore((s) => s.statsOpen);
+  const liveVoice = useLiveChatVoice();
+  const liveVoiceSessionId = liveVoice.phase !== 'idle' ? (liveVoice.source?.sessionId ?? null) : null;
   const [resizing, setResizing] = useState(false);
   /** touch screen: the row of keys under the terminal (TerminalKeys); phone: the open dock takes the screen */
   const touch = useMedia(TOUCH_QUERY);
@@ -311,9 +315,9 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
                       // chosen by the person: the pty takes this board's size (another board may have it)
                       terminals.claimFor(id);
                     }}
-                    title={`${who} · ${s ? (live ? shownLabel(s, hold) : sessionStateLabel(s)) : '?'} · Ctrl+${i + 1}${t ? ' · двойной щелчок — раздел задачи' : ''}`}
+                    title={`${who} · ${id === liveVoiceSessionId ? 'Идёт запись · ' : ''}${s ? (live ? shownLabel(s, hold) : sessionStateLabel(s)) : '?'} · Ctrl+${i + 1}${t ? ' · двойной щелчок — раздел задачи' : ''}`}
                   >
-                    {attention.has(id) && <span className="dot8 warn" />}
+                    {id === liveVoiceSessionId ? <i className="kid-dot" aria-hidden="true" /> : attention.has(id) && <span className="dot8 warn" />}
                     <IcState state={st} title={glyphTitle(s, st, hold)} />
                     {chatAt !== null ? (
                       <>
@@ -377,6 +381,7 @@ export function TerminalDock({ layout }: { layout: DockLayout }) {
           )}
           <div ref={rootRef} hidden={view !== 'term'} style={{ position: 'absolute', inset: 0, background: 'var(--bg-0)' }} />
           {active && view === 'term' && support !== 'no' && <AskBar key={`ask:${active.session_id}`} sessionId={active.session_id} />}
+          {shown && !statsOpen && (!active || view === 'term') && <FloatingChatVoice className="in-term" />}
           {showCenter && <div className="dock-empty">{chatButton(true)}</div>}
           {/* the chat draws the end of its session in place of its field (with «Продолжить» / «Закрыть»): the line over
               the terminal is the terminal's only */}

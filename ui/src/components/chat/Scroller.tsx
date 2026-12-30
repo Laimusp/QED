@@ -97,9 +97,11 @@ export interface ScrollerProps {
    * part, the feed shows its top — the question itself, not only its last options under the field
    */
   focusId?: string;
+  /** Floating element anchored inside `.chat-main` (e.g. compact cross-chat voice recorder / notice, T-422). */
+  overlay?: ReactNode;
 }
 
-export function Scroller({ entries, agents, more = false, loadingOlder = false, onOlder, top, tail, empty, resetKey, inAgent = false, stickKey = 0, focusId }: ScrollerProps) {
+export function Scroller({ entries, agents, more = false, loadingOlder = false, onOlder, top, tail, empty, resetKey, inAgent = false, stickKey = 0, focusId, overlay }: ScrollerProps) {
   const scroller = useRef<HTMLDivElement>(null);
   const col = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -338,6 +340,7 @@ export function Scroller({ entries, agents, more = false, loadingOlder = false, 
             <IcArrowDown size={16} />
           </button>
         ))}
+      {overlay}
     </div>
   );
 }

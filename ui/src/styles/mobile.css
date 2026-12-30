@@ -1136,6 +1136,21 @@
     background: var(--warn);
     vertical-align: 1px;
   }
+  /* Active dictation row in phone SessionPicker (T-422, approved v3) */
+  .ps-row .ps-l2.live-hint,
+  .ps-row.on .ps-l2.live-hint,
+  .ps-row:active .ps-l2.live-hint {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--fg-0);
+    font-variant-numeric: tabular-nums;
+    padding-left: 4px;
+    margin-left: -4px;
+  }
+  .ps-row .ps-l2.live-hint::before {
+    display: none;
+  }
   /* a chat of the open project (T-149): «×» 40 over the right of its row, the row's words keep clear of it;
      reorderable rows (T-324) carry a dedicated grip handle on the left with touch-action: none so the rest scrolls */
   .ps-item {
