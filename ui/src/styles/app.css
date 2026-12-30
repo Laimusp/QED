@@ -3894,6 +3894,16 @@ body.card-drag.card-drag-no * {
 .sess-rows > .sess-group:first-child > .sess-proj:first-child {
   padding-top: 2px;
 }
+/* empty open project keeps a fixed-height drop target without expanding a placeholder during drag (T-345, T-423) */
+.sess-group.empty:not(:first-child) {
+  margin-top: 6px;
+}
+.sess-group.empty > .sess-proj,
+.sess-rows > .sess-group.empty:first-child > .sess-proj:first-child {
+  align-items: center;
+  min-height: var(--target);
+  padding: 6px 10px;
+}
 /* «все проекты» switched on: as the graph's switches (fill and a quiet rim, not the accent of `.btn.icon.ghost.on`) */
 .btn.icon.ghost.sess-all.on {
   background: var(--fill-2);
@@ -4090,17 +4100,15 @@ body.card-drag.card-drag-no * {
   color: var(--fg-2);
   font-size: var(--fs-14);
 }
-.sess-home-target {
-  min-height: 44px;
-  border: 1px dashed var(--line-strong);
-  border-radius: var(--r-md);
-}
 /* a row dragged within its group or a chat dragged onto another project (T-200, T-324) — as a pinned project in its menu:
    the others make room on `transform` (`--t-base`), the lifted row rises (scale + float shadow) and follows the pointer,
    letting it through to the block below; a target block gets `.drop-on` and an insertion bar; let go — settles smoothly */
 .sess-rows.dragging .sess-group {
   border-radius: var(--r-md);
   transition: background var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
+}
+.sess-rows.dragging .sess-proj {
+  transition: color var(--t-fast) var(--ease);
 }
 .sess-rows.dragging .sess-row:not(.lifted) {
   transition:
@@ -4118,6 +4126,9 @@ body.card-drag.card-drag-no * {
 .sess-group.drop-on {
   background: var(--fill-1);
   box-shadow: inset 0 0 0 1px var(--accent);
+}
+.sess-group.drop-on > .sess-proj {
+  color: var(--fg-0);
 }
 .sess-drop-line {
   position: absolute;
@@ -4141,6 +4152,37 @@ body.card-drag.card-drag-no * {
 }
 .sess-row.lifted .x {
   opacity: 0;
+}
+/* hovering a compact empty project heading: the 58 px lifted row can cover the 32 px heading, so show the target cleanly */
+.sess-row.lifted[data-drop-to] {
+  box-shadow:
+    inset 0 0 0 1px var(--accent),
+    var(--shadow-float);
+}
+.sess-row.lifted[data-drop-to] .sess-age {
+  opacity: 0;
+}
+.sess-row.lifted[data-drop-to]::after {
+  content: attr(data-drop-to);
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  translate: 0 -50%;
+  max-width: 58%;
+  padding: 2px 8px;
+  border-radius: var(--r-sm);
+  background: var(--bg-float);
+  box-shadow:
+    inset 0 0 0 1px var(--accent),
+    0 0 0 4px var(--bg-float);
+  color: var(--accent);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
 }
 .sess-row.lifted.settling {
   scale: 1;

@@ -4,6 +4,7 @@ import {
   AUTO_SCROLL_MAX_PX,
   RUBBER_MAX,
   autoScrollDelta,
+  groupAtY,
   groupDragBounds,
   insertLineY,
   insertSlot,
@@ -92,5 +93,36 @@ describe('draglist.ts (T-324): variable-height drag geometry and auto-scroll', (
     expect(autoScrollDelta(420, 0, 400)).toBe(AUTO_SCROLL_MAX_PX);
     expect(autoScrollDelta(AUTO_SCROLL_EDGE / 2, 0, 400)).toBeLessThan(0);
     expect(autoScrollDelta(400 - AUTO_SCROLL_EDGE / 2, 0, 400)).toBeGreaterThan(0);
+  });
+
+  it('groupAtY hits groups, top padding above first group and small inter-group seams without matching empty tail', () => {
+    // Empty home project at top (8..40), away project (42..120), empty home / another group with 8px seam (128..160)
+    const groups: RowRect[] = [
+      { top: 8, height: 32 },
+      { top: 42, height: 78 },
+      { top: 128, height: 32 },
+    ];
+    // Top padding above first group (0..8) resolves to group 0; above list (-1) is outside
+    expect(groupAtY(groups, 0, 8)).toBe(0);
+    expect(groupAtY(groups, 4, 8)).toBe(0);
+    expect(groupAtY(groups, -1, 8)).toBe(-1);
+    expect(groupAtY(groups, 4, 0)).toBe(-1);
+
+    // Direct hits inside groups
+    expect(groupAtY(groups, 24, 8)).toBe(0);
+    expect(groupAtY(groups, 80, 8)).toBe(1);
+    expect(groupAtY(groups, 140, 8)).toBe(2);
+
+    // Small seams between groups split cleanly at the midpoint without dead-zone flicker
+    expect(groupAtY(groups, 40.5, 8)).toBe(0);
+    expect(groupAtY(groups, 41.5, 8)).toBe(1);
+    expect(groupAtY(groups, 123, 8)).toBe(1);
+    expect(groupAtY(groups, 125, 8)).toBe(2);
+
+    // Large gap (> maxGap) and empty space below the last group return -1
+    expect(groupAtY(groups, 124, 8, 4)).toBe(-1);
+    expect(groupAtY(groups, 161, 8)).toBe(-1);
+    expect(groupAtY(groups, 300, 8)).toBe(-1);
+    expect(groupAtY([], 10, 8)).toBe(-1);
   });
 });

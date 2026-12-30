@@ -9,6 +9,7 @@ import { newChatHint } from '../lib/dockplace';
 import {
   DRAG_THRESHOLD,
   autoScrollDelta,
+  groupAtY,
   groupDragBounds,
   insertLineY,
   insertSlot,
@@ -76,10 +77,10 @@ export function SessionList() {
   const rowsBox = useRef<HTMLDivElement>(null);
   const plusBtn = useRef<HTMLButtonElement>(null);
   const [chatMenu, setChatMenu] = useState<{ at: AgentMenuAt; from: 'plus' | 'list' } | null>(null);
-  // the blocks as drawn now: a drag reads them as it goes — «Без проекта» comes only once a chat row is in the air
+  // the blocks as drawn now: a drag reads them as it goes — «Без проекта» comes only once a project chat is in the air
   const blocksNow = useRef<readonly SessBlock[]>([]);
   const flipRef = useRef<SessionFlip | null>(null);
-  const [liftedChat, setLiftedChat] = useState<SessRow | null>(null);
+  const [looseDrop, setLooseDrop] = useState(false);
   // the time in a state goes by minutes; the models' first minute — by seconds is not worth a render each
   const now = useNow(30_000);
   // the pinned projects first, in the person's order (T-076), then the rest of «Открытые»
@@ -100,10 +101,10 @@ export function SessionList() {
         projects,
         repo: repo ? { root: repo.root, name: repo.name } : null,
         isLive,
-        looseDrop: liftedChat !== null && !liftedChat.loose,
+        looseDrop,
         sessionOrder,
       }),
-    [order, all, dock.tabs, sessions, tasks, mergeWaits, releases, merging, away, projects, repo, liftedChat, sessionOrder],
+    [order, all, dock.tabs, sessions, tasks, mergeWaits, releases, merging, away, projects, repo, looseDrop, sessionOrder],
   );
   // signature of real rows (ignores the temporary empty «Без проекта» group mounted during a chat drag)
   const orderSig = list.blocks
@@ -111,7 +112,7 @@ export function SessionList() {
     .map((b) => `${b.key}:${b.rows.map((r) => r.id).join(',')}`)
     .join('|');
   // useChatDrag's layout effect runs before useSessionFlip so drag transforms are stripped before FLIP measures final positions
-  const drag = useChatDrag(rowsBox, blocksNow, orderSig, flipRef, setLiftedChat);
+  const drag = useChatDrag(rowsBox, blocksNow, orderSig, flipRef, setLooseDrop);
   flipRef.current = useSessionFlip(rowsBox);
   // rows can be reordered (and chats moved across groups) when the list is grouped by projects
   const byProject = order === 'project';
@@ -174,14 +175,13 @@ export function SessionList() {
         }}
       >
         {list.blocks.map((b) => (
-          <section key={b.key} className="sess-group" aria-label={b.head ?? undefined} data-block={b.key}>
+          <section key={b.key} className={`sess-group${b.home && !b.rows.length ? ' empty' : ''}`} aria-label={b.head ?? undefined} data-block={b.key}>
             {b.head !== null && (
               <div className="sess-proj" title={b.headTitle} data-flip={`head:${b.key}`}>
                 <span className="sess-proj-name">{b.head}</span>
                 {b.count !== undefined && <span className="n">{b.count}</span>}
               </div>
             )}
-            {b.home && !b.rows.length && liftedChat && <div className="sess-empty sess-home-target" aria-hidden />}
             {b.drop === null && !b.rows.length && <div className="sess-empty sess-drop-hint">Отпусти здесь — чат будет без проекта</div>}
             {b.rows.map((r, idx) => {
               const canMoveChat = byProject && movableRow(r);
@@ -561,9 +561,10 @@ function resetRows(root: HTMLElement): void {
   root.classList.remove('dragging');
   for (const g of root.querySelectorAll<HTMLElement>('.sess-group.drop-on')) g.classList.remove('drop-on');
   for (const r of root.querySelectorAll<HTMLElement>('.sess-row')) {
-    if (!r.style.transform && !r.classList.contains('lifted') && !r.classList.contains('settling')) continue;
+    if (!r.style.transform && !r.classList.contains('lifted') && !r.classList.contains('settling') && !r.hasAttribute('data-drop-to')) continue;
     r.style.transition = 'none';
     r.style.transform = '';
+    r.removeAttribute('data-drop-to');
     r.classList.remove('lifted', 'settling');
     void r.offsetHeight;
     r.style.transition = '';
@@ -584,7 +585,7 @@ function useChatDrag(
   blocks: RefObject<readonly SessBlock[]>,
   orderSig: string,
   flipRef: RefObject<SessionFlip | null>,
-  setLiftedChat: (r: SessRow | null) => void,
+  setLooseDrop: (show: boolean) => void,
 ) {
   const drag = useRef<ChatDrag | null>(null);
   const swallow = useRef(false);
@@ -616,11 +617,11 @@ function useChatDrag(
       if (drag.current.settling) flipRef.current?.capture();
       cleanup.current?.();
       drag.current = null;
-      setLiftedChat(null);
+      setLooseDrop(false);
       setDropLine(null);
     }
     resetRows(root);
-  }, [orderSig, box, flipRef, setLiftedChat]);
+  }, [orderSig, box, flipRef, setLooseDrop]);
 
   useEffect(
     () => () => {
@@ -644,6 +645,7 @@ function useChatDrag(
       d.over.classList.remove('drop-on');
       d.over = null;
     }
+    d.el.removeAttribute('data-drop-to');
     if (d.overKey !== null) {
       d.overKey = null;
       d.overIndex = 0;
@@ -674,8 +676,19 @@ function useChatDrag(
     const dragMid = dragTop + d.rects[d.fromIndex].height / 2;
 
     if (d.crossGroup) {
-      // the lifted row lets the pointer through (CSS): inspect the block underneath
-      const under = document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>('.sess-group[data-block]') ?? null;
+      // the lifted row lets the pointer through (CSS): inspect the block underneath, bridging top padding and group seams
+      const hit = document.elementFromPoint(clientX, clientY);
+      let under = hit?.closest<HTMLElement>('.sess-group[data-block]') ?? null;
+      if (!under && hit === root) {
+        const groupEls = [...root.querySelectorAll<HTMLElement>(':scope > .sess-group[data-block]')];
+        const groupRects = groupEls.map((g) => {
+          const r = g.getBoundingClientRect();
+          return { top: r.top, height: r.height };
+        });
+        const topPad = parseFloat(getComputedStyle(root).paddingTop) || 0;
+        const gi = groupAtY(groupRects, clientY, topPad);
+        if (gi >= 0) under = groupEls[gi];
+      }
       const key = under && root.contains(under) ? under.dataset.block : undefined;
       const target = blockOf(d, key);
       if (target && under) {
@@ -693,6 +706,7 @@ function useChatDrag(
         const targetEls = [...under.querySelectorAll<HTMLElement>(':scope > .sess-row')];
         const pointerContentY = clientY - base;
         if (targetEls.length) {
+          d.el.removeAttribute('data-drop-to');
           const { rects: tRects, gap: tGap } = measureRows(targetEls, root);
           const slot = insertSlot(tRects, pointerContentY);
           const lineContentY = insertLineY(tRects, tGap, slot);
@@ -705,11 +719,13 @@ function useChatDrag(
             setDropLine((prev) => (prev && prev.block === target.key && prev.top === top ? prev : { block: target.key, top }));
           }
         } else {
-          // empty target group (e.g. empty «Без проекта» drop hint or empty home project)
+          // empty target group (empty «Без проекта» drop hint or empty open project heading)
           const hintEl = under.querySelector<HTMLElement>('.sess-empty');
+          if (!hintEl && target.head) d.el.setAttribute('data-drop-to', `в ${target.head}`);
+          else d.el.removeAttribute('data-drop-to');
           d.overKey = target.key;
           d.overIndex = 0;
-          d.overTargetY = hintEl ? hintEl.getBoundingClientRect().top - base : under.getBoundingClientRect().top - base + 28;
+          d.overTargetY = hintEl ? hintEl.getBoundingClientRect().top - base : under.getBoundingClientRect().bottom - base + 2;
           setDropLine(null);
         }
         return;
@@ -774,7 +790,7 @@ function useChatDrag(
       if (drag.current !== d) return;
       settleTimer.current = null;
       drag.current = null;
-      setLiftedChat(null);
+      setLooseDrop(false);
       setDropLine(null);
       if (movedSlot && d.from.drop !== undefined) {
         flipRef.current?.capture();
@@ -884,7 +900,7 @@ function useChatDrag(
       root.classList.add('dragging');
       document.body.classList.add('proj-drag');
       (document.activeElement as HTMLElement | null)?.blur?.();
-      if (d.crossGroup) setLiftedChat(d.row);
+      if (d.crossGroup && !d.row.loose && !blocks.current.some((b) => b.drop === null)) setLooseDrop(true);
     };
 
     const onMove = (ev: PointerEvent) => {

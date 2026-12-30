@@ -131,6 +131,27 @@ export function insertLineY(rects: readonly RowRect[], gap: number, index: numbe
 }
 
 /**
+ * Resolves which group index (`0 .. groups.length - 1`) contains `y` (in the same coordinate space as `groups`),
+ * bridging small inter-group gaps (`<= maxGap`) and the top padding above the first group (`topPadding`) so
+ * cross-group dragging never flickers in seams between groups or at the top edge of the list. Returns `-1` outside.
+ */
+export function groupAtY(groups: readonly RowRect[], y: number, topPadding = 0, maxGap = 12): number {
+  if (!groups.length) return -1;
+  if (y < groups[0].top) return y >= groups[0].top - topPadding ? 0 : -1;
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    if (y <= g.top + g.height) return i;
+    const next = groups[i + 1];
+    if (next && y < next.top) {
+      if (next.top - (g.top + g.height) > maxGap) return -1;
+      const mid = (g.top + g.height + next.top) / 2;
+      return y < mid ? i : i + 1;
+    }
+  }
+  return -1;
+}
+
+/**
  * Auto-scroll delta (px per normalized 60fps frame) for pointer at `clientY` against a scrollable container's
  * viewport `[boxTop, boxBottom]`. Returns 0 outside the edge zones.
  */
