@@ -31,6 +31,7 @@ import { argsWithKeyHelper, fullscreenEnv, scrubEnv, sessionEnv, type ProfileEnv
 import { parseMovePosition } from './sessionorder.js';
 import type { AgentDriver } from './agent/driver.js';
 import { loadTask, mainRootOf, sameRoot } from './state.js';
+import { inferAgentFromModel, parseSessionLaunchInput, resolveSessionLaunchOverride, type ResolvedSessionLaunch } from './model-selection.js';
 import { ensureClaudeTrust } from './subagent.js';
 import { QED_NOT_IN_GIT, chooseCwd, commitQedConfig, discardWorktree, ensureWorktree, hasBranch, worktreeBlocker, worktreeExists } from './worktree.js';
 
@@ -47,10 +48,13 @@ export interface OpenedSession {
 }
 
 /** A live or concurrently opening task already owns its terminal. A different explicit choice must not look successful. */
-export function alreadyOpen(session: SessionInfo, choice?: AgentKind): OpenedSession {
+export function alreadyOpen(session: SessionInfo, choice?: AgentKind, hasOverrides = false): OpenedSession {
   const actual = agentOf(session);
   if (choice && choice !== actual) {
     throw new HttpError(409, { error: `Сессия уже открыта в ${AGENT_LABEL[actual]} → закрой её, чтобы начать разговор в ${AGENT_LABEL[choice]}` });
+  }
+  if (hasOverrides) {
+    throw new HttpError(409, { error: `Сессия уже открыта в ${AGENT_LABEL[actual]} → закрой её или смени модель и глубину в её чате` });
   }
   return { status: 200, session };
 }
@@ -229,8 +233,9 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
   // asked anew at each use: the board may go to another project while git and `qed start` run (T-167) — then the open
   // project's card, config and watcher are no longer this task's
   const here = (): boolean => sameRoot(root, app.root);
+  const launchInput = parseSessionLaunchInput(req);
   if (req && req.task === null && req.resume !== undefined) return resumeChat(app, root, req);
-  if (req && req.task === null) return openChat(app, root, req);
+  if (req && req.task === null) return openChat(app, root, req, launchInput);
   if (!req || typeof req.task !== 'string' || !TASK_ID_RE.test(req.task)) throw new HttpError(400, { error: 'номер задачи должен быть вида T-001' });
   const cardOf = (id: string) => (here() ? app.effectiveTask(id) : loadTask(root, id));
   let task = cardOf(req.task);
@@ -251,10 +256,16 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
 
   // one live pty per task (concurrent requests for the same task are coalesced in App.openSession)
   const existing = app.existingTaskSession(root, task.id);
-  if (existing) return alreadyOpen(existing, req.agent);
-  // a task session sleeping after idle timeout (T-312): wake it in place when no prompt/agent override requires a fresh start
+  if (existing) {
+    let wantAgent = req.agent;
+    if (!wantAgent && launchInput?.model) {
+      wantAgent = await inferAgentFromModel(app, launchInput.model, launchInput.provider, agentOf(existing));
+    }
+    return alreadyOpen(existing, wantAgent, Boolean(launchInput));
+  }
+  // a task session sleeping after idle timeout (T-312): wake it in place when no prompt/agent/model/effort override requires a fresh start
   const idleTask =
-    task.status !== 'done' && !req.prompt && !req.now && !req.timer
+    task.status !== 'done' && !req.prompt && !req.now && !req.timer && !launchInput
       ? app.sessions.listAllIn(root).find((s) => s.task === task.id && isIdleAsleep(s) && (!req.agent || req.agent === agentOf(s)))
       : undefined;
   if (idleTask) {
@@ -293,8 +304,49 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
       branchExists: branchThere,
     });
   let choice = cwdFor(blocker0);
+  const willCommitConfig = blocker0 === QED_NOT_IN_GIT && cwdFor(null).create;
+  const previewCwd = willCommitConfig ? cwdFor(null).cwd : choice.cwd;
+  // a task not closed goes on with its last conversation in this folder (T-075): Claude Code's own `--resume`
+  const last = task.status === 'done' ? undefined : await lastConversation(app, root, task, previewCwd);
+  const known = last ? app.sessions.get(last) : undefined;
+  const file = last ? readSession(previewCwd, last) : null;
+
+  // Resolve target environment and strictly validate one-shot model/provider/effort BEFORE any git/worktree/start mutation (T-402, T-419).
+  const taskPurpose = taskAgentSetting(task.kind);
+  let targetAgent: AgentKind;
+  if (req.agent) {
+    targetAgent = req.agent;
+  } else {
+    const settingsNow = readSettings(app.settingsFile);
+    const rawFallback = last ? agentOf(known ?? file) : launchAgent(settingsNow, taskPurpose);
+    if (launchInput?.model) {
+      targetAgent = await inferAgentFromModel(app, launchInput.model, launchInput.provider, rawFallback);
+      if (targetAgent !== rawFallback) {
+        if (!app.agents.available(targetAgent)) throw new HttpError(409, { error: launchAgentUnavailable(targetAgent) });
+      } else if (!last && settingsNow[taskPurpose] && !app.agents.available(targetAgent)) {
+        throw new HttpError(409, { error: launchAgentUnavailable(targetAgent) });
+      }
+    } else {
+      targetAgent = last ? rawFallback : newSessionAgent(app, taskPurpose);
+    }
+  }
+  const driver = driverFor(app, targetAgent, who);
+  // Only a deliberate choice (or inferred choice) of another agent starts a fresh conversation on a paused card.
+  let past = last && targetAgent === agentOf(known ?? file) ? last : undefined;
+  let was = past ? (known ?? file) : undefined;
+  let id = past ?? randomUUID();
+  const resolved: ResolvedSessionLaunch | null = launchInput
+    ? await resolveSessionLaunchOverride(app, targetAgent, launchInput, { sessionId: id, was, resuming: Boolean(past) })
+    : null;
+  if (resolved?.agent === 'codex' && resolved.resetConversation) {
+    past = undefined;
+    was = undefined;
+    id = randomUUID();
+    app.log(`сессия ${task.id}: Codex не меняет провайдера начатого разговора — начат новый разговор`);
+  }
+
   // the settings not in git are the one thing between the task and its worktree: QED commits them itself (T-115)
-  if (blocker0 === QED_NOT_IN_GIT && cwdFor(null).create) {
+  if (willCommitConfig) {
     const why = await commitQedConfig(root);
     if (why === null) app.log(`${path.basename(root)}: настройки QED (.qed/config.yaml) закоммичены в основной папке — для рабочих копий задач`);
     choice = cwdFor(why === null ? await worktreeBlocker(root) : why);
@@ -306,27 +358,35 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
   const stack = base && choice.worktree && task.status !== 'done' ? await stackPoint(root, base, task, who, madeBranch) : null;
   // the folder is known before it is made: the conversation, the id and the session are too
   const cwd = choice.cwd;
-  // a task not closed goes on with its last conversation in this folder (T-075): Claude Code's own `--resume`
-  const last = task.status === 'done' ? undefined : await lastConversation(app, root, task, cwd);
-  const known = last ? app.sessions.get(last) : undefined;
-  const file = last ? readSession(cwd, last) : null;
-  // Only a deliberate choice of another agent starts a fresh conversation on a paused card.
-  const past = req.agent && req.agent !== agentOf(known ?? file) ? undefined : last;
-  const was = past ? known ?? file : undefined;
-  const id = past ?? randomUUID();
   const now = nowIso();
   const started = past ? (known?.session_id === past ? known.started : file?.started) ?? now : now;
   const info: SessionInfo = { session_id: id, task: task.id, state: 'starting', started, updated: now, cwd, cols, rows, worktree: choice.worktree };
   // its style of answers (T-223): the one it was going on in, a new conversation — the board's
   const style = past ? keptStyle(was) : newStyle(app);
   if (style) info.answer_style = style;
-  const driver = driverFor(app, past ? agentOf(was) : req.agent ?? newSessionAgent(app, taskAgentSetting(task.kind)), who);
   // a board can ask for the chat of a driven agent before the session's process exists
   if (driver) info.agent = driver.agent;
   const settings = boardSessionSettings(app.port, style, process.env, app.settingsFile);
   // its model profile (T-081): the terminal's — an id after /clear resolves to it — else the one its file keeps; a new
-  // conversation — the board's default (T-211); a driven agent takes its own model and level (its driver's `spawn`)
-  const look = driver ? NO_PROFILE : past ? profileLaunch(app, info, was, who) : defaultLaunch(app, info, who);
+  // conversation — the board's default (T-211); a driven agent takes its own model and level (its driver's `spawn`);
+  // one-shot overrides (T-419) take precedence over defaults and resumed profile/effort.
+  let look: { args: string[]; env: ProfileEnv | null };
+  let claudeSpawnOpts: { extraEnv?: Record<string, string>; skipDefaultModel?: boolean; skipDefaultEffort?: boolean } = {};
+  if (driver) {
+    look = NO_PROFILE;
+  } else if (resolved?.agent === 'claude') {
+    if (resolved.profile) info.profile = resolved.profile.id;
+    const promptFresh = (past && was?.prompt_fresh === true) || resolved.profileChanged;
+    if (promptFresh) info.prompt_fresh = true;
+    look = { args: profileArgs(app.settingsFile, resolved.profile, promptFresh, resolved.modelArg), env: resolved.profEnv };
+    claudeSpawnOpts = {
+      ...(resolved.effort && !resolved.profEnv ? { extraEnv: { CLAUDE_CODE_EFFORT_LEVEL: resolved.effort } } : {}),
+      skipDefaultModel: resolved.skipDefaultModel,
+      skipDefaultEffort: resolved.skipDefaultEffort,
+    };
+  } else {
+    look = past ? profileLaunch(app, info, was, who) : defaultLaunch(app, info, who);
+  }
   // gone on with: no `/qed-task` again — the conversation has the task, and SessionStart (source resume) brings the card
   // anew; a message asked for (`/qed-done`, `/qed-review`) is sent in it at once
   const fresh = claudeArgsFor(task.id, task.title, id, prompt, settings);
@@ -402,7 +462,14 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
     if (driver) {
       // its failures it tells itself (the session crashed, a notice) — the catch below sees `info.state`
       const conversation = past ? driver.conversation(was) : undefined;
-      const made = await driver.spawn(app, root, info, { conversation, prompt: past ? prompt : (prompt ?? `/${SKILL_TASK} ${task.id}`), was, gone }, who);
+      const override = resolved && resolved.agent === driver.agent ? resolved.override : undefined;
+      const made = await driver.spawn(
+        app,
+        root,
+        info,
+        { conversation, prompt: past ? prompt : (prompt ?? `/${SKILL_TASK} ${task.id}`), was, gone, ...(override ? { override } : {}) },
+        who,
+      );
       if (!made) return endGone();
       if (past) app.log(`сессия ${task.id}: продолжен прошлый разговор ${AGENT_LABEL[driver.agent]} ${conversation ?? id}`);
     } else {
@@ -413,7 +480,7 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
         : [...fresh.slice(0, -1), ...look.args, out ? out.text : fresh[fresh.length - 1]];
       spawning = true;
       try {
-        await spawnPty(app, root, info, spawnArgs, who, look.env, !background);
+        await spawnPty(app, root, info, spawnArgs, who, look.env, !background, claudeSpawnOpts);
       } catch (e) {
         await out?.rollback().catch(() => undefined);
         throw e;
@@ -560,7 +627,12 @@ function configOf(app: App, root: string): QedConfig {
  * no `qed start` and no worktree; every request opens a new chat. Its hooks see no task (no QED_TASK): the session-start
  * hint lists the tasks in work, Stop never holds Claude back, no card gets the session.
  */
-async function openChat(app: App, root: string, req: CreateSessionRequest): Promise<{ status: number; session: SessionInfo }> {
+async function openChat(
+  app: App,
+  root: string,
+  req: CreateSessionRequest,
+  launchInput: ReturnType<typeof parseSessionLaunchInput>,
+): Promise<{ status: number; session: SessionInfo }> {
   const id = randomUUID();
   const prompt = typeof req.prompt === 'string' && req.prompt.trim() ? req.prompt.trim() : undefined;
   const cols = clampDim(req.cols, DEFAULT_COLS);
@@ -568,20 +640,63 @@ async function openChat(app: App, root: string, req: CreateSessionRequest): Prom
   const now = nowIso();
   const info: SessionInfo = { session_id: id, task: null, chat: true, state: 'starting', started: now, updated: now, cwd: root, cols, rows, worktree: false };
   const who = app.projectRef(root, CHAT_REF);
-  if (req.agent && !app.agents.available(req.agent)) throw new HttpError(409, { error: launchAgentUnavailable(req.agent) });
-  const driver = driverFor(app, req.agent ?? newSessionAgent(app, app.sessions.isLoose(root) ? 'loose_chat_agent' : 'project_chat_agent'), who);
+  const chatPurpose = app.sessions.isLoose(root) ? 'loose_chat_agent' : 'project_chat_agent';
+  let targetAgent: AgentKind;
+  if (req.agent) {
+    if (!app.agents.available(req.agent)) throw new HttpError(409, { error: launchAgentUnavailable(req.agent) });
+    targetAgent = req.agent;
+  } else {
+    const settingsNow = readSettings(app.settingsFile);
+    const rawFallback = launchAgent(settingsNow, chatPurpose);
+    if (launchInput?.model) {
+      targetAgent = await inferAgentFromModel(app, launchInput.model, launchInput.provider, rawFallback);
+      if (targetAgent !== rawFallback) {
+        if (!app.agents.available(targetAgent)) throw new HttpError(409, { error: launchAgentUnavailable(targetAgent) });
+      } else if (settingsNow[chatPurpose] && !app.agents.available(targetAgent)) {
+        throw new HttpError(409, { error: launchAgentUnavailable(targetAgent) });
+      }
+    } else {
+      targetAgent = newSessionAgent(app, chatPurpose);
+    }
+  }
+  const driver = driverFor(app, targetAgent, who);
+  const resolved: ResolvedSessionLaunch | null = launchInput
+    ? await resolveSessionLaunchOverride(app, targetAgent, launchInput, { sessionId: id, resuming: false })
+    : null;
   if (driver) {
     info.answer_style = newStyle(app);
-    await driver.spawn(app, root, info, { prompt }, who);
+    const override = resolved && resolved.agent === driver.agent ? resolved.override : undefined;
+    await driver.spawn(app, root, info, { prompt, ...(override ? { override } : {}) }, who);
     app.publish(info);
     return { status: 201, session: info };
   }
   // the board's default model profile (T-211) and style of answers (T-223); the first message stays the last argument
-  const look = defaultLaunch(app, info, who);
+  let look: { args: string[]; env: ProfileEnv | null };
+  let claudeSpawnOpts: { extraEnv?: Record<string, string>; skipDefaultModel?: boolean; skipDefaultEffort?: boolean } = {};
+  if (resolved?.agent === 'claude') {
+    if (resolved.profile) info.profile = resolved.profile.id;
+    look = { args: profileArgs(app.settingsFile, resolved.profile, false, resolved.modelArg), env: resolved.profEnv };
+    claudeSpawnOpts = {
+      ...(resolved.effort && !resolved.profEnv ? { extraEnv: { CLAUDE_CODE_EFFORT_LEVEL: resolved.effort } } : {}),
+      skipDefaultModel: resolved.skipDefaultModel,
+      skipDefaultEffort: resolved.skipDefaultEffort,
+    };
+  } else {
+    look = defaultLaunch(app, info, who);
+  }
   info.answer_style = newStyle(app);
   const out = prompt ? await app.prepareOutgoing(id, info, prompt) : null;
   try {
-    await spawnPty(app, root, info, [...claudeChatArgs(id, undefined, boardSessionSettings(app.port, info.answer_style, process.env, app.settingsFile)), ...look.args, ...(out ? [out.text] : [])], who, look.env);
+    await spawnPty(
+      app,
+      root,
+      info,
+      [...claudeChatArgs(id, undefined, boardSessionSettings(app.port, info.answer_style, process.env, app.settingsFile)), ...look.args, ...(out ? [out.text] : [])],
+      who,
+      look.env,
+      true,
+      claudeSpawnOpts,
+    );
   } catch (e) {
     await out?.rollback().catch(() => undefined);
     throw e;
@@ -1303,13 +1418,16 @@ export async function spawnPty(
   who: string,
   prof: ProfileEnv | null = null,
   chat = true,
-  opts: { extraEnv?: Record<string, string>; silent?: boolean; skipDefaultModel?: boolean; readOnly?: boolean; accessLevel?: SubagentAccessLevel } = {},
+  opts: { extraEnv?: Record<string, string>; silent?: boolean; skipDefaultModel?: boolean; skipDefaultEffort?: boolean; readOnly?: boolean; accessLevel?: SubagentAccessLevel } = {},
 ): Promise<void> {
   const id = info.session_id;
   // the effort chosen in the board's settings (a task session and a chat alike); read here, so a change applies to
   // the next session without a restart; the model chosen there — to a launch without a profile (T-211)
   const chosen = readSettings(app.settingsFile);
-  const effort = { ...chatEffortEnv(chosen), ...(info.profile || opts.skipDefaultModel ? {} : chatModelEnv(chosen)) };
+  const effort = {
+    ...(opts.skipDefaultEffort ? {} : chatEffortEnv(chosen)),
+    ...(info.profile || opts.skipDefaultModel ? {} : chatModelEnv(chosen)),
+  };
   const subEnv: Record<string, string> = info.parent_session
     ? { QED_SUBAGENT: '1', QED_SUBAGENT_DEPTH: String(info.subagent_depth ?? 1) }
     : {};
@@ -1378,6 +1496,9 @@ export async function spawnPty(
       network,
     );
     if (opts.extraEnv) Object.assign(env, opts.extraEnv);
+    if (opts.skipDefaultEffort && !prof?.env.CLAUDE_CODE_EFFORT_LEVEL && !opts.extraEnv?.CLAUDE_CODE_EFFORT_LEVEL) {
+      delete env.CLAUDE_CODE_EFFORT_LEVEL;
+    }
     if (accountEnv.CLAUDE_CONFIG_DIR) {
       ensureClaudeTrust(info.cwd, env, (l) => app.log(l));
     }

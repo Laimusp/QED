@@ -94,25 +94,36 @@ export class CodexDriver implements AgentDriver {
     const sandbox = allowedCodexSandbox(chosen, accessLevel !== 'full');
     const full = sandbox === 'danger-full-access';
     info.agent = 'codex';
+    const ov = opts.override;
     const was = opts.was ?? null;
     const thread = opts.conversation;
-    const wasProfileId = typeof was?.profile === 'string' && was.profile ? was.profile : undefined;
-    const useDefaultProfile = !thread && !was?.codex_model && !wasProfileId && !info.parent_session && !!chosen.codex_profile;
-    const wantProfileId = wasProfileId ?? (useDefaultProfile ? chosen.codex_profile! : undefined);
-    let prof = wantProfileId ? (readProfiles(app.settingsFile).find((p) => p.id === wantProfileId && profileAgent(p) === 'codex') ?? null) : null;
-    if (wantProfileId && !prof) {
-      app.log(`${who}: профиля Codex больше нет в настройках — разговор идёт без него`);
-      if (useDefaultProfile) app.toast('warn', `${who}: профиль Codex по умолчанию больше не существует → выбери другой в настройках`);
+    let prof: ModelProfile | null;
+    if (ov && ov.profileId !== undefined) {
+      prof = ov.profileId ? (readProfiles(app.settingsFile).find((p) => p.id === ov.profileId && profileAgent(p) === 'codex') ?? null) : null;
+    } else {
+      const wasProfileId = typeof was?.profile === 'string' && was.profile ? was.profile : undefined;
+      const useDefaultProfile = !thread && !was?.codex_model && !wasProfileId && !info.parent_session && !!chosen.codex_profile;
+      const wantProfileId = wasProfileId ?? (useDefaultProfile ? chosen.codex_profile! : undefined);
+      prof = wantProfileId ? (readProfiles(app.settingsFile).find((p) => p.id === wantProfileId && profileAgent(p) === 'codex') ?? null) : null;
+      if (wantProfileId && !prof) {
+        app.log(`${who}: профиля Codex больше нет в настройках — разговор идёт без него`);
+        if (useDefaultProfile) app.toast('warn', `${who}: профиль Codex по умолчанию больше не существует → выбери другой в настройках`);
+      }
     }
-    const pick = prof
-      ? { model: prof.model, ...(prof.provider ? { provider: prof.provider } : {}) }
-      : codexLaunchModel(was as Partial<SessionInfo> | null, chosen, !!thread);
+    const pick: { model?: string; provider?: string } =
+      ov && ov.model !== undefined
+        ? { model: ov.model, ...(ov.provider ? { provider: ov.provider } : {}) }
+        : prof
+          ? { model: prof.model, ...(prof.provider ? { provider: prof.provider } : {}) }
+          : codexLaunchModel(was as Partial<SessionInfo> | null, chosen, !!thread);
     const effort =
-      was && isCodexEffort(was.codex_effort)
-        ? was.codex_effort
-        : prof?.level
-          ? profileCodexEffort(prof.level)
-          : (chosen.codex_effort ?? undefined);
+      ov && ov.effort !== undefined
+        ? (isCodexEffort(ov.effort) ? ov.effort : undefined)
+        : was && isCodexEffort(was.codex_effort)
+          ? was.codex_effort
+          : prof?.level
+            ? profileCodexEffort(prof.level)
+            : (chosen.codex_effort ?? undefined);
     const providers = readProviders(app.settingsFile);
     const serviceOf = (sid: string | null) => serviceById(sid);
     if (pick.provider) {
@@ -133,6 +144,7 @@ export class CodexDriver implements AgentDriver {
     if (pick.provider) info.codex_provider = pick.provider;
     else delete info.codex_provider;
     if (effort) info.codex_effort = effort;
+    else delete info.codex_effort;
     if (thread) info.codex_thread = thread;
     const pinnedAccountId = (was as Partial<SessionInfo> | null)?.account_id ?? info.account_id ?? null;
     let port: number;

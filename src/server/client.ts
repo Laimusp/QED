@@ -9,6 +9,9 @@ import {
   LINK_WAIT_MAX_SEC,
   NOTIFY_TEXT_MAX,
   ROUTES,
+  agentOf,
+  isAgentKind,
+  isProfileLevel,
   type AppState,
   type CloseChatResponse,
   type CreateSessionRequest,
@@ -22,7 +25,7 @@ import {
 } from '../shared/api.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CHAT_REF, plural, sessionStateLabel, taskRef } from '../shared/labels.js';
+import { AGENT_LABEL, CHAT_REF, plural, sessionStateLabel, taskRef, unknownEffortError } from '../shared/labels.js';
 import { ValidationFailure } from '../cli.js';
 import { isLiveState } from './graph.js';
 import { mainRootOf, sameRoot } from './state.js';
@@ -110,15 +113,58 @@ function projectSessions(state: Partial<AppState> | null, project: string | null
 
 export async function openTask(
   task: string,
-  o: { port?: string | number; prompt?: string; now?: boolean; base?: string; json?: boolean; repo?: string } = {},
+  o: {
+    port?: string | number;
+    agent?: string;
+    model?: string;
+    provider?: string;
+    effort?: string;
+    prompt?: string;
+    now?: boolean;
+    base?: string;
+    json?: boolean;
+    repo?: string;
+  } = {},
 ): Promise<SessionInfo> {
+  const req: CreateSessionRequest = { task };
+  if (o.agent !== undefined) {
+    const a = o.agent.trim().toLowerCase();
+    if (!isAgentKind(a)) {
+      throw new ValidationFailure([`среда «${o.agent}» не поддерживается → укажи claude, codex или antigravity (флаг --agent)`]);
+    }
+    req.agent = a;
+  }
+  if (o.model !== undefined) {
+    const m = o.model.trim();
+    if (!m) {
+      throw new ValidationFailure(['модель не названа → укажи id или название модели/профиля (флаг --model, список — qed agent --list)']);
+    }
+    req.model = m;
+  }
+  if (o.provider !== undefined) {
+    const p = o.provider.trim();
+    if (!p) {
+      throw new ValidationFailure(['провайдер не назван → укажи id или название провайдера QED (флаг --provider)']);
+    }
+    if (!req.model) {
+      throw new ValidationFailure(['провайдер (--provider) указывается только вместе с моделью (--model)']);
+    }
+    req.provider = p;
+  }
+  if (o.effort !== undefined) {
+    const e = o.effort.trim().toLowerCase();
+    if (!e || !isProfileLevel(e)) {
+      throw new ValidationFailure([unknownEffortError(o.effort)]);
+    }
+    req.effort = e;
+  }
   const port = serverPort(o.port);
   const project = projectOf(o.repo ?? process.cwd());
-  const req: CreateSessionRequest = { task };
   if (o.prompt) req.prompt = o.prompt;
   if (o.now) req.now = true;
   if (o.base !== undefined) req.base = o.base.trim().toUpperCase();
   if (project) req.repo = project;
+  const hasLaunchFlags = Boolean(req.agent || req.model || req.provider || req.effort);
   // A first launch with different agents for analysis and implementation may wait for the running kind search.
   const r = await api<CreateSessionResponse | ErrorResponse>(port, 'POST', ROUTES.sessions, req, CLIENT_TIMEOUT_MS + LINK_WAIT_MAX_SEC * 1000);
   if (r.status !== 200 && r.status !== 201) failFrom(r.status, r.body);
@@ -134,6 +180,18 @@ export async function openTask(
     console.log(`${sessionTask(s, mine?.titles ?? new Map())}: сессия ${r.status === 200 ? 'уже открыта' : 'открыта'} — ${sessionStateLabel(s) ?? s.state}`);
     console.log(`папка: ${s.cwd}${s.worktree ? ' (рабочая копия)' : ''}`);
     console.log(`терминал: ${serverUrl(port)}`);
+    if (hasLaunchFlags && r.status === 201) {
+      const a = agentOf(s);
+      const modelVal = a === 'codex' ? s.codex_model : a === 'antigravity' ? s.agy_model : req.model;
+      const effortVal = a === 'codex' ? s.codex_effort : a === 'antigravity' ? s.agy_effort : req.effort;
+      const parts = [
+        AGENT_LABEL[a],
+        ...(modelVal ? [`модель ${modelVal}`] : []),
+        ...(s.profile ? [`профиль ${s.profile}`] : []),
+        ...(effortVal ? [`глубина ${effortVal}`] : []),
+      ];
+      console.log(`запуск: ${parts.join(' · ')}`);
+    }
     if (mine && !mine.shown && project) console.log(`на доске открыт другой проект: сессия ${path.basename(project)} — в меню проекта, группа «Открытые»`);
   }
   return s;

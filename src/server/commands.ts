@@ -43,15 +43,34 @@ export function register(program: Command): void {
     .command('open <task>')
     .description('открыть сессию задачи на запущенном сервере (QED_PORT или 4242)')
     .option('--port <n>', 'порт сервера')
+    .option('--agent <среда>', 'среда запуска на один раз: claude, codex или antigravity (по умолчанию — по правилам доски)')
+    .option('--model <пункт>', 'модель или профиль на один раз (точный id или название; список — qed agent --list)')
+    .option('--provider <провайдер>', 'идентификатор или точное название провайдера QED (указывается вместе с --model)')
+    .option('--effort <уровень>', SUBAGENT_EFFORT_HINT)
     .option('--prompt <text>', 'первое сообщение сессии вместо "/qed-task <id>"')
     .option('--now', 'сразу в работу по слову пользователя: старт без отказа из-за незакрытых задач, от которых она зависит, и её сессия на старте ничего не спрашивает')
     .option('--base <task>', 'начать рабочую копию с коммитов этой задачи и связать их. При закрытии доска дождётся взятых правок')
     .option('--json', 'ответ сервера в JSON')
-    .action(async (task: string, opts: { port?: string; prompt?: string; now?: boolean; base?: string; json?: boolean }) => {
-      const m = await import('./client.js');
-      // the task of this folder's project, whatever project the board shows
-      await m.openTask(task, { ...opts, repo: program.opts().repo as string | undefined });
-    });
+    .action(
+      async (
+        task: string,
+        opts: {
+          port?: string;
+          agent?: string;
+          model?: string;
+          provider?: string;
+          effort?: string;
+          prompt?: string;
+          now?: boolean;
+          base?: string;
+          json?: boolean;
+        },
+      ) => {
+        const m = await import('./client.js');
+        // the task of this folder's project, whatever project the board shows
+        await m.openTask(task, { ...opts, repo: program.opts().repo as string | undefined });
+      },
+    );
 
   program
     .command('close-chat')

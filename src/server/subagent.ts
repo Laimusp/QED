@@ -74,14 +74,11 @@ import {
 } from '../shared/api.js';
 import {
   AGENT_LABEL,
-  formatEffortCodesWithLabels,
   modelLabel,
   oneLine,
   plural,
-  profileLevelLabel,
   shorten,
   unknownEffortError,
-  unsupportedModelEffortError,
 } from '../shared/labels.js';
 import { LIMITS, SESSION_ID_RE, nowIso } from '../shared/schema.js';
 import { appendRoleCall, roleLogNextTo } from '../shared/rolelog.js';
@@ -90,18 +87,21 @@ import { profileFile, profilesDir, providerNameOf, readProfiles, readProviderMod
 import { writeFileAtomic } from '../shared/store.js';
 import {
   AGENT_MODES,
-  agyChoiceLine,
   agentChoices,
   agentProfileChoices,
   childPermissionMode,
-  choiceLine,
-  codexChoiceLine,
-  looksLikeModelId,
   pickChoice,
-  resolveProviderId,
   validateClaudeEffort,
   type AgentChoice,
 } from './agentrun.js';
+import {
+  inferAgentFromModel,
+  pickAgyChoice,
+  pickCodexChoice,
+  resolveProviderHint,
+  validateAgyExplicitEffort,
+  validateCodexExplicitEffort,
+} from './model-selection.js';
 import { agyProfileText, type AgyDriver } from './agy/driver.js';
 import { agyModelOf, agySplitChoice, splitAgyLevel } from './agy/models.js';
 import type { AgyTurnOutcome } from './agy/session.js';
@@ -110,9 +110,6 @@ import { promptShown } from './chat/window.js';
 import { codexProfileText } from './codex/driver.js';
 import type { CodexTurnOutcome } from './codex/session.js';
 import { isLiveState } from './graph.js';
-import { agyEffortsOf, agyTarget, providerAgyModels } from './providers/agy.js';
-import { codexEffortOf, codexTarget, providerCodexModels } from './providers/codex.js';
-import { serviceById } from './providers/services.js';
 import { readProviders } from './providers/store.js';
 import { DEFAULT_COLS, DEFAULT_ROWS, profileEnv, spawnPty, subagentClaudeSettings } from './sessions.js';
 import type { ProfileEnv } from './sessionenv.js';
@@ -682,294 +679,10 @@ function latestTextSince(items: readonly ChatItem[], floor: number): string {
 }
 
 const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
-const words = (s: string) => norm(s).split(/[^\p{L}\p{N}.]+/u).filter(Boolean);
-
-const PROVIDER_SYNTHETIC_ID_RE = /^m-[0-9a-f]{8}-[0-9a-f]{8}$/i;
-
-type CodexPickResult =
-  | { kind: 'profile'; profile: ModelProfile; choice: AgentChoice }
-  | { kind: 'model'; model: string; provider: string | null; label: string; codexModel: CodexModel | null };
-
-function pickCodexChoice(
-  query: string,
-  providerId: string | null,
-  profiles: readonly AgentChoice[],
-  models: readonly CodexModel[],
-  opts: { allowColdFallback: boolean },
-): CodexPickResult | string[] {
-  const raw = query.trim();
-  const q = norm(raw);
-  if (!q) return ['модель не названа → выбери из списка (list_agents / qed agent --list --agent codex)'];
-  const hasNativeCatalog = models.some((m) => !m.provider);
-  const toModel = (m: CodexModel): CodexPickResult => ({
-    kind: 'model',
-    model: m.value,
-    provider: m.provider ?? null,
-    label: m.name || m.value,
-    codexModel: m,
-  });
-  const toProfile = (c: AgentChoice): CodexPickResult => ({ kind: 'profile', profile: c.profile!, choice: c });
-  const fmtAmbiguous = (items: readonly CodexPickResult[]): string[] => [
-    `«${raw}» подходит к нескольким ${items.every((it) => it.kind === 'model') ? 'моделям' : 'пунктам'} Codex:`,
-    ...items.map((it) => `  ${it.kind === 'profile' ? choiceLine(it.choice) : codexChoiceLine(it.codexModel!)}`),
-    'укажи точнее (точный id модели/профиля, provider или provider:model)',
-  ];
-
-  if (providerId) {
-    const pool = models.filter((m) => m.provider === providerId);
-    const byExact = pool.filter((m) => m.value.toLowerCase() === q || `${providerId}:${m.value}`.toLowerCase() === q);
-    if (byExact.length === 1) return toModel(byExact[0]);
-    if (byExact.length > 1) return fmtAmbiguous(byExact.map(toModel));
-    const byName = pool.filter((m) => norm(m.name) === q);
-    if (byName.length === 1) return toModel(byName[0]);
-    if (byName.length > 1) return fmtAmbiguous(byName.map(toModel));
-    const want = words(q);
-    const fuzzy = pool.filter((m) => want.length > 0 && want.every((w) => norm(`${m.name} ${m.value}`).includes(w)));
-    if (fuzzy.length === 1) return toModel(fuzzy[0]);
-    if (fuzzy.length > 1) return fmtAmbiguous(fuzzy.map(toModel));
-    return [`модели «${raw}» нет у указанного провайдера для Codex → выбери из списка (list_agents / qed agent --list --agent codex)`];
-  }
-
-  // Tier 1a: exact `provider:model` or exact profile id
-  const byFull = models.filter((m) => m.provider && `${m.provider}:${m.value}`.toLowerCase() === q);
-  if (byFull.length === 1) return toModel(byFull[0]);
-  if (byFull.length > 1) return fmtAmbiguous(byFull.map(toModel));
-
-  const byProfId = profiles.filter((c) => c.profile && c.id.toLowerCase() === q);
-  if (byProfId.length === 1) return toProfile(byProfId[0]);
-
-  // Tier 1b: exact non-profile model value (never hijacks a profile)
-  const byModel = models.filter((m) => m.value.toLowerCase() === q);
-  if (byModel.length === 1) return toModel(byModel[0]);
-  if (byModel.length > 1) return fmtAmbiguous(byModel.map(toModel));
-
-  // Tier 2: exact normalized display name across models + profiles together
-  const byName: CodexPickResult[] = [
-    ...models.filter((m) => norm(m.name) === q).map(toModel),
-    ...profiles.filter((c) => c.profile && norm(c.name) === q).map(toProfile),
-  ];
-  const blockedColdName =
-    !hasNativeCatalog &&
-    byName.length === 1 &&
-    byName[0].kind === 'profile' &&
-    (norm(byName[0].profile.model) === q || looksLikeModelId(raw));
-  if (!blockedColdName) {
-    if (byName.length === 1) return byName[0];
-    if (byName.length > 1) return fmtAmbiguous(byName);
-  }
-
-  // Tier 3: fuzzy words (profiles searched ONLY on `name`, blocked for exact model ids or cold catalog model-like queries)
-  const want = words(q);
-  const allowProfilesFuzzy = hasNativeCatalog || !looksLikeModelId(raw);
-  const fuzzy: CodexPickResult[] = [
-    ...models
-      .filter((m) => want.length > 0 && want.every((w) => norm(`${m.name} ${m.value} ${m.provider_name ?? ''}`).includes(w)))
-      .map(toModel),
-    ...(allowProfilesFuzzy
-      ? profiles
-          .filter((c) => c.profile && norm(c.model) !== q && want.length > 0 && want.every((w) => norm(c.name).includes(w)))
-          .map(toProfile)
-      : []),
-  ];
-  if (fuzzy.length === 1) return fuzzy[0];
-  if (fuzzy.length > 1) return fmtAmbiguous(fuzzy);
-
-  if (opts.allowColdFallback && !hasNativeCatalog && isModelValue(raw)) {
-    return { kind: 'model', model: raw, provider: null, label: raw, codexModel: null };
-  }
-  return [`модели «${raw}» нет в списке Codex → выбери из списка (list_agents / qed agent --list --agent codex)`];
-}
 
 function subagentProgramOf(info: Pick<SessionInfo, 'agent'>): SubagentProgram {
   const a = agentOf(info);
   return a === 'codex' ? 'codex' : a === 'antigravity' ? 'antigravity' : 'claude';
-}
-
-type AgyPickResult =
-  | { kind: 'profile'; profile: ModelProfile; choice: AgentChoice }
-  | { kind: 'model'; model: string; provider: string | null; effort?: AgyEffort; label: string; agyModel: AgyModel | null };
-
-function pickAgyChoice(
-  query: string,
-  providerId: string | null,
-  profiles: readonly AgentChoice[],
-  models: readonly AgyModel[],
-  opts: { allowColdFallback: boolean },
-): AgyPickResult | string[] {
-  const raw = query.trim();
-  const q = norm(raw);
-  if (!q) return ['модель не названа → выбери из списка (list_agents / qed agent --list --agent antigravity)'];
-  const own = models.filter((m) => !m.provider);
-  const hasNativeCatalog = own.length > 0;
-  const toModel = (m: AgyModel, effort?: AgyEffort): AgyPickResult => ({
-    kind: 'model',
-    model: m.id,
-    provider: m.provider ?? null,
-    ...(effort ? { effort } : {}),
-    label: m.name || m.id,
-    agyModel: m,
-  });
-  const toProfile = (c: AgentChoice): AgyPickResult => ({ kind: 'profile', profile: c.profile!, choice: c });
-  const fmtAmbiguous = (items: readonly AgyPickResult[]): string[] => [
-    `«${raw}» подходит к нескольким ${items.every((it) => it.kind === 'model') ? 'моделям' : 'пунктам'} Antigravity:`,
-    ...items.map((it) => `  ${it.kind === 'profile' ? choiceLine(it.choice) : agyChoiceLine(it.agyModel!)}`),
-    'укажи точнее (точный id модели/профиля, provider или provider:model)',
-  ];
-
-  if (providerId) {
-    const pool = models.filter((m) => m.provider === providerId);
-    const byExact = pool.filter((m) => m.id.toLowerCase() === q || `${providerId}:${m.id}`.toLowerCase() === q);
-    if (byExact.length === 1) return toModel(byExact[0]);
-    if (byExact.length > 1) return fmtAmbiguous(byExact.map((m) => toModel(m)));
-    const byName = pool.filter((m) => norm(m.name) === q);
-    if (byName.length === 1) return toModel(byName[0]);
-    if (byName.length > 1) return fmtAmbiguous(byName.map((m) => toModel(m)));
-    const want = words(q);
-    const fuzzy = pool.filter((m) => want.length > 0 && want.every((w) => norm(`${m.name} ${m.id}`).includes(w)));
-    if (fuzzy.length === 1) return toModel(fuzzy[0]);
-    if (fuzzy.length > 1) return fmtAmbiguous(fuzzy.map((m) => toModel(m)));
-    return [`модели «${raw}» нет у указанного провайдера для Antigravity → выбери из списка (list_agents / qed agent --list --agent antigravity)`];
-  }
-
-  // Tier 1a: exact `provider:model` or exact profile id
-  const byFull = models.filter((m) => m.provider && `${m.provider}:${m.id}`.toLowerCase() === q);
-  if (byFull.length === 1) return toModel(byFull[0]);
-  if (byFull.length > 1) return fmtAmbiguous(byFull.map((m) => toModel(m)));
-
-  const byProfId = profiles.filter((c) => c.profile && c.id.toLowerCase() === q);
-  if (byProfId.length === 1) return toProfile(byProfId[0]);
-
-  // Tier 1b: exact non-profile model id, or whole native Antigravity id `<family>-<effort>` (including explicit refusal on unsupported suffix like `gemini-4-carbon-xhigh`)
-  const byId = models.filter((m) => m.id.toLowerCase() === q);
-  if (byId.length === 1) return toModel(byId[0]);
-  if (byId.length > 1) return fmtAmbiguous(byId.map((m) => toModel(m)));
-
-  const splitRaw = splitAgyLevel(raw) ?? splitAgyLevel(q.replace(/\s+/g, '-'));
-  if (splitRaw) {
-    const fam = own.find((m) => m.id.toLowerCase() === splitRaw.base.toLowerCase());
-    if (fam) {
-      if (fam.efforts.includes(splitRaw.level)) return toModel(fam, splitRaw.level);
-      return [unsupportedModelEffortError(fam.name || fam.id, splitRaw.level, fam.efforts)];
-    }
-  }
-
-  // Tier 2: exact normalized display name across models + profiles together
-  const byName: AgyPickResult[] = [
-    ...models.filter((m) => norm(m.name) === q).map((m) => toModel(m)),
-    ...profiles.filter((c) => c.profile && norm(c.name) === q).map(toProfile),
-  ];
-  const blockedColdName =
-    !hasNativeCatalog &&
-    byName.length === 1 &&
-    byName[0].kind === 'profile' &&
-    (norm(byName[0].profile.model) === q || looksLikeModelId(raw));
-  if (!blockedColdName) {
-    if (byName.length === 1) return byName[0];
-    if (byName.length > 1) return fmtAmbiguous(byName);
-  }
-
-  // Tier 3: fuzzy words (profiles searched ONLY on `name`, blocked for exact model ids or cold catalog model-like queries)
-  const want = words(q);
-  const allowProfilesFuzzy = hasNativeCatalog || !looksLikeModelId(raw);
-  const fuzzy: AgyPickResult[] = [
-    ...models
-      .filter((m) => want.length > 0 && want.every((w) => norm(`${m.name} ${m.id} ${m.provider_name ?? ''}`).includes(w)))
-      .map((m) => toModel(m)),
-    ...(allowProfilesFuzzy
-      ? profiles
-          .filter(
-            (c) =>
-              c.profile &&
-              norm(c.model) !== q &&
-              (!splitRaw || c.model.toLowerCase() !== splitRaw.base.toLowerCase()) &&
-              want.length > 0 &&
-              want.every((w) => norm(c.name).includes(w)),
-          )
-          .map(toProfile)
-      : []),
-  ];
-  if (fuzzy.length === 1) return fuzzy[0];
-  if (fuzzy.length > 1) return fmtAmbiguous(fuzzy);
-
-  if (opts.allowColdFallback && !hasNativeCatalog && isModelValue(raw)) {
-    const split = splitAgyLevel(raw);
-    return split
-      ? { kind: 'model', model: split.base, provider: null, effort: split.level, label: split.base, agyModel: null }
-      : { kind: 'model', model: raw, provider: null, label: raw, agyModel: null };
-  }
-  return [`модели «${raw}» нет в списке Antigravity → выбери из списка (list_agents / qed agent --list --agent antigravity)`];
-}
-
-function validateCodexExplicitEffort(
-  effort: ProfileLevel,
-  targetModel: string | undefined,
-  targetProvider: string | null,
-  codexModels: readonly CodexModel[],
-  settingsFile: string,
-): { effort: CodexEffort } | { error: string } {
-  if (targetProvider) {
-    const t = codexTarget(targetProvider, targetModel, readProviders(settingsFile), (sid) => serviceById(sid));
-    if ('problem' in t) return { error: t.problem };
-    if (!t.model) return { error: `модели ${targetModel ?? ''} нет у провайдера ${t.provider.name} → выбери из списка` };
-    const allowed = t.model.levels.map(codexEffortOf);
-    const mapped = profileCodexEffort(effort);
-    if (effort === 'ultra' || !allowed.includes(mapped)) {
-      return { error: unsupportedModelEffortError(t.model.name || t.model.id, effort, allowed) };
-    }
-    return { effort: mapped };
-  }
-  const cm = targetModel
-    ? codexModels.find((m) => !m.provider && m.value === targetModel)
-    : codexModels.find((m) => !m.provider && m.is_default);
-  if (!isCodexEffort(effort)) {
-    if (cm) return { error: unsupportedModelEffortError(cm.name || cm.value, effort, cm.efforts) };
-    return { error: `глубина «${profileLevelLabel(effort)}» (${effort}) для Codex не подходит → допустимы: ${formatEffortCodesWithLabels(CODEX_EFFORTS)}` };
-  }
-  if (cm && !cm.efforts.includes(effort)) {
-    return { error: unsupportedModelEffortError(cm.name || cm.value, effort, cm.efforts) };
-  }
-  return { effort };
-}
-
-function validateAgyExplicitEffort(
-  effort: ProfileLevel,
-  targetModel: string | undefined,
-  targetProvider: string | null,
-  agyModels: readonly AgyModel[],
-  agyDefaultModel: string | undefined,
-  settingsFile: string,
-): { effort: AgyEffort } | { error: string } {
-  if (targetProvider) {
-    const t = agyTarget(targetProvider, targetModel, readProviders(settingsFile));
-    if ('problem' in t) return { error: t.problem };
-    if (!t.model) return { error: `модели ${targetModel ?? ''} нет у провайдера ${t.provider.name} → выбери из списка` };
-    const allowed = agyEffortsOf(t.model.levels);
-    if (!isAgyEffort(effort) || !allowed.includes(effort)) {
-      return { error: unsupportedModelEffortError(t.model.name || t.model.id, effort, allowed) };
-    }
-    return { effort };
-  }
-  const effModel = targetModel || agyDefaultModel;
-  const own = agyModels.filter((m) => !m.provider);
-  const am = effModel ? agyModelOf(effModel, own, null) : undefined;
-  if (am) {
-    if (!am.efforts.length) {
-      return { error: unsupportedModelEffortError(am.name || am.id, effort, []) };
-    }
-    if (!isAgyEffort(effort)) {
-      return {
-        error: `глубина «${profileLevelLabel(effort)}» (${effort}) для Antigravity не подходит (у модели ${am.name || am.id} допустимы: ${formatEffortCodesWithLabels(am.efforts)})`,
-      };
-    }
-    if (!am.efforts.includes(effort)) {
-      return { error: unsupportedModelEffortError(am.name || am.id, effort, am.efforts) };
-    }
-    return { effort };
-  }
-  if (!isAgyEffort(effort)) {
-    return { error: `глубина «${profileLevelLabel(effort)}» (${effort}) для Antigravity не подходит → допустимы: ${formatEffortCodesWithLabels(AGY_EFFORTS)}` };
-  }
-  return { effort };
 }
 
 export class SubagentManager {
@@ -2801,96 +2514,14 @@ export class SubagentManager {
    * Resolves optional `req.provider` (exact id or unique display name) to its QED provider id; throws 400 on unknown/ambiguous.
    */
   private resolveProviderHint(provider: string | undefined): string | null {
-    if (!provider) return null;
-    const resolved = resolveProviderId(provider, readProviders(this.app.settingsFile));
-    if (typeof resolved !== 'string') throw new HttpError(400, { error: resolved.error });
-    return resolved;
+    return resolveProviderHint(this.app.settingsFile, provider);
   }
 
   /**
-   * When `agent` is omitted, infers the target environment from `model` without hijacking profiles or crossing engines
-   * unexpectedly (T-402):
-   * 1) exact synthetic `m-…` id -> `claude`; exact profile id -> that profile's agent;
-   * 2) explicit `provider` -> stays on `parentAgent` (never jumps engines behind the caller's back);
-   * 3) checks `parentAgent` first (loading its catalog if cold);
-   * 4) checks the other two environments (cached profiles/providers/catalogs first, then cold available catalogs);
-   *    if 2 other environments match -> 400 ambiguity error; if 0 match -> falls back to `parentAgent`.
+   * When `agent` is omitted, infers the target environment from `model` via the shared T-402/T-419 resolver.
    */
-  private async inferAgentFromModel(model: string, provider: string | undefined, parentAgent: SubagentProgram): Promise<SubagentProgram> {
-    const providerId = this.resolveProviderHint(provider);
-    if (providerId) return parentAgent;
-    const raw = model.trim();
-    const q = norm(raw);
-    if (PROVIDER_SYNTHETIC_ID_RE.test(raw)) return 'claude';
-    const sf = this.app.settingsFile;
-    const exactProfile = readProfiles(sf).find((p) => p.id.toLowerCase() === q);
-    if (exactProfile) return profileAgent(exactProfile);
-
-    const matches = async (candidate: SubagentProgram, loadCatalog: boolean): Promise<boolean> => {
-      if (candidate === 'claude') {
-        let known = this.app.models.known();
-        if (loadCatalog && !known?.length) {
-          known = (await this.app.models.get()).models;
-        }
-        const res = pickChoice(raw, agentChoices(sf, known?.length ? known : null), { catalogEmpty: !known?.length });
-        return !Array.isArray(res) || res[0].includes('подходит к нескольким');
-      }
-      if (candidate === 'codex') {
-        let list: CodexModel[];
-        if (loadCatalog && !this.app.codexModels.known()?.length) {
-          list = (await this.app.codexModelList()).models;
-        } else {
-          const own = this.app.codexModels.known() ?? [];
-          list = [...own, ...providerCodexModels(readProviders(sf), (sid) => serviceById(sid))];
-        }
-        const profiles = agentProfileChoices(sf, 'codex', process.env, list);
-        const res = pickCodexChoice(raw, null, profiles, list, { allowColdFallback: false });
-        return !Array.isArray(res) || res[0].includes('подходит к нескольким');
-      }
-      let list: AgyModel[];
-      if (loadCatalog && !this.app.agyModels.known()?.length) {
-        list = (await this.app.agyModelList()).models;
-      } else {
-        const own = this.app.agyModels.known() ?? [];
-        list = [...own, ...providerAgyModels(readProviders(sf))];
-      }
-      const profiles = agentProfileChoices(sf, 'antigravity', process.env, list);
-      const res = pickAgyChoice(raw, null, profiles, list, { allowColdFallback: false });
-      return !Array.isArray(res) || res[0].includes('подходит к нескольким') || res[0].includes('нет глубины') || res[0].includes('нет регулировки');
-    };
-
-    if (await matches(parentAgent, true)) return parentAgent;
-
-    const others = (['claude', 'codex', 'antigravity'] as const).filter((a) => a !== parentAgent);
-    const cachedHits: SubagentProgram[] = [];
-    for (const other of others) {
-      if (await matches(other, false)) cachedHits.push(other);
-    }
-    if (cachedHits.length === 1) return cachedHits[0];
-    if (cachedHits.length > 1) {
-      throw new HttpError(400, {
-        error: `«${raw}» подходит для нескольких сред (${cachedHits.map((a) => AGENT_LABEL[a]).join(', ')}) → укажи agent (${cachedHits.join(' / ')}) или точный номер профиля`,
-      });
-    }
-
-    const isCold = (a: SubagentProgram): boolean =>
-      a === 'claude'
-        ? this.app.models.known() === null
-        : a === 'codex'
-          ? this.app.codexModels.known() === null
-          : this.app.agyModels.known() === null;
-    const coldOthers = others.filter((a) => isCold(a) && (a === 'claude' || this.app.agents.available(a)));
-    if (coldOthers.length) {
-      const checks = await Promise.all(coldOthers.map(async (a) => ((await matches(a, true)) ? a : null)));
-      const coldHits = checks.filter((a): a is SubagentProgram => a !== null);
-      if (coldHits.length === 1) return coldHits[0];
-      if (coldHits.length > 1) {
-        throw new HttpError(400, {
-          error: `«${raw}» подходит для нескольких сред (${coldHits.map((a) => AGENT_LABEL[a]).join(', ')}) → укажи agent (${coldHits.join(' / ')}) или точный номер профиля`,
-        });
-      }
-    }
-    return parentAgent;
+  private inferAgentFromModel(model: string, provider: string | undefined, parentAgent: SubagentProgram): Promise<SubagentProgram> {
+    return inferAgentFromModel(this.app, model, provider, parentAgent);
   }
 
   /**

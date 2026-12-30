@@ -8,7 +8,7 @@
  * Methods take the session's id: the driver finds its live session itself; a session it does not know (ended, not
  * connected yet) — `ready` false, a call refuses with `ChatRefusal` or answers nothing, as Codex did.
  */
-import type { AgentKind, AnswerStyle, CommandsResponse, DrivenAgent, HookEvent, SessionInfo, SubagentAccessLevel } from '../../shared/api.js';
+import type { AgentKind, AgyEffort, AnswerStyle, CodexEffort, CommandsResponse, DrivenAgent, HookEvent, SessionInfo, SubagentAccessLevel } from '../../shared/api.js';
 import { sessionProgramInstalled } from './programs.js';
 import type { SessionFile } from '../../shared/schema.js';
 import type { App } from '../app.js';
@@ -75,6 +75,17 @@ export interface DriverSendOptions {
   onWakeSkipped?: () => void;
 }
 
+/**
+ * One-shot launch override for a driven agent session (`POST /api/sessions` with `model` / `provider` / `effort`, T-419):
+ * explicit fields replace board defaults and resumed metadata without silent fallback (`null` explicitly clears a field).
+ */
+export interface DrivenLaunchOverride {
+  profileId?: string | null;
+  model?: string;
+  provider?: string | null;
+  effort?: CodexEffort | AgyEffort | null;
+}
+
 /** What a conversation of a driven agent is started or gone on with (`AgentDriver.spawn`). */
 export interface DrivenLaunch {
   /** the agent's conversation to go on with (Codex's thread, agy's conversation); absent — a new one */
@@ -83,6 +94,8 @@ export interface DrivenLaunch {
   prompt?: string;
   /** what the conversation was going on with (its session, its file): its model and level are kept */
   was?: Partial<SessionInfo> | SessionFile | null;
+  /** one-shot model/profile/provider/effort override validated before spawn (T-419) */
+  override?: DrivenLaunchOverride;
   /** a session made in the background (T-213) closed by the person meanwhile: nothing is started */
   gone?: () => boolean;
   /** live child subagent (T-274): run headless without spawning a TUI */

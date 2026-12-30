@@ -834,7 +834,7 @@ export const OUTSIDE_TASKS_RULE =
  * from the chat refuses. A terminal started by hand (no board) still starts it in place.
  */
 export const BOARD_CHAT_START_RULE =
-  'Начать задачу: qed open T-NNN (сразу в работу — с --now) — доска откроет её сессию в рабочей копии; в этом чате задачу не начинают (qed start откажет) и правок по ней не делают.';
+  'Начать задачу: qed open T-NNN (сразу в работу — с --now; разовый выбор среды, модели/профиля, провайдера и глубины — --agent, --model, --provider, --effort, точный id и уровни сверь через list_agents или qed agent --list, неуказанное берётся из настроек выбранной среды) — доска откроет её сессию в рабочей копии; в этом чате задачу не начинают (qed start откажет) и правок по ней не делают.';
 
 /**
  * How a regular chat of the board (with or without a project) closes itself on explicit user request (T-335):
@@ -879,7 +879,7 @@ export function sessionStartHint(
  * edited the project's main checkout): made and opened with `--repo`, worked on in its own session — never here.
  */
 export const LOOSE_TASK_RULE =
-  'Задача проекта — qed new --repo <папка проекта>, затем qed open T-NNN --repo <папка проекта> (сразу в работу — с --now): работа идёт в её сессии, в рабочей копии; файлы проекта из этого чата не правят, qed start отсюда откажет.';
+  'Задача проекта — qed new --repo <папка проекта>, затем qed open T-NNN --repo <папка проекта> (сразу в работу — с --now; разовый выбор среды, модели/профиля, провайдера и глубины — --agent, --model, --provider, --effort, сверь через list_agents или qed agent --list): работа идёт в её сессии, в рабочей копии; файлы проекта из этого чата не правят, qed start отсюда откажет.';
 
 /**
  * Context of a chat without a project (T-200, its folder `looseChatsRoot`): no project, tasks and records there — no

@@ -128,22 +128,33 @@ export class AgyDriver implements AgentDriver {
     const isSubagent = !!info.parent_session;
     const chosen = readSettings(app.settingsFile);
     info.agent = 'antigravity';
+    const ov = opts.override;
     const was = (opts.was ?? null) as Partial<SessionInfo> | null;
-    const wasProfileId = typeof was?.profile === 'string' && was.profile ? was.profile : undefined;
-    const useDefaultProfile = !opts.conversation && !was?.agy_model && !wasProfileId && !isSubagent && !!chosen.agy_profile;
-    const wantProfileId = wasProfileId ?? (useDefaultProfile ? chosen.agy_profile! : undefined);
-    const prof = wantProfileId ? (readProfiles(app.settingsFile).find((p) => p.id === wantProfileId && profileAgent(p) === 'antigravity') ?? null) : null;
-    if (wantProfileId && !prof) {
-      app.log(`${who}: профиля Antigravity больше нет в настройках — разговор идёт без него`);
-      if (useDefaultProfile) app.toast('warn', `${who}: профиль Antigravity по умолчанию больше не существует → выбери другой в настройках`);
+    let prof: ModelProfile | null;
+    if (ov && ov.profileId !== undefined) {
+      prof = ov.profileId ? (readProfiles(app.settingsFile).find((p) => p.id === ov.profileId && profileAgent(p) === 'antigravity') ?? null) : null;
+    } else {
+      const wasProfileId = typeof was?.profile === 'string' && was.profile ? was.profile : undefined;
+      const useDefaultProfile = !opts.conversation && !was?.agy_model && !wasProfileId && !isSubagent && !!chosen.agy_profile;
+      const wantProfileId = wasProfileId ?? (useDefaultProfile ? chosen.agy_profile! : undefined);
+      prof = wantProfileId ? (readProfiles(app.settingsFile).find((p) => p.id === wantProfileId && profileAgent(p) === 'antigravity') ?? null) : null;
+      if (wantProfileId && !prof) {
+        app.log(`${who}: профиля Antigravity больше нет в настройках — разговор идёт без него`);
+        if (useDefaultProfile) app.toast('warn', `${who}: профиль Antigravity по умолчанию больше не существует → выбери другой в настройках`);
+      }
     }
-    const pick = prof
+    const basePick = prof
       ? {
           model: prof.model,
           ...(prof.provider ? { provider: prof.provider } : {}),
           effort: isAgyEffort(was?.agy_effort) ? was.agy_effort : isAgyEffort(prof.level) ? prof.level : isAgyEffort(chosen.agy_effort) ? chosen.agy_effort : undefined,
         }
       : agyLaunchModel(was, chosen);
+    const pick = {
+      model: ov && ov.model !== undefined ? ov.model : basePick.model,
+      provider: ov && ov.model !== undefined ? (ov.provider ?? undefined) : basePick.provider,
+      effort: ov && ov.effort !== undefined ? (isAgyEffort(ov.effort) ? ov.effort : undefined) : basePick.effort,
+    };
     if (prof) info.profile = prof.id;
     else delete info.profile;
     if (pick.model) info.agy_model = pick.model;

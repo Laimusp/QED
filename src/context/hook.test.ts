@@ -205,8 +205,10 @@ describe('hook session-start', () => {
     const lines = (JSON.parse(r.stdout).hookSpecificOutput.additionalContext as string).split('\n');
     expect(lines[2]).toBe(BOARD_CHAT_START_RULE);
     expect(BOARD_CHAT_START_RULE).toBe(
-      'Начать задачу: qed open T-NNN (сразу в работу — с --now) — доска откроет её сессию в рабочей копии; в этом чате задачу не начинают (qed start откажет) и правок по ней не делают.',
+      'Начать задачу: qed open T-NNN (сразу в работу — с --now; разовый выбор среды, модели/профиля, провайдера и глубины — --agent, --model, --provider, --effort, точный id и уровни сверь через list_agents или qed agent --list, неуказанное берётся из настроек выбранной среды) — доска откроет её сессию в рабочей копии; в этом чате задачу не начинают (qed start откажет) и правок по ней не делают.',
     );
+    expect(LOOSE_TASK_RULE).toContain('--agent, --model, --provider, --effort');
+    expect(claimsDone(LOOSE_TASK_RULE)).toBe(false);
     expect(lines).not.toContain('Начать задачу: /qed-task T-NNN.');
     expect(claimsDone(BOARD_CHAT_START_RULE)).toBe(false);
     expect(sessionStartHint(root, listTasks(root), true).split('\n')[2]).toBe(BOARD_CHAT_START_RULE);

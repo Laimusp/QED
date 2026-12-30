@@ -799,6 +799,12 @@ export interface CreateSessionRequest {
   task: string | null;
   /** One task launch. A different agent starts a new conversation on the same card; a live session of another agent returns 409. */
   agent?: AgentKind;
+  /** One-shot model id, display name, `provider:model`, or profile id/name for this launch (T-419). */
+  model?: string;
+  /** One-shot QED provider id or exact display name (used together with `model`, T-419). */
+  provider?: string;
+  /** One-shot reasoning/thinking effort level for this launch (T-419, validated strictly against the chosen model). */
+  effort?: ProfileLevel;
   cols?: number;
   rows?: number;
   /** initial prompt override; default "/qed-task <id>", a chat has none */

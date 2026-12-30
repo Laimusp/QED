@@ -243,6 +243,7 @@ import type { PushNotice } from './remote/notifier.js';
 import { ReviewService } from './review-service.js';
 import { KeyedOrder, Mutex, cliRunner, outputLines, parseJsonOut, type Runner } from './runner.js';
 import { MOVE_SETTLE_MS, alreadyOpen, goMove, moveChat, openSession, relaunchSession, scrubEnv, switchProfile, switchStyle, wakeIdleSession, type OpenedSession } from './sessions.js';
+import { parseSessionLaunchInput } from './model-selection.js';
 import { IdleSleepService, SUBAGENT_IDLE_SLEEP_MINUTES } from './idlesleep.js';
 import { PresenceService } from './presence/service.js';
 import type { DiscordAppIconResolver } from './presence/appicon.js';
@@ -650,7 +651,7 @@ export class App extends EventEmitter {
    * `POST /api/sessions` in flight per project and task (`linkKey`: task ids repeat across projects): a parallel request
    * for the same task joins it instead of spawning twice
    */
-  private readonly opening = new Map<string, Promise<OpenResult>>();
+  private readonly opening = new Map<string, { promise: Promise<OpenResult>; sig: string }>();
   /**
    * The queue of mutating CLI calls, one per project (`rootKey`): two `qed new` of one project would take the same
    * number, while a long call of one project must not hold «В работу» of another. Merges go in `mergeMutexes` (T-170).
@@ -3408,29 +3409,23 @@ export class App extends EventEmitter {
    * of the request — the project of the task (`qed open` sends its folder's); absent — the open one.
    */
   openSession(req: CreateSessionRequest): Promise<OpenResult> {
-    if (req?.agent !== undefined) {
-      if (!isAgentKind(req.agent)) {
-        throw new HttpError(400, { error: 'Неизвестный агент → выбери агента из установленных программ' });
-      }
-      if (req.task === null && req.resume !== undefined) {
-        throw new HttpError(400, { error: 'Прошлый чат продолжается в своём агенте → открой новый чат, чтобы выбрать другого' });
-      }
-      if (typeof req.task !== 'string' && req.task !== null) {
-        throw new HttpError(400, { error: 'Разовый выбор агента доступен для задачи или нового чата' });
-      }
-    }
+    const launchInput = parseSessionLaunchInput(req);
     const root = this.chatLoose(req) ? this.ensureLoose() : this.sessionProject(req);
     const task = req && typeof req.task === 'string' ? req.task : '';
     // a past chat continued from two boards at once: one Claude Code on its journal
     const resume = req && req.task === null && typeof req.resume === 'string' ? req.resume : '';
     const key = task ? this.linkKey(root, task) : resume ? this.linkKey(root, `chat:${resume.toLowerCase()}`) : '';
+    const sig = JSON.stringify([req?.agent ?? null, launchInput?.model ?? null, launchInput?.provider ?? null, launchInput?.effort ?? null]);
     const inflight = key ? this.opening.get(key) : undefined;
-    if (inflight) return inflight.then((r) => alreadyOpen(r.session, req.agent));
-    const p = TASK_ID_RE.test(task) ? this.openTaskLocked(req, root, task) : openSession(this, req, root);
+    if (inflight) {
+      return inflight.promise.then((r) => alreadyOpen(r.session, req.agent, Boolean(launchInput) && inflight.sig !== sig));
+    }
+    const p = TASK_ID_RE.test(task) ? this.openTaskLocked(req, root, task, Boolean(launchInput)) : openSession(this, req, root);
     if (key) {
-      this.opening.set(key, p);
+      const entry = { promise: p, sig };
+      this.opening.set(key, entry);
       const clear = () => {
-        if (this.opening.get(key) === p) this.opening.delete(key);
+        if (this.opening.get(key) === entry) this.opening.delete(key);
       };
       // answered before it was made (T-213): a second click meanwhile gets the same session, not a second Claude Code
       p.then((r) => (r.ready ? r.ready.then(clear, clear) : clear()), clear);
@@ -3455,14 +3450,14 @@ export class App extends EventEmitter {
       && isLiveState(s.state) && pidLooksLikeSession(s.pid));
   }
 
-  private async openTaskLocked(req: CreateSessionRequest, root: string, task: string): Promise<OpenResult> {
+  private async openTaskLocked(req: CreateSessionRequest, root: string, task: string, hasOverrides = false): Promise<OpenResult> {
     const lock = taskOpenLock(root, task);
     // Uncontested fast path stays synchronous (no extra microtask before openSession/waitLink);
     // contested foreign-pid locks fall back to async start-time verification off the event loop.
     const release = takeSessionLock(lock) ?? (await takeSessionLockAsync(lock));
     if (!release) {
       const session = this.existingTaskSession(root, task);
-      if (session) return alreadyOpen(session, req.agent);
+      if (session) return alreadyOpen(session, req.agent, hasOverrides);
       throw new HttpError(409, { error: `${taskRef(task, loadTask(root, task)?.title)}: другая доска открывает сессию — дождись её появления` });
     }
     try {
