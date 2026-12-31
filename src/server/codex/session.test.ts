@@ -831,16 +831,35 @@ describe('a session on Codex over a fake app-server', () => {
     } finally { s.close(); }
   });
 
-  it('disables built-in app/plugin features and the entire merged Codex MCP list in plan mode, failing closed with exact diagnostics (T-349)', async () => {
+  it('disables built-in app/plugin features and the entire merged Codex MCP list in plan mode, failing closed with exact diagnostics (T-349, T-430)', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-codex-mcp-'));
     const file = path.join(dir, 'fake.mjs');
+    const argvLog = path.join(dir, 'argv.json');
     try {
-      fs.writeFileSync(file, 'console.log(process.env.LIST)');
-      const env = { ...process.env, QED_CODEX_BIN: file, LIST: '[{"name":"demo"},{"name":"project_tools"}]' };
+      fs.writeFileSync(
+        file,
+        [
+          `import fs from 'node:fs';`,
+          `const args = process.argv.slice(2);`,
+          `fs.writeFileSync(${JSON.stringify(argvLog)}, JSON.stringify(args));`,
+          `if (process.env.LIST !== undefined) { console.log(process.env.LIST); process.exit(0); }`,
+          `const pluginsDisabled = args.includes('features.plugins=false');`,
+          `const appsDisabled = args.includes('features.apps=false');`,
+          `const rows = [{ name: 'demo' }, { name: 'project_tools' }];`,
+          `if (!pluginsDisabled) rows.unshift({ name: 'codex_app' }, { name: 'cua_repl' });`,
+          `if (!appsDisabled) rows.unshift({ name: 'codex_apps' });`,
+          `console.log(JSON.stringify(rows));`,
+        ].join('\n'),
+      );
+      const env = { ...process.env, QED_CODEX_BIN: file };
       expect(await readOnlyMcpArgs(dir, env)).toEqual([
         ...CODEX_READONLY_FEATURE_FLAGS,
         '-c', 'mcp_servers.demo.enabled=false',
         '-c', 'mcp_servers.project_tools.enabled=false',
+      ]);
+      expect(JSON.parse(fs.readFileSync(argvLog, 'utf8'))).toEqual([
+        ...CODEX_READONLY_FEATURE_FLAGS,
+        'mcp', 'list', '--json',
       ]);
       await expect(readOnlyMcpArgs(dir, { ...env, LIST: 'bad' })).rejects.toThrow(/JSON/);
       await expect(readOnlyMcpArgs(dir, { ...env, LIST: '{"not":"array"}' })).rejects.toThrow(/не массив/);
@@ -3019,7 +3038,18 @@ describe('CodexDriver.spawn serverArgs vs tuiArgs separation (T-339)', () => {
 
   it('headless read-only subagent enforces read-only permissions and disabled MCPs in serverArgs even when settings are full', async () => {
     const fakeBin = path.join(dir, 'fake-mcp-list.mjs');
-    fs.writeFileSync(fakeBin, 'console.log(JSON.stringify([{ name: "demo_mcp" }]));\n', 'utf8');
+    const argvFile = path.join(dir, 'ro-argv.json');
+    fs.writeFileSync(
+      fakeBin,
+      [
+        `import fs from 'node:fs';`,
+        `const args = process.argv.slice(2);`,
+        `fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(args));`,
+        `const rows = args.includes('features.plugins=false') ? [{ name: 'demo_mcp' }] : [{ name: 'codex_app' }, { name: 'demo_mcp' }];`,
+        `console.log(JSON.stringify(rows));`,
+      ].join('\n'),
+      'utf8',
+    );
     process.env.QED_CODEX_BIN = fakeBin;
     const sid = `t339-ro-${process.pid}`;
     createdIds.push(sid);
@@ -3041,11 +3071,13 @@ describe('CodexDriver.spawn serverArgs vs tuiArgs separation (T-339)', () => {
     const ok = await driver.spawn(fakeApp, dir, info, { sandbox: 'read-only', headless: true }, 'субагент');
     expect(ok).toBe(true);
     expect(fakeApp.subagents.trackOpening).toHaveBeenCalledWith(expect.any(Promise));
+    expect(JSON.parse(fs.readFileSync(argvFile, 'utf8'))).toEqual([...CODEX_READONLY_FEATURE_FLAGS, 'mcp', 'list', '--json']);
     const spec = readSpec(specPath());
     expect(spec.headless).toBe(true);
     expect(spec.serverArgs).toContain('sandbox_mode="read-only"');
     expect(spec.serverArgs).toContain('approval_policy="on-request"');
     expect(spec.serverArgs).toContain('mcp_servers.demo_mcp.enabled=false');
+    expect(spec.serverArgs).not.toContain('mcp_servers.codex_app.enabled=false');
     // T-391: read-only child exposes ONLY the upward-only `reply_to_parent` MCP tool (no spawn/write/attach tools)
     expect(spec.serverArgs.join(' ')).toContain('mcp_servers.qed.tools.reply_to_parent.approval_mode="approve"');
     expect(spec.serverArgs.join(' ')).not.toMatch(/mcp_servers\.qed\.tools\.(?:call_agent|start_agent|attach_file|close_chat)\./);
@@ -3053,6 +3085,49 @@ describe('CodexDriver.spawn serverArgs vs tuiArgs separation (T-339)', () => {
     expect(spec.tuiArgs).toContain('model_providers.qed-demo1.name="Demo"');
     expect(spec.tuiArgs.join(' ')).not.toMatch(/sandbox_mode|approval_policy|mcp_servers/);
     expect(startedParams[0].params.sandbox).toBe('read-only');
+  });
+
+  it('T-430: CodexDriver.spawn passes isolated account CODEX_HOME env to disabledMcpArgs instead of process.env', async () => {
+    const isolatedHome = path.join(dir, 'isolated-codex-home');
+    fs.mkdirSync(isolatedHome, { recursive: true });
+    fs.writeFileSync(path.join(isolatedHome, 'config.toml'), '[mcp_servers.isolated_tool]\ncommand = "node"\n', 'utf8');
+    const settingsFile = path.join(dir, 'settings-isolated.json');
+    fs.writeFileSync(
+      settingsFile,
+      JSON.stringify({
+        agent_permissions: 'full',
+        blocked_mcps: ['legacy_tool', 'isolated_tool'],
+      }),
+      'utf8',
+    );
+    const sid = `t430-iso-${process.pid}`;
+    createdIds.push(sid);
+    const { driver, fakeApp, specPath } = makeFakeDriverEnv(settingsFile);
+    (fakeApp as unknown as { accounts: unknown }).accounts = {
+      resolveForLaunch: async () => ({
+        accountId: 'acc-isolated',
+        account: null,
+        env: { CODEX_HOME: isolatedHome },
+      }),
+    };
+    const info: SessionInfo = {
+      session_id: sid,
+      task: null,
+      state: 'starting',
+      started: '',
+      updated: '',
+      cwd: dir,
+      cols: 80,
+      rows: 24,
+      worktree: false,
+      agent: 'codex',
+    };
+    const ok = await driver.spawn(fakeApp, dir, info, {}, 'тест');
+    expect(ok).toBe(true);
+    const spec = readSpec(specPath());
+    expect(spec.serverArgs).toContain('mcp_servers.isolated_tool.enabled=false');
+    expect(spec.serverArgs).not.toContain('mcp_servers.legacy_tool.enabled=false');
+    expect(spec.serverArgs).toContain('cli_auth_credentials_store="file"');
   });
 
   it('runCodexHost passes serverArgs only to app-server and tuiArgs only to resume --remote across start, thread switch and reload', async () => {

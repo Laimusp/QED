@@ -172,7 +172,7 @@ export class CodexDriver implements AgentDriver {
         ...storeArgs,
         ...providerArgs,
         '-c', `sandbox_mode="${sandbox}"`, '-c', `approval_policy="${full ? 'never' : 'on-request'}"`,
-        ...(sandbox === 'read-only' ? await readOnlyMcpArgs(info.cwd, env) : disabledMcpArgs(chosen.blocked_mcps)),
+        ...(sandbox === 'read-only' ? await readOnlyMcpArgs(info.cwd, env) : disabledMcpArgs(chosen.blocked_mcps, env)),
         ...(boardSubagents ? CODEX_DISABLE_SUBAGENTS_FLAGS : []),
         ...(attachMcp ? qedCodexMcpArgs(app.port, id, full, readOnlyChildMcp) : []),
       ];

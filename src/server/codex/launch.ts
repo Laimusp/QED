@@ -46,7 +46,12 @@ export const CODEX_DISABLE_SUBAGENTS_FLAGS = [
   '-c', 'features.multi_agent_v2=false',
 ] as const;
 
-/** Ask Codex for its merged configuration, including project servers. An empty TOML table would merge, not clear it. */
+/**
+ * Ask Codex for its merged configuration, including project servers, with the same read-only feature flags that
+ * `codex app-server` receives (T-349, T-430). Querying without `CODEX_READONLY_FEATURE_FLAGS` would include
+ * plugin-provided MCP servers (e.g. `codex_app`, `cua_repl`) absent from `config.toml`, causing
+ * `-c mcp_servers.<name>.enabled=false` to fail `app-server` startup with `invalid transport`.
+ */
 export async function readOnlyMcpArgs(cwd: string, env: NodeJS.ProcessEnv): Promise<string[]> {
   const cmd = codexCommand(env);
   if (cmd.shell) {
@@ -54,7 +59,7 @@ export async function readOnlyMcpArgs(cwd: string, env: NodeJS.ProcessEnv): Prom
   }
   let stdout: string;
   try {
-    ({ stdout } = await promisify(execFile)(cmd.file, [...cmd.pre, 'mcp', 'list', '--json'], {
+    ({ stdout } = await promisify(execFile)(cmd.file, [...cmd.pre, ...CODEX_READONLY_FEATURE_FLAGS, 'mcp', 'list', '--json'], {
       cwd, env, windowsHide: true, encoding: 'utf8', timeout: 15_000,
     }));
   } catch (e) {
