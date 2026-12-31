@@ -10,6 +10,7 @@ import path from 'node:path';
 import { CHAT_TEXT_MAX } from '../../shared/api.js';
 import type { ChatFile, ChatNoteKind, ChatQuestion, ChatToolItem } from '../../shared/api.js';
 import { EFFORT_LABEL, apiErrorText, oneLine, shorten } from '../../shared/labels.js';
+import { isRawPeerEnvelope, parsePeerWakeNote, preservePeerEnvelopeOrClip } from '../../shared/peer.js';
 import { imagePayload } from './images.js';
 import { extractAttachedFiles } from './uploads.js';
 import type { UserImageBytes } from './types.js';
@@ -447,6 +448,11 @@ function userText(o: Obj, rec: MessageRec, raw: string, id: string, images: numb
     if (task) rec.evs.push({ e: 'task', id, task });
     return;
   }
+  const wakeNote = parsePeerWakeNote(t);
+  if (wakeNote !== null) {
+    rec.evs.push({ e: 'note', id, note: 'info', text: wakeNote });
+    return;
+  }
   const peer = peerNote(t, isObj(o.origin) ? o.origin : undefined);
   if (peer !== undefined) {
     if (peer) rec.evs.push({ e: 'peer', id, peer });
@@ -487,10 +493,15 @@ function personEv(t: string, id: string, images: number): Ev | null {
     const out = [tag('bash-stdout', t), tag('bash-stderr', t)].map((s) => cleanOutput(s ?? '')).filter(Boolean).join('\n');
     return out ? { e: 'note', id, note: 'command', text: clip(out) } : null;
   }
+  if (isRawPeerEnvelope(t)) {
+    const ev: UserEv = { e: 'user', id, text: t.trim() };
+    if (images) ev.images = images;
+    return ev;
+  }
   const rawText = images ? withoutImageMarks(personText(t)) : personText(t);
   const { text, files } = extractAttachedFiles(rawText);
   if (!text && !images && !files.length) return null;
-  const ev: UserEv = { e: 'user', id, text: clip(text, CHAT_MESSAGE_MAX) };
+  const ev: UserEv = { e: 'user', id, text: preservePeerEnvelopeOrClip(text, CHAT_MESSAGE_MAX, clip) };
   if (text.startsWith('/') && !files.length) ev.command = true;
   if (images) ev.images = images;
   if (files.length) ev.files = files;
@@ -511,6 +522,11 @@ function attachmentLine(o: Obj, rec: MessageRec): void {
     if (kind === 'task-notification' || a.commandMode === 'task-notification' || t.startsWith('<task-notification>')) {
       const task = taskNote(t);
       if (task) rec.evs.push({ e: 'task', id: rec.uuid, task });
+      return;
+    }
+    const wakeNote = parsePeerWakeNote(t);
+    if (wakeNote !== null) {
+      rec.evs.push({ e: 'note', id: rec.uuid, note: 'info', text: wakeNote });
       return;
     }
     const peer = peerNote(t, origin);
@@ -702,7 +718,7 @@ export function peerNote(t: string, origin?: Obj): PeerNote | null | undefined {
  * the person stopped (`Background agent "x" was stopped by the user.`, `3 background agents were stopped…`).
  */
 const NOT_PERSON_RE =
-  /^\s*(?:<(?!pasted_content\b|bash-input\b|qed-files\b)[a-z][\w-]*[\s>]|\[(?:Cross-session|SYSTEM NOTIFICATION)|Background agent ".*" was stopped by the user\.|\d+ background agents were stopped by the user:)/i;
+  /^\s*(?:<(?!pasted_content\b|bash-input\b|qed-files\b|qed-peer-message\b)[a-z][\w-]*[\s>]|\[(?:Cross-session|SYSTEM NOTIFICATION)|Background agent ".*" was stopped by the user\.|\d+ background agents were stopped by the user:)/i;
 
 /** Whether a queued text (`queue-operation` content) is a message of the person — the chat shows it while it waits. */
 export function queuedByPerson(content: string): boolean {
@@ -713,11 +729,14 @@ export function queuedByPerson(content: string): boolean {
 export function queuedMessage(content: string): { text: string; command?: boolean; images?: number; files?: ChatFile[] } {
   const t = content.trimStart();
   if (t.startsWith('<bash-input>')) return { text: `! ${(tag('bash-input', t) ?? '').trim()}`, command: true };
+  if (isRawPeerEnvelope(t.trim())) {
+    return { text: t.trim() };
+  }
   const typed = personText(t);
   const images = typed.match(IMAGE_MARK_RE)?.length ?? 0;
   const withoutPics = images ? withoutImageMarks(typed) : typed;
   const { text: clean, files } = extractAttachedFiles(withoutPics);
-  const text = clip(clean, CHAT_MESSAGE_MAX);
+  const text = preservePeerEnvelopeOrClip(clean, CHAT_MESSAGE_MAX, clip);
   return {
     text,
     ...(text.startsWith('/') && !files.length && { command: true }),

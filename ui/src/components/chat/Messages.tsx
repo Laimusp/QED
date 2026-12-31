@@ -3,11 +3,11 @@
  * The person — a calm block on --bg-2 at the right (seen at once whose words they are); a slash command — a small mono
  * mark there; Claude — the text itself, the width of the column, no box.
  */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { agentOf, type ChatNoteItem, type ChatTextItem, type ChatUserItem, type SessionInfo } from '@shared/api';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { agentOf, type ChatNoteItem, type ChatPeerMeta, type ChatTextItem, type ChatUserItem, type SessionInfo } from '@shared/api';
 import { CHAT_LABEL, agentRunningLabel, plural, sessionStateLabel, taskRef } from '@shared/labels';
 import type { LocalMessage } from '../../chat/types';
-import { IcCheck, IcClose, IcEnter, IcImage, IcInfo, IcRetry, IcSpinner, IcStateBackground, IcWarning } from '../../icons2';
+import { IcArrowRight, IcChat, IcCheck, IcChevronDown, IcClose, IcEnter, IcImage, IcInfo, IcRetry, IcSpinner, IcStateBackground, IcWarning } from '../../icons2';
 import { agentProgram, agentWho } from '../../lib/agent';
 import { messagePhotoItems, resolveMessageImages } from '../../lib/photoview';
 import { base64ImageDataUrl } from '../../lib/pictures';
@@ -106,6 +106,146 @@ function MessagePictures({
   );
 }
 
+export type IncomingEventKind = 'job' | 'done' | 'stop';
+
+export interface IncomingPeerContent {
+  event: IncomingEventKind;
+  eventTitle: string | null;
+  lead: string;
+  more: string[];
+}
+
+const PEER_STOP_PREFIX_RE = /^(Стоп-кран|Блокер|Пауза цепочки|Ошибка ревью|Проверка не прошла|Ревью не пройдено)\s*[.:]\s*/iu;
+const PEER_DONE_PREFIX_RE = /^(Итог ревью|Итог задачи|Ревью чистое|Закрытие задачи)\s*[.:]\s*/iu;
+const PEER_FOLD_PARAS_CHARS = 260;
+const PEER_FOLD_SINGLE_CHARS = 480;
+const PEER_SINGLE_LEAD_TARGET = 320;
+
+/**
+ * Classifies an incoming peer message into Variant 1 event tone (`job` / `done` / `stop`), optional coloured
+ * `.event-title` lead-in, and collapsible `.detail` paragraphs for long messages (T-429, ui/design/peer-chat.md).
+ */
+export function parseIncomingPeerContent(rawText: string, peer: ChatPeerMeta): IncomingPeerContent {
+  const normalized = rawText.replace(/\r\n?/g, '\n').trim();
+  let event: IncomingEventKind = 'job';
+  let eventTitle: string | null = null;
+  let rest = normalized;
+
+  const stopMatch = PEER_STOP_PREFIX_RE.exec(normalized);
+  const doneMatch = !stopMatch ? PEER_DONE_PREFIX_RE.exec(normalized) : null;
+  if (stopMatch) {
+    event = 'stop';
+    eventTitle = `${stopMatch[1]}. `;
+    rest = normalized.slice(stopMatch[0].length).trimStart();
+  } else if (doneMatch) {
+    event = 'done';
+    eventTitle = `${doneMatch[1]}. `;
+    rest = normalized.slice(doneMatch[0].length).trimStart();
+  } else if (peer.intent === 'close_task') {
+    event = 'done';
+    eventTitle = 'Закрытие задачи. ';
+  }
+
+  const paras = rest
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  if (paras.length > 1 && (rest.length > PEER_FOLD_PARAS_CHARS || paras.length >= 3)) {
+    return { event, eventTitle, lead: paras[0]!, more: paras.slice(1) };
+  }
+  if (paras.length === 1 && rest.length > PEER_FOLD_SINGLE_CHARS) {
+    const lines = rest.split('\n');
+    if (lines.length >= 5) {
+      return { event, eventTitle, lead: lines.slice(0, 4).join('\n'), more: [lines.slice(4).join('\n')] };
+    }
+    const splitAt = rest.lastIndexOf(' ', PEER_SINGLE_LEAD_TARGET);
+    const cut = splitAt >= 180 ? splitAt : PEER_SINGLE_LEAD_TARGET;
+    const head = rest.slice(0, cut).trimEnd();
+    const tail = rest.slice(cut).trimStart();
+    if (tail) return { event, eventTitle, lead: `${head}…`, more: [tail] };
+  }
+  return { event, eventTitle, lead: rest, more: [] };
+}
+
+/** Incoming peer message rendered in approved Variant 1 «Блок слева» (T-429, ui/design/peer-chat.md). */
+function IncomingPeerMessage({ item, peer }: { item: ChatUserItem; peer: ChatPeerMeta }) {
+  const { agent, openSession } = useChatEnv();
+  const detailId = useId();
+  const [expanded, setExpanded] = useState(false);
+  const parsed = useMemo(() => parseIncomingPeerContent(item.text, peer), [item.text, peer]);
+  const who = agentWho(agent);
+  const modeLabel =
+    peer.intent === 'close_task'
+      ? 'закрытие задачи'
+      : peer.wake_on_finish
+        ? 'ждёт итог'
+        : 'без ответа';
+  const tooltip = [
+    `Отправитель: ${peer.from_label}`,
+    `Сессия: ${peer.from_session}`,
+    peer.from_repo ? `Проект: ${peer.from_repo}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const ariaLabel = peer.intent === 'close_task' ? `Команда закрытия от ${peer.from_label}` : `Сообщение от ${peer.from_label}`;
+
+  return (
+    <div className={`cu peer${item.queued ? ' queued' : ''}`}>
+      <article className="incoming block" data-event={parsed.event} data-peer-intent={peer.intent} aria-label={ariaLabel}>
+        <header className="meta" title={tooltip}>
+          <IcChat size={16} />
+          <div className="info">
+            <span className="who">От {peer.from_label}</span>
+            {peer.from_repo && <span className="repo">{peer.from_repo}</span>}
+            <span className="mode">{modeLabel}</span>
+          </div>
+          <button
+            type="button"
+            className="open"
+            aria-label={`Открыть чат (${peer.from_label})`}
+            title={`Открыть ${peer.from_label}`}
+            onClick={() => openSession?.(peer.from_session, peer.from_task)}
+          >
+            <span>
+              Открыть<span className="word"> чат</span>
+            </span>
+            <IcArrowRight size={16} />
+          </button>
+        </header>
+        <div className="copy">
+          <p>
+            {parsed.eventTitle && <span className="event-title">{parsed.eventTitle}</span>}
+            {parsed.lead}
+          </p>
+          {parsed.more.length > 0 && (
+            <>
+              <div className="detail" id={detailId} hidden={!expanded}>
+                {parsed.more.map((paragraph, idx) => (
+                  <p key={idx}>{paragraph}</p>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="fold"
+                aria-expanded={expanded}
+                aria-controls={detailId}
+                onClick={() => setExpanded((v) => !v)}
+              >
+                <span>{expanded ? 'Свернуть' : 'Показать всё'}</span>
+                <IcChevronDown size={14} />
+              </button>
+            </>
+          )}
+        </div>
+      </article>
+      {!!item.queued && (
+        <div className="cu-note">ждёт в очереди — {who} прочтёт после текущего шага</div>
+      )}
+    </div>
+  );
+}
+
 export const UserMessage = memo(function UserMessage({ item, task = false }: { item: ChatUserItem; task?: boolean }) {
   const { actions, agent } = useChatEnv();
   const count = !task && item.images && item.images > 0 ? item.images : 0;
@@ -122,6 +262,8 @@ export const UserMessage = memo(function UserMessage({ item, task = false }: { i
         <Bubble text={item.text} />
       </div>
     );
+  // server-verified message sent by another QED chat or task session (T-429): clearly distinguished from the human user
+  if (item.peer) return <IncomingPeerMessage item={item} peer={item.peer} />;
   const fallbackPics = !!item.images && !resolved.showGrid;
   const picsNote = fallbackPics && !!item.text;
   const hasFiles = !!item.files?.length;

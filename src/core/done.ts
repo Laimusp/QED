@@ -23,10 +23,12 @@ import {
   QED_DIR,
   RECORDS_DIR,
   TASKS_DIR,
+  clearPeerCloseLock,
   indexPath,
   listRecordsForTask,
   loadConfig,
   mainCheckoutOf,
+  readPeerCloseLock,
   readRecord,
   readRelease,
   readTask,
@@ -974,17 +976,35 @@ function finishClosed(root: string, mainRoot: string, branch: string, task0: Tas
  */
 export function done(root: string, taskId: string, opts: DoneOptions = {}): DoneResult {
   if (opts.resolved !== undefined && opts.droppedOk) refuse(!!opts.json, ['укажи одно: подпись сессии (--resolved) или выбор владельца (--dropped-ok)']);
-  if (opts.droppedOk) acceptLoss(mainCheckoutOf(root), taskId, undefined, !!opts.json);
-  if (opts.resolved !== undefined) acceptSession(mainCheckoutOf(root), taskId, opts.resolved, { by: opts.resolvedBy, root, json: !!opts.json });
-  const info = repoInfo(root);
-  if (!info.isGit || info.inWorktree || opts.commit === false) return doneBody(root, taskId, opts, () => {}, info);
-  const release = acquireMergeLock(root, mergeLockWaitMs());
-  if (!release) refuse(!!opts.json, [`${refOf(root, taskId)} не закрыта: ${LOCK_BUSY} — повтори через минуту (qed done ${taskId})`]);
-  try {
-    return doneBody(root, taskId, opts, release, info);
-  } finally {
-    release();
+  // Execution-boundary stop-cock (T-429): block direct `qed done` from a task session whose last input was an
+  // ordinary peer message (`intent: "message"`) unless authorized via board close request (`--request-token`).
+  const main = mainCheckoutOf(root);
+  if (!opts.requestGeneration) {
+    const lock = readPeerCloseLock(main, taskId);
+    const callerSession = (process.env.QED_SESSION || process.env.CLAUDE_CODE_SESSION_ID || '').trim().toLowerCase();
+    if (lock && callerSession && lock.session.toLowerCase() === callerSession) {
+      refuse(!!opts.json, [
+        `закрытие ${taskId} заблокировано стоп-краном: последнее сообщение в сессии пришло от ${lock.from_label} (обычное поручение, не команда закрытия). Остановись и дождись слова пользователя или подписанной команды закрытия от диспетчера.`,
+      ]);
+    }
   }
+  if (opts.droppedOk) acceptLoss(main, taskId, undefined, !!opts.json);
+  if (opts.resolved !== undefined) acceptSession(main, taskId, opts.resolved, { by: opts.resolvedBy, root, json: !!opts.json });
+  const info = repoInfo(root);
+  const res =
+    !info.isGit || info.inWorktree || opts.commit === false
+      ? doneBody(root, taskId, opts, () => {}, info)
+      : (() => {
+          const release = acquireMergeLock(root, mergeLockWaitMs());
+          if (!release) refuse(!!opts.json, [`${refOf(root, taskId)} не закрыта: ${LOCK_BUSY} — повтори через минуту (qed done ${taskId})`]);
+          try {
+            return doneBody(root, taskId, opts, release, info);
+          } finally {
+            release();
+          }
+        })();
+  clearPeerCloseLock(main, taskId);
+  return res;
 }
 
 function refOf(root: string, taskId: string): string {

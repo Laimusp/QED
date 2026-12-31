@@ -253,6 +253,9 @@
   --chat-choice-hover: rgba(223, 141, 109, 0.18); /* quick-answer / question choice button under the pointer (T-353) */
   --chat-quote: rgba(223, 141, 109, 0.55); /* the bar of a quote */
   --chat-bubble: #342620; /* the person's message: fg-0 on it 12.0:1 */
+  --bg-incoming: #23282c; /* incoming message from another QED chat/task (T-429, Variant 1): cool slate-graphite vs warm --chat-bubble */
+  --fg-incoming: #a9c5db; /* sender label and chat icon of an incoming peer message (T-429): 8.3:1 on --bg-incoming */
+  --fg-incoming-muted: #adb3b8; /* mode, open-chat and fold labels on --bg-incoming (T-429): 6.7:1 */
   --chat-th-bg: #2f231e; /* the table's head */
   /* a call's icon by its kind (reading, searching, a command, an edit, a page); its word stays fg-1, other kinds fg-2 */
   --kind-read: #7fb2d6;

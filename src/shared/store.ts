@@ -867,6 +867,54 @@ export function sessionsForTask(root: string, taskId: string): SessionFile[] {
   return listSessions(root).filter((s) => s.task === taskId);
 }
 
+/**
+ * Execution-boundary stop-cock lock for a task session that just received an ordinary peer message (`intent: "message"`, T-429).
+ * Prevents `qed done` from executing inside that task session unless a genuine human message arrived afterwards or a
+ * stop-cock-approved close request (`--request-token` / `intent: "close_task"`) cleared the lock.
+ */
+export interface PeerCloseLock {
+  session: string;
+  from_label: string;
+  at: string;
+}
+
+function peerCloseLockPath(root: string, taskId: string): string {
+  return path.join(sessionsDir(mainCheckoutOf(root)), 'peer-close-lock', `${taskId.toUpperCase()}.json`);
+}
+
+export function writePeerCloseLock(root: string, taskId: string, lock: PeerCloseLock): void {
+  if (!TASK_ID_RE.test(taskId)) return;
+  writeFileAtomic(peerCloseLockPath(root, taskId), JSON.stringify(lock, null, 2));
+}
+
+export function readPeerCloseLock(root: string, taskId: string): PeerCloseLock | null {
+  if (!TASK_ID_RE.test(taskId)) return null;
+  const p = peerCloseLockPath(root, taskId);
+  if (!fs.existsSync(p)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as Partial<PeerCloseLock>;
+    if (typeof raw?.session === 'string' && raw.session.trim()) {
+      return {
+        session: raw.session.trim(),
+        from_label: typeof raw.from_label === 'string' ? raw.from_label : 'другого чата',
+        at: typeof raw.at === 'string' ? raw.at : '',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPeerCloseLock(root: string, taskId: string): void {
+  if (!TASK_ID_RE.test(taskId)) return;
+  try {
+    fs.rmSync(peerCloseLockPath(root, taskId), { force: true });
+  } catch {
+    /* ignore */
+  }
+}
+
 // ---------- gitignore -----------------------------------------------------------------
 
 /** Adds QED lines to `.gitignore` (idempotent). Returns true if changed. */

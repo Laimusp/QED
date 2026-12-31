@@ -4,7 +4,15 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { addTask, isolateHome, makeRepo, writeFile } from '../core/testkit.js';
 import { commit, currentTree, git, headHash, worktreeAdd } from '../shared/git.js';
 import { readTask, setTaskStatus, writeRecord, writeTask, writeTaskStart } from '../shared/store.js';
-import { DIFF_INLINE_MAX, REVIEW_REPLY_MAX, buildReviewBrief, buildReviewDelivery, collectReviewDiff } from './review-brief.js';
+import {
+  DIFF_INLINE_MAX,
+  REVIEW_REPLY_MAX,
+  buildReviewBrief,
+  buildReviewDelivery,
+  classifyReviewVerdict,
+  collectReviewDiff,
+  isReviewStale,
+} from './review-brief.js';
 
 let restore: () => void;
 beforeAll(() => {
@@ -160,5 +168,100 @@ describe('buildReviewDelivery (T-395)', () => {
     expect(out).toContain('ответ обрезан');
     expect(out).toContain('статус: пропущен');
     expect(out).toContain('Причина: не выполнен вход');
+  });
+});
+
+describe('classifyReviewVerdict & isReviewStale (T-429)', () => {
+  const task = { id: 'T-429', kind: 'task' as const };
+
+  it('detects bold/ATX blocking headings even when followed by prose, and rejects missing/conflicting/non-trailing VERDICT: CLEAN', () => {
+    // Review finding #3: bold **Серьёзные** heading + "Других замечаний нет" must NEVER be classified as clean!
+    const boldFinding = classifyReviewVerdict(task, [
+      {
+        agent: 'codex',
+        status: 'done',
+        result: '**Блокирующие**\nнет\n\n**Серьёзные**\n1. Гонка в src/server/app.ts:42.\n\nДругих замечаний нет.\nVERDICT: CLEAN',
+      },
+    ]);
+    expect(boldFinding.verdict).toBe('findings');
+
+    const inlineBold = classifyReviewVerdict(task, [
+      { agent: 'codex', status: 'done', result: '**Блокирующие**: утечка таймера в src/a.ts:10\nVERDICT: CLEAN' },
+    ]);
+    expect(inlineBold.verdict).toBe('findings');
+
+    const atxFinding = classifyReviewVerdict(task, [
+      { agent: 'codex', status: 'done', result: '## Серьёзные\n- Сломанный парсер\n\n## Мелкие\n- Нет' },
+    ]);
+    expect(atxFinding.verdict).toBe('findings');
+
+    // Prose without explicit final VERDICT: CLEAN must yield incomplete, NOT clean
+    const proseOnly = classifyReviewVerdict(task, [
+      { agent: 'codex', status: 'done', result: 'Проверил diff и тесты. Проблем не найдено.' },
+    ]);
+    expect(proseOnly.verdict).toBe('incomplete');
+
+    // Conflicting verdicts must yield incomplete, NOT clean
+    const conflict = classifyReviewVerdict(task, [
+      { agent: 'codex', status: 'done', result: 'VERDICT: FINDINGS\nVERDICT: CLEAN' },
+    ]);
+    expect(conflict.verdict).toBe('incomplete');
+
+    // Non-trailing VERDICT: CLEAN followed by extra lines must yield incomplete
+    const nonTrailing = classifyReviewVerdict(task, [
+      { agent: 'codex', status: 'done', result: 'VERDICT: CLEAN\nКстати, тесты не запускал и есть сомнения по парсеру.' },
+    ]);
+    expect(nonTrailing.verdict).toBe('incomplete');
+
+    // Explicit unambiguous trailing VERDICT: CLEAN with empty blocking sections yields clean
+    const clean = classifyReviewVerdict(task, [
+      {
+        agent: 'codex',
+        status: 'done',
+        result: '**Блокирующие**\nнет\n\n**Серьёзные**\n—\n\nПроверил diff, callers и тесты.\nVERDICT: CLEAN',
+      },
+    ]);
+    expect(clean.verdict).toBe('clean');
+  });
+
+  it('tracks exact diff treeHash and detects staleness in both worktree and branch-only tasks (review finding #16)', () => {
+    const main = makeRepo();
+    writeFile(main, 'src/a.ts', 'export const a = 1;\n');
+    commit(main, 'base');
+    const id = addTask(main, 'Проверка treeHash').id;
+    commit(main, 'card');
+    setTaskStatus(main, id, 'doing');
+    const wt = path.join(main, '.qed', 'wt', id);
+    worktreeAdd(main, wt, `qed/${id}`);
+    writeFile(wt, 'src/a.ts', 'export const a = 2;\n');
+    commit(wt, 'task edit');
+
+    const brief1 = buildReviewBrief({ mainRoot: main, task: readTask(main, id) });
+    expect(brief1.empty).toBe(false);
+    expect(brief1.treeHash).toBeTruthy();
+    expect(isReviewStale({ mainRoot: main, task: { id, kind: 'task' }, treeHash: brief1.treeHash })).toBe(false);
+
+    // Editing a `.qed/` file does NOT invalidate code review
+    writeFile(wt, '.qed/notes.md', 'internal note\n');
+    expect(isReviewStale({ mainRoot: main, task: { id, kind: 'task' }, treeHash: brief1.treeHash })).toBe(false);
+
+    // Editing real code invalidates review immediately
+    writeFile(wt, 'src/a.ts', 'export const a = 3;\n');
+    expect(isReviewStale({ mainRoot: main, task: { id, kind: 'task' }, treeHash: brief1.treeHash })).toBe(true);
+
+    // Remove worktree while keeping branch `qed/<id>` (branch-only review target)
+    commit(wt, 'task edit 2');
+    git(['worktree', 'remove', '--force', wt], main);
+    const branchBrief = buildReviewBrief({ mainRoot: main, task: readTask(main, id) });
+    expect(branchBrief.empty).toBe(false);
+    expect(branchBrief.treeHash).toBeTruthy();
+    expect(isReviewStale({ mainRoot: main, task: { id, kind: 'task' }, treeHash: branchBrief.treeHash })).toBe(false);
+
+    // Moving the branch head makes the branch-only review stale
+    git(['checkout', `qed/${id}`], main);
+    writeFile(main, 'src/a.ts', 'export const a = 4;\n');
+    commit(main, 'branch edit 3');
+    git(['checkout', '-'], main);
+    expect(isReviewStale({ mainRoot: main, task: { id, kind: 'task' }, treeHash: branchBrief.treeHash })).toBe(true);
   });
 });

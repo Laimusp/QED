@@ -22,6 +22,8 @@ export interface ReviewCliOptions {
   stop?: boolean;
   brief?: boolean;
   out?: string;
+  watch?: boolean;
+  deliver?: boolean;
   json?: boolean;
 }
 
@@ -76,7 +78,19 @@ export async function reviewCommand(taskId: string, opts: ReviewCliOptions = {})
   }
 
   const agents = parseAgentsFlag(opts.agents);
-  const body: ReviewRequest = { repo: main, ...(agents ? { agents } : {}) };
+  const caller = (process.env.QED_SESSION || process.env.CLAUDE_CODE_SESSION_ID || '').trim();
+  if (opts.watch && !caller) {
+    throw new ValidationFailure(['флаг --watch работает только внутри чата доски QED (переменная QED_SESSION не задана)']);
+  }
+  const body: ReviewRequest = {
+    repo: main,
+    ...(agents ? { agents } : {}),
+    ...(opts.watch
+      ? { watcher_session: caller, deliver_to_task: opts.deliver === true }
+      : caller
+        ? { caller_session: caller, ...(opts.deliver !== undefined ? { deliver_to_task: opts.deliver } : {}) }
+        : {}),
+  };
   const res = await api<ReviewStartResponse>(port, 'POST', route, body);
   if (res.status >= 400) failFrom(res.status, res.body);
   if (opts.json) {
@@ -84,9 +98,12 @@ export async function reviewCommand(taskId: string, opts: ReviewCliOptions = {})
     return;
   }
   const names = res.body.agents.map((a) => HELPER_LABEL[a]).join(', ');
+  const watchHint = res.body.watching
+    ? ' — освободи ход, доска сама разбудит этот чат сводкой по итогам ревью.'
+    : '';
   if (res.body.state === 'queued') {
-    console.log(`Ревью ${taskId}: поставлено в очередь (${names}) — запустится, когда агент закончит текущий ход.`);
+    console.log(`Ревью ${taskId}: поставлено в очередь (${names}) — запустится, когда агент закончит текущий ход.${watchHint}`);
   } else {
-    console.log(`Ревью ${taskId}: запущены живые субагенты (${names}).`);
+    console.log(`Ревью ${taskId}: запущены живые субагенты (${names}).${watchHint}`);
   }
 }

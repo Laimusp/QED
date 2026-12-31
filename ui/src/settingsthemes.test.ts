@@ -345,7 +345,7 @@ describe('the themes of the app (T-102 → T-188 → T-385)', () => {
     } as unknown as SettingsResponse;
     setState({ settings });
 
-    // PC: optional skills have quiet switches (5 switches), core skills live under «Всегда включены» without repeated badges
+    // PC: optional skills have quiet switches (6 switches), core skills live under «Всегда включены» without repeated badges
     const pc = html({ themes: skillsOnly, current: 'skills' });
     expect(pc).toContain('Навыки и инструменты');
     expect(pc).toContain('Дополнительные навыки');
@@ -357,11 +357,12 @@ describe('the themes of the app (T-102 → T-188 → T-385)', () => {
     expect(pc).toContain('/qed-device');
     expect(pc).toContain('/qed-later');
     expect(pc).toContain('/qed-agent');
+    expect(pc).toContain('/qed-dispatch');
     expect(pc).toContain('/qed-task');
     expect(pc).toContain('/qed-done');
     expect(pc).toContain('/qed-review');
     expect(pc).toContain('/qed-release');
-    expect(count(pc, /role="switch"/g)).toBe(5);
+    expect(count(pc, /role="switch"/g)).toBe(6);
     expect(count(pc, /role="radiogroup"/g)).toBe(0);
     expect(count(pc, /Всегда включён/g)).toBe(0);
     expect(pc).not.toContain('type="range"');
@@ -416,15 +417,16 @@ describe('the themes of the app (T-102 → T-188 → T-385)', () => {
     });
     const allowed = html({ themes: skillsOnly, current: 'skills' });
     expect(allowed).toContain('/qed-visual');
-    expect(count(allowed, /role="switch"/g)).toBe(5);
+    expect(allowed).toContain('/qed-dispatch');
+    expect(count(allowed, /role="switch"/g)).toBe(6);
 
     // Old server without disabled_skills: disables optional switches in unknown state (not pretending to be Off) and shows alert
     resetAccess();
     setState({ settings: { settings: {} } as unknown as SettingsResponse });
     const oldSrv = html({ themes: skillsOnly, current: 'skills' });
     expect(oldSrv).toContain('role="alert"');
-    expect(count(oldSrv, /data-state="unknown"/g)).toBe(5);
-    expect(count(oldSrv, /disabled=""/g)).toBe(5);
+    expect(count(oldSrv, /data-state="unknown"/g)).toBe(6);
+    expect(count(oldSrv, /disabled=""/g)).toBe(6);
   });
 
   it('T-373 / T-385: «Роли и субагенты» renders «Субагенты через доску QED» quiet switch on PC and permitted device, hides it on unpermitted device and old server', () => {

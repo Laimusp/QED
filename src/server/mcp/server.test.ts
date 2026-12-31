@@ -1447,4 +1447,138 @@ describe('built-in HTTP MCP bridge (/mcp, T-307)', () => {
       if (srv.app.sessions.get(otherParentId)) await api(base, 'DELETE', `${ROUTES.sessions}/${otherParentId}`);
     }
   }, 45_000);
+
+  it('T-429: exposes peer-chat tools (list_chats/read_chat/send_to_chat/watch_chat) to top-level chats, hides them from children, and delivers signed peer envelopes end-to-end', async () => {
+    const chatA = await openParent();
+    const chatB = await openParent();
+    const deliverSpy = vi.spyOn(srv.app, 'deliverPeerMessage').mockResolvedValue();
+    try {
+      // Top-level chat sees all 4 peer tools in tools/list
+      const listed = await mcpPost(base, chatA, { jsonrpc: '2.0', id: 4291, method: 'tools/list', params: {} });
+      expect(listed.status).toBe(200);
+      const names = ((listed.json as { result: { tools: Array<{ name: string }> } }).result.tools).map((t) => t.name);
+      expect(names).toEqual(expect.arrayContaining(['list_chats', 'read_chat', 'send_to_chat', 'watch_chat']));
+
+      // Child subagent does NOT see peer-chat tools in tools/list
+      const started = await mcpPost(base, chatA, {
+        jsonrpc: '2.0',
+        id: 4292,
+        method: 'tools/call',
+        params: { name: 'start_agent', arguments: { agent: 'claude', desc: 'Дочерний агент', prompt: 'проверь' } },
+      });
+      const childId = /session_id:\s*([0-9a-f-]{36})/i.exec(
+        (started.json as { result: { content: Array<{ text: string }> } }).result.content[0].text,
+      )?.[1]!;
+      expect(childId).toBeTruthy();
+
+      const childList = await mcpPost(base, childId, { jsonrpc: '2.0', id: 4293, method: 'tools/list', params: {} });
+      const childNames = ((childList.json as { result: { tools: Array<{ name: string }> } }).result.tools).map((t) => t.name);
+      expect(childNames).not.toContain('send_to_chat');
+      expect(childNames).not.toContain('list_chats');
+      expect(childNames).not.toContain('read_chat');
+      expect(childNames).not.toContain('watch_chat');
+
+      // list_chats lists both top-level chats and excludes child subagent
+      const chatsRes = await mcpPost(base, chatA, {
+        jsonrpc: '2.0',
+        id: 4294,
+        method: 'tools/call',
+        params: { name: 'list_chats', arguments: {} },
+      });
+      const chatsText = (chatsRes.json as { result: { content: Array<{ text: string }> } }).result.content[0].text;
+      expect(chatsText).toContain(chatA);
+      expect(chatsText).toContain(chatB);
+      expect(chatsText).not.toContain(childId);
+
+      // send_to_chat delivers signed envelope in fire-and-forget mode and with wake_on_finish: true
+      const sendRes = await mcpPost(base, chatA, {
+        jsonrpc: '2.0',
+        id: 4295,
+        method: 'tools/call',
+        params: {
+          name: 'send_to_chat',
+          arguments: { target: chatB, message: 'Запусти проверки и напиши итог.', wake_on_finish: true },
+        },
+      });
+      const sendOut = (sendRes.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+      expect(sendOut.isError).toBeFalsy();
+      expect(sendOut.content[0].text).toContain('Подписка на итог включена');
+      expect(claimsDone(sendOut.content[0].text)).toBe(false);
+      expect(deliverSpy).toHaveBeenCalledTimes(1);
+      const [deliveredTarget, deliveredEnv] = deliverSpy.mock.calls[0]!;
+      expect(deliveredTarget).toBe(chatB);
+      expect(deliveredEnv).toContain('<qed-peer-message');
+      expect(deliveredEnv).toContain(chatA);
+
+      // watch_chat unwatch works cleanly
+      const unwatchRes = await mcpPost(base, chatA, {
+        jsonrpc: '2.0',
+        id: 4296,
+        method: 'tools/call',
+        params: { name: 'watch_chat', arguments: { target: chatB, unwatch: true } },
+      });
+      expect((unwatchRes.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result.content[0].text).toContain('снята');
+
+      // read_chat returns status cleanly
+      const readRes = await mcpPost(base, chatA, {
+        jsonrpc: '2.0',
+        id: 4297,
+        method: 'tools/call',
+        params: { name: 'read_chat', arguments: { target: chatB } },
+      });
+      expect((readRes.json as { result: { isError?: boolean; content: Array<{ text: string }> } }).result.isError).toBeFalsy();
+
+      // HTTP /api/peer/chats works on PC loopback
+      const httpChats = await api<{ chats: Array<{ session_id: string }> }>(
+        base,
+        'GET',
+        `${ROUTES.peer}/chats?session=${encodeURIComponent(chatA)}`,
+      );
+      expect(httpChats.status).toBe(200);
+      expect(httpChats.body.chats.some((c) => c.session_id === chatB)).toBe(true);
+
+      // Review finding #1: real App + real applySubagentOverlay sets watcher chatA to `background` while watching,
+      // and PeerChatManager MUST still auto-wake chatA when chatB finishes (NO self-deadlock!).
+      const wakeSpy = vi.spyOn(srv.app, 'deliverClaudePeerWake').mockResolvedValue({ status: 'delivered' });
+      try {
+        // Finish the earlier child subagent first so chatA becomes genuinely idle `waiting` before watch_chat
+        await api(base, 'DELETE', `${ROUTES.subagents}/${childId}`);
+        // Move chatA from initial `starting` to idle `waiting` via normal Stop hook
+        await api(base, 'POST', ROUTES.hook, {
+          event: 'stop',
+          session_id: chatA,
+          qed_session: chatA,
+          task: null,
+          cwd: root,
+          state: 'waiting',
+          payload: { last_assistant_message: 'Жду задачу.' },
+        });
+        expect(srv.app.sessions.get(chatA)?.state).toBe('waiting');
+
+        const watchRes = await mcpPost(base, chatA, {
+          jsonrpc: '2.0',
+          id: 4298,
+          method: 'tools/call',
+          params: { name: 'watch_chat', arguments: { target: chatB } },
+        });
+        expect((watchRes.json as { result: { isError?: boolean } }).result.isError).toBeFalsy();
+        // Confirm real App overlay moved free watcher chatA into `background`
+        expect(srv.app.sessions.get(chatA)?.state).toBe('background');
+
+        // Target chatB ends turn -> real App must wake chatA despite `state === 'background'`
+        const infoB = srv.app.sessions.get(chatB)!;
+        infoB.state = 'waiting';
+        srv.app.peerChat.onTargetTurnEnded(chatB, { status: 'completed', answer: 'Автопробуждение сработало без дедлока.' });
+        await vi.waitFor(() => expect(wakeSpy).toHaveBeenCalledTimes(1), { timeout: 5000 });
+        expect(wakeSpy.mock.calls[0]![0]).toBe(chatA);
+        expect(wakeSpy.mock.calls[0]![1]).toContain('Автопробуждение сработало без дедлока.');
+      } finally {
+        wakeSpy.mockRestore();
+      }
+    } finally {
+      deliverSpy.mockRestore();
+      if (srv.app.sessions.get(chatA)) await api(base, 'DELETE', `${ROUTES.sessions}/${chatA}`);
+      if (srv.app.sessions.get(chatB)) await api(base, 'DELETE', `${ROUTES.sessions}/${chatB}`);
+    }
+  }, 30_000);
 });

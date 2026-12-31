@@ -37,7 +37,8 @@ import {
 } from '../../lib/chatdrop';
 import { createDoubleTap, type DoubleTapController } from '../../lib/doubletap';
 import { motionMs } from '../../lib/motion';
-import { getState, openRecord, recordsById, selectTask, setDockOpen, tasksById, useStore } from '../../store';
+import { goToSession } from '../../actions';
+import { getState, openRecord, recordsById, selectTask, sessionsById, setDockOpen, tasksById, useStore } from '../../store';
 import type { RefResolver } from '../Markdown';
 import { WinterDust } from '../Winter';
 import { AgentLayer } from './AgentLayer';
@@ -207,7 +208,29 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
   turnsHere.current = AGENT_CAPS[agent].rewind === 'turns';
   const fieldModelPicker = useRef<(() => void) | null>(null);
   const openModelPicker = useCallback(() => fieldModelPicker.current?.(), []);
-  const env = useMemo<ChatEnv>(() => ({ actions: stable, refs, phone, touch, openAgent, openModelPicker, agent }), [stable, refs, phone, touch, openAgent, openModelPicker, agent]);
+  const openSession = useCallback(
+    (sessionId: string, taskId?: string) => {
+      const s = getState();
+      const hasSession = sessionsById(s.sessions).has(sessionId) || s.away.some((a) => a.session_id === sessionId);
+      if (hasSession) {
+        void goToSession(sessionId, true);
+        return;
+      }
+      if (taskId) {
+        const link = refs(taskId);
+        if (link) {
+          link.onOpen();
+          return;
+        }
+      }
+      void goToSession(sessionId, true);
+    },
+    [refs],
+  );
+  const env = useMemo<ChatEnv>(
+    () => ({ actions: stable, refs, phone, touch, openAgent, openModelPicker, openSession, agent }),
+    [stable, refs, phone, touch, openAgent, openModelPicker, openSession, agent],
+  );
 
   const entries = useMemo(() => buildFeed(model.items, model.local), [model.items, model.local]);
   const task = model.session.task;

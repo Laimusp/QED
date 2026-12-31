@@ -24,11 +24,17 @@ import {
 } from '../shared/api.js';
 import { asksPerson } from '../shared/asks.js';
 import { HELPER_LABEL, taskRef } from '../shared/labels.js';
-import { TASK_ID_RE } from '../shared/schema.js';
+import { SESSION_ID_RE, TASK_ID_RE } from '../shared/schema.js';
 import { HttpError } from './app.js';
 import type { HelperReviewCheck } from './helpers/registry.js';
 import type { PushNotice } from './remote/notifier.js';
-import { buildReviewBrief, buildReviewDelivery, type ReviewChildResult } from './review-brief.js';
+import {
+  buildReviewBrief,
+  buildReviewDelivery,
+  classifyReviewVerdict,
+  type ReviewChildResult,
+  type ReviewOutcomeSummary,
+} from './review-brief.js';
 import { rootKey, sameRoot } from './state.js';
 
 /** Wait slice per poll cycle on each live reviewer subagent (5 min). */
@@ -54,6 +60,17 @@ export interface ReviewServiceDeps {
   typeInto: (sessionId: string, text: string) => Promise<void>;
   /** Re-publishes the task's session so `SessionInfo.review` propagates to open boards immediately. */
   publishTaskSession: (root: string, task: string) => void;
+  /** T-429: resolves an implicit dispatcher watcher when a watching chat launches `qed review T-NNN` without `--watch`. */
+  resolveAutoWatcher?: (root: string, task: string, callerSession: string) => { watcherSession: string; deliverToTask: boolean } | null;
+  /** T-429: called whenever a review run settles (clean, findings, incomplete, failed, or stopped) for dispatcher wakes & stop-cock persistence. */
+  onCompleted?: (
+    root: string,
+    task: Task,
+    outcome: ReviewOutcomeSummary,
+    meta: { watcherSession?: string; deliveredToTask: boolean },
+  ) => void;
+  /** T-429: notifies the app/peer-chat manager when a watched review starts, queues, or terminates so watcher overlay/idle-sleep stays accurate. */
+  onWatcherStateChanged?: (watcherSession: string) => void;
   toast: (level: 'info' | 'warn' | 'error', message: string) => void;
   notice: (n: PushNotice) => void;
 }
@@ -62,7 +79,12 @@ interface QueuedReview {
   root: string;
   task: string;
   parentId: string;
+  /** Usable agents shown in UI while queued. */
   agents: HelperId[];
+  /** Full requested reviewer set (including initially skipped ones) so queued reviews cannot silently drop missing reviewers. */
+  requestedAgents: HelperId[];
+  watcherSession?: string;
+  deliverToTask: boolean;
 }
 
 interface RunningReview {
@@ -70,8 +92,13 @@ interface RunningReview {
   task: string;
   parentId: string;
   agents: HelperId[];
+  requestedAgents: HelperId[];
   children: Map<HelperId, string>;
   stopped: boolean;
+  watcherSession?: string;
+  deliverToTask: boolean;
+  treeHash?: string;
+  analysisHash?: string;
 }
 
 const keyOf = (root: string, task: string) => `${rootKey(root)}|${task}`;
@@ -125,6 +152,19 @@ export class ReviewService {
     return this.running.has(key) || this.queued.has(key) || this.launching.has(key);
   }
 
+  /** T-429: true while `watcherSessionId` is waiting on any queued or running watched review (protects dispatcher from idle sleep). */
+  hasWatchedReview(watcherSessionId: string): boolean {
+    const want = watcherSessionId.trim().toLowerCase();
+    if (!want) return false;
+    for (const q of this.queued.values()) {
+      if (q.watcherSession?.toLowerCase() === want) return true;
+    }
+    for (const run of this.running.values()) {
+      if (!run.stopped && run.watcherSession?.toLowerCase() === want) return true;
+    }
+    return false;
+  }
+
   /**
    * `POST /api/tasks/:id/review`: launches live read-only review subagents immediately when the task's session
    * is free, or queues automatically when the task's agent is busy.
@@ -141,6 +181,15 @@ export class ReviewService {
     }
     if (body.repo && !sameRoot(body.repo, openRoot)) {
       throw new HttpError(409, { error: 'на доске открыт другой проект' });
+    }
+    if (body.watcher_session !== undefined && (typeof body.watcher_session !== 'string' || !SESSION_ID_RE.test(body.watcher_session.trim()))) {
+      throw new HttpError(400, { error: 'watcher_session — UUID сессии чата-наблюдателя' });
+    }
+    if (body.caller_session !== undefined && (typeof body.caller_session !== 'string' || !SESSION_ID_RE.test(body.caller_session.trim()))) {
+      throw new HttpError(400, { error: 'caller_session — UUID сессии вызывающего чата' });
+    }
+    if (body.deliver_to_task !== undefined && typeof body.deliver_to_task !== 'boolean') {
+      throw new HttpError(400, { error: 'deliver_to_task — true или false' });
     }
 
     const task = this.deps.effectiveTask(taskId);
@@ -177,18 +226,72 @@ export class ReviewService {
     }
 
     const agents = usable.map((c) => c.id);
+    const explicitWatcher = body.watcher_session?.trim().toLowerCase() || undefined;
+    if (explicitWatcher && explicitWatcher === parent.session_id.toLowerCase()) {
+      throw new HttpError(400, {
+        error: 'нельзя указать --watch из самой сессии задачи → запусти обычное qed review без --watch',
+      });
+    }
+    let watcherSession = explicitWatcher;
+    let deliverToTask = body.deliver_to_task;
+    if (!watcherSession && body.caller_session && this.deps.resolveAutoWatcher) {
+      const auto = this.deps.resolveAutoWatcher(openRoot, taskId, body.caller_session.trim().toLowerCase());
+      if (auto) {
+        watcherSession = auto.watcherSession;
+        if (deliverToTask === undefined) deliverToTask = auto.deliverToTask;
+      }
+    }
+    if (watcherSession?.toLowerCase() === parent.session_id.toLowerCase()) {
+      watcherSession = undefined;
+    }
+    const finalDeliverToTask = watcherSession ? (deliverToTask ?? false) : true;
+
     if (wasLive && this.deps.isSessionBusy(parent)) {
-      this.queued.set(key, { root: openRoot, task: taskId, parentId: parent.session_id, agents });
+      this.queued.set(key, {
+        root: openRoot,
+        task: taskId,
+        parentId: parent.session_id,
+        agents,
+        requestedAgents: [...requested],
+        ...(watcherSession ? { watcherSession } : {}),
+        deliverToTask: finalDeliverToTask,
+      });
       this.deps.publishTaskSession(openRoot, taskId);
+      if (watcherSession) this.deps.onWatcherStateChanged?.(watcherSession);
       this.deps.log(`ревью ${taskId}: агент занят — поставлено в очередь (${agents.map((a) => HELPER_LABEL[a]).join(', ')})`);
       if (skipped.length) {
         this.deps.toast('warn', `Ревью ${taskId}: пропущены — ${skipped.map((c) => c.reason ?? HELPER_LABEL[c.id]).join('; ')}`);
       }
-      return { state: 'queued', agents };
+      return { state: 'queued', agents, ...(watcherSession ? { watching: true } : {}) };
     }
 
     this.queued.delete(key);
-    return this.launchNow(openRoot, task, parent.session_id, usable, skipped);
+    return this.launchNow(openRoot, task, parent.session_id, usable, skipped, requested, {
+      watcherSession,
+      deliverToTask: finalDeliverToTask,
+    });
+  }
+
+  private notifyQueuedTerminated(q: QueuedReview, status: 'stopped' | 'failed', reason: string): void {
+    if (q.watcherSession) this.deps.onWatcherStateChanged?.(q.watcherSession);
+    if (!q.watcherSession || !this.deps.onCompleted) return;
+    const task = this.deps.taskIn(q.root, q.task) ?? this.deps.effectiveTask(q.task);
+    const taskStub: Task =
+      task ??
+      ({
+        id: q.task,
+        title: q.task,
+        kind: 'task',
+        status: 'doing',
+      } as Task);
+    const outcome = classifyReviewVerdict(
+      taskStub,
+      q.requestedAgents.map((agent) => ({ agent, status, error: reason })),
+    );
+    this.deps.onCompleted(q.root, taskStub, outcome, {
+      watcherSession: q.watcherSession,
+      deliveredToTask: false,
+    });
   }
 
   /** `DELETE /api/tasks/:id/review`: cancels a queued review or stops all active reviewer subagents. */
@@ -209,6 +312,7 @@ export class ReviewService {
       this.queued.delete(qk);
       this.deps.publishTaskSession(q.root, q.task);
       this.deps.log(`ревью ${q.task}: заказ отменён`);
+      this.notifyQueuedTerminated(q, 'stopped', 'ревью отменено до запуска');
       return { ok: true };
     }
 
@@ -225,7 +329,26 @@ export class ReviewService {
         }
       }
       this.deps.publishTaskSession(run.root, run.task);
+      if (run.watcherSession) this.deps.onWatcherStateChanged?.(run.watcherSession);
       this.deps.log(`ревью ${run.task}: остановлено`);
+      if (run.watcherSession && this.deps.onCompleted) {
+        const task = this.deps.taskIn(run.root, run.task) ?? this.deps.effectiveTask(run.task);
+        if (task) {
+          const stoppedResults: ReviewChildResult[] = run.requestedAgents.map((agent) => ({
+            agent,
+            sessionId: run.children.get(agent),
+            status: 'stopped',
+          }));
+          const outcome = classifyReviewVerdict(task, stoppedResults, {
+            treeHash: run.treeHash,
+            analysisHash: run.analysisHash,
+          });
+          this.deps.onCompleted(run.root, task, outcome, {
+            watcherSession: run.watcherSession,
+            deliveredToTask: false,
+          });
+        }
+      }
       return { ok: true };
     }
 
@@ -251,6 +374,7 @@ export class ReviewService {
     if (!task || task.status !== 'doing') {
       this.queued.delete(key);
       this.deps.publishTaskSession(root, taskId);
+      this.notifyQueuedTerminated(q, 'stopped', 'задача больше не в работе — заказ ревью снят');
       return;
     }
 
@@ -262,9 +386,12 @@ export class ReviewService {
   dropTask(root: string, taskId: string, status: string): void {
     if (status === 'doing') return;
     const key = keyOf(root, taskId);
-    if (!this.queued.delete(key)) return;
+    const q = this.queued.get(key);
+    if (!q) return;
+    this.queued.delete(key);
     this.deps.publishTaskSession(root, taskId);
     this.deps.log(`ревью ${taskId}: заказ снят — задача больше не в работе`);
+    this.notifyQueuedTerminated(q, 'stopped', 'задача больше не в работе — заказ ревью снят');
   }
 
   /** Drops any queued review whose parent session ended. */
@@ -274,6 +401,7 @@ export class ReviewService {
       this.queued.delete(key);
       this.deps.publishTaskSession(q.root, q.task);
       this.deps.log(`ревью ${q.task}: заказ снят — сессия задачи закрылась`);
+      this.notifyQueuedTerminated(q, 'failed', 'сессия задачи закрылась до запуска ревью');
     }
   }
 
@@ -287,22 +415,28 @@ export class ReviewService {
   private async fireQueued(q: QueuedReview, task: Task): Promise<void> {
     const key = keyOf(q.root, q.task);
     try {
-      const checks = await Promise.all(q.agents.map((id) => this.deps.checkAgent(id)));
+      // Re-check ALL originally requested agents so skipped/unavailable ones are never silently dropped.
+      const checks = await Promise.all(q.requestedAgents.map((id) => this.deps.checkAgent(id)));
       const usable = checks.filter((c) => c.ok);
       const skipped = checks.filter((c) => !c.ok);
       if (!usable.length) {
         const msg = skipped.map((c) => c.reason ?? HELPER_LABEL[c.id]).join('; ');
         this.deps.publishTaskSession(q.root, q.task);
         this.deps.toast('warn', `Ревью ${q.task} не запустилось: ${msg}`);
+        this.notifyQueuedTerminated(q, 'failed', msg || 'ни один проверяющий недоступен');
         return;
       }
-      await this.launchNow(q.root, task, q.parentId, usable, skipped);
+      await this.launchNow(q.root, task, q.parentId, usable, skipped, q.requestedAgents, {
+        watcherSession: q.watcherSession,
+        deliverToTask: q.deliverToTask,
+      });
     } catch (e) {
       this.launching.delete(key);
       this.deps.publishTaskSession(q.root, q.task);
       const msg = httpErrText(e);
       this.deps.log(`ревью ${q.task}: автозапуск после работы не удался: ${msg}`);
       this.deps.toast('warn', `Ревью ${q.task} не запустилось: ${msg}`);
+      this.notifyQueuedTerminated(q, 'failed', msg);
     }
   }
 
@@ -312,6 +446,8 @@ export class ReviewService {
     parentId: string,
     usable: readonly HelperReviewCheck[],
     skipped: readonly HelperReviewCheck[],
+    requestedAgents: readonly HelperId[],
+    watchOpts: { watcherSession?: string; deliverToTask?: boolean } = {},
   ): Promise<ReviewStartResponse> {
     const key = keyOf(root, task.id);
     this.launching.add(key);
@@ -326,11 +462,17 @@ export class ReviewService {
         task: task.id,
         parentId,
         agents: usable.map((c) => c.id),
+        requestedAgents: [...requestedAgents],
         children: new Map(),
         stopped: false,
+        ...(watchOpts.watcherSession ? { watcherSession: watchOpts.watcherSession } : {}),
+        deliverToTask: watchOpts.deliverToTask !== false,
+        ...(brief.treeHash ? { treeHash: brief.treeHash } : {}),
+        ...(brief.analysisHash ? { analysisHash: brief.analysisHash } : {}),
       };
       this.running.set(key, run);
       this.deps.publishTaskSession(root, task.id);
+      if (run.watcherSession) this.deps.onWatcherStateChanged?.(run.watcherSession);
 
       const spawnResults = await Promise.all(
         usable.map(async (c) => {
@@ -344,6 +486,9 @@ export class ReviewService {
               mode: 'read-only',
               no_prompt: true,
               detach: true,
+              // ReviewService itself owns settlement delivery (either `/qed-review` to the task or wake to the dispatcher),
+              // so reviewers must not enqueue competing `<qed-subagent-wake>` turns on the task session (T-429).
+              wake_policy: 'manual',
               cwd: brief.cwd,
               desc: `Ревью: ${HELPER_LABEL[c.id]}`,
               tool_use_id: `review:${randomUUID()}`,
@@ -377,6 +522,7 @@ export class ReviewService {
       if (!startedChildren.length) {
         this.running.delete(key);
         this.deps.publishTaskSession(root, task.id);
+        if (run.watcherSession) this.deps.onWatcherStateChanged?.(run.watcherSession);
         throw new HttpError(502, {
           error: preErrors.map((e) => `${HELPER_LABEL[e.agent]}: ${e.error ?? 'не запустился'}`).join('; '),
         });
@@ -395,6 +541,7 @@ export class ReviewService {
         state: 'running',
         agents: [...run.agents],
         children: startedChildren.map((c) => ({ agent: c.agent, session_id: c.session_id })),
+        ...(run.watcherSession ? { watching: true } : {}),
       };
     } finally {
       this.launching.delete(key);
@@ -439,13 +586,20 @@ export class ReviewService {
     if (this.running.get(key) === run) {
       this.running.delete(key);
       this.deps.publishTaskSession(run.root, run.task);
+      if (run.watcherSession) this.deps.onWatcherStateChanged?.(run.watcherSession);
     }
     if (run.stopped || this.disposed) return;
 
     const allResults: ReviewChildResult[] = [...childResults, ...preErrors];
-    const answered = allResults.filter((r) => r.status === 'done' && !!r.result?.trim());
-    const failed = allResults.filter((r) => r.status === 'failed');
+    const outcome = classifyReviewVerdict(task, allResults, {
+      treeHash: run.treeHash,
+      analysisHash: run.analysisHash,
+    });
+    const normalized = outcome.results;
+    const answered = normalized.filter((r) => r.status === 'done' && !!r.result?.trim());
+    const failed = normalized.filter((r) => r.status === 'failed');
 
+    let deliveredToTask = false;
     if (!answered.length) {
       if (failed.length) {
         const why = failed.map((r) => `${HELPER_LABEL[r.agent]}: ${r.error ?? 'не ответил'}`).join('; ');
@@ -454,23 +608,39 @@ export class ReviewService {
       } else {
         this.deps.log(`ревью ${task.id}: все субагенты остановлены без ответа`);
       }
+      this.deps.onCompleted?.(run.root, task, outcome, {
+        watcherSession: run.watcherSession,
+        deliveredToTask: false,
+      });
       return;
     }
 
-    const delivery = buildReviewDelivery(task, allResults);
-    try {
-      await this.deps.typeInto(run.parentId, delivery);
-      this.deps.log(`ревью ${task.id}: ответы (${answered.map((r) => HELPER_LABEL[r.agent]).join(', ')}) переданы в сессию ${run.parentId}`);
-    } catch (e) {
-      const err = httpErrText(e);
-      const ref = taskRef(task.id, task.title, 60);
-      this.deps.log(`ревью ${task.id}: не удалось передать ответы в сессию ${run.parentId}: ${err}`);
-      this.deps.toast('warn', `${ref}: ревью закончено (${answered.map((r) => HELPER_LABEL[r.agent]).join(', ')}), открой чат задачи для разбора`);
-      this.deps.notice({
-        tag: `review:${task.id}`,
-        body: `${ref}: ответы ревью ждут разбора (${answered.map((r) => HELPER_LABEL[r.agent]).join(', ')})`,
-        url: `/?open=${encodeURIComponent(run.parentId)}`,
-      });
+    if (run.deliverToTask) {
+      const delivery = buildReviewDelivery(task, normalized);
+      try {
+        await this.deps.typeInto(run.parentId, delivery);
+        deliveredToTask = true;
+        this.deps.log(`ревью ${task.id}: ответы (${answered.map((r) => HELPER_LABEL[r.agent]).join(', ')}) переданы в сессию ${run.parentId}`);
+      } catch (e) {
+        const err = httpErrText(e);
+        const ref = taskRef(task.id, task.title, 60);
+        this.deps.log(`ревью ${task.id}: не удалось передать ответы в сессию ${run.parentId}: ${err}`);
+        this.deps.toast('warn', `${ref}: ревью закончено (${answered.map((r) => HELPER_LABEL[r.agent]).join(', ')}), открой чат задачи для разбора`);
+        this.deps.notice({
+          tag: `review:${task.id}`,
+          body: `${ref}: ответы ревью ждут разбора (${answered.map((r) => HELPER_LABEL[r.agent]).join(', ')})`,
+          url: `/?open=${encodeURIComponent(run.parentId)}`,
+        });
+      }
+    } else {
+      this.deps.log(
+        `ревью ${task.id}: итог (${outcome.verdict}; ${answered.map((r) => HELPER_LABEL[r.agent]).join(', ')}) направлен наблюдателю ${run.watcherSession ?? '—'}`,
+      );
     }
+
+    this.deps.onCompleted?.(run.root, task, outcome, {
+      watcherSession: run.watcherSession,
+      deliveredToTask,
+    });
   }
 }

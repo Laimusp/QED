@@ -7,6 +7,7 @@ import { isEffortLevel, isHelperId, isModelValue, type HelperId } from './api.js
 import { type BasisKind, type BasisPoint, type RecordRelations, isBasisKind, parseBasisLine } from './basis.js';
 import { ASK_LABEL_RE, offersClosing } from './asks.js';
 import { BACKGROUND_SERVER, BACKGROUND_WAKEUP, BACKGROUND_WATCH, oneLine, shorten } from './labels.js';
+import { PEER_MESSAGE_TAG, PEER_WAKE_TAG } from './peer.js';
 import { startAtMs } from './startat.js';
 
 // ---------- statuses & enums ------------------------------------------------
@@ -340,28 +341,39 @@ export function isTaskNotification(payload: Record<string, unknown>): boolean {
 /** Envelope tag wrapping QED's hidden event-driven subagent wake messages (T-391). */
 export const SYSTEM_WAKE_TAG = 'qed-subagent-wake';
 
-/** Unified origin classification for incoming session turn payloads across Claude Code, Codex, and Antigravity (T-391). */
-export type InputOrigin = 'human' | 'system_wake' | 'task_notification';
+/** Unified origin classification for incoming session turn payloads across Claude Code, Codex, and Antigravity (T-391, T-429). */
+export type InputOrigin = 'human' | 'system_wake' | 'task_notification' | 'peer_message';
 
 /**
- * True when a hook/turn payload represents a QED hidden system wake (subagent mailbox event delivery, T-391):
+ * True when a hook/turn payload represents a QED hidden system wake (subagent mailbox or peer-chat wake, T-391, T-429):
  * must never be treated as human input (does not rename chat, clear `last_ask`, or distort work presence).
  */
 export function isSystemWakePayload(payload: Record<string, unknown>): boolean {
   if (payload.system_wake === true || payload.input_origin === 'system_wake') return true;
   if (typeof payload.prompt !== 'string') return false;
   const trimmed = payload.prompt.trimStart();
-  if (trimmed.startsWith(`<${SYSTEM_WAKE_TAG}`)) return true;
+  if (trimmed.startsWith(`<${SYSTEM_WAKE_TAG}`) || trimmed.startsWith(`<${PEER_WAKE_TAG}`)) return true;
   if (trimmed.startsWith('<qed-context>')) {
     const inner = trimmed.slice('<qed-context>'.length).trimStart();
-    if (inner.startsWith(`<${SYSTEM_WAKE_TAG}`)) return true;
+    if (inner.startsWith(`<${SYSTEM_WAKE_TAG}`) || inner.startsWith(`<${PEER_WAKE_TAG}`)) return true;
   }
   return false;
 }
 
-/** Classifies a hook/turn payload into a single canonical origin (`human`, `system_wake`, or `task_notification`, T-391). */
+/**
+ * True when a hook/turn payload represents a peer message sent by another QED chat/task (`<qed-peer-message>`, T-429):
+ * never counts as human input for chat auto-naming or work presence.
+ */
+export function isPeerMessagePayload(payload: Record<string, unknown>): boolean {
+  if (payload.input_origin === 'peer_message') return true;
+  if (typeof payload.prompt !== 'string') return false;
+  return payload.prompt.trimStart().startsWith(`<${PEER_MESSAGE_TAG}`);
+}
+
+/** Classifies a hook/turn payload into a single canonical origin (`human`, `system_wake`, `peer_message`, or `task_notification`, T-391, T-429). */
 export function inputOriginOf(payload: Record<string, unknown>): InputOrigin {
   if (isSystemWakePayload(payload)) return 'system_wake';
+  if (isPeerMessagePayload(payload)) return 'peer_message';
   if (isTaskNotification(payload)) return 'task_notification';
   return 'human';
 }

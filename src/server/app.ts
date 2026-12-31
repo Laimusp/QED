@@ -103,6 +103,7 @@ import {
   type TrustResponse,
 } from '../shared/api.js';
 import { isDeferredTrusted } from '../shared/deferred-trust.js';
+import { asksPerson } from '../shared/asks.js';
 import {
   buildHomeGuardContext,
   checkClaudeToolWrite,
@@ -116,7 +117,7 @@ import { needsRelease } from '../shared/glob.js';
 import { acquireMergeLock } from '../shared/mainlock.js';
 import { claudeHomeDir, syncClaudeSkills } from '../shared/skills.js';
 import { TRUST_STEP, commandWords, projectCommands, trustCommands, untrustedCommands } from '../shared/trust.js';
-import { AGENT_LABEL, AGENT_WHO, CHAT_REF, CHAT_UNTITLED, LOOSE_REF, REVIEWED_LABEL, TASK_ACTION_LABEL, TASK_STATUS_LABEL, idleSleepDuration, oneLine, plural, shorten, taskRef, unsupportedModelEffortError } from '../shared/labels.js';
+import { AGENT_LABEL, AGENT_WHO, BACKGROUND_PEER, CHAT_REF, CHAT_UNTITLED, LOOSE_REF, REVIEWED_LABEL, TASK_ACTION_LABEL, TASK_STATUS_LABEL, idleSleepDuration, oneLine, plural, shorten, taskRef, unsupportedModelEffortError } from '../shared/labels.js';
 import {
   DEFAULT_CONFIG,
   LIMIT_ERROR,
@@ -241,6 +242,7 @@ import { SessionOrderStore, sessionGroupKey, sessionOrderNextTo, type MoveOrderO
 import { isProject, recentPath, pushRecent, usableRecent } from './repos.js';
 import type { PushNotice } from './remote/notifier.js';
 import { ReviewService } from './review-service.js';
+import { PeerChatManager } from './peer-chat.js';
 import { KeyedOrder, Mutex, cliRunner, outputLines, parseJsonOut, type Runner } from './runner.js';
 import { MOVE_SETTLE_MS, alreadyOpen, goMove, moveChat, openSession, relaunchSession, scrubEnv, switchProfile, switchStyle, wakeIdleSession, type OpenedSession } from './sessions.js';
 import { parseSessionLaunchInput } from './model-selection.js';
@@ -764,6 +766,8 @@ export class App extends EventEmitter {
   readonly attachments: AttachmentStore;
   /** live-subagent «Ревью» (T-395) */
   readonly reviews: ReviewService;
+  /** native peer-to-peer chat communication & night dispatcher (T-429) */
+  readonly peerChat: PeerChatManager;
   /** the merges waiting for the main checkout, tried again by the server; a conflict goes to the task's session (T-117) */
   readonly merges: MergeQueue;
   /** the starts of deferred tasks at their time (T-202): `serve` starts it — an App of a test starts no task by itself */
@@ -1126,6 +1130,11 @@ export class App extends EventEmitter {
           if (outcome.status === 'interrupted' || outcome.status === 'failed') this.cancelChatClose(id);
           this.subagents.onAgyTurnEnded(id, outcome);
           this.maybeFireQueuedReview(id, outcome.status === 'completed');
+          const info = this.sessions.get(id);
+          if (info && !info.parent_session) {
+            this.peerChat.onTargetTurnEnded(id, outcome);
+            this.peerChat.onWatcherIdleForWake(id);
+          }
         },
         profilePrompt: (info: SessionInfo) => this.profilePromptOf(info),
         rolesPrompt: (info: SessionInfo) => this.rolesPromptOf(info),
@@ -1174,10 +1183,78 @@ export class App extends EventEmitter {
       log: this.log,
       onLiveAgentBind: (parent, childId, toolUse) => this.subagents.onAgentBound(parent, childId, toolUse),
       resolveUserDisplay: (session, items) => this.originals.resolveUserDisplay(session, items),
+      resolvePeerUserItem: (session, item) => this.peerChat.projectUserItem(session, item),
       resolveOriginalText: (session, raw, atIso) => this.resolveOriginalText(session, raw, atIso),
       resolveToolFiles: (session, item) => this.attachments.resolveForToolItem(session, item),
     });
     this.subagents = new SubagentManager(this);
+    this.peerChat = new PeerChatManager({
+      settingsFile: this.settingsFile,
+      log: this.log,
+      toast: (level, message) => this.toast(level, message),
+      root: () => this.root,
+      projectName: (root) => this.projects.name(root),
+      resolveSession: (id) => this.sessions.resolve(id),
+      getSession: (id) => this.sessions.get(id),
+      sessionRoot: (id) => this.sessions.rootOf(id),
+      listSessionsEverywhere: () => {
+        const out: Array<{ info: SessionInfo; root: string | null }> = [];
+        const seen = new Set<string>();
+        for (const info of this.sessions.list()) {
+          seen.add(info.session_id);
+          out.push({ info, root: this.sessions.rootOf(info.session_id) ?? this.root });
+        }
+        for (const { info, root } of this.sessions.away()) {
+          if (seen.has(info.session_id)) continue;
+          seen.add(info.session_id);
+          out.push({ info, root });
+        }
+        return out;
+      },
+      findTaskSession: (root, taskId, includeEnded = false) => {
+        const live = this.taskReviewSession(root, taskId);
+        if (live) return live;
+        if (!includeEnded) return null;
+        const all = this.sessions.listAllIn(root).filter((s) => s.task === taskId && !s.parent_session);
+        all.sort((a, b) => b.updated.localeCompare(a.updated));
+        return all[0] ?? null;
+      },
+      effectiveTask: (root, taskId) => (TASK_ID_RE.test(taskId) ? loadTask(root, taskId, worktreeRoots(root)) : null),
+      taskCwd: (root, taskId) => taskCwdIn(root, taskId),
+      isLive: (id) => this.pty.isLive(id),
+      isSessionBusy: (info) =>
+        info.state === 'starting' ||
+        info.state === 'running' ||
+        info.state === 'background' ||
+        info.state === 'limit' ||
+        info.state === 'needs_input' ||
+        this.agents.of(info)?.busy(info.session_id) === true ||
+        this.input.busy(info.session_id),
+      // Exclude `background` so the peer-watch overlay itself never deadlocks silent wake delivery (T-429).
+      isWatcherBusyForWake: (info) =>
+        info.state === 'starting' ||
+        info.state === 'running' ||
+        info.state === 'limit' ||
+        info.state === 'needs_input' ||
+        this.agents.of(info)?.busy(info.session_id) === true ||
+        this.input.busy(info.session_id),
+      hasOpenAsk: (info) => this.hasOpenInteractiveAsk(info) || this.chatWaits.has(info.session_id) || this.permWaits.has(info.session_id),
+      isReadOnly: (id) => this.subagents.isReadOnly(id),
+      hasActiveReview: (root, taskId) => this.reviews.hasActiveOrQueued(root, taskId),
+      hasWatchedReview: (watcherId) => this.reviews.hasWatchedReview(watcherId),
+      wakeIdleSession: (id) => this.wakeIdleSession(id, { waitReady: true }),
+      openChatHistory: (id) => {
+        this.openChat(id);
+      },
+      chatItems: (id) => this.chat.composedItems(id),
+      deliverPeerMessage: (targetId, envelope) => this.deliverPeerMessage(targetId, envelope),
+      requestTaskClose: (root, taskId, flags, prompt) => this.merges.requestClose(root, taskId, flags, prompt),
+      deliverSystemWake: (watcherId, envelope) => this.deliverSystemWake(watcherId, envelope),
+      deliverClaudePeerWake: (watcherId, envelope) => this.deliverClaudePeerWake(watcherId, envelope),
+      syncSessionOverlay: (sessionId) => this.syncParentSubagentState(sessionId),
+      noteActivity: (sessionId) => this.noteActivity(sessionId),
+      isClosing: () => this.stopping,
+    });
     this.mcp = new QedMcpBridge(this);
     this.chat.on('asks', (id) => this.withChat('вопрос', () => this.onChatAsks(id)));
     this.chat.on('interrupted', (id, at) => this.withChat('остановка хода', () => this.onChatInterrupted(id, at)));
@@ -1220,6 +1297,16 @@ export class App extends EventEmitter {
       publishTaskSession: (root, task) => {
         const s = this.taskReviewSession(root, task);
         if (s) this.publish(s);
+      },
+      resolveAutoWatcher: (root, task, callerSession) =>
+        this.peerChat.isWatchingTask(callerSession, root, task)
+          ? { watcherSession: this.sessions.resolve(callerSession), deliverToTask: false }
+          : null,
+      onCompleted: (root, task, outcome, meta) => {
+        this.peerChat.onReviewCompleted(root, task, outcome, meta);
+      },
+      onWatcherStateChanged: (watcherSession) => {
+        this.syncParentSubagentState(watcherSession);
       },
       toast: (level, message) => this.toast(level, message),
       notice: (n) => this.emit('notice', n),
@@ -1270,6 +1357,8 @@ export class App extends EventEmitter {
           editorAt(listSessions(root), edited, (s) =>
             s.task ? `сессия ${taskRef(s.task, (TASK_ID_RE.test(s.task) ? loadTask(root, s.task) : null)?.title)}` : `чат «${this.sessions.get(s.session_id)?.chat_title || this.chatTitles.cached(journalFile(root, s.session_id)) || CHAT_UNTITLED}»`,
           ),
+        resolveClosePrompt: (root, id, sessionId) => this.peerChat.prepareClosePrompt(root, id, sessionId),
+        onCloseDelivered: (root, id) => this.peerChat.clearPendingClose(root, id),
       },
       opts.mergeRetryMs || MERGE_RETRY_MS,
     );
@@ -1619,6 +1708,15 @@ export class App extends EventEmitter {
       const root = this.sessions.rootOf(id) ?? this.root;
       if (root) this.reviews.onTurnEnded(root, info.task, id, info, true);
     }
+    if (wasBg && info.state === 'waiting' && !info.parent_session) {
+      this.peerChat.onTargetTurnEnded(id, { status: 'completed', answer: info.last_message });
+      this.peerChat.onWatcherIdleForWake(id);
+    }
+    if (!info.parent_session && info.state === 'needs_input') {
+      this.peerChat.onTargetNeedsInput(id, info.permission?.title || info.last_ask);
+    } else if (!info.parent_session && info.state === 'limit') {
+      this.peerChat.onTargetLimitSleep(id, info.asleep);
+    }
     if (info.move || this.moveTimers.has(id)) this.pokeMove(id);
     if (this.pendingChatCloses.has(id)) this.pokeChatClose(id);
     if (info.state === 'running' || info.state === 'background') this.sleepOf(agentOf(info))?.checkLoad();
@@ -1651,12 +1749,17 @@ export class App extends EventEmitter {
   private applySubagentOverlay(info: SessionInfo): boolean {
     const id = info.session_id;
     if (info.parent_session) return false;
-    const running = !this.stopping && (this.subagents.runningCount(id) > 0 || this.subagents.hasPendingWake(id));
+    const subagentRunning = !this.stopping && (this.subagents.runningCount(id) > 0 || this.subagents.hasPendingWake(id));
+    const peerWaiting =
+      !this.stopping &&
+      (this.peerChat.hasPendingWake(id) || (this.peerChat.activeWatchCount(id) > 0 && !asksPerson(info.last_ask)));
     const childNeeds = !this.stopping && this.subagents.needsInputCount(id) > 0;
     const interactive = this.hasOpenInteractiveAsk(info);
-    if (running && !childNeeds && !interactive && (info.state === 'waiting' || info.state === 'background')) {
+    if ((subagentRunning || peerWaiting) && !childNeeds && !interactive && (info.state === 'waiting' || info.state === 'background')) {
       const own = this.ownBackground.get(id);
-      const next = own?.length ? (own.includes('subagent') ? [...own] : [...own, 'subagent']) : ['subagent'];
+      const next = own?.length ? [...own] : [];
+      if (subagentRunning && !next.includes('subagent')) next.push('subagent');
+      if (peerWaiting && !next.includes(BACKGROUND_PEER)) next.push(BACKGROUND_PEER);
       const changed =
         info.state !== 'background' ||
         !info.background_kinds ||
@@ -2989,6 +3092,7 @@ export class App extends EventEmitter {
     const task = this.effectiveTask(id);
     if (!task) throw new HttpError(404, { error: 'задачи нет в проекте' });
     if (task.status !== 'doing' && task.status !== 'done') throw new HttpError(409, { error: 'закрыть можно задачу в работе' });
+    this.peerChat.clearPendingClose(root, id, { clearLock: true });
     const message = await this.merges.requestClose(root, id);
     return { task, messages: [message || 'просьба закрыть сохранена'] };
   }
@@ -4373,6 +4477,9 @@ export class App extends EventEmitter {
     this.idleSleep.onExit(id);
     this.reviews.onSessionEnded(id);
     this.presence.onSessionEnded(id);
+    if (info.end_reason !== END_REASON_IDLE) {
+      this.peerChat.onTargetSessionEnded(id, info.end_reason);
+    }
   }
 
   /**
@@ -4636,9 +4743,59 @@ export class App extends EventEmitter {
         this.mcp.confirmUserInput(id);
         this.subagents.onParentHumanTurnStarted(id);
       },
-      onParentIdleForWake: (id) => this.subagents.onParentIdleForWake(id),
+      onParentIdleForWake: (id) => {
+        this.subagents.onParentIdleForWake(id);
+        this.peerChat.onWatcherIdleForWake(id);
+      },
       onSystemWakeStarted: (id) => this.onSystemWakeStarted(id),
     };
+  }
+
+  /** Delivers a signed peer-chat envelope into a top-level target session without triggering human shortcuts or presence (T-429). */
+  async deliverPeerMessage(targetId: string, envelope: string): Promise<void> {
+    const owner = this.sessions.resolve(targetId);
+    const info = this.sessions.get(owner);
+    if (!info || info.exit_code !== undefined || !this.pty.isLive(owner)) {
+      throw new HttpError(409, { error: SEND_NOT_LIVE });
+    }
+    this.cancelChatClose(owner);
+    try {
+      await this.typeInto(owner, envelope, { system: true });
+    } catch (e) {
+      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) }) : e;
+    }
+  }
+
+  /** Delivers a `<qed-peer-wake>` notification to an idle Claude Code watcher session (T-429). */
+  async deliverClaudePeerWake(watcherId: string, envelope: string): Promise<SystemWakeResult> {
+    if (this.stopping) return { status: 'deferred', reason: 'not_ready' };
+    const owner = this.sessions.resolve(watcherId);
+    const info = this.sessions.get(owner);
+    if (!info || !this.pty.isLive(owner) || this.pendingChatCloses.get(owner)?.exiting) {
+      return { status: 'deferred', reason: 'not_ready' };
+    }
+    if (this.restarting(owner) || this.starting.has(owner) || this.waking.has(owner)) {
+      return { status: 'deferred', reason: 'not_ready' };
+    }
+    if (this.chat.asks.ofSession(owner).length > 0 || this.chatWaits.has(owner) || this.permWaits.has(owner)) {
+      return { status: 'deferred', reason: 'open_ask' };
+    }
+    if (info.asleep || info.state === 'limit') {
+      return { status: 'deferred', reason: 'limit_sleep' };
+    }
+    if (info.state === 'running' || info.state === 'starting' || this.input.busy(owner)) {
+      return { status: 'deferred', reason: 'busy' };
+    }
+    const refused = this.chatInputBlock(owner);
+    if (refused) return { status: 'deferred', reason: 'busy' };
+    try {
+      this.presence.markSystemInput(owner);
+      await this.input.send(owner, envelope, () => this.chatInputBlock(owner));
+      this.onSystemWakeStarted(owner);
+      return { status: 'delivered' };
+    } catch (e) {
+      return { status: 'failed', error: (e as Error).message || 'не удалось доставить пробуждение Claude Code' };
+    }
   }
 
   /** Delivers a hidden subagent mailbox wake to a driven parent session, strictly bypassing `prepareOutgoing` and `MessageOriginals` (T-391). */
@@ -5041,6 +5198,11 @@ export class App extends EventEmitter {
         if (outcome.status === 'interrupted' || outcome.status === 'failed') this.cancelChatClose(id);
         this.subagents.onCodexTurnEnded(id, outcome);
         this.maybeFireQueuedReview(id, outcome.status === 'completed');
+        const info = this.sessions.get(id);
+        if (info && !info.parent_session) {
+          this.peerChat.onTargetTurnEnded(id, outcome);
+          this.peerChat.onWatcherIdleForWake(id);
+        }
       },
     };
   }
@@ -5247,6 +5409,7 @@ export class App extends EventEmitter {
     if (until) {
       if (info.asleep === until) return;
       info.asleep = until;
+      if (!info.parent_session) this.peerChat.onTargetLimitSleep(id, until);
     } else {
       if (!info.asleep) return;
       delete info.asleep;
@@ -5265,6 +5428,9 @@ export class App extends EventEmitter {
         this.toast('info', wakeNoticeText(why));
         this.presence.onAutoWakeFromLimit();
       }
+    }
+    if (!sleep && prev) {
+      this.peerChat.onAgentLimitWoke('claude');
     }
   }
 
@@ -5286,6 +5452,7 @@ export class App extends EventEmitter {
     }
     if (!sleep && prev) {
       this.subagents.onAgentLimitWoke(agent);
+      this.peerChat.onAgentLimitWoke(agent);
     }
   }
 
@@ -5398,6 +5565,7 @@ export class App extends EventEmitter {
     }
     if (info.state !== 'waiting' && info.state !== 'limit') return info.state;
     if (this.subagents.activeCount(id) > 0 || this.subagents.hasPendingWake(id)) return 'qed-subagent';
+    if (this.peerChat.activeWatchCount(id) > 0 || this.peerChat.hasPendingWake(id)) return 'peer-watch';
     if (this.hasProtectedLiveDescendant(id)) return 'qed-subagent';
     if (this.agentRows.running(id) > 0) return 'claude-subagent';
     if (this.sessionCrons.has(id)) return 'session-cron';
@@ -5639,7 +5807,10 @@ export class App extends EventEmitter {
       const order = restart.after(root, task, owner, directive.close);
       if (!order) return;
       try {
-        if (task.status === 'doing') await this.merges.requestClose(root, task.id, /без выкладки/iu.test(directive.close) ? ['--skip-release'] : [], directive.close);
+        if (task.status === 'doing') {
+          this.peerChat.clearPendingClose(root, task.id, { clearLock: true });
+          await this.merges.requestClose(root, task.id, /без выкладки/iu.test(directive.close) ? ['--skip-release'] : [], directive.close);
+        }
         this.toast('info', 'Перезапущу сервер QED после закрытия задачи и выкладки');
       } catch (e) {
         restart.cancel(order);
@@ -5661,6 +5832,7 @@ export class App extends EventEmitter {
         this.noteActivity(owner);
         this.presence.onHumanAction({ kind: 'chat', deviceId: origin ?? null, sessionId: owner, repoRoot: root, anchorSession: true });
         const flags = /без выкладки/iu.test(req.text) ? ['--skip-release'] : /уже залил/iu.test(req.text) ? ['--already-released'] : [];
+        this.peerChat.clearPendingClose(root, target, { clearLock: true });
         await this.merges.requestClose(root, target, flags, req.text);
         return;
       }
@@ -5679,6 +5851,9 @@ export class App extends EventEmitter {
     // T-390: record pending user input BEFORE saving images / `prepareOutgoing` so no new long MCP wait opens past it.
     // Programmatic subagent launches/resumes call `sendChat(childId, { text })` without `origin`; human input into a child chat supplies `origin` (`null` or device id).
     const isHumanInput = 'text' in req && (!info.parent_session || origin !== undefined);
+    if (isHumanInput && !info.parent_session && 'text' in req) {
+      this.peerChat.onHumanMessage(owner, req.text);
+    }
     const inputTicket = isHumanInput ? this.mcp.beginUserInput(owner) : undefined;
     return this.sendChatMessage(
       owner,
@@ -5898,33 +6073,46 @@ export class App extends EventEmitter {
           const wireText = appendAttachedFiles(out.text, savedUploadPaths);
           if (paths.length) this.chat.noteSentImages(owner, out.text, paths);
           const claimedWake = this.subagents.claimWakeForUserTurn(owner);
+          const claimedPeerWake = this.peerChat.claimWakeForUserTurn(owner);
+          const combinedWake = [claimedWake?.envelope, claimedPeerWake?.envelope].filter(Boolean).join('\n\n');
           let accepted = false;
           let wakeSkipped = false;
           try {
             await d0.send(owner, wireText, paths, {
-              ...(claimedWake
+              ...(combinedWake
                 ? {
-                    systemWakeContext: claimedWake.envelope,
+                    systemWakeContext: combinedWake,
                     onWakeSkipped: () => {
                       wakeSkipped = true;
-                      claimedWake.rollback();
+                      claimedWake?.rollback();
+                      claimedPeerWake?.rollback();
                     },
                   }
                 : {}),
               onAccepted: () => {
                 accepted = true;
-                if (!wakeSkipped) claimedWake?.confirm();
+                if (!wakeSkipped) {
+                  claimedWake?.confirm();
+                  claimedPeerWake?.confirm();
+                }
                 inputTicket?.confirm();
                 this.subagents.onParentHumanTurnStarted(owner);
+                this.peerChat.onTargetTurnStarted(owner);
               },
             });
           } catch (e) {
-            if (!accepted && !wakeSkipped) claimedWake?.rollback();
+            if (!accepted && !wakeSkipped) {
+              claimedWake?.rollback();
+              claimedPeerWake?.rollback();
+            }
             await out.rollback();
             await this.uploads.remove(savedUploadPaths);
             throw e;
           } finally {
-            if (!accepted && !wakeSkipped) claimedWake?.rollback();
+            if (!accepted && !wakeSkipped) {
+              claimedWake?.rollback();
+              claimedPeerWake?.rollback();
+            }
           }
         } finally {
           inputTicket?.cancel();
@@ -6000,32 +6188,45 @@ export class App extends EventEmitter {
         const wireText = appendAttachedFiles(out.text, savedUploadPaths);
         if (paths.length) this.chat.noteSentImages(owner, out.text, paths);
         const claimedWake = this.subagents.claimWakeForUserTurn(owner);
+        const claimedPeerWake = this.peerChat.claimWakeForUserTurn(owner);
+        const combinedWake = [claimedWake?.envelope, claimedPeerWake?.envelope].filter(Boolean).join('\n\n');
         let accepted = false;
         let wakeSkipped = false;
         const delivery = d
           .send(owner, wireText, paths, {
-            ...(claimedWake
+            ...(combinedWake
               ? {
-                  systemWakeContext: claimedWake.envelope,
+                  systemWakeContext: combinedWake,
                   onWakeSkipped: () => {
                     wakeSkipped = true;
-                    claimedWake.rollback();
+                    claimedWake?.rollback();
+                    claimedPeerWake?.rollback();
                   },
                 }
               : {}),
             onAccepted: () => {
               accepted = true;
-              if (!wakeSkipped) claimedWake?.confirm();
+              if (!wakeSkipped) {
+                claimedWake?.confirm();
+                claimedPeerWake?.confirm();
+              }
               inputTicket?.confirm();
               this.subagents.onParentHumanTurnStarted(owner);
+              this.peerChat.onTargetTurnStarted(owner);
             },
           })
           .then(
             () => {
-              if (!accepted && !wakeSkipped) claimedWake?.rollback();
+              if (!accepted && !wakeSkipped) {
+                claimedWake?.rollback();
+                claimedPeerWake?.rollback();
+              }
             },
             async (e: unknown) => {
-              if (!accepted && !wakeSkipped) claimedWake?.rollback();
+              if (!accepted && !wakeSkipped) {
+                claimedWake?.rollback();
+                claimedPeerWake?.rollback();
+              }
               await out.rollback();
               await this.uploads.remove(savedUploadPaths);
               throw e;
@@ -7191,8 +7392,13 @@ export class App extends EventEmitter {
       this.subagents.onHook(info, ingest.event, ingest.payload);
       return info;
     }
-    if (ingest.event === 'user-prompt-submit' && hookOrigin === 'human') {
-      this.subagents.onParentHumanTurnStarted(info.session_id);
+    if (ingest.event === 'user-prompt-submit') {
+      this.peerChat.onTargetTurnStarted(info.session_id);
+      if (hookOrigin === 'human') {
+        this.subagents.onParentHumanTurnStarted(info.session_id);
+        const promptText = typeof ingest.payload.prompt === 'string' ? ingest.payload.prompt : '';
+        if (promptText.trim()) this.peerChat.onHumanMessage(info.session_id, promptText);
+      }
     }
     if (!info.task) {
       if (ingest.event === 'user-prompt-submit') {
@@ -7215,6 +7421,17 @@ export class App extends EventEmitter {
     if (ingest.event === 'stop' && info.task && !this.agents.of(info)) {
       const of = this.sessions.rootOf(info.session_id) ?? this.root;
       if (of) this.reviews.onTurnEnded(of, info.task, info.session_id, info, true);
+    }
+    if ((ingest.event === 'stop' || ingest.event === 'stop-failure') && !this.agents.of(info)) {
+      if (ingest.event === 'stop') {
+        const lastMsg = typeof ingest.payload.last_assistant_message === 'string' ? ingest.payload.last_assistant_message : info.last_message;
+        this.peerChat.onTargetTurnEnded(info.session_id, { status: 'completed', answer: lastMsg });
+      } else {
+        const err = typeof ingest.payload.error === 'string' ? ingest.payload.error : 'сбой хода';
+        if (info.state === 'limit') this.peerChat.onTargetLimitSleep(info.session_id, info.asleep);
+        else this.peerChat.onTargetTurnEnded(info.session_id, { status: 'failed', error: err });
+      }
+      if (info.state === 'waiting') this.peerChat.onWatcherIdleForWake(info.session_id);
     }
     if (info.task && this.sessions.isOwned(info.session_id) &&
       ['user-prompt-submit', 'stop', 'stop-failure', 'session-end'].includes(ingest.event))
@@ -7307,6 +7524,8 @@ export class App extends EventEmitter {
     // need the conservative fallback, otherwise close_chat would refuse forever after a successful wait.
     return this.subagents.activeCount(sid) > 0 ||
       this.subagents.hasPendingWake(sid) ||
+      this.peerChat.activeWatchCount(sid) > 0 ||
+      this.peerChat.hasPendingWake(sid) ||
       this.sessions.childrenOf(sid).some((s) => !this.subagents.hasRun(s.session_id) && isLiveState(s.state)) ||
       this.agentRows.running(sid) > 0 || this.codex.runningAgentCount(sid) > 0;
   }
@@ -7463,6 +7682,7 @@ export class App extends EventEmitter {
               this.broadcastTask(resolved);
               // closed, paused or cancelled before the agent ended its work: its queued review goes (T-395)
               this.reviews.dropTask(root, resolved.id, resolved.status);
+              if (resolved.status === 'done') this.peerChat.onTaskClosed(root, resolved.id);
               // a closing of a session joined the waiting branches (T-161): the queue merges them now, not half a minute later
               if (was !== this.lastTaskJson.get(resolved.id)) {
                 if (resolved.status === 'done' && resolved.merge === 'waiting') this.merges.kick();
@@ -7702,6 +7922,7 @@ export class App extends EventEmitter {
     this.deferred.stop();
     this.idleSleep.stop();
     this.reviews.dispose();
+    this.peerChat.dispose();
     this.presence.stop();
     this.overlaps.stop();
     for (const id of [...this.claudeReadyWaits.keys()]) this.failClaudeReady(id, new ChatRefusal(409, SEND_NOT_LIVE));

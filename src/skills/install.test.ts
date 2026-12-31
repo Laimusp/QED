@@ -555,6 +555,7 @@ describe('install: filesystem', () => {
       'навык /qed-release: скопирован',
       'навык /qed-review: скопирован',
       'навык /qed-agent: скопирован',
+      'навык /qed-dispatch: скопирован',
       'навык /qed-notify: скопирован',
       'навык /qed-later: скопирован',
       'навык /qed-visual: скопирован',

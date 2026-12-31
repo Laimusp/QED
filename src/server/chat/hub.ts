@@ -112,6 +112,8 @@ export interface ChatHubOptions {
   resolveUserItems?: (session: string, items: readonly ChatItem[]) => ReadonlyMap<string, string>;
   /** resolves transformed user messages & attached user files (`ChatUserItem.id → { text, files? }`, T-328, T-406) */
   resolveUserDisplay?: (session: string, items: readonly ChatItem[]) => ReadonlyMap<string, { text: string; files?: readonly ChatFile[] }>;
+  /** resolves HMAC-verified `<qed-peer-message>` user rows into honest peer-sender items (T-429) */
+  resolvePeerUserItem?: (session: string, item: ChatUserItem) => ChatUserItem;
   /** resolves a single transformed prompt/message text back to its recorded readable original (T-367) */
   resolveOriginalText?: (session: string, raw: string, atIso?: string) => string;
   /** resolves server-verified files attached by `mcp__qed__attach_file` for a confirmed tool item (T-350) */
@@ -1175,7 +1177,8 @@ export class ChatHub extends EventEmitter {
         }
         if (this.isSuppressedBgNote(ch, item)) continue;
         if (item.kind === 'user') {
-          const projectedUser = projectUserItem(item, userText?.get(item.id));
+          let projectedUser = projectUserItem(item, userText?.get(item.id));
+          if (this.o.resolvePeerUserItem) projectedUser = this.o.resolvePeerUserItem(ch.session, projectedUser);
           out.push(projectedUser !== item ? { ...op, item: projectedUser } : op);
           continue;
         }
@@ -1462,7 +1465,9 @@ export class ChatHub extends EventEmitter {
         continue;
       }
       if (item.kind === 'user') {
-        rawProjected.push(projectUserItem(item, userText?.get(item.id)));
+        let projectedUser = projectUserItem(item, userText?.get(item.id));
+        if (this.o.resolvePeerUserItem) projectedUser = this.o.resolvePeerUserItem(ch.session, projectedUser);
+        rawProjected.push(projectedUser);
         continue;
       }
       rawProjected.push(item);
@@ -1836,6 +1841,10 @@ const MCP_QED_NON_PLAQUE = new Set([
   'mcp__qed__reply_to_parent',
   'mcp__qed__message_parent',
   'mcp__qed__list_agents',
+  'mcp__qed__list_chats',
+  'mcp__qed__read_chat',
+  'mcp__qed__send_to_chat',
+  'mcp__qed__watch_chat',
   'mcp__qed__close_chat',
   'mcp__qed__attach_file',
 ]);

@@ -7,6 +7,7 @@ import { readTask, setTaskStatus } from '../shared/store.js';
 import type { HelperReviewCheck } from './helpers/registry.js';
 import type { PushNotice } from './remote/notifier.js';
 import { ReviewService, type ReviewServiceDeps } from './review-service.js';
+import type { ReviewOutcomeSummary } from './review-brief.js';
 
 let restore: () => void;
 beforeAll(() => {
@@ -31,6 +32,9 @@ interface Harness {
   published: number;
   wakes: number;
   typeFail: Error | null;
+  completed: Array<{ root: string; taskId: string; outcome: ReviewOutcomeSummary; meta: { watcherSession?: string; deliveredToTask: boolean } }>;
+  watcherStateChanges: string[];
+  autoWatcher: { watcherSession: string; deliverToTask: boolean } | null;
   settle: (childId: string, res: SubagentWaitResponse) => void;
   setParent: (next: SessionInfo | null) => void;
 }
@@ -84,6 +88,9 @@ function makeHarness(opts: { withEdit?: boolean; idleAsleep?: boolean } = {}): H
     published: 0,
     wakes: 0,
     typeFail: null,
+    completed: [],
+    watcherStateChanges: [],
+    autoWatcher: null,
     settle(childId, res) {
       const fn = waiters.get(childId);
       if (fn) {
@@ -139,6 +146,13 @@ function makeHarness(opts: { withEdit?: boolean; idleAsleep?: boolean } = {}): H
     },
     publishTaskSession: () => {
       h.published++;
+    },
+    resolveAutoWatcher: () => h.autoWatcher,
+    onCompleted: (r, task, outcome, meta) => {
+      h.completed.push({ root: r, taskId: task.id, outcome, meta });
+    },
+    onWatcherStateChanged: (watcherSession) => {
+      h.watcherStateChanges.push(watcherSession);
     },
     toast: (level, message) => h.toasts.push({ level, message }),
     notice: (n) => h.notices.push(n),
@@ -297,5 +311,103 @@ describe('ReviewService (T-395)', () => {
     await expect(h.service.request(h.taskId)).rejects.toMatchObject({ status: 409 });
     expect(h.started).toHaveLength(0);
     expect(h.service.stateOf(h.root, h.taskId)).toBeUndefined();
+  });
+
+  it('T-429: dispatcher watcher_session receives structured verdict without double-delivering to task and treats empty reply as failed', async () => {
+    const h = makeHarness();
+    const dispatcherId = '11111111-1111-4111-8111-111111111111';
+    const res = await h.service.request(h.taskId, {
+      agents: ['codex', 'antigravity'],
+      watcher_session: dispatcherId,
+      deliver_to_task: false,
+    });
+    expect(res.state).toBe('running');
+    expect(res.watching).toBe(true);
+
+    // One reviewer gives clean text, second gives EMPTY text → verdict must be incomplete (NOT clean!)
+    h.settle('child-1', { session_id: 'child-1', status: 'done', result: 'Проверил весь diff.\nVERDICT: CLEAN' });
+    h.settle('child-2', { session_id: 'child-2', status: 'done', result: '   ' });
+    await flush();
+
+    expect(h.typed).toHaveLength(0);
+    expect(h.completed).toHaveLength(1);
+    expect(h.completed[0]!.meta).toEqual({ watcherSession: dispatcherId, deliveredToTask: false });
+    expect(h.completed[0]!.outcome.verdict).toBe('incomplete');
+    expect(h.completed[0]!.outcome.failed.some((f) => f.agent === 'antigravity' && f.reason.includes('пустой ответ'))).toBe(true);
+
+    // Auto-watcher resolution when caller_session is already watching the task
+    h.autoWatcher = { watcherSession: dispatcherId, deliverToTask: false };
+    const res2 = await h.service.request(h.taskId, { agents: ['codex'], caller_session: dispatcherId });
+    expect(res2.watching).toBe(true);
+    h.settle('child-3', { session_id: 'child-3', status: 'done', result: 'Проверил правки и тесты.\nVERDICT: CLEAN' });
+    await flush();
+
+    expect(h.typed).toHaveLength(0);
+    expect(h.completed).toHaveLength(2);
+    expect(h.completed[1]!.outcome.verdict).toBe('clean');
+    expect(h.completed[1]!.outcome.treeHash).toBeTruthy();
+  });
+
+  it('review findings #5/#8/#10/#11/#19: preserves skipped reviewers in queued reviews, uses wake_policy=manual, notifies watcher on queued drops, tracks watched state, and rejects self-watch', async () => {
+    const h = makeHarness();
+    const dispatcherId = '22222222-2222-4222-8222-222222222222';
+
+    // #19: explicit self-watch (watcher_session === task's own session) is rejected with 400
+    await expect(
+      h.service.request(h.taskId, { agents: ['codex'], watcher_session: 'parent-1', deliver_to_task: false }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    // #5: queued review with 1 unavailable agent + 1 ready agent keeps skipped agent -> verdict MUST be incomplete, NOT clean!
+    h.busy = true;
+    h.checks.claude = { id: 'claude', ok: false, reason: 'нет входа' };
+    const q1 = await h.service.request(h.taskId, {
+      agents: ['codex', 'claude'],
+      watcher_session: dispatcherId,
+      deliver_to_task: false,
+    });
+    expect(q1.state).toBe('queued');
+    // #11: hasWatchedReview is true while queued and notified onWatcherStateChanged
+    expect(h.service.hasWatchedReview(dispatcherId)).toBe(true);
+    expect(h.watcherStateChanges).toContain(dispatcherId);
+
+    h.busy = false;
+    h.service.onTurnEnded(h.root, h.taskId, 'parent-1', { state: 'waiting' }, true);
+    await flush();
+    expect(h.started).toHaveLength(1);
+    // #8: ReviewService launches children with wake_policy='manual' so SubagentManager does not double-wake task
+    expect(h.started[0]).toMatchObject({ agent: 'codex', wake_policy: 'manual' });
+    expect(h.service.hasWatchedReview(dispatcherId)).toBe(true);
+
+    h.settle('child-1', { session_id: 'child-1', status: 'done', result: 'Проверил diff.\nVERDICT: CLEAN' });
+    await flush();
+    expect(h.service.hasWatchedReview(dispatcherId)).toBe(false);
+    expect(h.completed).toHaveLength(1);
+    expect(h.completed[0]!.outcome.verdict).toBe('incomplete');
+    expect(h.completed[0]!.outcome.failed.some((f) => f.agent === 'claude')).toBe(true);
+
+    // #10: stopping a queued watched review delivers terminal `stopped` outcome to watcher
+    h.busy = true;
+    h.checks.claude = { id: 'claude', ok: true, model: null, effort: 'medium' };
+    await h.service.request(h.taskId, { agents: ['codex'], watcher_session: dispatcherId, deliver_to_task: false });
+    await h.service.stop(h.taskId);
+    expect(h.completed).toHaveLength(2);
+    expect(h.completed[1]!.outcome.verdict).toBe('stopped');
+    expect(h.service.hasWatchedReview(dispatcherId)).toBe(false);
+
+    // #10: dropTask on a queued watched review delivers terminal `stopped` outcome to watcher
+    await h.service.request(h.taskId, { agents: ['codex'], watcher_session: dispatcherId, deliver_to_task: false });
+    h.service.dropTask(h.root, h.taskId, 'done');
+    expect(h.completed).toHaveLength(3);
+    expect(h.completed[2]!.outcome.verdict).toBe('stopped');
+
+    // #10: queued watched review whose agents all become unavailable before fireQueued delivers terminal `failed`
+    await h.service.request(h.taskId, { agents: ['codex'], watcher_session: dispatcherId, deliver_to_task: false });
+    h.checks.codex = { id: 'codex', ok: false, reason: 'упал бинарник' };
+    h.busy = false;
+    h.service.onTurnEnded(h.root, h.taskId, 'parent-1', { state: 'waiting' }, true);
+    await flush();
+    expect(h.completed).toHaveLength(4);
+    expect(h.completed[3]!.outcome.verdict).toBe('failed');
+    expect(h.completed[3]!.outcome.reason).toContain('упал бинарник');
   });
 });

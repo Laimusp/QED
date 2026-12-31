@@ -844,6 +844,16 @@ export const BOARD_CHAT_CLOSE_RULE =
   'Закрыть этот чат сам (только если пользователь прямо попросил — например «заведи, запусти и закрой этот чат»): сначала выполни и проверь всё, о чём просил пользователь (например `qed new` и `qed open T-NNN --now`), затем вызови инструмент `close_chat` (MCP `qed`) или команду `qed close-chat`, напиши короткий итог без вопросов и строки «Тебе: …» и закончи ответ — доска закроет чат после конца ответа, а открытая сессия задачи продолжит работу. Без явной просьбы пользователя и при ошибке запуска чат не закрывай.';
 
 /**
+ * Native inter-chat communication & dispatcher rule for board chats (T-429): prevents bypassing the local HTTP API as a fake user.
+ */
+export const BOARD_PEER_CHAT_RULE =
+  'Связь с другими открытыми чатами и задачами (и диспетчеризация задач — навык `qed-dispatch`): используй штатные инструменты MCP `qed` (`list_chats`, `read_chat`, `send_to_chat`, `watch_chat`) или CLI `qed chat`, а для ревью с возвратом итога — `qed review T-NNN --watch`; никогда не пиши в другие чаты прямым HTTP-запросом в `/api/sessions/:id/chat` от лица человека.';
+
+export function peerChatRule(disabledSkills: readonly OptionalSkillName[] = []): string | null {
+  return disabledSkills.includes('qed-dispatch') ? null : BOARD_PEER_CHAT_RULE;
+}
+
+/**
  * Context without a known task (a chat from the board too): project, tasks in work, how to start one, the consent rule.
  * `board` — a terminal the board opened (env `QED_SESSION`): a task starts in its own session (`BOARD_CHAT_START_RULE`).
  */
@@ -870,7 +880,7 @@ export function sessionStartHint(
     fileRule(disabledSkills),
     storageRule(storage),
     LARGE_OUTPUT_READ_RULE,
-    ...(board ? [BOARD_CHAT_CLOSE_RULE] : []),
+    ...(board ? [...(peerChatRule(disabledSkills) ? [peerChatRule(disabledSkills)!] : []), BOARD_CHAT_CLOSE_RULE] : []),
   ].join('\n');
 }
 
@@ -903,7 +913,7 @@ export function looseChatHint(
     fileRule(disabledSkills),
     storageRule(storage),
     LARGE_OUTPUT_READ_RULE,
-    ...(board ? [BOARD_CHAT_CLOSE_RULE] : []),
+    ...(board ? [...(peerChatRule(disabledSkills) ? [peerChatRule(disabledSkills)!] : []), BOARD_CHAT_CLOSE_RULE] : []),
   ].join('\n');
 }
 

@@ -4,6 +4,24 @@
  */
 import type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, MergeState, QedConfig, RecordStatus, ReleaseConfig, ReleaseMode, ReleaseRun, SessionState, Task, TaskKind, TaskStatus } from './schema.js';
 export type { BuildsOn, DecisionClass, DecisionRecord, LinkConflict, MergeState, QedConfig, RecordStatus, ReleaseConfig, ReleaseMode, ReleaseRun, SessionState, Task, TaskKind, TaskStatus };
+import type { ChatPeerMeta, PeerMessageIntent, PeerWakeKind } from './peer.js';
+export {
+  PEER_AUTO_HOP_LIMIT_DEFAULT,
+  PEER_CHAIN_DEPTH_MAX,
+  PEER_INTENTS,
+  PEER_MESSAGE_MAX,
+  PEER_MESSAGE_TAG,
+  PEER_SENDER_HOURLY_CAP,
+  PEER_SUMMARY_MAX_CHARS,
+  PEER_WAKE_ENVELOPE_MAX_CHARS,
+  PEER_WAKE_KINDS,
+  PEER_WAKE_TAG,
+  isPeerMessageIntent,
+  isPeerWakeKind,
+  type ChatPeerMeta,
+  type PeerMessageIntent,
+  type PeerWakeKind,
+} from './peer.js';
 export {
   DEFAULT_VOICE_HOTKEY,
   VOICE_HOTKEY_OFF,
@@ -95,6 +113,7 @@ export const ROUTES = {
   records: '/api/records', // /api/records/:id GET → { record: DecisionRecord }
   sessions: '/api/sessions', // POST spawn; /api/sessions/:id DELETE; /api/sessions/:id/close POST → CloseChatResponse (T-335, PC only: an agent closes its own chat after its turn); /api/sessions/:id/resize POST; /api/sessions/:id/file?path= GET → a file Claude named in the chat (T-206, `chatFileUrl`, optional &ticket= for devices, T-299); /api/sessions/:id/file/open POST ChatFileOpenRequest → 204: the PC opens it in its own program; /api/sessions/:id/file/ticket POST ChatFileTicketRequest → ChatFileTicketResponse (device only, T-299); /api/sessions/:id/file?path= PUT bytes + If-Match → ChatFileSaveResponse (T-309); /api/sessions/:id/file/db GET → ChatFileDbResponse, POST ChatFileDbQueryRequest → ChatFileDbResponse (T-309)
   subagents: '/api/sessions/subagent', // POST CreateSubagentRequest → SubagentStartResponse; /api/sessions/subagent/:id GET → SubagentWaitResponse; /api/sessions/subagent/:id/wait GET → SubagentWaitResponse (T-274, PC only)
+  peer: '/api/peer', // PC-only native inter-chat & night-dispatcher API (T-429): /chats, /chats/:id, /send, /watch, /watches
   mcp: '/mcp', // POST/DELETE Streamable HTTP MCP bridge for live board subagents (T-307, PC only)
   chats: '/api/chats', // GET → ChatHistoryResponse: the chats without a task of the open project, the last used first (T-060)
   repos: '/api/repos', // GET recent; POST { path, init? } open (init: run `qed init` when .qed/ is missing)
@@ -3138,6 +3157,12 @@ export const HELPER_LIMITS_TTL_MS = LIMITS_TTL_MS;
 export interface ReviewRequest {
   repo?: string;
   agents?: HelperId[];
+  /** T-429: top-level dispatcher session that wants an automatic wake event with the structured review verdict. */
+  watcher_session?: string;
+  /** T-429: optional caller session used to auto-attach an active dispatcher watch without breaking normal reviews. */
+  caller_session?: string;
+  /** T-429: whether to auto-type `/qed-review T-NNN` into the task session on completion (default true; false in dispatcher `--watch` mode). */
+  deliver_to_task?: boolean;
 }
 
 /** 202 response of POST /api/tasks/:id/review. */
@@ -3146,6 +3171,8 @@ export interface ReviewStartResponse {
   agents: HelperId[];
   /** Live child subagents spawned immediately when `state === 'running'`. */
   children?: Array<{ agent: HelperId; session_id: string }>;
+  /** True when a dispatcher chat is subscribed to receive the structured review verdict wake (T-429). */
+  watching?: boolean;
 }
 
 /** Skill the server types into the task's live session when the review subagents finish: `/qed-review T-NNN`. */
@@ -3711,6 +3738,8 @@ export interface ChatUserItem extends ChatItemBase {
   files?: ChatFile[];
   /** structured quick-question replies parsed from Codex `<send_user_message_question_reply>` (T-353) */
   questionReplies?: ChatQuestionReply[];
+  /** server-verified sender metadata when delivered from another QED chat/task instead of the human user (T-429) */
+  peer?: ChatPeerMeta;
 }
 
 /** Claude's text: markdown. */
@@ -4745,7 +4774,7 @@ export const SKILL_DONE = 'qed-done';
  */
 export const CORE_SKILLS = ['qed-task', 'qed-done', 'qed-review', 'qed-release'] as const;
 export type CoreSkillName = (typeof CORE_SKILLS)[number];
-export const OPTIONAL_SKILLS = ['qed-visual', 'qed-notify', 'qed-device', 'qed-later', 'qed-agent'] as const;
+export const OPTIONAL_SKILLS = ['qed-visual', 'qed-notify', 'qed-device', 'qed-later', 'qed-agent', 'qed-dispatch'] as const;
 export type OptionalSkillName = (typeof OPTIONAL_SKILLS)[number];
 /** Canonical order of all built-in skills (matches `SKILL_NAMES` of `qed install`). */
 export const BUILTIN_SKILLS = [
@@ -4754,6 +4783,7 @@ export const BUILTIN_SKILLS = [
   'qed-release',
   'qed-review',
   'qed-agent',
+  'qed-dispatch',
   'qed-notify',
   'qed-later',
   'qed-visual',
@@ -4791,6 +4821,10 @@ export const QED_MCP_TOOLS = [
   'read_agent',
   'stop_agent',
   'list_agents',
+  'list_chats',
+  'read_chat',
+  'send_to_chat',
+  'watch_chat',
   'close_chat',
   'attach_file',
 ] as const;
@@ -5271,4 +5305,140 @@ export interface AccountLoginResolveRequest {
 export interface AccountLoginCommitRequest {
   label?: string;
   activate?: boolean;
+}
+
+// ---------- native peer-to-peer chat & night dispatcher (T-429) ----------------------------------------
+
+export interface PeerChatSummary {
+  session_id: string;
+  is_self: boolean;
+  task: string | null;
+  task_title?: string;
+  task_kind?: TaskKind;
+  task_status?: TaskStatus;
+  task_merge?: MergeState;
+  chat_title?: string;
+  loose?: boolean;
+  repo: string | null;
+  repo_name: string;
+  agent: AgentKind;
+  model?: string;
+  state: SessionState;
+  state_label: string;
+  idle_asleep?: boolean;
+  asleep?: string;
+  review?: SessionReviewState;
+  last_ask?: string;
+  last_message?: string;
+  updated: string;
+  watching?: boolean;
+}
+
+export interface PeerWatchInfo {
+  id: string;
+  watcher_session: string;
+  target_session: string;
+  target_label: string;
+  target_task?: string;
+  target_repo?: string;
+  state: 'awaiting_delivery' | 'armed';
+  created_at: string;
+  source: 'send' | 'watch' | 'review';
+}
+
+export interface PeerChatListResponse {
+  caller_session: string;
+  chats: PeerChatSummary[];
+  watches: PeerWatchInfo[];
+  auto_close_authorized: boolean;
+}
+
+export interface PeerLastReviewView {
+  at: string;
+  verdict: 'clean' | 'findings' | 'incomplete' | 'failed' | 'stopped';
+  reason: string;
+  agents: HelperId[];
+  answered: HelperId[];
+  failed: Array<{ agent: HelperId; reason: string }>;
+  stale_code?: boolean;
+}
+
+export interface PeerChatTurnExcerpt {
+  role: 'user' | 'peer' | 'assistant';
+  from_label?: string;
+  at: string;
+  text: string;
+}
+
+export interface PeerChatReadResponse {
+  chat: PeerChatSummary;
+  last_review?: PeerLastReviewView;
+  review_mode?: boolean;
+  review_agent?: HelperId;
+  text: string;
+  total_chars: number;
+  offset: number;
+  returned_chars: number;
+  has_more: boolean;
+  recent_turns?: PeerChatTurnExcerpt[];
+}
+
+export interface PeerSendRequest {
+  from_session: string;
+  target: string;
+  message: string;
+  repo?: string;
+  wake_on_finish?: boolean;
+  intent?: PeerMessageIntent;
+  auto_close_authorized?: boolean;
+  tests_green?: boolean;
+  checks_evidence?: string;
+  skip_release?: boolean;
+  already_released?: boolean;
+  wake_if_asleep?: boolean;
+}
+
+export interface PeerSendResponse {
+  ok: true;
+  message_id: string;
+  from_session: string;
+  from_label: string;
+  target_session: string;
+  target_label: string;
+  target_task?: string;
+  intent: PeerMessageIntent;
+  wake_on_finish: boolean;
+  watch_id?: string;
+  hop: number;
+  hop_limit: number;
+  close_message?: string;
+}
+
+export interface PeerWatchRequest {
+  from_session: string;
+  target: string;
+  repo?: string;
+  unwatch?: boolean;
+}
+
+export interface PeerWatchResponse {
+  ok: true;
+  watching: boolean;
+  watch_id?: string;
+  target_session: string;
+  target_label: string;
+  target_task?: string;
+  target_state: SessionState;
+  target_already_idle?: boolean;
+}
+
+export interface PeerWakeEventSummary {
+  id: string;
+  seq: number;
+  kind: PeerWakeKind;
+  target_session: string;
+  target_label: string;
+  target_task?: string;
+  created_at: string;
+  summary: string;
 }

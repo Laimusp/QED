@@ -91,6 +91,8 @@ export function register(program: Command): void {
     .option('--stop', 'отменить заказ или остановить идущее ревью')
     .option('--brief', 'собрать чистый бриф ревью (карточка, критерии, опоры и diff/разбор) без запуска на доске')
     .option('--out <file>', 'с --brief: записать бриф в файл')
+    .option('--watch', 'подписать текущий чат-диспетчер на пробуждение по итогам ревью (без автопередачи в задачу, если не указан --deliver)')
+    .option('--deliver', 'с --watch: также передать ответы проверяющих напрямую в сессию задачи')
     .option('--port <n>', 'порт сервера доски')
     .option('--json', 'итог в JSON')
     .action(async (task: string, opts: Record<string, unknown>) => {
@@ -258,5 +260,69 @@ export function register(program: Command): void {
     .action(async (opts: { port?: string; json?: boolean; all?: boolean }) => {
       const m = await import('./client.js');
       await m.listSessions({ ...opts, repo: program.opts().repo as string | undefined });
+    });
+
+  // native inter-chat communication and night dispatcher commands (T-429)
+  const chat = program
+    .command('chat')
+    .description('общение между независимыми чатами и задачами доски QED (навык qed-dispatch)');
+  chat
+    .command('list')
+    .description('список открытых чатов и сессий задач, активные подписки и статус разрешения на автозакрытие')
+    .option('--all-projects', 'включить открытые чаты других проектов')
+    .option('--all', 'включить недавно закрытые сессии')
+    .option('--port <n>', 'порт сервера')
+    .option('--json', 'список в JSON')
+    .action(async (opts: { allProjects?: boolean; all?: boolean; port?: string; json?: boolean }) => {
+      const m = await import('./peer-cli.js');
+      await m.chatListCommand(opts);
+    });
+  chat
+    .command('read <target>')
+    .description('прочитать статус, итог последнего ревью и последний ответ чата или задачи (T-NNN или session_id)')
+    .option('--offset <n>', 'смещение в символах для длинного ответа')
+    .option('--max <n>', 'максимум символов за вызов (500..120000)')
+    .option('--turns <n>', 'показать также последние N реплик переписки')
+    .option('--review', 'прочитать полный текст последнего ревью задачи (постранично через --offset/--max)')
+    .option('--agent <модель>', 'с --review: отчёт только выбранного проверяющего (codex, antigravity, claude)')
+    .option('--port <n>', 'порт сервера')
+    .option('--json', 'итог в JSON')
+    .action(async (target: string, opts: { offset?: string; max?: string; turns?: string; review?: boolean; agent?: string; port?: string; json?: boolean }) => {
+      const m = await import('./peer-cli.js');
+      await m.chatReadCommand(target, { ...opts, repo: program.opts().repo as string | undefined });
+    });
+  chat
+    .command('send <target>')
+    .description('отправить подписанное сообщение в другой чат или сессию задачи (по умолчанию — отправить и забыть; --wake — разбудить по итогу)')
+    .option('--stdin', 'текст сообщения из stdin (UTF-8; основной путь для кириллицы и кавычек)')
+    .option('--text <text>', 'текст сообщения')
+    .option('--wake', 'подписаться на автопробуждение доски, когда целевой чат закончит ход, задаст вопрос, уйдёт в лимит или упадёт')
+    .option('--close', 'подписанная команда автозакрытия задачи (проверяется стоп-краном: разрешение пользователя, чистое ревью, зелёные проверки)')
+    .option('--authorized', 'подтверждение, что пользователь явно разрешил автозакрытие задач в этом чате')
+    .option('--tests-green', 'подтверждение, что проверки и тесты задачи прошли зелёными')
+    .option('--checks <text>', 'какие проверки и тесты прошли зелёными (обязательно с --close для задач реализации)')
+    .option('--no-release', 'с --close: закрыть задачу без запуска выкладки')
+    .option('--already-released', 'с --close: задача уже выложена вручную')
+    .option('--no-wake-idle', 'не будить целевой чат, если он спит в простое')
+    .option('--port <n>', 'порт сервера')
+    .option('--json', 'итог в JSON')
+    .action(async (target: string, opts: Record<string, unknown>) => {
+      const m = await import('./peer-cli.js');
+      await m.chatSendCommand(target, {
+        ...(opts as object),
+        noRelease: opts.release === false,
+        noWakeIdle: opts.wakeIdle === false,
+        repo: program.opts().repo as string | undefined,
+      });
+    });
+  chat
+    .command('watch <target>')
+    .description('подписаться на автопробуждение доски по окончанию хода чата/задачи без отправки сообщения (--off — снять подписку)')
+    .option('--off', 'снять подписку на указанный чат/задачу')
+    .option('--port <n>', 'порт сервера')
+    .option('--json', 'итог в JSON')
+    .action(async (target: string, opts: { off?: boolean; port?: string; json?: boolean }) => {
+      const m = await import('./peer-cli.js');
+      await m.chatWatchCommand(target, { ...opts, repo: program.opts().repo as string | undefined });
     });
 }

@@ -26,6 +26,7 @@ import type {
   TokenCount,
 } from '../../shared/api.js';
 import { oneLine, shorten, toolLabel } from '../../shared/labels.js';
+import { isRawPeerEnvelope, preservePeerEnvelopeOrClip } from '../../shared/peer.js';
 import { extractAsyncQuestions, parseCodexQuestionReplyText, stripAsyncQuestionEcho } from '../../shared/quick-reply.js';
 import { CHAT_MESSAGE_MAX, TITLE_MAX, clip, head, personText, relPath, resultText, toolDetail, toolTitle, withoutImageMarks } from '../chat/parse.js';
 import { isCodexGeneratedImageExt } from '../chat/attachments.js';
@@ -163,6 +164,11 @@ function userItem(raw: Obj, id: string, at: string): ChatUserItem | null {
     .join('\n');
   const images = parts.filter((p) => p.type === 'image' || p.type === 'localImage').length;
   const skill = parts.some((p) => p.type === 'skill');
+  if (isRawPeerEnvelope(typed.trim())) {
+    const u: ChatUserItem = { kind: 'user', id, at, text: typed.trim() };
+    if (images) u.images = images;
+    return u;
+  }
   let text = personText(typed);
   if (images) text = withoutImageMarks(text);
   // a skill the board sent as «/name …» goes to Codex as `$name …`: the chat shows it as the person typed it, as Claude's
@@ -173,7 +179,7 @@ function userItem(raw: Obj, id: string, at: string): ChatUserItem | null {
   const files = extracted.files;
   // an empty input (the turn QED starts after a Stop's block: `input: []`) is no message of the person
   if (!text && !images && !files.length) return null;
-  const u: ChatUserItem = { kind: 'user', id, at, text: clip(text, CHAT_MESSAGE_MAX) };
+  const u: ChatUserItem = { kind: 'user', id, at, text: preservePeerEnvelopeOrClip(text, CHAT_MESSAGE_MAX, clip) };
   if (parsed.replies.length) u.questionReplies = parsed.replies;
   if (!parsed.replies.length && !files.length && (skill || text.startsWith('/') || SKILL_RE.test(text))) u.command = true;
   if (images) u.images = images;

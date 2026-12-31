@@ -356,6 +356,7 @@ export const SESSION_STATE_LABEL: Record<SessionState, string> = {
 export const BACKGROUND_SERVER = 'server';
 export const BACKGROUND_WATCH = 'watch';
 export const BACKGROUND_WAKEUP = 'wakeup';
+export const BACKGROUND_PEER = 'peer';
 
 const AGENT_KINDS: ReadonlySet<string> = new Set(['subagent', 'workflow', 'teammate', 'cloud session']);
 const COMMAND_KINDS: ReadonlySet<string> = new Set(['shell', 'monitor']);
@@ -371,6 +372,7 @@ export function backgroundLabel(kinds?: readonly string[] | null): string {
   if (k.every((x) => AGENT_KINDS.has(x))) return 'ждёт субагентов';
   if (k.every((x) => COMMAND_KINDS.has(x))) return k.length > 1 ? 'ждёт фоновые команды' : 'ждёт фоновую команду';
   if (k.every((x) => x === BACKGROUND_WAKEUP)) return 'ждёт таймер';
+  if (k.every((x) => x === BACKGROUND_PEER)) return 'ждёт другой чат';
   return SESSION_STATE_LABEL.background;
 }
 
@@ -523,7 +525,14 @@ export const CHAT_TOOL_LABEL: Record<string, string> = {
   mcp__qed__start_agent: 'Агент',
   mcp__qed__wait_agent: 'Ожидание агента',
   mcp__qed__send_to_agent: 'Сообщение агенту',
+  mcp__qed__read_agent: 'Чтение отчёта агента',
+  mcp__qed__stop_agent: 'Остановка агента',
+  mcp__qed__reply_to_parent: 'Ответ родителю',
   mcp__qed__list_agents: 'Список агентов',
+  mcp__qed__list_chats: 'Список чатов',
+  mcp__qed__read_chat: 'Чтение чата',
+  mcp__qed__send_to_chat: 'Сообщение в чат',
+  mcp__qed__watch_chat: 'Подписка на чат',
   mcp__qed__close_chat: 'Закрытие чата',
   mcp__qed__attach_file: 'Файлы',
   Skill: 'Навык',
@@ -1245,6 +1254,7 @@ export const BUILTIN_SKILL_LABEL: Record<BuiltinSkillName, string> = {
   'qed-device': 'Файлы и команды на устройстве',
   'qed-later': 'Отложенные задачи',
   'qed-agent': 'Субагенты в других средах',
+  'qed-dispatch': 'Связь чатов и диспетчер задач',
 };
 
 /** Краткое пояснение к каждому встроенному навыку (без слов-маркеров закрытия задачи). */
@@ -1258,6 +1268,7 @@ export const BUILTIN_SKILL_HINT: Record<BuiltinSkillName, string> = {
   'qed-device': 'Передача файлов и запуск команд через мини-агента',
   'qed-later': 'Запуск задач из очереди по расписанию',
   'qed-agent': 'Запуск Claude Code, Codex, Antigravity и ролей',
+  'qed-dispatch': 'Общение чатов, подписка на итог и ночной диспетчер',
 };
 
 /** Пометка защищённых базовых навыков, на которых держатся кнопки карточек и доски. */

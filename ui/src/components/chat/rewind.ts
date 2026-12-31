@@ -79,7 +79,7 @@ export const isClaudeItem = (item: ChatItem): boolean => item.kind !== 'user';
 export function rewindQuote(item: ChatItem, who = 'Claude'): string {
   switch (item.kind) {
     case 'user':
-      return item.text;
+      return item.peer ? `От ${item.peer.from_label}: ${item.text}` : item.text;
     case 'text':
       // markdown read as plain words: its marks of bold and code are noise in a three-line quote
       return item.text.replace(/\*\*|__|`/g, '');

@@ -25,6 +25,7 @@ import type { ChatAgent, ChatAgentState, ChatFile, ChatItem, ChatJournalState, C
 import { shorten, toolLabel } from '../../shared/labels.js';
 import { findFiles } from '../chat/files.js';
 import { imagePayload } from '../chat/images.js';
+import { isRawPeerEnvelope, preservePeerEnvelopeOrClip } from '../../shared/peer.js';
 import { CHAT_MESSAGE_MAX, TITLE_MAX, clip, personText } from '../chat/parse.js';
 import { extractAttachedFiles } from '../chat/uploads.js';
 import { MAX_LINE_BYTES } from '../chat/tail.js';
@@ -247,6 +248,7 @@ export function promptText(parts: unknown): { text: string; images: number; file
     .filter((t) => t.trim())
     .join('\n');
   const images = list.filter((p) => p.type === 'image').length;
+  if (isRawPeerEnvelope(text.trim())) return { text: text.trim(), images };
   const extracted = extractAttachedFiles(personText(text));
   return extracted.files.length ? { text: extracted.text, images, files: extracted.files } : { text: extracted.text, images };
 }
@@ -519,7 +521,7 @@ export class AgyConversation {
         if (mark?.ask) return;
       }
       if (mark?.hidden || mark?.ask || (!text && !images && !files.length)) return;
-      const u: ChatUserItem = { kind: 'user', id: `u:${e.s}`, at: iso(e.t), text: clip(text, CHAT_MESSAGE_MAX) };
+      const u: ChatUserItem = { kind: 'user', id: `u:${e.s}`, at: iso(e.t), text: preservePeerEnvelopeOrClip(text, CHAT_MESSAGE_MAX, clip) };
       if (!files.length && text.startsWith('/')) u.command = true;
       if (images) {
         u.images = images;
@@ -747,7 +749,13 @@ export class AgyConversation {
         this.closeText(ops);
         const c = isObj(u.content) ? u.content : {};
         const rawText = c.type === 'text' ? str(c.text) : '';
-        const extracted = c.type === 'text' ? extractAttachedFiles(personText(stripQedContext(rawText))) : { text: '', files: [] };
+        const strippedRaw = c.type === 'text' ? stripQedContext(rawText).trim() : '';
+        const extracted =
+          c.type === 'text'
+            ? isRawPeerEnvelope(strippedRaw)
+              ? { text: strippedRaw, files: [] }
+              : extractAttachedFiles(personText(strippedRaw))
+            : { text: '', files: [] };
         const text = extracted.text;
         const files = extracted.files;
         const image = c.type === 'image' ? 1 : 0;
@@ -790,7 +798,7 @@ export class AgyConversation {
           }
         }
         this.lastText = '';
-        const clipped = clip(text, CHAT_MESSAGE_MAX);
+        const clipped = preservePeerEnvelopeOrClip(text, CHAT_MESSAGE_MAX, clip);
         // Reuse prior user ids ONLY along a strictly matching prefix (both user messages AND assistant replies between them, К1).
         let prev: ChatUserItem | undefined;
         let matchedCand: { item: ChatUserItem; absorbedAsk: boolean; body: ChatItem[] } | null = null;

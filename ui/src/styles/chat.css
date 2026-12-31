@@ -594,6 +594,215 @@
 .cu.task .cu-more {
   align-self: flex-start;
 }
+/* server-verified message from another QED chat or task session (T-429, ui/design/peer-chat.md, Variant 1 «Блок слева»):
+   cool slate-graphite block aligned left with the same width cap and radius as the human's warm right bubble */
+.cu.peer {
+  align-items: flex-start;
+}
+.cu.peer.queued .incoming.block {
+  opacity: 0.55;
+}
+.cu.peer .cu-note {
+  text-align: left;
+}
+.incoming {
+  --tone: var(--chat-mark);
+  --shade: var(--chat-quote);
+  --hit: var(--target);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-15);
+  line-height: var(--lh);
+  color: var(--fg-0);
+}
+.incoming[data-event='done'] {
+  --tone: var(--ok);
+  --shade: var(--ok);
+}
+.incoming[data-event='stop'] {
+  --tone: var(--err);
+  --shade: var(--err);
+}
+.incoming.block {
+  align-self: flex-start;
+  max-width: min(85%, 40em);
+  padding: 6px 14px 10px;
+  border-radius: var(--r-xl);
+  background: var(--bg-incoming);
+}
+.incoming.block .meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 -7px 3px 0;
+  font-size: var(--fs-13);
+  color: var(--fg-1);
+  line-height: var(--lh-tight);
+}
+.incoming.block .meta .info {
+  display: flex;
+  align-items: baseline;
+  gap: 2px 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.incoming.block .info > * + *::before {
+  content: '·';
+  padding-right: 6px;
+  color: var(--fg-2);
+}
+.incoming.block .who,
+.incoming.block .meta > .ic {
+  color: var(--fg-incoming);
+}
+.incoming.block .meta > .ic {
+  flex: none;
+}
+.incoming.block .who {
+  font-weight: var(--fw-chat-label);
+}
+.incoming.block .mode {
+  white-space: nowrap;
+}
+.incoming.block .mode,
+.incoming.block .open,
+.incoming.block .fold {
+  color: var(--fg-incoming-muted);
+}
+.incoming.block .open,
+.incoming.block .fold {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  min-height: var(--hit);
+  min-width: var(--hit);
+  border-radius: var(--r-sm);
+  line-height: var(--lh-tight);
+  padding: 0 7px;
+  font-size: var(--fs-13);
+  transition:
+    background-color var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.incoming.block .open {
+  margin-left: auto;
+  font-weight: var(--fw-chat-label);
+}
+.incoming.block .open .ic {
+  transform: rotate(-45deg);
+}
+.incoming.block .open:hover,
+.incoming.block .fold:hover {
+  background-color: var(--fill-1);
+  color: var(--fg-0);
+}
+.incoming.block .open:hover .ic {
+  color: var(--accent);
+}
+.incoming.block .open:active,
+.incoming.block .fold:active {
+  background: var(--fill-2);
+}
+.incoming.block .fold {
+  margin: 3px 0 -4px -7px;
+}
+.incoming.block .fold .ic {
+  transition: transform var(--t-fast) var(--ease);
+}
+.incoming.block .fold[aria-expanded='true'] .ic {
+  transform: rotate(180deg);
+}
+.incoming .copy p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.incoming .event-title {
+  font-weight: var(--fw-chat-label);
+  color: var(--tone);
+}
+.incoming .detail p {
+  margin-top: 10px;
+}
+.chat.touch .incoming {
+  --hit: var(--ctl-xl);
+}
+@media (hover: none) {
+  .incoming.block .open:hover,
+  .incoming.block .fold:hover {
+    background-color: transparent;
+    color: var(--fg-incoming-muted);
+  }
+  .incoming.block .open:hover .ic {
+    color: inherit;
+  }
+}
+@container chat (max-width: 620px) {
+  .incoming.block {
+    max-width: 94%;
+  }
+  .incoming.block .meta {
+    gap: 6px;
+  }
+  .incoming.block .open .word {
+    display: none;
+  }
+}
+@container chat (max-width: 460px) {
+  .incoming.block {
+    max-width: 96%;
+    padding-inline: 12px;
+  }
+  .incoming.block .open .ic {
+    display: none;
+  }
+  .incoming.block .meta {
+    min-height: 44px;
+  }
+  .incoming.block .meta .info {
+    display: grid;
+    gap: 1px;
+  }
+  .incoming.block .info > * + *::before {
+    display: none;
+  }
+}
+@container chat (max-width: 360px) {
+  .incoming.block .meta > .ic {
+    display: none;
+  }
+}
+@media (max-width: 760px) {
+  .incoming {
+    --hit: var(--ctl-xl);
+  }
+  .incoming.block {
+    max-width: 94%;
+  }
+  .incoming.block .open .ic {
+    display: none;
+  }
+}
+@media (max-width: 520px) {
+  .incoming.block {
+    max-width: 96%;
+    padding-inline: 12px;
+  }
+  .incoming.block .meta {
+    min-height: 44px;
+  }
+  .incoming.block .meta .info {
+    display: grid;
+    gap: 1px;
+  }
+  .incoming.block .info > * + *::before {
+    display: none;
+  }
+  .incoming.block .meta > .ic {
+    display: none;
+  }
+}
 .cu-fail {
   display: flex;
   align-items: center;

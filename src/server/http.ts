@@ -666,6 +666,62 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     return;
   }
 
+  // native inter-chat & night dispatcher API (T-429): PC only
+  if (p === `${ROUTES.peer}/chats` && method === 'GET') {
+    if (device) throw pcOnly();
+    const caller = url.searchParams.get('session') ?? '';
+    sendJson(
+      res,
+      200,
+      app.peerChat.listChats(caller, {
+        allProjects: url.searchParams.get('all_projects') === '1',
+        includeEnded: url.searchParams.get('include_ended') === '1',
+      }),
+    );
+    return;
+  }
+  m = matchPath(p, `${ROUTES.peer}/chats/:id`);
+  if (m && method === 'GET') {
+    if (device) throw pcOnly();
+    const caller = url.searchParams.get('session') ?? '';
+    const offsetRaw = url.searchParams.get('offset');
+    const maxRaw = url.searchParams.get('max_chars');
+    const turnsRaw = url.searchParams.get('last_turns');
+    const reviewRaw = url.searchParams.get('review');
+    const reviewAgentRaw = url.searchParams.get('review_agent');
+    sendJson(
+      res,
+      200,
+      app.peerChat.readChat(caller, m.id, {
+        repo: url.searchParams.get('repo') ?? undefined,
+        ...(offsetRaw !== null ? { offset: Number(offsetRaw) } : {}),
+        ...(maxRaw !== null ? { maxChars: Number(maxRaw) } : {}),
+        ...(turnsRaw !== null ? { lastTurns: Number(turnsRaw) } : {}),
+        ...(reviewRaw === '1' || reviewRaw === 'true' ? { review: true } : {}),
+        ...(reviewAgentRaw ? { reviewAgent: reviewAgentRaw } : {}),
+      }),
+    );
+    return;
+  }
+  if (p === `${ROUTES.peer}/send` && method === 'POST') {
+    if (device) throw pcOnly();
+    const body = asObject(await readJson(req, CHAT_BODY_BYTES));
+    sendJson(res, 200, await app.peerChat.send(body as never));
+    return;
+  }
+  if (p === `${ROUTES.peer}/watch` && method === 'POST') {
+    if (device) throw pcOnly();
+    const body = asObject(await readJson(req));
+    sendJson(res, 200, app.peerChat.watch(body as never));
+    return;
+  }
+  if (p === `${ROUTES.peer}/watches` && method === 'GET') {
+    if (device) throw pcOnly();
+    const caller = url.searchParams.get('session') ?? '';
+    sendJson(res, 200, { watches: app.peerChat.watchesOf(caller) });
+    return;
+  }
+
   // live inter-environment subagents (T-274, `qed agent`): PC only, matched before `/api/sessions/:id`
   if (p === ROUTES.subagents && method === 'GET') {
     if (device) throw pcOnly();
@@ -735,7 +791,12 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     const body = asObject(await readJson(req));
     const r = await app.openSession(body as never);
     // a chat opened anew with its first message (T-314): that message came from here (an open one took no message)
-    if (r.status === 201 && typeof body.prompt === 'string' && body.prompt.trim()) app.noteOrigin(r.session.session_id, originId(), true);
+    if (r.status === 201 && typeof body.prompt === 'string' && body.prompt.trim()) {
+      app.noteOrigin(r.session.session_id, originId(), true);
+      if (body.timer !== true && !r.session.parent_session) {
+        app.peerChat.onHumanMessage(r.session.session_id, body.prompt);
+      }
+    }
     if (body.timer === true) {
       app.presence.markSystemInput(r.session.session_id);
     } else if (humanBoard() && !r.session.parent_session) {
@@ -1394,6 +1455,8 @@ function pcOnlyRoute(p: string): boolean {
     p === ROUTES.notify ||
     p === ROUTES.subagents ||
     p.startsWith(`${ROUTES.subagents}/`) ||
+    p === ROUTES.peer ||
+    p.startsWith(`${ROUTES.peer}/`) ||
     isHookRoute(p) ||
     p === ROUTES.remote ||
     p.startsWith(`${ROUTES.remote}/`) ||

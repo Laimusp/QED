@@ -119,6 +119,15 @@ export interface MergeQueueHost {
   editorOf?(root: string, edited: string): string | null;
   /** HEAD of the task's branch or worktree for stray tracking across restarts (T-292); omitted — resolved from git */
   branchHead?(root: string, id: string): string | null;
+  /**
+   * T-429: resolves/re-verifies a pending peer auto-close prompt right before delivery (both initial and retries).
+   * Returning `{ prompt }` supplies a freshly signed `<qed-peer-message intent="close_task">` bound to the actual target
+   * session; returning `{ abort }` cancels the close request when the stop-cock no longer passes (e.g. code changed or
+   * human revoked authorization).
+   */
+  resolveClosePrompt?(root: string, id: string, sessionId: string | null): { prompt: string } | { abort: string } | null;
+  /** T-429: invoked after a close prompt was successfully delivered to the target session (`--sent`). */
+  onCloseDelivered?(root: string, id: string): void;
 }
 
 /** Where and from which HEAD the release after a merge runs; `lock` — the merge lock the merge left to it (T-162). */
@@ -509,7 +518,24 @@ export class MergeQueue {
     else if (this.why.get(taskKey(root, id))?.reason === 'close') this.drop(root, [id]);
     if (r.action === 'direct' && r.token) await this.retry(root, id, r.token);
     if (r.action !== 'session' || !r.token) return r;
-    const command = `${prompt} --request-token ${r.token}`;
+    let effectivePrompt = prompt;
+    if (this.host.resolveClosePrompt) {
+      const resolved = this.host.resolveClosePrompt(root, id, session);
+      if (resolved && 'abort' in resolved) {
+        try {
+          fs.rmSync(path.join(sessionsDir(root), 'close', `${id}.json`), { force: true });
+        } catch {
+          /* ignore */
+        }
+        this.drop(root, [id]);
+        this.host.log(`закрытие ${id}: отменено стоп-краном при повторной доставке — ${resolved.abort}`);
+        return { action: 'idle', message: resolved.abort };
+      }
+      if (resolved && 'prompt' in resolved) {
+        effectivePrompt = resolved.prompt;
+      }
+    }
+    const command = `${effectivePrompt} --request-token ${r.token}`;
     let delivered = session;
     try {
       if (session) {
@@ -521,7 +547,21 @@ export class MergeQueue {
         delivered = opened?.session?.session_id ?? this.host.liveSession(root, id);
         if (opened?.status === 200) {
           if (!delivered || this.host.liveSession(root, id) !== delivered) throw new Error('сессия уже занята');
-          await this.host.type(delivered, command);
+          let openCommand = command;
+          if (this.host.resolveClosePrompt) {
+            const reResolved = this.host.resolveClosePrompt(root, id, delivered);
+            if (reResolved && 'abort' in reResolved) {
+              try {
+                fs.rmSync(path.join(sessionsDir(root), 'close', `${id}.json`), { force: true });
+              } catch {
+                /* ignore */
+              }
+              this.drop(root, [id]);
+              return { action: 'idle', message: reResolved.abort };
+            }
+            if (reResolved && 'prompt' in reResolved) openCommand = `${reResolved.prompt} --request-token ${r.token}`;
+          }
+          await this.host.type(delivered, openCommand);
         }
       }
     } catch (e) {
@@ -531,6 +571,7 @@ export class MergeQueue {
       return { action: 'wait', message };
     }
     await this.closeCommand(root, id, ['--sent', r.token, ...(delivered ? ['--session', delivered] : [])]);
+    this.host.onCloseDelivered?.(root, id);
     this.host.log(`закрытие ${id}: ${r.message} — ${session ? 'передано в сессию' : 'доставлено при открытии'} ${delivered ?? ''} (${r.token})`);
     return r;
   }

@@ -15,28 +15,34 @@ import {
   CHAT_FILES_MAX,
   CHAT_SESSION_HEADER,
   DEFAULT_SUBAGENT_WAKE_POLICY,
+  PEER_INTENTS,
+  PEER_MESSAGE_MAX,
   QED_MCP_SERVER_NAME,
   SUBAGENT_DEPTH_MAX,
   SUBAGENT_PARENT_MESSAGE_KINDS,
   SUBAGENT_PROMPT_MAX,
   SUBAGENT_WAKE_POLICIES,
   agentOf,
+  isPeerMessageIntent,
   isSubagentParentMessageKind,
   isSubagentProgram,
   isSubagentWakePolicy,
   type AgyModel,
   type CodexModel,
   type ModelOption,
+  type PeerSendRequest,
   type SubagentProgram,
   type SubagentWaitResponse,
 } from '../../shared/api.js';
 import {
   AGENT_LABEL,
+  CHAT_REF,
   LIST_AGENTS_EFFORT_LEGEND,
   ROLE_ACCESS_LABEL,
   ROLE_CALL_LABEL,
   ROLE_TRIGGER_LABEL,
   SUBAGENT_EFFORT_HINT,
+  taskRef,
   toolLabel,
 } from '../../shared/labels.js';
 import { roleWhere } from '../../shared/roles.js';
@@ -252,6 +258,96 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
+    name: 'list_chats',
+    description:
+      'Показать открытые независимые чаты и сессии задач доски QED (их session_id, статус, задачи, открытые вопросы), твои активные подписки на итог и статус разрешения пользователя на автозакрытие.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        all_projects: { type: 'boolean', description: 'Показать открытые чаты всех проектов (по умолчанию — текущий проект и чаты без проекта).' },
+        include_ended: { type: 'boolean', description: 'Включить недавно закрытые сессии.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'read_chat',
+    description:
+      'Прочитать статус, итог последнего ревью и последний ответ любого открытого/недавнего чата или сессии задачи по session_id или номеру задачи T-NNN (поддерживает offset / max_chars, last_turns и review: true для полного текста замечаний ревью).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'UUID сессии чата (из list_chats) или номер задачи (например T-429).' },
+        repo: { type: 'string', description: 'Путь к проекту, если задача относится к другому проекту (необязательно).' },
+        offset: { type: 'number', description: 'Смещение в символах для длинного ответа или отчёта ревью (по умолчанию 0).' },
+        max_chars: { type: 'number', description: 'Максимум символов за один вызов (от 500 до 120000, по умолчанию 32000).' },
+        last_turns: { type: 'number', description: 'Дополнительно вернуть последние N реплик переписки (от 1 до 20).' },
+        review: { type: 'boolean', description: 'true — вернуть полный текст последнего ревью задачи (с постраничным offset / max_chars) вместо последнего ответа чата.' },
+        review_agent: { type: 'string', enum: ['codex', 'antigravity', 'claude'], description: 'С review: true — читать отчёт только одного проверяющего.' },
+      },
+      required: ['target'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'send_to_chat',
+    description:
+      'Отправить честно подписанное сообщение в другой открытый чат или сессию задачи QED (отображается с подписью отправителя, а не как сообщение человека). Два режима: по умолчанию wake_on_finish: false («отправить и забыть»); с wake_on_finish: true доска сама разбудит этот чат сводкой, когда получатель закончит ход, задаст вопрос, уйдёт в лимит или упадёт. Для закрытия задачи используй intent: "close_task" (проверяется серверный стоп-кран: разрешение пользователя, чистое ревью, зелёные проверки).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'UUID целевого чата (из list_chats) или номер задачи T-NNN.' },
+        message: { type: 'string', description: `Текст сообщения (UTF-8, до ${PEER_MESSAGE_MAX} символов).` },
+        wake_on_finish: {
+          type: 'boolean',
+          description: 'false (по умолчанию) — отправить и забыть; true — подписаться на автопробуждение доски, когда целевой чат закончит ход, задаст вопрос, уйдёт в сон по лимиту или упадёт.',
+        },
+        intent: {
+          type: 'string',
+          enum: [...PEER_INTENTS],
+          description: 'message (по умолчанию) — обычное подписанное сообщение; close_task — подписанная команда закрытия задачи через стоп-кран QED.',
+        },
+        auto_close_authorized: {
+          type: 'boolean',
+          description: 'Для intent: "close_task" — подтверждение, что пользователь явно разрешил автозакрытие задач в этом чате (дополнительно сверяется сервером).',
+        },
+        tests_green: {
+          type: 'boolean',
+          description: 'Для intent: "close_task" (задачи реализации) — подтверждение, что проверки и тесты прошли зелёными.',
+        },
+        checks_evidence: {
+          type: 'string',
+          description: 'Для intent: "close_task" — короткая сводка зелёных проверок (например «npm run typecheck и npm test зелёные»).',
+        },
+        skip_release: { type: 'boolean', description: 'Для intent: "close_task" — закрыть задачу без запуска выкладки.' },
+        already_released: { type: 'boolean', description: 'Для intent: "close_task" — задача уже выложена вручную.' },
+        wake_if_asleep: { type: 'boolean', description: 'Разбудить целевой чат из сна по простою перед отправкой (по умолчанию true).' },
+        repo: { type: 'string', description: 'Путь к проекту при обращении по номеру задачи T-NNN в другом проекте (необязательно).' },
+      },
+      required: ['target', 'message'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'watch_chat',
+    description:
+      'Подписаться на автопробуждение доски по окончанию хода/вопросу/лимиту/ошибке другого чата или сессии задачи без отправки сообщения (например сразу после qed open T-NNN --now). С unwatch: true — снять подписку.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'UUID целевого чата или номер задачи T-NNN.' },
+        unwatch: { type: 'boolean', description: 'Если true — отменить активную подписку на указанный чат/задачу.' },
+        repo: { type: 'string', description: 'Путь к проекту при обращении по T-NNN в другом проекте (необязательно).' },
+      },
+      required: ['target'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
     name: 'close_chat',
     description:
       'Закрыть этот обычный чат (без задачи) после конца текущего хода — только когда пользователь сам явно попросил закрыть чат (например, после создания и запуска задачи). Вызывай в самом конце работы, когда все запрошенные действия выполнены и проверены; после вызова напиши короткий итог без вопросов и закончи ответ. В сессии задачи и у дочернего субагента инструмент не работает.',
@@ -312,14 +408,17 @@ const QED_MCP_REPLY_TO_PARENT_DEF: McpToolDef = {
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 };
 
+const PEER_CHAT_TOOL_NAMES = new Set(['list_chats', 'read_chat', 'send_to_chat', 'watch_chat']);
+
 const SERVER_INSTRUCTIONS =
   'После обрыва связи продолжай ждать через wait_agent по прежнему session_id. Если номер потерян, вызови list_agents с children: true. Не повторяй запуск. ' +
   'Если во время ожидания пользователь написал сообщение в чат, wait_agent / call_agent вернёт управление без остановки субагента — сначала обработай сообщение пользователя, затем продолжи через wait_agent или уточни субагенту через send_to_agent. ' +
-  'Единый MCP-мост доски QED: call_agent и start_agent открывают живой дочерний чат с кликабельной плашкой — без agent и model субагент запускается на среде, модели и профиле текущей сессии, без mode действуют обычные права из настроек доски (другие модели и роли — list_agents, параллельная работа — start_agent + wait_agent, уточнение на лету — send_to_agent, чтение полного отчёта — read_agent, остановка — stop_agent, продолжить — resume); ограничения прав ставь только по явной просьбе пользователя («только чтение / без правок / ничего не меняй» → mode: "read-only", запрет инструментов записи, но открыты чтение внешних путей без секретов и Python/shell для анализа без изменения диска; «только своя папка / в песочнице / из папки не выходи» → mode: "sandbox", строгая папка и короткий список команд чтения без Python; plan — синоним sandbox); attach_file явно прикрепляет файлы с диска (включая TXT) кнопками в чат; close_chat закрывает текущий обычный чат без задачи по явной просьбе пользователя после конца хода.';
+  'Единый MCP-мост доски QED: call_agent и start_agent открывают живой дочерний чат с кликабельной плашкой — без agent и model субагент запускается на среде, модели и профиле текущей сессии, без mode действуют обычные права из настроек доски (другие модели и роли — list_agents, параллельная работа — start_agent + wait_agent, уточнение на лету — send_to_agent, чтение полного отчёта — read_agent, остановка — stop_agent, продолжить — resume); ограничения прав ставь только по явной просьбе пользователя («только чтение / без правок / ничего не меняй» → mode: "read-only", запрет инструментов записи, но открыты чтение внешних путей без секретов и Python/shell для анализа без изменения диска; «только своя папка / в песочнице / из папки не выходи» → mode: "sandbox", строгая папка и короткий список команд чтения без Python; plan — синоним sandbox); для общения между независимыми чатами и диспетчеризации задач используй list_chats, read_chat, send_to_chat (по умолчанию без пробуждения, wake_on_finish: true — с пробуждением доски) и watch_chat вместо прямых HTTP-запросов к /api/sessions; attach_file явно прикрепляет файлы с диска (включая TXT) кнопками в чат; close_chat закрывает текущий обычный чат без задачи по явной просьбе пользователя после конца хода.';
 
 const EVENT_DRIVEN_INSTRUCTIONS =
   'Событийный режим субагентов QED активен: запускай дочерних субагентов через start_agent (wake_policy: "barrier" по умолчанию на группу, "each" на каждого, "manual" без автопробуждения) и освобождай ход без блокирующего wait_agent — доска сама разбудит тебя скрытым уведомлением со сводкой, когда группа закончит работу или пришлёт срочный вопрос/блокер. ' +
   'Для чтения полного отчёта и файлов используй read_agent, для уточнений и ответов на вопросы субагента — send_to_agent, для остановки — stop_agent, для проверки статуса без ожидания — wait_agent(non_blocking: true). ' +
+  'Для связи между независимыми чатами и диспетчеризации задач (навык qed-dispatch) используй list_chats, read_chat, send_to_chat (wake_on_finish: false — отправить и забыть; wake_on_finish: true — доска разбудит тебя сводкой по окончании хода/вопросу/лимиту/ошибке) и watch_chat, а для ревью — qed review T-NNN --watch (освободи ход, доска разбудит по итогам). ' +
   'После обрыва связи или перезапуска доски не запускай субагента повторно — потерянные номера можно посмотреть через list_agents(children: true). ' +
   'Без agent и model субагент запускается на среде, модели и профиле текущей сессии, без mode действуют обычные права из настроек доски; ограничения прав (mode: "read-only" / "sandbox") ставь только по явной просьбе пользователя; attach_file прикрепляет файлы с диска кнопками в чат; close_chat закрывает обычный чат без задачи по явной просьбе пользователя.';
 
@@ -712,7 +811,11 @@ export class QedMcpBridge {
           return { jsonrpc: '2.0', id, result: { tools: attachDef ? [QED_MCP_REPLY_TO_PARENT_DEF, attachDef] : [QED_MCP_REPLY_TO_PARENT_DEF] } };
         }
         const hideClose = !!info && (!!info.task || isChild);
-        const base = hideClose ? QED_MCP_TOOL_DEFS.filter((t) => t.name !== 'close_chat') : QED_MCP_TOOL_DEFS;
+        const base = QED_MCP_TOOL_DEFS.filter((t) => {
+          if (hideClose && t.name === 'close_chat') return false;
+          if (isChild && PEER_CHAT_TOOL_NAMES.has(t.name)) return false;
+          return true;
+        });
         const tools = isChild ? [...base, QED_MCP_REPLY_TO_PARENT_DEF] : base;
         return { jsonrpc: '2.0', id, result: { tools } };
       }
@@ -751,6 +854,14 @@ export class QedMcpBridge {
     switch (name) {
       case 'list_agents':
         return this.toolListAgents(args, parentRaw);
+      case 'list_chats':
+        return this.toolListChats(args, parentRaw);
+      case 'read_chat':
+        return this.toolReadChat(args, parentRaw);
+      case 'send_to_chat':
+        return this.toolSendToChat(args, parentRaw);
+      case 'watch_chat':
+        return this.toolWatchChat(args, parentRaw);
       case 'start_agent':
         return this.toolStartOrCall(args, params, parentRaw, req, res, true, onProgress);
       case 'call_agent':
@@ -772,7 +883,7 @@ export class QedMcpBridge {
         return this.toolAttachFile(args, params, parentRaw);
       default:
         return errTool(
-          `неизвестный инструмент «${name}» → доступны: call_agent, start_agent, wait_agent, send_to_agent, read_agent, stop_agent, list_agents, close_chat, attach_file, reply_to_parent`,
+          `неизвестный инструмент «${name}» → доступны: call_agent, start_agent, wait_agent, send_to_agent, read_agent, stop_agent, list_agents, list_chats, read_chat, send_to_chat, watch_chat, close_chat, attach_file, reply_to_parent`,
         );
     }
   }
@@ -856,6 +967,195 @@ export class QedMcpBridge {
     if (!lines.length) lines.push('выбирать не из чего: нет ни профилей, ни провайдеров, ни списка моделей');
     else lines.push(LIST_AGENTS_EFFORT_LEGEND);
     return okTool(lines.join('\n'));
+  }
+
+  private toolListChats(args: Record<string, unknown>, parentRaw: string): McpToolResult {
+    const parent = this.resolveParent(parentRaw);
+    if ('error' in parent) return errTool(parent.error);
+    try {
+      const res = this.app.peerChat.listChats(parent.parentId, {
+        allProjects: args.all_projects === true,
+        includeEnded: args.include_ended === true,
+      });
+      const lines: string[] = [];
+      if (!res.chats.length) {
+        lines.push('Открытых независимых чатов и задач нет.');
+      } else {
+        for (const c of res.chats) {
+          const who = c.task ? taskRef(c.task, c.task_title, 50) : c.chat_title ? `Чат «${c.chat_title}»` : CHAT_REF;
+          const tags = [
+            c.is_self ? 'текущий чат' : '',
+            AGENT_LABEL[c.agent],
+            c.model ?? '',
+            c.state_label,
+            c.task_status ? `карточка: ${c.task_status}` : '',
+            c.review ? `ревью: ${c.review.state}` : '',
+            c.watching ? 'подписан' : '',
+            c.repo_name,
+          ]
+            .filter(Boolean)
+            .join(' · ');
+          lines.push(`- ${who} [${tags}] · session_id=${c.session_id}`);
+          if (c.last_ask) lines.push(`  ждёт ответа: ${c.last_ask}`);
+        }
+      }
+      if (res.watches.length) {
+        lines.push(
+          '',
+          `Активные подписки на пробуждение (${res.watches.length}): ${res.watches.map((w) => `${w.target_label} (${w.target_task ?? w.target_session})`).join(', ')}`,
+        );
+      }
+      lines.push(`Разрешение пользователя на автозакрытие в этом чате: ${res.auto_close_authorized ? 'есть' : 'нет'}`);
+      return okTool(lines.join('\n'));
+    } catch (e) {
+      if (e instanceof HttpError) return errTool(httpErrorText(e));
+      return errTool((e as Error).message || 'не удалось получить список чатов');
+    }
+  }
+
+  private toolReadChat(args: Record<string, unknown>, parentRaw: string): McpToolResult {
+    const parent = this.resolveParent(parentRaw);
+    if ('error' in parent) return errTool(parent.error);
+    const target = typeof args.target === 'string' ? args.target.trim() : '';
+    if (!target) return errTool('укажи target — UUID сессии из list_chats или номер задачи T-NNN');
+    const offset = args.offset !== undefined && args.offset !== null ? Number(args.offset) : 0;
+    const maxChars = args.max_chars !== undefined && args.max_chars !== null ? Number(args.max_chars) : 32_000;
+    const lastTurns = args.last_turns !== undefined && args.last_turns !== null ? Number(args.last_turns) : undefined;
+    if (!Number.isFinite(offset) || offset < 0) return errTool('offset должен быть неотрицательным числом');
+    if (!Number.isFinite(maxChars) || maxChars < 500 || maxChars > 120_000) return errTool('max_chars должен быть числом от 500 до 120000');
+    if (lastTurns !== undefined && (!Number.isFinite(lastTurns) || lastTurns < 1 || lastTurns > 20)) {
+      return errTool('last_turns должен быть числом от 1 до 20');
+    }
+    try {
+      const res = this.app.peerChat.readChat(parent.parentId, target, {
+        repo: typeof args.repo === 'string' ? args.repo.trim() : undefined,
+        offset,
+        maxChars,
+        lastTurns,
+        ...(args.review === true ? { review: true } : {}),
+        ...(typeof args.review_agent === 'string' && args.review_agent.trim() ? { reviewAgent: args.review_agent.trim() } : {}),
+      });
+      const c = res.chat;
+      const who = c.task ? taskRef(c.task, c.task_title, 60) : c.chat_title ? `Чат «${c.chat_title}»` : CHAT_REF;
+      const head = [
+        who,
+        `session_id=${c.session_id}`,
+        AGENT_LABEL[c.agent],
+        c.model ?? '',
+        `состояние: ${c.state_label}`,
+        c.task_status ? `задача: ${c.task_status}` : '',
+        c.task_merge ? `слияние: ${c.task_merge}` : '',
+        c.review ? `ревью: ${c.review.state}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      const lines: string[] = [`[QED read_chat: ${head}]`];
+      if (c.last_ask) lines.push(`Открытый вопрос: ${c.last_ask}`);
+      if (res.last_review) {
+        lines.push(
+          `Последнее ревью: ${res.last_review.verdict} — ${res.last_review.reason}${res.last_review.stale_code ? ' (код менялся после ревью — требуется повторное ревью)' : ''}`,
+        );
+      }
+      if (res.recent_turns?.length) {
+        lines.push('', 'Последние реплики:');
+        for (const t of res.recent_turns) {
+          const prefix = t.role === 'peer' ? `[от ${t.from_label ?? 'чата'}]` : t.role === 'user' ? '[пользователь]' : '[ответ]';
+          lines.push(`${prefix} ${t.text}`);
+        }
+      }
+      if (res.text) {
+        lines.push('', res.review_mode ? 'Полный отчёт ревью:' : 'Последний ответ:', res.text);
+        if (res.has_more) {
+          const nextOffset = res.offset + res.returned_chars;
+          const revPart = res.review_mode
+            ? `, review=true${res.review_agent ? `, review_agent="${res.review_agent}"` : ''}`
+            : '';
+          lines.push(
+            '',
+            `[Показано ${res.offset}..${nextOffset} из ${res.total_chars} симв. Для продолжения вызови read_chat(target="${target}"${revPart}, offset=${nextOffset}).]`,
+          );
+        }
+      } else {
+        lines.push('', res.review_mode ? '(текст ревью пока пуст)' : '(последний ответ пока пуст)');
+      }
+      return okTool(lines.join('\n'));
+    } catch (e) {
+      if (e instanceof HttpError) return errTool(httpErrorText(e));
+      return errTool((e as Error).message || 'не удалось прочитать чат');
+    }
+  }
+
+  private async toolSendToChat(args: Record<string, unknown>, parentRaw: string): Promise<McpToolResult> {
+    const parent = this.resolveParent(parentRaw);
+    if ('error' in parent) return errTool(parent.error);
+    const target = typeof args.target === 'string' ? args.target.trim() : '';
+    if (!target) return errTool('укажи target — UUID целевого чата или номер задачи T-NNN');
+    const message = typeof args.message === 'string' ? args.message.trim() : '';
+    if (!message) return errTool('текст сообщения пустой → передай message');
+    if (args.intent !== undefined && !isPeerMessageIntent(args.intent)) {
+      return errTool(`неизвестный intent «${String(args.intent)}» → укажи message или close_task`);
+    }
+    const payload: PeerSendRequest = {
+      from_session: parent.parentId,
+      target,
+      message,
+      ...(typeof args.repo === 'string' && args.repo.trim() ? { repo: args.repo.trim() } : {}),
+      ...(args.wake_on_finish === true ? { wake_on_finish: true } : {}),
+      ...(args.intent ? { intent: args.intent } : {}),
+      ...(args.auto_close_authorized === true ? { auto_close_authorized: true } : {}),
+      ...(args.tests_green === true ? { tests_green: true } : {}),
+      ...(typeof args.checks_evidence === 'string' && args.checks_evidence.trim() ? { checks_evidence: args.checks_evidence.trim() } : {}),
+      ...(args.skip_release === true ? { skip_release: true } : {}),
+      ...(args.already_released === true ? { already_released: true } : {}),
+      ...(args.wake_if_asleep === false ? { wake_if_asleep: false } : {}),
+    };
+    try {
+      const sent = await this.app.peerChat.send(payload);
+      const lines = [
+        `Подписанное сообщение доставлено в ${sent.target_label} (от ${sent.from_label} · обмен ${sent.hop}/${sent.hop_limit}${sent.intent === 'close_task' ? ' · команда закрытия задачи' : ''}).`,
+      ];
+      if (sent.close_message) lines.push(`Закрытие: ${sent.close_message}`);
+      if (sent.wake_on_finish) {
+        lines.push(
+          'Подписка на итог включена: не опрашивай чат в цикле — освободи ход, и доска сама разбудит тебя сводкой по окончании хода, вопросу, лимиту или ошибке.',
+        );
+      } else {
+        lines.push('Режим «отправить и забыть»: подписка на пробуждение не создавалась.');
+      }
+      return okTool(lines.join('\n'));
+    } catch (e) {
+      if (e instanceof HttpError) return errTool(httpErrorText(e));
+      return errTool((e as Error).message || 'не удалось отправить сообщение в чат');
+    }
+  }
+
+  private toolWatchChat(args: Record<string, unknown>, parentRaw: string): McpToolResult {
+    const parent = this.resolveParent(parentRaw);
+    if ('error' in parent) return errTool(parent.error);
+    const target = typeof args.target === 'string' ? args.target.trim() : '';
+    if (!target) return errTool('укажи target — UUID целевого чата или номер задачи T-NNN');
+    try {
+      const res = this.app.peerChat.watch({
+        from_session: parent.parentId,
+        target,
+        ...(typeof args.repo === 'string' && args.repo.trim() ? { repo: args.repo.trim() } : {}),
+        ...(args.unwatch === true ? { unwatch: true } : {}),
+      });
+      if (!res.watching) {
+        return okTool(`Подписка на ${res.target_label} снята.`);
+      }
+      if (res.target_already_idle) {
+        return okTool(
+          `Подписка на ${res.target_label} (session_id=${res.target_session}) оформлена, но целевой чат сейчас не занят (${res.target_state}) — проверь его текущий ответ через read_chat(target="${res.target_task ?? res.target_session}").`,
+        );
+      }
+      return okTool(
+        `Подписка на ${res.target_label} (session_id=${res.target_session}) оформлена: освободи ход, и доска сама разбудит тебя сводкой по окончании хода, вопросу, лимиту или ошибке.`,
+      );
+    } catch (e) {
+      if (e instanceof HttpError) return errTool(httpErrorText(e));
+      return errTool((e as Error).message || 'не удалось оформить подписку на чат');
+    }
   }
 
   private toolCloseChat(parentRaw: string): McpToolResult {
