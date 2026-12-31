@@ -6,7 +6,7 @@
 
 ## Строка в настройках
 
-«Настройки» → «Сессии», после «Новый чат по Ctrl+Q и «+»» (`components/Settings.tsx` `ClaudeNotifyRow`):
+«Настройки» → «Сессии», после «Новый чат по Ctrl+Q и «+»» (`components/settings/ChatsLimitsSection.tsx` `ClaudeNotifyRow`):
 
 ```
 │ Сообщения агента на телефон               [ Выкл | Вкл ] │   название 14/500, сегмент .seg, подсказки нет

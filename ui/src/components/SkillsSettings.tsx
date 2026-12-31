@@ -6,7 +6,7 @@ import { CORE_SKILLS, OPTIONAL_SKILLS, type OptionalSkillName } from '@shared/ap
 import { BUILTIN_SKILL_LABEL } from '@shared/labels';
 import { OLD_SERVER, noDisabledSkills, toggleBuiltinSkill } from '../settings';
 import { useStore, type UiState } from '../store';
-import { SettingRow } from './Settings';
+import { SettingRow } from './settings/primitives';
 import { Switch } from './Switch';
 
 function saveError(e: UiState['settingsSaveError']): string | null {

@@ -40,7 +40,7 @@ import { loadProviders } from '../providers';
 import { generateRules, loadRoleLog, loadRoles, removeRole, saveRole, type RolesError } from '../roles';
 import { loadAgyModels, loadCodexModels, loadModels } from '../settings';
 import { useStore } from '../store';
-import { SettingRow } from './Settings';
+import { SettingRow } from './settings/primitives';
 import { Switch } from './Switch';
 
 const Err = ({ text }: { text: string }) => <span className="set-err">{text}</span>;

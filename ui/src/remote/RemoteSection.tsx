@@ -3,7 +3,7 @@ import { SettingsNavContext, useExpandOnJump } from '../components/settingsNav';
 import { DNS_PROVIDERS, type DevicePermissions, type CaaRecord, type DeviceInfo, type DnsProviderId, type RemoteCheckState, type RemoteStatus } from '@shared/api';
 import { DNS_KEY_SOURCE, DNS_PROVIDER_LABEL, DNS_PUBLISH_TIME, REMOTE_CHECK_LABEL } from '@shared/labels';
 import { BOARD_ONLY, DEVICE_PERMISSION_LABEL, REMOTE_MODE_LABEL } from '@shared/remote-labels';
-import { SettingRow } from '../components/Settings';
+import { SettingRow } from '../components/settings/primitives';
 import { Switch } from '../components/Switch';
 import { IcCheck, IcChevronDown, IcChevronUp } from '../icons2';
 import { shortDate } from '../lib/time';

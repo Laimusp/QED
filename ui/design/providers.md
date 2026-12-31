@@ -3,7 +3,7 @@
 Модели других сервисов (OpenRouter, OpenCode Go, DeepSeek, ProxyAPI…) в сессиях Claude Code, Codex и Antigravity: добавленная модель сразу есть в меню модели чата (T-141), свои инструкции к ней — профилем (`ui/design/settings.md` §«Модели со своими инструкциями»).
 Человек даёт адрес и один или несколько ключей;
 остальное сервер находит тремя уровнями: известный сервис по адресу → проверка запросами → разбор документации (T-133).
-Вид — `ui/src/components/ProvidersSettings.tsx` и `ui/src/components/ProviderKeyPool.tsx`, запросы и состояние — `ui/src/providers.ts`, чистые функции — `ui/src/lib/providers.ts`, стили — `.prov-*` и `.rv-*` в `app.css`, деньги в чате — `.cmp-money` в `chat.css`.
+Вид — `ui/src/components/ProvidersSettings.tsx` и `ui/src/components/ProviderKeyPool.tsx`, запросы и состояние — `ui/src/providers.ts`, чистые функции — `ui/src/lib/providers.ts`, стили — `.prov-*` и `.rv-*` в `settings.css`, деньги в чате — `.cmp-money` в `chat.css`.
 Контракт — `src/shared/api.ts` (разделы T-134 и T-417), подписи — `src/shared/labels.ts` (`PROVIDER_FORMAT_LABEL`, `POOL_MODE_LABEL`, `POOL_MODE_HINT`, `PROVIDER_KEY_STATUS_LABEL`, `THINK_LEVEL_LABEL`, `FIELD_SOURCE_LABEL`, `moneyLabel`, `tokensLabel`).
 
 ## Раздел настроек

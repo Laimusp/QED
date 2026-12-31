@@ -87,7 +87,7 @@
   Сервер старше доски (404) — «старая версия сервера не умеет выключаться с доски → перезапусти QED.»;
   сервер недоступен — текст ошибки как есть
 
-Логика — `shutdown.ts` (`liveToClose`, `stopQuestion`, `stopServer`), строка — `ServerRows` в `Settings.tsx` (её же рисует витрина: обычная, «запрос ушёл», отказ).
+Логика — `shutdown.ts` (`liveToClose`, `stopQuestion`, `stopServer`), строка — `ServerRows` в `components/settings/SystemSection.tsx` (её же рисует витрина: обычная, «запрос ушёл», отказ).
 
 ## Экран «Сервер QED выключен»
 

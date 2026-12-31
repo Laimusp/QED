@@ -16,7 +16,7 @@ import { mainAgentOf } from '../lib/agent';
 import { SLEEP_FIELD, sleepThresholdDetail, sleepTitle, sleepToShow, sleepWhyText, sleepWindowsText } from '../lib/sleep';
 import { addToast, setState, useStore } from '../store';
 import { useNow } from './Board';
-import { outside } from './Settings';
+import { outside } from './settings/primitives';
 
 /** Each agent's «Разбудить сейчас» (T-101, T-232, T-252, T-283). */
 const WAKE: Record<AgentKind, () => Promise<{ sleep: LimitSleep | null }>> = {

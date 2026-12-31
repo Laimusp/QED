@@ -28,7 +28,7 @@ import { removeProfile, saveProfile } from '../profiles';
 import { loadAgyModels, loadCodexModels } from '../settings';
 import { useStore } from '../store';
 import { InvisibleMarks } from './InvisibleMarks';
-import { SettingRow } from './Settings';
+import { SettingRow } from './settings/primitives';
 import { Switch, canTriggerRowToggle } from './Switch';
 
 const Err = ({ text }: { text: string }) => <span className="set-err">{text}</span>;

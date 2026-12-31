@@ -6,7 +6,7 @@
 
 ## Строка в настройках
 
-«Настройки» → «Сессии Claude», после «Сон у лимита» (`ui/design/settings.md`, `components/Settings.tsx` `DraftSyncRow`):
+«Настройки» → «Сессии Claude», после «Сон у лимита» (`ui/design/settings.md`, `components/settings/ChatsLimitsSection.tsx` `DraftSyncRow`):
 
 ```
 │ Черновик на всех устройствах              [ Выкл | Вкл ] │   название 14/500, сегмент .seg

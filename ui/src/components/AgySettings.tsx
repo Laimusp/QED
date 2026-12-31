@@ -26,7 +26,7 @@ import { loadProfiles } from '../profiles';
 import { AGY_OLD_SERVER, loadAgyModels, noAgyModel, setAgyEffort, setAgyModel } from '../settings';
 import { useStore, type UiState } from '../store';
 import { ModelSelect } from './ModelSelect';
-import { SettingRow } from './Settings';
+import { SettingRow } from './settings/primitives';
 import { StepSlider } from './StepSlider';
 
 /** What the two rows of an Antigravity model and its level draw (T-251, T-283). */

@@ -23,7 +23,7 @@ import { joinWords } from '../voice/audio';
 import { loadVoice } from '../voice/settings';
 import { AgentLaunchMenu, openAgentMenuFromEvent, type AgentMenuAt } from './AgentLaunchMenu';
 import { MicButton, VoiceBar, VoiceWhy, useVoice } from './chat/Voice';
-import { outside } from './Settings';
+import { outside } from './settings/primitives';
 import { PhotoButton, PhotoInput, PhotoPopupMenu, Shots, pastedPictures, toBase64, usePhotoAttach, usePhotoMenuMode, type Shot } from './Shots';
 import { useMedia } from './useMedia';
 

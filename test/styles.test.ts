@@ -12,6 +12,25 @@ function rules(css: string): { selector: string; body: string }[] {
   return [...plain.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({ selector: m[1].trim(), body: m[2] }));
 }
 
+/** Finds every `@media (pointer: coarse) { ... }` block with its start offset and inner CSS body. */
+function coarseMediaBlocks(css: string): { index: number; body: string }[] {
+  const out: { index: number; body: string }[] = [];
+  const re = /@media\s*\(pointer:\s*coarse\)\s*\{/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(css))) {
+    const bodyStart = m.index + m[0].length;
+    let depth = 1;
+    let i = bodyStart;
+    while (i < css.length && depth > 0) {
+      if (css[i] === '{') depth++;
+      else if (css[i] === '}') depth--;
+      i++;
+    }
+    if (depth === 0) out.push({ index: m.index, body: css.slice(bodyStart, i - 1) });
+  }
+  return out;
+}
+
 describe('стили доски', () => {
   it('разбор правил видит запись ленты чата', () => {
     const chat = rules(fs.readFileSync(path.join(styles, 'chat.css'), 'utf8'));
@@ -86,9 +105,10 @@ describe('стили доски', () => {
     expect(scroll).not.toMatch(/--line\s*:/);
   });
 
-  it('тихий тумблер без тени и рамки, страница темы держит правый край через scrollbar-gutter (T-370)', () => {
+  it('тихий тумблер без тени и рамки, страница темы держит правый край через scrollbar-gutter (T-370, T-428)', () => {
     const app = rules(fs.readFileSync(path.join(styles, 'app.css'), 'utf8'));
-    const page = app.find((r) => r.selector === '.set-page')?.body ?? '';
+    const settings = rules(fs.readFileSync(path.join(styles, 'settings.css'), 'utf8'));
+    const page = settings.find((r) => r.selector === '.set-page')?.body ?? '';
     expect(page).toMatch(/scrollbar-gutter:\s*stable;/);
     const track = app.find((r) => r.selector === '.switch-track')?.body ?? '';
     expect(track).toMatch(/border:\s*0;/);
@@ -96,6 +116,38 @@ describe('стили доски', () => {
     expect(track).toMatch(/background:\s*var\(--switch-off\);/);
     const trackOn = app.find((r) => r.selector === '.switch.on .switch-track')?.body ?? '';
     expect(trackOn).toMatch(/background:\s*var\(--switch-on\);/);
+  });
+
+  it('стили настроек вынесены в settings.css и подключены сразу после app.css с сохранением каскада (T-428)', () => {
+    const appRaw = fs.readFileSync(path.join(styles, 'app.css'), 'utf8');
+    const setRaw = fs.readFileSync(path.join(styles, 'settings.css'), 'utf8');
+    const app = rules(appRaw);
+    const settings = rules(setRaw);
+
+    expect(settings.some((r) => r.selector === '.modal.settings')).toBe(true);
+    expect(settings.some((r) => r.selector === '.prov-section')).toBe(true);
+    expect(settings.some((r) => r.selector === '.rv-list')).toBe(true);
+    expect(settings.some((r) => r.selector === '.role-grid')).toBe(true);
+    expect(settings.some((r) => r.selector === '.discord-block')).toBe(true);
+    expect(settings.some((r) => r.selector === '.acct-row')).toBe(true);
+    expect(app.some((r) => r.selector === '.modal.settings' || r.selector === '.prov-section' || r.selector === '.acct-row')).toBe(false);
+
+    // Touch height override for `.set-list .input` must set 44 px and follow the desktop `.set-list .input` rule inside settings.css
+    const baseInputIdx = setRaw.indexOf('.set-list .input {');
+    const coarseListInput = coarseMediaBlocks(setRaw).find((b) =>
+      rules(b.body).some(
+        (r) => r.selector.split(',').some((s) => s.trim() === '.set-list .input') && /(?:^|;)\s*height\s*:\s*44px\s*(?:;|$)/.test(r.body),
+      ),
+    );
+    expect(baseInputIdx).toBeGreaterThan(-1);
+    expect(coarseListInput).toBeDefined();
+    expect(coarseListInput!.index).toBeGreaterThan(baseInputIdx);
+
+    // Both app and showcase entry points import settings.css right after app.css
+    const mainEntry = fs.readFileSync(path.resolve(styles, '..', 'main.tsx'), 'utf8');
+    const showcaseEntry = fs.readFileSync(path.resolve(styles, '..', 'showcase', 'main.tsx'), 'utf8');
+    expect(mainEntry).toMatch(/import '\.\/styles\/app\.css';\r?\nimport '\.\/styles\/settings\.css';/);
+    expect(showcaseEntry).toMatch(/import '\.\.\/styles\/app\.css';\r?\nimport '\.\.\/styles\/settings\.css';/);
   });
 
   it('ряды вложений под вызовом «Файлы» и под плашкой субагента прижаты к левому краю (T-372)', () => {

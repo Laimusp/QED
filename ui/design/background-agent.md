@@ -5,7 +5,7 @@
 Ещё: в настройках должно быть видно, кто это делает; модели Codex — в выборе связей, глубина — своя у каждой модели; в «Ревью» модель Claude — при любом основном агенте.
 Правила слов и лимитов по агенту — `ui/design/main-agent.md`; настройки Codex сессий — `ui/design/codex.md`.
 Antigravity (T-253, 22.11.2026) — третий агент того же выбора: «если основной Antigravity — всё делает Antigravity».
-Код: `LinkAgentRows`, `CodexPickRows` в `components/Settings.tsx`, `AgyPickRows` в `components/AgySettings.tsx`, `src/context/agy.ts` (запуск agy), `HelperRows` в `components/Helpers.tsx`, `src/context/codex.ts` (запуск Codex), `src/context/boardmodel.ts` (`boardAgent`).
+Код: `LinkAgentRows` в `components/settings/LinkAiSection.tsx`, `CodexPickRows` в `components/settings/AgentsSection.tsx`, `AgyPickRows` в `components/AgySettings.tsx`, `src/context/agy.ts` (запуск agy), `HelperRows` в `components/Helpers.tsx`, `src/context/codex.ts` (запуск Codex), `src/context/boardmodel.ts` (`boardAgent`).
 
 ## Названия и связи задач
 

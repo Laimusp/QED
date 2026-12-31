@@ -11,7 +11,7 @@ import { agentWho, linkAgentOf } from '../lib/agent';
 import { editBase, editBlock, editBlockLine, editText, normalizeEdit, sameText } from '../lib/edit';
 import { beginBusy, endBusy, setEditing, tasksById, useStore } from '../store';
 import { EditTaskView } from './EditTaskView';
-import { outside } from './Settings';
+import { outside } from './settings/primitives';
 
 export function EditTask({ id }: { id: string }) {
   const task = useStore((s) => tasksById(s.tasks).get(id));

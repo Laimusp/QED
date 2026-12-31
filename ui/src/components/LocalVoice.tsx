@@ -4,7 +4,7 @@ import { rest } from '../api';
 import { IcCheck, IcChevronDown, IcChevronRight, IcClose, IcDownload, IcLink, IcMic, IcModels, IcPlay, IcPlus, IcRetry, IcWarning } from '../icons2';
 import { usePcBoard } from '../remote/RemoteSection';
 import { fetchFreshVoiceStatus } from '../voice/settings';
-import { SettingRow } from './Settings';
+import { SettingRow } from './settings/primitives';
 
 const relations = {
   shared: ['Одна копия модели для QED и Вербы', 'Пока Верба использует модель, таймер QED не выгрузит её из памяти.'],

@@ -26,7 +26,7 @@ import {
   setDiscordProjectWhitelist,
 } from '../settings';
 import { useStore, type UiState } from '../store';
-import { SettingRow } from './Settings';
+import { SettingRow } from './settings/primitives';
 import { Switch } from './Switch';
 
 const POLL_MS = 5_000;

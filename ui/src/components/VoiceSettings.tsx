@@ -50,7 +50,7 @@ import { useStore } from '../store';
 import { setVoiceHotkeyCapturing } from '../voice/hotkey';
 import { voiceReady, checkVoice, clearVoiceArchive, loadVoice, loadVoiceArchive, loadVoiceModels, notReadyWords, saveVoice } from '../voice/settings';
 import { LocalVoice } from './LocalVoice';
-import { SettingRow } from './Settings';
+import { SettingRow } from './settings/primitives';
 import { Switch } from './Switch';
 
 const sentence = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);

@@ -5,7 +5,7 @@
 Сервер держит у каждой сессии на Codex свой `codex app-server` и терминал Codex на той же беседе (`SessionInfo.agent: 'codex'`, `src/shared/api.ts` `AgentKind`);
 доска говорит с ним через те же маршруты, что у Claude Code, и через `POST /api/sessions/:id/codex` — модель и глубина сессии.
 Подписи машинных значений — `AGENT_LABEL`, `CODEX_EFFORT_LABEL`, `CODEX_MODELS_PROBLEM_LABEL`, `CODEX_RUNNING_LABEL` (`src/shared/labels.ts`).
-Код: `lib/agent.ts` (слова агента сессии), `lib/codex.ts` (модели и уровни), `components/chat/CodexMenu.tsx`, строки `AgentRow` и `CodexRows` в `components/Settings.tsx`.
+Код: `lib/agent.ts` (слова агента сессии), `lib/codex.ts` (модели и уровни), `components/chat/CodexMenu.tsx`, строки `AgentRow` и `CodexRows` в `components/settings/AgentsSection.tsx`.
 
 ## Настройки → Сессии
 

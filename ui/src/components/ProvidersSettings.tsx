@@ -104,7 +104,7 @@ import { joinWords } from '../voice/audio';
 import { loadVoice } from '../voice/settings';
 import { MicButton, VoiceBar, VoiceWhy, useVoice } from './chat/Voice';
 import { ProviderKeyPool } from './ProviderKeyPool';
-import { SettingRow } from './Settings';
+import { SettingRow } from './settings/primitives';
 import { Switch, canTriggerRowToggle } from './Switch';
 
 const POOL_STATUS_POLL_MS = 4_000;
