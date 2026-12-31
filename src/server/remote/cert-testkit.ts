@@ -11,6 +11,7 @@
  */
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
+import net from 'node:net';
 import type { PublicDns, CaaAnswer } from './cert.js';
 import type { NsLookup } from './dns.js';
 import type { Sleep } from './acme.js';
@@ -176,12 +177,32 @@ export function makeCa(cn = 'QED Test CA'): TestCa {
   return { key: privateKey, name: name(cn), certPem: pem(sign(tbs, privateKey)) };
 }
 
-/** A leaf for `spki` naming `names` (SAN), signed by the CA. */
+function sanEntry(entry: string): Buffer {
+  if (net.isIPv4(entry)) return t(0x87, Buffer.from(entry.split('.').map(Number)));
+  if (net.isIPv6(entry)) {
+    const normalized = entry.replace(/:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/, (_, v4: string) => {
+      const octets = v4.split('.').map(Number);
+      const hi = ((octets[0] << 8) | octets[1]).toString(16);
+      const lo = ((octets[2] << 8) | octets[3]).toString(16);
+      return `:${hi}:${lo}`;
+    });
+    const [head, tail = ''] = normalized.split('::');
+    const h = head ? head.split(':') : [];
+    const tl = tail ? tail.split(':') : [];
+    const groups = normalized.includes('::') ? [...h, ...Array(8 - h.length - tl.length).fill('0'), ...tl] : h;
+    const buf = Buffer.alloc(16);
+    groups.forEach((g, i) => buf.writeUInt16BE(parseInt(g || '0', 16), i * 2));
+    return t(0x87, buf);
+  }
+  return t(0x82, Buffer.from(entry, 'ascii'));
+}
+
+/** A leaf for `spki` naming `names` (SAN: DNS names and IPv4/IPv6 literals), signed by the CA. */
 export function issueLeaf(ca: TestCa, o: { spki: Buffer; names: string[]; notBefore: Date; notAfter: Date }): string {
   const serial = crypto.randomBytes(12);
   // positive and minimal: a first byte of 0x00 would be padding OpenSSL refuses («illegal padding», 1 in 256 certificates)
   serial[0] = (serial[0] & 0x3f) | 0x40;
-  const san = sq(oidHex(HEX.subjectAltName), t(0x04, sq(...o.names.map((n) => t(0x82, Buffer.from(n, 'ascii'))))));
+  const san = sq(oidHex(HEX.subjectAltName), t(0x04, sq(...o.names.map(sanEntry))));
   const tbs = sq(
     t(0xa0, t(0x02, Buffer.from([2]))),
     t(0x02, serial),

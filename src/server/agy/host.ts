@@ -128,7 +128,7 @@ const AUTH_PROMPT_GRACE_MS = 200;
 const STARTUP_OUTPUT_MAX = 32 * 1024;
 
 const STARTUP_NETWORK_TIMEOUT_RE =
-  /context deadline exceeded|client\.timeout(?: exceeded)?|tls handshake timeout|i\/o timeout|timeout awaiting response headers|connection timed out|\bETIMEDOUT\b|dial tcp[^\n]*timeout/i;
+  /context deadline exceeded|client\.timeout(?: exceeded)?|tls handshake timeout|i\/o timeout|timeout awaiting response headers|connection timed out|\bETIMEDOUT\b|dial tcp[^\n]*timeout|gateway timeout|(?:http(?:\/\d(?:\.\d)?)?\s+|(?:http[\s_-]*)?(?:status(?:[\s_-]*code)?|code)\s*[:=\s]\s*)504\b|переходник antigravity не дождался ответа вовремя/i;
 const STARTUP_BLOCKED_RE =
   /UNSUPPORTED_LOCATION|not available in your (?:country|region|location)|location is not supported/i;
 const STARTUP_ELIGIBILITY_RE =

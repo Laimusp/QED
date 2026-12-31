@@ -89,6 +89,7 @@ export class AgyClient extends EventEmitter {
     });
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      const swallowError = () => undefined;
       const done = (err?: Error) => {
         if (settled) return;
         settled = true;
@@ -96,15 +97,24 @@ export class AgyClient extends EventEmitter {
         ws.off('open', onOpen);
         ws.off('error', onError);
         ws.off('close', onClose);
-        if (err) reject(err);
-        else resolve();
+        if (err) {
+          // `ws.terminate()` during CONNECTING emits `error` on nextTick; keep a no-op error
+          // handler attached until `close` so an aborted handshake cannot trigger uncaughtException.
+          if (ws.readyState !== WebSocket.CLOSED) {
+            ws.on('error', swallowError);
+            ws.once('close', () => ws.off('error', swallowError));
+          }
+          reject(err);
+        } else {
+          resolve();
+        }
       };
       const onOpen = () => done();
       const onError = (e: Error) => done(new Error(`держатель Antigravity недоступен на ${url}: ${e.message}`));
       const onClose = () => done(new Error(`держатель Antigravity закрыл соединение на ${url}`));
       const t = setTimeout(() => {
-        ws.terminate();
         done(new Error(`держатель Antigravity не ответил на ${url}`));
+        ws.terminate();
       }, timeoutMs);
       ws.once('open', onOpen);
       ws.once('error', onError);

@@ -37,13 +37,129 @@ export interface NetAnswer {
 
 /** The service could not be reached or did not answer: the words are for the person. */
 export class NetError extends Error {
-  constructor(message: string) {
-    super(message);
+  readonly code?: string;
+  constructor(message: string, opts?: { cause?: unknown; code?: string }) {
+    super(message, opts?.cause !== undefined ? { cause: opts.cause } : undefined);
     this.name = 'NetError';
+    if (opts?.code) this.code = opts.code;
   }
 }
 
 const CERT_RE = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|ALTNAME|UNABLE_TO_GET_ISSUER/;
+
+export interface SocketGuard {
+  error: Error | null;
+  closed: boolean;
+  release(): void;
+}
+
+/** Attaches temporary error/close listeners while a socket is in transit between async handshake stages. */
+export function guardSocket(sock: net.Socket): SocketGuard {
+  const guard: SocketGuard = {
+    error: null,
+    closed: sock.destroyed,
+    release() {
+      sock.removeListener('error', onErr);
+      sock.removeListener('close', onClose);
+    },
+  };
+  const onErr = (err: Error) => {
+    if (!guard.error) guard.error = err;
+  };
+  const onClose = () => {
+    guard.closed = true;
+  };
+  sock.on('error', onErr);
+  sock.once('close', onClose);
+  return guard;
+}
+
+export function overTlsGuarded(
+  sock: net.Socket,
+  servername: string,
+  signal?: AbortSignal,
+  extra?: Pick<tls.ConnectionOptions, 'ca' | 'rejectUnauthorized'>,
+): Promise<{ sock: tls.TLSSocket; guard: SocketGuard }> {
+  return new Promise((resolve, reject) => {
+    const abortReason = () => (signal?.reason instanceof Error ? signal.reason : new Error('отменено'));
+    if (signal?.aborted) {
+      sock.on('error', () => undefined);
+      sock.destroy();
+      reject(abortReason());
+      return;
+    }
+    if (sock.destroyed || !sock.readable || !sock.writable) {
+      reject(new NetError(`TLS с ${servername} оборвался до начала рукопожатия`));
+      return;
+    }
+    const t = tls.connect({
+      socket: sock,
+      ...(servername ? { host: servername, ...(net.isIP(servername) ? {} : { servername }) } : {}),
+      ALPNProtocols: ['http/1.1'],
+      ...extra,
+    });
+    let settled = false;
+    const cleanup = () => {
+      t.removeListener('secureConnect', onOk);
+      t.removeListener('error', onErr);
+      t.removeListener('close', onClose);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      t.on('error', () => undefined);
+      sock.on('error', () => undefined);
+      t.destroy();
+      sock.destroy();
+      reject(abortReason());
+    };
+    const onOk = () => {
+      if (settled) return;
+      settled = true;
+      // Attach transit guard BEFORE removing handshake listeners so an immediate post-secureConnect
+      // reset/error before `.then()` runs can never trigger uncaughtException or hang the caller.
+      const guard = guardSocket(t);
+      cleanup();
+      resolve({ sock: t, guard });
+    };
+    const onErr = (e: NodeJS.ErrnoException) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      t.destroy();
+      sock.destroy();
+      if (signal?.aborted) {
+        reject(abortReason());
+        return;
+      }
+      reject(
+        new NetError(
+          e.code && CERT_RE.test(e.code)
+            ? `подпись ${servername} не сошлась — прокси подменяет соединение (${e.code}) → нужен другой прокси`
+            : `TLS с ${servername} не сложился (${e.code ?? e.message})`,
+          { cause: e, code: e.code },
+        ),
+      );
+    };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      sock.destroy();
+      if (signal?.aborted) {
+        reject(abortReason());
+        return;
+      }
+      reject(new NetError(`TLS с ${servername} оборвался до завершения рукопожатия`));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    t.once('secureConnect', onOk);
+    t.once('error', onErr);
+    t.once('close', onClose);
+  });
+}
 
 export function overTls(
   sock: net.Socket,
@@ -51,35 +167,18 @@ export function overTls(
   signal?: AbortSignal,
   extra?: Pick<tls.ConnectionOptions, 'ca' | 'rejectUnauthorized'>,
 ): Promise<tls.TLSSocket> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      sock.destroy();
-      reject(signal.reason instanceof Error ? signal.reason : new Error('отменено'));
-      return;
+  return overTlsGuarded(sock, servername, signal, extra).then(({ sock: tlsSock, guard }) => {
+    const transitErr =
+      guard.error ??
+      (guard.closed || tlsSock.destroyed ? new NetError(`TLS с ${servername} оборвался сразу после рукопожатия`) : null);
+    if (transitErr) {
+      tlsSock.on('error', () => undefined);
+      guard.release();
+      tlsSock.destroy();
+      throw transitErr;
     }
-    const t = tls.connect({
-      socket: sock,
-      ...(servername && !net.isIP(servername) ? { servername } : {}),
-      ALPNProtocols: ['http/1.1'],
-      ...extra,
-    });
-    const onAbort = () => t.destroy();
-    signal?.addEventListener('abort', onAbort, { once: true });
-    t.once('secureConnect', () => {
-      t.removeListener('error', onErr);
-      signal?.removeEventListener('abort', onAbort);
-      resolve(t);
-    });
-    const onErr = (e: NodeJS.ErrnoException) => {
-      signal?.removeEventListener('abort', onAbort);
-      sock.destroy();
-      if (signal?.aborted) {
-        reject(signal.reason instanceof Error ? signal.reason : new Error('отменено'));
-        return;
-      }
-      reject(new NetError(e.code && CERT_RE.test(e.code) ? `подпись ${servername} не сошлась — прокси подменяет соединение (${e.code}) → нужен другой прокси` : `TLS с ${servername} не сложился (${e.code ?? e.message})`));
-    };
-    t.once('error', onErr);
+    guard.release();
+    return tlsSock;
   });
 }
 
@@ -110,9 +209,20 @@ export function netRequest(r: NetRequest): Promise<NetAnswer> {
     if (proxy) {
       const createConnection = ((_o: unknown, cb: (err: Error | null, s?: net.Socket) => void) => {
         openTunnel(proxy, host, port, signal)
-          .then((s) => (secure ? overTls(s, host, signal) : s))
+          .then((s) => (secure ? overTlsGuarded(s, host, signal) : { sock: s, guard: guardSocket(s) }))
           .then(
-            (s) => cb(null, s),
+            ({ sock: s, guard }) => {
+              const transitErr = guard.error ?? (guard.closed || s.destroyed ? new NetError(`соединение с ${host} оборвалось до отправки запроса`) : null);
+              if (transitErr) {
+                s.on('error', () => undefined);
+                guard.release();
+                s.destroy();
+                cb(transitErr);
+                return;
+              }
+              guard.release();
+              cb(null, s);
+            },
             (e: Error) => cb(e),
           );
         return undefined;
@@ -190,9 +300,20 @@ export function netStream(r: NetStreamRequest): Promise<NetStreamAnswer> {
     if (proxy) {
       const createConnection = ((_o: unknown, cb: (err: Error | null, s?: net.Socket) => void) => {
         openTunnel(proxy, host, port, r.signal)
-          .then((s) => (secure ? overTls(s, host, r.signal) : s))
+          .then((s) => (secure ? overTlsGuarded(s, host, r.signal) : { sock: s, guard: guardSocket(s) }))
           .then(
-            (s) => cb(null, s),
+            ({ sock: s, guard }) => {
+              const transitErr = guard.error ?? (guard.closed || s.destroyed ? new NetError(`соединение с ${host} оборвалось до отправки запроса`) : null);
+              if (transitErr) {
+                s.on('error', () => undefined);
+                guard.release();
+                s.destroy();
+                cb(transitErr);
+                return;
+              }
+              guard.release();
+              cb(null, s);
+            },
             (e: Error) => cb(e),
           );
         return undefined;

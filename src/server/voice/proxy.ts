@@ -257,13 +257,16 @@ export function isKnownKind(p: Proxy): p is Proxy & { kind: ProxyKind } {
 
 /** A failure of the proxy itself, in words for the person (the proxy is down, refuses the login, is of another kind). */
 export class ProxyError extends Error {
+  readonly code?: string;
   constructor(
     message: string,
     /** the proxy answered, but not in the language of this kind: another kind may fit */
     readonly wrongKind = false,
+    opts?: { cause?: unknown; code?: string },
   ) {
-    super(message);
+    super(message, opts?.cause !== undefined ? { cause: opts.cause } : undefined);
     this.name = 'ProxyError';
+    if (opts?.code) this.code = opts.code;
   }
 }
 
@@ -288,6 +291,9 @@ export function socketWords(e: NodeJS.ErrnoException, who: string): string {
  * rest goes back into the socket. The socket's own errors end it.
  */
 function exchange(sock: net.Socket, out: Buffer | null, need: (buf: Buffer) => number | null): Promise<Buffer> {
+  if (sock.destroyed || !sock.readable || !sock.writable) {
+    return Promise.reject(new ProxyError('прокси закрыл соединение'));
+  }
   return new Promise((resolve, reject) => {
     let buf = Buffer.alloc(0);
     const done = (err: Error | null, msg?: Buffer) => {
@@ -315,7 +321,7 @@ function exchange(sock: net.Socket, out: Buffer | null, need: (buf: Buffer) => n
       }
       done(null, buf.subarray(0, n));
     };
-    const onError = (e: Error) => done(new ProxyError(socketWords(e as NodeJS.ErrnoException, 'прокси')));
+    const onError = (e: NodeJS.ErrnoException) => done(new ProxyError(socketWords(e, 'прокси'), false, { cause: e, code: e.code }));
     const onClose = () =>
       done(new ProxyError(buf.length ? 'прокси прервал разговор на полуслове' : 'прокси закрыл соединение, ничего не ответив — другой вид прокси или нужен логин', !buf.length));
     sock.on('data', onData);
@@ -344,6 +350,7 @@ async function httpConnect(sock: net.Socket, p: Proxy, host: string, port: numbe
   if (code === 407) throw new ProxyError(p.user ? 'прокси не принял логин и пароль → проверь их' : 'прокси просит логин и пароль → вставь строку с ними');
   if (code === 403) throw new ProxyError('прокси не пускает к сервису (403) → у прокси свой список запретов или нужен другой');
   if (code === 400 || code === 405 || code === 501) throw new ProxyError(`прокси не понимает CONNECT (${code}) — это не HTTP-прокси`, true);
+  if (code === 504) throw new ProxyError(`прокси ответил ${code}`, false, { code: 'ETIMEDOUT' });
   throw new ProxyError(`прокси ответил ${code}`);
 }
 
@@ -386,7 +393,13 @@ async function socks5(sock: net.Socket, p: Proxy, host: string, port: number): P
   const reply = await exchange(sock, req, (buf) => {
     if (buf.length < 5) return null;
     if (buf[0] !== 0x05) throw new ProxyError('прокси ответил не как SOCKS5', true);
-    if (buf[1] !== 0x00) throw new ProxyError(SOCKS5_REPLY[buf[1]] ?? `прокси отказал (код ${buf[1]})`);
+    if (buf[1] !== 0x00) {
+      throw new ProxyError(
+        SOCKS5_REPLY[buf[1]] ?? `прокси отказал (код ${buf[1]})`,
+        false,
+        buf[1] === 6 ? { code: 'ETIMEDOUT' } : undefined,
+      );
+    }
     const len = buf[3] === 0x01 ? 4 : buf[3] === 0x04 ? 16 : buf[3] === 0x03 ? 1 + buf[4] : -1;
     if (len < 0) throw new ProxyError('прокси ответил не как SOCKS5', true);
     const total = 4 + len + 2;
@@ -396,24 +409,84 @@ async function socks5(sock: net.Socket, p: Proxy, host: string, port: number): P
 }
 
 function ipv6Bytes(ip: string): Buffer {
-  const [head, tail = ''] = ip.split('::');
+  const normalized = ip.replace(/:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/, (_, v4: string) => {
+    const octets = v4.split('.').map(Number);
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    return `:${hi}:${lo}`;
+  });
+  const [head, tail = ''] = normalized.split('::');
   const h = head ? head.split(':') : [];
   const t = tail ? tail.split(':') : [];
-  const groups = ip.includes('::') ? [...h, ...Array(8 - h.length - t.length).fill('0'), ...t] : h;
+  const groups = normalized.includes('::') ? [...h, ...Array(8 - h.length - t.length).fill('0'), ...t] : h;
   const out = Buffer.alloc(16);
   groups.forEach((g, i) => out.writeUInt16BE(parseInt(g || '0', 16), i * 2));
   return out;
 }
 
-async function socks4(sock: net.Socket, p: Proxy, host: string, port: number): Promise<void> {
+function lookupIpv4(sock: net.Socket, host: string, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('отменено'));
+  if (sock.destroyed || !sock.readable || !sock.writable) {
+    return Promise.reject(new ProxyError('прокси закрыл соединение'));
+  }
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+      sock.removeListener('error', onSockErr);
+      sock.removeListener('close', onSockClose);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(signal?.reason ?? new Error('отменено'));
+    };
+    const onSockErr = (e: NodeJS.ErrnoException) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (signal?.aborted) reject(signal.reason ?? e);
+      else reject(new ProxyError(socketWords(e, 'прокси'), false, { cause: e, code: e.code }));
+    };
+    const onSockClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (signal?.aborted) reject(signal.reason ?? new Error('отменено'));
+      else reject(new ProxyError('прокси закрыл соединение'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    sock.once('error', onSockErr);
+    sock.once('close', onSockClose);
+    dns.promises.lookup(host, { family: 4 }).then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res.address);
+      },
+      (e: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (signal?.aborted) reject(signal.reason ?? e);
+        else {
+          const errno = e as NodeJS.ErrnoException;
+          reject(new ProxyError(`SOCKS4 передаёт только адрес, а ${host} не нашёлся (${errno.code ?? 'DNS'})`, false, { cause: e, code: errno.code }));
+        }
+      },
+    );
+  });
+}
+
+async function socks4(sock: net.Socket, p: Proxy, host: string, port: number, signal?: AbortSignal): Promise<void> {
   let ip = host;
   if (!net.isIPv4(host)) {
-    try {
-      ip = (await dns.promises.lookup(host, { family: 4 })).address;
-    } catch (e) {
-      throw new ProxyError(`SOCKS4 передаёт только адрес, а ${host} не нашёлся (${(e as NodeJS.ErrnoException).code ?? 'DNS'})`);
-    }
+    ip = await lookupIpv4(sock, host, signal);
   }
+  if (signal?.aborted) throw signal.reason ?? new Error('отменено');
+  if (sock.destroyed) throw new ProxyError('прокси закрыл соединение');
   const user = Buffer.from(p.user ?? '', 'utf8');
   const req = Buffer.concat([Buffer.from([0x04, 0x01, port >> 8, port & 0xff, ...ip.split('.').map(Number)]), user, Buffer.from([0x00])]);
   const reply = await exchange(sock, req, (buf) => {
@@ -427,9 +500,18 @@ async function socks4(sock: net.Socket, p: Proxy, host: string, port: number): P
   throw new ProxyError('прокси ответил не как SOCKS4', true);
 }
 
+const LOOPBACK_IPS = new net.BlockList();
+LOOPBACK_IPS.addSubnet('127.0.0.0', 8, 'ipv4');
+LOOPBACK_IPS.addAddress('::1', 'ipv6');
+LOOPBACK_IPS.addSubnet('::ffff:127.0.0.0', 104, 'ipv6');
+
 export function isLoopbackHost(host: string): boolean {
   const name = host.toLowerCase().replace(/^\[|\]$|\.$/g, '');
-  return name === 'localhost' || name === '::1' || (net.isIPv4(name) && name.startsWith('127.'));
+  if (name === 'localhost') return true;
+  if (net.isIPv4(name)) return LOOPBACK_IPS.check(name, 'ipv4');
+  const bare = name.includes('%') ? name.slice(0, name.indexOf('%')) : name;
+  if (net.isIPv6(bare)) return LOOPBACK_IPS.check(bare, 'ipv6');
+  return false;
 }
 
 /**
@@ -469,27 +551,52 @@ async function proxySocket(p: Proxy & { kind: ProxyKind }, host: string, port: n
       ? tls.connect({ host: p.host, port: p.port, servername: net.isIP(p.host) ? undefined : p.host, ALPNProtocols: ['http/1.1'] })
       : net.connect({ host: p.host, port: p.port });
   sock.setNoDelay(true);
+  // Keep an error listener on the socket across the whole tunnel setup (including async gaps such as
+  // SOCKS4 DNS lookup and consecutive handshake exchanges) so abort/reset never throws uncaughtException.
+  const swallowSocketErr = () => undefined;
+  sock.on('error', swallowSocketErr);
   const onAbort = () => sock.destroy(signal?.reason instanceof Error ? signal.reason : new Error('отменено'));
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
     await new Promise<void>((resolve, reject) => {
       const ok = p.kind === 'https' ? 'secureConnect' : 'connect';
-      const onErr = (e: NodeJS.ErrnoException) => {
+      let settled = false;
+      const cleanup = () => {
         sock.removeListener(ok, onOk);
+        sock.removeListener('error', onErr);
+        sock.removeListener('close', onClose);
+      };
+      const onErr = (e: NodeJS.ErrnoException) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         if (signal?.aborted) reject(signal.reason);
-        else if (p.kind === 'https' && e.code && /CERT|SSL|TLS|SELF_SIGNED|ERR_SSL/.test(e.code)) reject(new ProxyError(`TLS с прокси не сложился (${e.code}) — возможно, это не HTTPS-прокси`, true));
-        else reject(new ProxyError(socketWords(e, 'прокси')));
+        else if (p.kind === 'https' && e.code && /CERT|SSL|TLS|SELF_SIGNED|ERR_SSL/.test(e.code)) reject(new ProxyError(`TLS с прокси не сложился (${e.code}) — возможно, это не HTTPS-прокси`, true, { cause: e, code: e.code }));
+        else reject(new ProxyError(socketWords(e, 'прокси'), false, { cause: e, code: e.code }));
+      };
+      const onClose = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (signal?.aborted) reject(signal.reason ?? new Error('отменено'));
+        else reject(new ProxyError('прокси закрыл соединение до завершения подключения'));
       };
       const onOk = () => {
-        sock.removeListener('error', onErr);
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve();
       };
       sock.once(ok, onOk);
       sock.once('error', onErr);
+      sock.once('close', onClose);
     });
     if (p.kind === 'http' || p.kind === 'https') await httpConnect(sock, p, host, port);
     else if (p.kind === 'socks5') await socks5(sock, p, host, port);
-    else await socks4(sock, p, host, port);
+    else await socks4(sock, p, host, port, signal);
+    if (signal?.aborted) throw signal.reason ?? new Error('отменено');
+    if (sock.destroyed) throw new ProxyError('прокси закрыл соединение');
+    sock.removeListener('error', swallowSocketErr);
     return sock;
   } catch (e) {
     sock.destroy();

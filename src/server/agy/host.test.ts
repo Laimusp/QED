@@ -511,6 +511,17 @@ describe('qed agy-host', () => {
     expect(pureAuth.message).not.toContain('xyz999');
 
     expect(classifyAgyStartupFailure('proxyconnect tcp: dial tcp 127.0.0.1:17810: connection refused').code).toBe('proxy');
+    expect(classifyAgyStartupFailure('dial tcp 127.0.0.1:504: connection refused').code).toBe('proxy');
+    expect(classifyAgyStartupFailure('pid=504 invalid_grant')).toMatchObject({ code: 'auth', retryable: false });
+    expect(classifyAgyStartupFailure('HTTP 504 Gateway Timeout')).toMatchObject({ code: 'network-timeout', retryable: true });
+    expect(classifyAgyStartupFailure('HTTP/1.1 504')).toMatchObject({ code: 'network-timeout', retryable: true });
+    expect(classifyAgyStartupFailure('request failed status:504')).toMatchObject({ code: 'network-timeout', retryable: true });
+    expect(classifyAgyStartupFailure('request failed with status 504')).toMatchObject({ code: 'network-timeout', retryable: true });
+    expect(classifyAgyStartupFailure('upstream error code 504')).toMatchObject({ code: 'network-timeout', retryable: true });
+    expect(classifyAgyStartupFailure('Переходник Antigravity не дождался ответа вовремя')).toMatchObject({
+      code: 'network-timeout',
+      retryable: true,
+    });
     expect(classifyAgyStartupFailure('UNSUPPORTED_LOCATION').code).toBe('blocked');
     expect(classifyAgyStartupFailure('eligibility check failed').code).toBe('eligibility');
     expect(classifyAgyStartupFailure('', { timedOut: true }).code).toBe('startup-timeout');

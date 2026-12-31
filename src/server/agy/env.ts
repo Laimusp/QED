@@ -1,6 +1,7 @@
 /** agy inherits the endpoint supplied by the launching environment on every OS. */
 import net from 'node:net';
 import { agentNetworkEnv, type AgentNetwork } from '../providers/agent-network.js';
+import { isLoopbackHost } from '../voice/proxy.js';
 
 export const AGY_NO_UPDATE_ENV = { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' } as const;
 
@@ -30,7 +31,7 @@ export function localProxy(url: string | null): { host: string; port: number } |
     return null;
   }
   const host = u.hostname.replace(/^\[|\]$/g, '');
-  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') return null;
+  if (!isLoopbackHost(host)) return null;
   const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
   return Number.isInteger(port) && port > 0 ? { host, port } : null;
 }

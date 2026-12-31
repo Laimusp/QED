@@ -1,9 +1,13 @@
+import { getEventListeners } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { randomUUID } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
 import { sampleLoginUrl } from '../../../test/helpers/urls.js';
@@ -11,6 +15,7 @@ import { CHAT_TEXT_MAX, type SessionInfo } from '../../shared/api.js';
 import { AGY_APP_DATA_DIR, agyMainData } from '../../shared/agypaths.js';
 import { awaitedWork, stopAsk, stopState } from '../../shared/schema.js';
 import { AgyChat, AgyConversation } from './chat.js';
+import { AgyClient } from './client.js';
 import { AgyHost, hostTokenHash, type AgyHostSpec, type AgyHostStartStatus } from './host.js';
 import { readJournal } from './journal.js';
 import { AgySession, AgyStartError, type AgyApp } from './session.js';
@@ -18,7 +23,8 @@ import { AGY_LS_TOKEN_ENV, SERVICE, agyLsToken, connectFrames, type AgyStep } fr
 import { AGY_QED_MCP_TIMEOUT_SEC, dropServerProfile, prepareServerProfile, pruneServerProfiles } from './profile.js';
 import { CascadeModels, cascadeSettings } from './cascade-config.js';
 import { rewindAgy } from './rewind.js';
-import { CascadeRoute, matchesNoProxy, resolveRouteProxy } from './cascade-route.js';
+import { CascadeRoute, isLongGenerationRoute, matchesNoProxy, resolveRouteProxy } from './cascade-route.js';
+import { testTlsCert } from '../remote/cert-testkit.js';
 import { approval, questionResponse, StepJournal } from './cascade-steps.js';
 import { supportsSharedServer } from './bin.js';
 
@@ -1789,4 +1795,991 @@ describe('agy server run', () => {
       wss.close();
     }
   }, 15_000);
+
+  it('T-431: isLongGenerationRoute classifies generation, streaming, image/predict and token-count endpoints while keeping metadata routes bounded', () => {
+    const longRoutes = [
+      '/v1internal:streamGenerateContent?alt=sse',
+      '/v1internal:streamGenerateContent',
+      '/v1internal:generateContent',
+      '/v1internal:generateContent/',
+      '/v1beta:streamGenerateContent?alt=sse',
+      '/v1beta:generateContent',
+      '/v1beta/models/gemini-2.5-flash-image:generateContent',
+      '/v1internal:generateImage',
+      '/v1internal:generateImages',
+      '/v1internal:generateChat',
+      '/v1internal:streamGenerateChat',
+      '/v1internal:bidiGenerateContent',
+      '/v1internal:noStreamGenerateContent',
+      '/v1internal:batchGenerateContent',
+      '/v1beta/models/gemini-2.5-pro:batchGenerateContent',
+      '/v1beta/models/imagen-3.0:predict',
+      '/v1internal:predictLongRunning',
+      '/v1internal:streamRawPredict',
+      '/v1internal:internalPredict',
+      '/v1internal:completeCode',
+      '/v1internal:countTokens',
+      '/v1internal:COUNTtokens/',
+      '/v1internal:computeTokens',
+      '/v1internal:embedContent',
+      '/v1internal/images/generations',
+      '/v1internal:customAction?foo=1&alt=sse',
+    ];
+    for (const r of longRoutes) {
+      expect(isLongGenerationRoute(r), r).toBe(true);
+    }
+
+    const shortRoutes = [
+      '/v1internal:loadCodeAssist',
+      '/v1internal:fetchAvailableModels',
+      '/v1internal:fetchUserInfo',
+      '/v1internal:listExperiments',
+      '/v1internal:retrieveUserQuotaSummary',
+      '/v1internal:retrieveUserQuota',
+      '/v1internal:fetchAdminControls',
+      '/v1internal:recordTelemetry',
+      '/v1internal:onboardUser',
+      '/v1internal:getOperation',
+      '/',
+    ];
+    for (const r of shortRoutes) {
+      expect(isLongGenerationRoute(r), r).toBe(false);
+    }
+  });
+
+  it.each(['http', 'https'] as const)(
+    'T-431: direct %s CascadeRoute allows generation header/TTFB delays past connectTimeoutMs on fresh and keep-alive sockets',
+    async (proto) => {
+      const tlsCreds = proto === 'https' ? testTlsCert(['localhost']) : null;
+      let connCount = 0;
+      let holdClosed = false;
+      let holdStarted!: () => void;
+      const holdReady = new Promise<void>((r) => {
+        holdStarted = r;
+      });
+      const timers: NodeJS.Timeout[] = [];
+      const handler: http.RequestListener = (req, res) => {
+        const url = req.url ?? '';
+        req.resume();
+        req.on('end', () => {
+          if (url.includes(':fetchAvailableModels')) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ models: ['m1'] }));
+            return;
+          }
+          if (url.includes(':fetchUserInfo')) {
+            // Delayed metadata response should still be cut by timeoutMs -> 504
+            const t = setTimeout(() => {
+              if (!res.writableEnded && !res.destroyed) res.writeHead(200).end('{"late":true}');
+            }, 600);
+            timers.push(t);
+            return;
+          }
+          if (url.includes('hold=1')) {
+            res.on('close', () => {
+              if (!res.writableFinished) holdClosed = true;
+            });
+            holdStarted();
+            const t = setTimeout(() => {
+              if (!res.writableEnded && !res.destroyed) res.writeHead(200).end('late');
+            }, 10_000);
+            timers.push(t);
+            return;
+          }
+          if (url.includes(':streamGenerateContent')) {
+            // Delay headers/first byte well beyond connectTimeoutMs (120ms), then pause again mid-stream
+            const t1 = setTimeout(() => {
+              if (res.destroyed) return;
+              res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+              res.write('data: {"chunk":1}\n\n');
+              const t2 = setTimeout(() => {
+                if (res.destroyed) return;
+                res.end('data: {"chunk":2}\n\n');
+              }, 220);
+              timers.push(t2);
+            }, 280);
+            timers.push(t1);
+            return;
+          }
+          // Non-streaming long routes (generateContent, generateImage, predict, countTokens, custom alt=sse)
+          const t = setTimeout(() => {
+            if (res.destroyed) return;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, url }));
+          }, 260);
+          timers.push(t);
+        });
+      };
+
+      const upstream = proto === 'https'
+        ? https.createServer({ cert: tlsCreds!.cert, key: tlsCreds!.key }, handler)
+        : http.createServer(handler);
+      upstream.on(proto === 'https' ? 'secureConnection' : 'connection', () => {
+        connCount++;
+      });
+      const upstreamPort = await listen(upstream);
+      const upstreamHost = proto === 'https' ? 'localhost' : '127.0.0.1';
+      const makeRoute = () =>
+        new CascadeRoute(
+          { CLOUD_CODE_URL: `${proto}://${upstreamHost}:${upstreamPort}` },
+          'bridge-tok',
+          async () => '',
+          false,
+          () => true,
+          {
+            connectTimeoutMs: 120,
+            timeoutMs: 120,
+            ...(tlsCreds
+              ? {
+                  tlsOptions: { ca: tlsCreds.cert },
+                  // Dial 127.0.0.1 directly to avoid IPv6 ::1 Happy Eyeballs delay (250ms > 120ms),
+                  // while keeping `localhost` in CLOUD_CODE_URL for SNI and certificate verification.
+                  dial: (opts) => net.connect({ ...opts, host: '127.0.0.1' }),
+                }
+              : {}),
+          },
+        );
+      const route = makeRoute();
+      const route2 = makeRoute();
+      const genBody = JSON.stringify({ request: { labels: { cascade_id: 'c-t431' }, contents: [] }, model: 'm' });
+      try {
+        const base = await route.listen();
+
+        // 1) Fresh socket -> streamGenerateContent survives header delay (280ms) + mid-stream pause (220ms) > connectTimeoutMs (120ms)
+        const rStreamFresh = await fetch(`${base}/v1internal:streamGenerateContent?alt=sse`, {
+          method: 'POST',
+          body: genBody,
+        });
+        expect(rStreamFresh.status).toBe(200);
+        expect(await rStreamFresh.text()).toBe('data: {"chunk":1}\n\ndata: {"chunk":2}\n\n');
+        expect(connCount).toBe(1);
+
+        // 2) Keep-alive reused socket -> streamGenerateContent again on the same socket
+        const rStreamReuse = await fetch(`${base}/v1internal:streamGenerateContent?alt=sse`, {
+          method: 'POST',
+          body: genBody,
+        });
+        expect(rStreamReuse.status).toBe(200);
+        expect(await rStreamReuse.text()).toBe('data: {"chunk":1}\n\ndata: {"chunk":2}\n\n');
+        expect(connCount).toBe(1);
+
+        // 3) Keep-alive reused socket -> generateContent on the same socket
+        const rGenReuse = await fetch(`${base}/v1internal:generateContent`, {
+          method: 'POST',
+          body: genBody,
+        });
+        expect(rGenReuse.status).toBe(200);
+        expect(await rGenReuse.json()).toEqual({ ok: true, url: '/v1internal:generateContent' });
+        expect(connCount).toBe(1);
+
+        // 4) Second fresh pool: generateContent on fresh socket -> generateContent on keep-alive -> streamGenerateContent on keep-alive
+        const base2 = await route2.listen();
+        const rGenFresh = await fetch(`${base2}/v1internal:generateContent`, {
+          method: 'POST',
+          body: genBody,
+        });
+        expect(rGenFresh.status).toBe(200);
+        expect(await rGenFresh.json()).toEqual({ ok: true, url: '/v1internal:generateContent' });
+        expect(connCount).toBe(2);
+
+        const rGenReuse2 = await fetch(`${base2}/v1internal:generateContent`, {
+          method: 'POST',
+          body: genBody,
+        });
+        expect(rGenReuse2.status).toBe(200);
+        expect(connCount).toBe(2);
+
+        const rStreamReuse2 = await fetch(`${base2}/v1internal:streamGenerateContent?alt=sse`, {
+          method: 'POST',
+          body: genBody,
+        });
+        expect(rStreamReuse2.status).toBe(200);
+        expect(await rStreamReuse2.text()).toBe('data: {"chunk":1}\n\ndata: {"chunk":2}\n\n');
+        expect(connCount).toBe(2);
+
+        // 5) Other long generation/image/predict/token-count/SSE routes bypass the 15s metadata timeout too
+        for (const extraPath of [
+          '/v1internal:generateImage',
+          '/v1beta/models/imagen-3:predict',
+          '/v1internal:countTokens',
+          '/v1internal:customFeed?alt=sse',
+        ]) {
+          const rExtra = await fetch(`${base}${extraPath}`, { method: 'POST', body: '{}' });
+          expect(rExtra.status, extraPath).toBe(200);
+          expect(await rExtra.json()).toEqual({ ok: true, url: extraPath });
+        }
+        expect(connCount).toBe(2);
+
+        // 6) Short metadata request (timeoutMs=120ms) finishes fast; reusing its keep-alive socket for a slow generation
+        //    must NOT be torn down when the earlier request's timeout window would have elapsed
+        const rMeta = await fetch(`${base}/v1internal:fetchAvailableModels`, { method: 'POST', body: '{}' });
+        expect(rMeta.status).toBe(200);
+        const rGenAfterMeta = await fetch(`${base}/v1internal:generateContent`, { method: 'POST', body: genBody });
+        expect(rGenAfterMeta.status).toBe(200);
+        expect(connCount).toBe(2);
+
+        // 7) Short metadata route that stalls past timeoutMs still fails with 504
+        const rMetaTimeout = await fetch(`${base}/v1internal:fetchUserInfo`, { method: 'POST', body: '{}' });
+        expect(rMetaTimeout.status).toBe(504);
+
+        // 8) Client abort during long generation header wait cancels the upstream request deterministically
+        const ac = new AbortController();
+        const holdPromise = fetch(`${base}/v1internal:streamGenerateContent?alt=sse&hold=1`, {
+          method: 'POST',
+          body: genBody,
+          signal: ac.signal,
+        });
+        await holdReady;
+        ac.abort();
+        await expect(holdPromise).rejects.toThrow();
+        await check(() => expect(holdClosed).toBe(true));
+      } finally {
+        for (const t of timers) clearTimeout(t);
+        route.close();
+        route2.close();
+        upstream.closeAllConnections();
+        upstream.close();
+      }
+    },
+    20_000,
+  );
+
+  it('T-431: direct HTTPS CascadeRoute by IP accepts matching IP SAN and rejects localhost-only certificate', async () => {
+    const ipCert = testTlsCert(['127.0.0.1']);
+    const localhostCert = testTlsCert(['localhost']);
+    const ipServer = https.createServer({ cert: ipCert.cert, key: ipCert.key }, (_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
+    });
+    const hostServer = https.createServer({ cert: localhostCert.cert, key: localhostCert.key }, (_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
+    });
+    const ipPort = await listen(ipServer);
+    const hostPort = await listen(hostServer);
+    const goodRoute = new CascadeRoute(
+      { CLOUD_CODE_URL: `https://127.0.0.1:${ipPort}` },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+      { tlsOptions: { ca: ipCert.cert } },
+    );
+    const badRoute = new CascadeRoute(
+      { CLOUD_CODE_URL: `https://127.0.0.1:${hostPort}` },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+      { tlsOptions: { ca: localhostCert.cert } },
+    );
+    try {
+      const goodBase = await goodRoute.listen();
+      const rGood = await fetch(`${goodBase}/v1internal:fetchAvailableModels`, { method: 'POST', body: '{}' });
+      expect(rGood.status).toBe(200);
+
+      const badBase = await badRoute.listen();
+      const rBad = await fetch(`${badBase}/v1internal:fetchAvailableModels`, { method: 'POST', body: '{}' });
+      expect(rBad.status).toBe(502);
+    } finally {
+      goodRoute.close();
+      badRoute.close();
+      ipServer.closeAllConnections();
+      ipServer.close();
+      hostServer.closeAllConnections();
+      hostServer.close();
+    }
+  });
+
+  it('T-431: early upstream response (HTTP 413) destroys unfinished outgoing request in handle and forwardTerminal without leaking sockets', async () => {
+    const earlyUpstreamSockets = new Set<net.Socket>();
+    const upstream = http.createServer((req, res) => {
+      if (req.url?.includes('early413')) {
+        earlyUpstreamSockets.add(req.socket);
+        req.socket.once('close', () => earlyUpstreamSockets.delete(req.socket));
+        // Reply immediately with 413 keep-alive while the client upload is still open
+        req.once('data', () => {
+          res.writeHead(413, { 'Content-Type': 'text/plain', Connection: 'keep-alive' });
+          res.end('too large');
+        });
+        return;
+      }
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
+      });
+    });
+    const earlyDaemonSockets = new Set<net.Socket>();
+    const daemon = http.createServer((req, res) => {
+      if (req.url === `/${SERVICE}/EarlyUpload`) {
+        earlyDaemonSockets.add(req.socket);
+        req.socket.once('close', () => earlyDaemonSockets.delete(req.socket));
+        req.once('data', () => {
+          res.writeHead(413, { 'Content-Type': 'text/plain', Connection: 'keep-alive' });
+          res.end('daemon 413');
+        });
+        return;
+      }
+      req.resume();
+      req.on('end', () => res.writeHead(200).end('daemon ok'));
+    });
+
+    const upstreamPort = await listen(upstream);
+    const daemonPort = await listen(daemon);
+    const route = new CascadeRoute(
+      { CLOUD_CODE_URL: `http://127.0.0.1:${upstreamPort}` },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+    );
+    const pendingClientReqs: http.ClientRequest[] = [];
+    const sendUnfinished = (port: number, reqPath: string, headers: http.OutgoingHttpHeaders = {}) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          { hostname: '127.0.0.1', port, path: reqPath, method: 'POST', headers: { 'transfer-encoding': 'chunked', ...headers } },
+          (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (c) => (body += c));
+            res.on('end', () => {
+              // Keep the client upload intentionally unfinished (no req.end()/req.destroy() yet)
+              // so the assertion proves CascadeRoute itself destroys the unfinished outgoing request.
+              resolve({ status: res.statusCode ?? 0, body });
+            });
+          },
+        );
+        pendingClientReqs.push(req);
+        req.on('error', () => undefined);
+        req.write('first-chunk-without-end');
+      });
+
+    try {
+      const base = await route.listen();
+      const routeUrl = new URL(base);
+      const routePort = Number(routeUrl.port);
+      route.terminal(daemonPort, 'term-tok', async () => {});
+
+      // 1) handle() path: early 413 closes the unfinished upstream socket even while client request stays open
+      const r1 = await sendUnfinished(routePort, `${routeUrl.pathname}/v1internal:uploadEarly413?early413=1`);
+      expect(r1).toEqual({ status: 413, body: 'too large' });
+      await check(() => expect(earlyUpstreamSockets.size).toBe(0));
+      const rFollow = await fetch(`${base}/v1internal:fetchAvailableModels`, { method: 'POST', body: '{}' });
+      expect(rFollow.status).toBe(200);
+      expect(await rFollow.json()).toEqual({ ok: true });
+
+      // 2) forwardTerminal() path: early 413 closes the unfinished daemon socket and subsequent terminal RPCs succeed
+      const r2 = await sendUnfinished(routePort, `/${SERVICE}/EarlyUpload`, {
+        'x-codeium-csrf-token': 'term-tok',
+        'content-type': 'application/proto',
+      });
+      expect(r2).toEqual({ status: 413, body: 'daemon 413' });
+      await check(() => expect(earlyDaemonSockets.size).toBe(0));
+      const rTermFollow = await fetch(`http://127.0.0.1:${routePort}/${SERVICE}/Heartbeat`, {
+        method: 'POST',
+        headers: { 'x-codeium-csrf-token': 'term-tok', 'content-type': 'application/proto' },
+        body: 'ping',
+      });
+      expect(rTermFollow.status).toBe(200);
+      expect(await rTermFollow.text()).toBe('daemon ok');
+
+      // 3) Large 1 MiB body on a keep-alive client socket: after early 413, draining the paused incoming
+      //    request body lets a second request succeed promptly on the exact same client keep-alive socket.
+      const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+      const postOnAgent = (reqPath: string, payload: Buffer, headers: http.OutgoingHttpHeaders = {}) =>
+        new Promise<{ status: number; body: string; socket: net.Socket | null }>((resolve, reject) => {
+          const req = http.request(
+            {
+              hostname: '127.0.0.1',
+              port: routePort,
+              path: reqPath,
+              method: 'POST',
+              agent: keepAliveAgent,
+              headers: { 'content-length': String(payload.length), ...headers },
+            },
+            (res) => {
+              let body = '';
+              res.setEncoding('utf8');
+              res.on('data', (c) => (body += c));
+              res.on('end', () => resolve({ status: res.statusCode ?? 0, body, socket: req.socket }));
+            },
+          );
+          req.on('error', reject);
+          req.end(payload);
+        });
+      const bigBody = Buffer.alloc(1024 * 1024, 0x61);
+      try {
+        const ka1 = await postOnAgent(`${routeUrl.pathname}/v1internal:uploadEarly413?early413=1`, bigBody);
+        expect(ka1.status).toBe(413);
+        expect(ka1.body).toBe('too large');
+        await check(() => expect(earlyUpstreamSockets.size).toBe(0));
+        const ka2 = await postOnAgent(`${routeUrl.pathname}/v1internal:fetchAvailableModels`, Buffer.from('{}'));
+        expect(ka2.status).toBe(200);
+        expect(JSON.parse(ka2.body)).toEqual({ ok: true });
+        expect(ka2.socket).toBe(ka1.socket);
+
+        const termKa1 = await postOnAgent(`/${SERVICE}/EarlyUpload`, bigBody, {
+          'x-codeium-csrf-token': 'term-tok',
+          'content-type': 'application/proto',
+        });
+        expect(termKa1.status).toBe(413);
+        await check(() => expect(earlyDaemonSockets.size).toBe(0));
+        const termKa2 = await postOnAgent(`/${SERVICE}/Heartbeat`, Buffer.from('ping'), {
+          'x-codeium-csrf-token': 'term-tok',
+          'content-type': 'application/proto',
+        });
+        expect(termKa2.status).toBe(200);
+        expect(termKa2.body).toBe('daemon ok');
+        expect(termKa2.socket).toBe(termKa1.socket);
+      } finally {
+        keepAliveAgent.destroy();
+      }
+    } finally {
+      for (const req of pendingClientReqs) req.destroy();
+      route.close();
+      upstream.closeAllConnections();
+      upstream.close();
+      daemon.closeAllConnections();
+      daemon.close();
+    }
+  });
+
+  it('T-431: client disconnect mid-gzip in forwardTerminal aborts readBody and cleans up closing listeners', async () => {
+    const received: Buffer[] = [];
+    const daemon = http.createServer(async (req, res) => {
+      received.push(await read(req));
+      res.writeHead(200).end('ok');
+    });
+    const daemonPort = await listen(daemon);
+    const route = new CascadeRoute(
+      { CLOUD_CODE_URL: 'http://127.0.0.1:9999', USERPROFILE: 'real-home' },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+    );
+    let beforeSendCalled!: () => void;
+    const beforeSendHit = new Promise<void>((r) => {
+      beforeSendCalled = r;
+    });
+    try {
+      const base = await route.listen();
+      const routePort = Number(new URL(base).port);
+      route.terminal(daemonPort, 'gzip-tok', async () => {
+        beforeSendCalled();
+      });
+
+      const fullGzip = gzipSync(Buffer.from('native-proto-message-body-for-gzip-abort-test'));
+      const truncated = fullGzip.subarray(0, 10);
+      const rawSock = await new Promise<net.Socket>((resolve, reject) => {
+        const s = net.connect({ host: '127.0.0.1', port: routePort }, () => resolve(s));
+        s.once('error', reject);
+      });
+      rawSock.on('error', () => undefined);
+      rawSock.write(
+        `POST /${SERVICE}/SendUserCascadeMessage HTTP/1.1\r\n` +
+          `Host: 127.0.0.1:${routePort}\r\n` +
+          `x-codeium-csrf-token: gzip-tok\r\n` +
+          `content-type: application/proto\r\n` +
+          `content-encoding: gzip\r\n` +
+          `transfer-encoding: chunked\r\n\r\n` +
+          `${truncated.length.toString(16)}\r\n`,
+      );
+      rawSock.write(truncated);
+      rawSock.write('\r\n');
+      await beforeSendHit;
+      // Abruptly disconnect mid-gzip without finishing the stream
+      rawSock.destroy();
+
+      const closingSignal = (route as unknown as { closing: AbortController }).closing.signal;
+      await check(() => expect(getEventListeners(closingSignal, 'abort')).toHaveLength(0));
+      expect(received).toHaveLength(0);
+
+      // Subsequent valid gzip SendUserCascadeMessage still works cleanly
+      const rOk = await fetch(`http://127.0.0.1:${routePort}/${SERVICE}/SendUserCascadeMessage`, {
+        method: 'POST',
+        headers: {
+          'x-codeium-csrf-token': 'gzip-tok',
+          'content-type': 'application/proto',
+          'content-encoding': 'gzip',
+        },
+        body: fullGzip,
+      });
+      expect(rOk.status).toBe(200);
+      expect(received).toHaveLength(1);
+      expect(received[0].toString()).toContain('native-proto-message-body-for-gzip-abort-test');
+      expect(getEventListeners(closingSignal, 'abort')).toHaveLength(0);
+    } finally {
+      route.close();
+      daemon.closeAllConnections();
+      daemon.close();
+    }
+  });
+
+  it('T-431: resolveRouteProxy bypasses proxy for IPv4-mapped loopback URLs and keeps proxy for external IPv4-mapped URLs, and invalid timeouts fall back to default', () => {
+    const env = { HTTP_PROXY: 'socks5://127.0.0.1:1080', HTTPS_PROXY: 'socks5://127.0.0.1:1080' };
+    // Node.js URL normalizes `http://[::ffff:127.0.0.1]:9999` hostname to `[::ffff:7f00:1]`
+    expect(resolveRouteProxy(new URL('http://[::ffff:127.0.0.1]:9999'), env)).toBeNull();
+    expect(resolveRouteProxy(new URL('https://[::ffff:127.0.0.2]:443'), env)).toBeNull();
+    expect(resolveRouteProxy(new URL('https://[::ffff:192.0.2.1]:443'), env)).toMatchObject({
+      kind: 'socks5',
+      host: '127.0.0.1',
+      port: 1080,
+    });
+
+    for (const bad of [0, -100, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648, Number.MAX_SAFE_INTEGER]) {
+      const route = new CascadeRoute(
+        { CLOUD_CODE_URL: 'http://127.0.0.1:9999' },
+        'bridge-tok',
+        async () => '',
+        false,
+        () => true,
+        { connectTimeoutMs: bad, timeoutMs: bad },
+      );
+      try {
+        const internal = route as unknown as { connectTimeoutMs: number; timeoutMs: number };
+        expect(internal.connectTimeoutMs).toBeGreaterThan(0);
+        expect(internal.connectTimeoutMs).toBeLessThanOrEqual(2_147_483_647);
+        expect(internal.timeoutMs).toBeGreaterThan(0);
+        expect(internal.timeoutMs).toBeLessThanOrEqual(2_147_483_647);
+      } finally {
+        route.close();
+      }
+    }
+    const maxRoute = new CascadeRoute(
+      { CLOUD_CODE_URL: 'http://127.0.0.1:9999' },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+      { connectTimeoutMs: 2_147_483_647, timeoutMs: 2_147_483_647 },
+    );
+    try {
+      const internal = maxRoute as unknown as { connectTimeoutMs: number; timeoutMs: number };
+      expect(internal.connectTimeoutMs).toBe(2_147_483_647);
+      expect(internal.timeoutMs).toBe(2_147_483_647);
+    } finally {
+      maxRoute.close();
+    }
+  });
+
+  it('T-431: immediate socket destroy/ECONNRESET right after connect fails cleanly without hang or uncaughtException, and OS ETIMEDOUT returns 504', async () => {
+    const uncaught: Error[] = [];
+    const onUncaught = (err: Error) => {
+      uncaught.push(err);
+    };
+    process.on('uncaughtException', onUncaught);
+
+    const makeConnectThenDestroyRoute = (proto: 'http' | 'https', destroyErr?: Error) =>
+      new CascadeRoute(
+        { CLOUD_CODE_URL: `${proto}://127.0.0.1:9999` },
+        'bridge-tok',
+        async () => '',
+        false,
+        () => true,
+        {
+          connectTimeoutMs: 5_000,
+          timeoutMs: 5_000,
+          dial: () => {
+            const s = new net.Socket();
+            queueMicrotask(() => {
+              s.emit('connect');
+              if (destroyErr) s.destroy(destroyErr);
+              else s.destroy();
+            });
+            return s;
+          },
+        },
+      );
+
+    const etimedoutRoute = new CascadeRoute(
+      { CLOUD_CODE_URL: 'http://127.0.0.1:9999' },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+      {
+        connectTimeoutMs: 5_000,
+        timeoutMs: 5_000,
+        dial: () => {
+          const s = new net.Socket();
+          queueMicrotask(() => {
+            s.destroy(Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }));
+          });
+          return s;
+        },
+      },
+    );
+
+    const routes = [
+      makeConnectThenDestroyRoute('http'),
+      makeConnectThenDestroyRoute('http', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })),
+      makeConnectThenDestroyRoute('https'),
+      makeConnectThenDestroyRoute('https', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })),
+      etimedoutRoute,
+    ];
+    try {
+      for (const route of routes.slice(0, 4)) {
+        const base = await route.listen();
+        const t0 = Date.now();
+        const r = await fetch(`${base}/v1internal:generateContent`, {
+          method: 'POST',
+          body: JSON.stringify({ request: { labels: { cascade_id: 'c-race' }, contents: [] }, model: 'm' }),
+        });
+        expect(r.status).toBe(502);
+        expect(Date.now() - t0).toBeLessThan(2_000);
+      }
+
+      const timeoutBase = await etimedoutRoute.listen();
+      const t0 = Date.now();
+      const rTimeout = await fetch(`${timeoutBase}/v1internal:generateContent`, {
+        method: 'POST',
+        body: JSON.stringify({ request: { labels: { cascade_id: 'c-etimedout' }, contents: [] }, model: 'm' }),
+      });
+      expect(rTimeout.status).toBe(504);
+      expect(Date.now() - t0).toBeLessThan(2_000);
+
+      await new Promise((r) => setTimeout(r, 40));
+      expect(uncaught).toEqual([]);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+      for (const route of routes) route.close();
+    }
+  });
+
+  it('T-431: immediate ECONNRESET right after TLS secureConnect in CascadeRoute fails with 502 without hang or uncaughtException', async () => {
+    const ipCert = testTlsCert(['127.0.0.1']);
+    const upstream = https.createServer({ cert: ipCert.cert, key: ipCert.key }, (_req, res) => {
+      res.writeHead(200).end('ok');
+    });
+    const upstreamPort = await listen(upstream);
+    const route = new CascadeRoute(
+      { CLOUD_CODE_URL: `https://127.0.0.1:${upstreamPort}` },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+      { connectTimeoutMs: 5_000, timeoutMs: 5_000, tlsOptions: { ca: ipCert.cert } },
+    );
+
+    const uncaught: Error[] = [];
+    const onUncaught = (err: Error) => uncaught.push(err);
+    process.on('uncaughtException', onUncaught);
+
+    const origEmit = tls.TLSSocket.prototype.emit;
+    let armed = true;
+    tls.TLSSocket.prototype.emit = function (this: tls.TLSSocket, event: string | symbol, ...args: unknown[]) {
+      const res = origEmit.call(this, event, ...args);
+      if (armed && event === 'secureConnect') {
+        this.destroy(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }));
+      }
+      return res;
+    };
+
+    try {
+      const base = await route.listen();
+      const t0 = Date.now();
+      const r = await fetch(`${base}/v1internal:generateContent`, {
+        method: 'POST',
+        body: JSON.stringify({ request: { labels: { cascade_id: 'c-tls-race' }, contents: [] }, model: 'm' }),
+      });
+      expect(r.status).toBe(502);
+      expect(Date.now() - t0).toBeLessThan(2_000);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(uncaught).toEqual([]);
+    } finally {
+      armed = false;
+      tls.TLSSocket.prototype.emit = origEmit;
+      process.off('uncaughtException', onUncaught);
+      route.close();
+      upstream.closeAllConnections();
+      upstream.close();
+    }
+  });
+
+  it('T-431: HTTP CONNECT proxy status 504 returns 504 while CONNECT 502 returns 502', async () => {
+    const startConnectResponder = async (statusLine: string) => {
+      const s = net.createServer((sock) => {
+        sock.once('data', () => {
+          sock.end(`HTTP/1.1 ${statusLine}\r\nContent-Length: 0\r\n\r\n`);
+        });
+        sock.on('error', () => undefined);
+      });
+      await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+      return { server: s, port: (s.address() as net.AddressInfo).port };
+    };
+    const p504 = await startConnectResponder('504 Gateway Timeout');
+    const p502 = await startConnectResponder('502 Bad Gateway');
+    const r504 = new CascadeRoute(
+      { CLOUD_CODE_URL: 'https://remote.cloud.invalid:443', HTTPS_PROXY: `http://127.0.0.1:${p504.port}` },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+      { connectTimeoutMs: 5_000, timeoutMs: 5_000 },
+    );
+    const r502 = new CascadeRoute(
+      { CLOUD_CODE_URL: 'https://remote.cloud.invalid:443', HTTPS_PROXY: `http://127.0.0.1:${p502.port}` },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+      { connectTimeoutMs: 5_000, timeoutMs: 5_000 },
+    );
+    try {
+      const b504 = await r504.listen();
+      const res504 = await fetch(`${b504}/v1internal:generateContent`, {
+        method: 'POST',
+        body: JSON.stringify({ request: { labels: { cascade_id: 'c-504' }, contents: [] }, model: 'm' }),
+      });
+      expect(res504.status).toBe(504);
+
+      const b502 = await r502.listen();
+      const res502 = await fetch(`${b502}/v1internal:generateContent`, {
+        method: 'POST',
+        body: JSON.stringify({ request: { labels: { cascade_id: 'c-502' }, contents: [] }, model: 'm' }),
+      });
+      expect(res502.status).toBe(502);
+    } finally {
+      r504.close();
+      r502.close();
+      p504.server.close();
+      p502.server.close();
+    }
+  });
+
+  it('T-431: client disconnect during pending context() or beforeSend() cleans up immediately without breaking shared startup waits', async () => {
+    const upstreamBodies: string[] = [];
+    const upstream = http.createServer(async (req, res) => {
+      upstreamBodies.push((await read(req)).toString());
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
+    });
+    const daemonBodies: string[] = [];
+    const daemon = http.createServer(async (req, res) => {
+      daemonBodies.push((await read(req)).toString());
+      res.writeHead(200).end('term-ok');
+    });
+    const upstreamPort = await listen(upstream);
+    const daemonPort = await listen(daemon);
+
+    let resolveCtx!: (v: string) => void;
+    let onCtxEnter!: () => void;
+    const ctxEntered = new Promise<void>((r) => {
+      onCtxEnter = r;
+    });
+    const sharedContext = new Promise<string>((r) => {
+      resolveCtx = r;
+    });
+
+    let resolveBefore!: () => void;
+    let onBeforeEnter!: () => void;
+    const beforeEntered = new Promise<void>((r) => {
+      onBeforeEnter = r;
+    });
+    const sharedBeforeSend = new Promise<void>((r) => {
+      resolveBefore = r;
+    });
+
+    const route = new CascadeRoute(
+      { CLOUD_CODE_URL: `http://127.0.0.1:${upstreamPort}`, USERPROFILE: 'real-home' },
+      'bridge-tok',
+      async () => {
+        onCtxEnter();
+        return sharedContext;
+      },
+      false,
+      () => true,
+    );
+    const closingSignal = (route as unknown as { closing: AbortController }).closing.signal;
+    const genBody = JSON.stringify({
+      request: { labels: { cascade_id: 'c-abort', last_step_index: 0 }, contents: [] },
+      model: 'm',
+      requestType: 'agent',
+    });
+
+    try {
+      const base = await route.listen();
+      const routePort = Number(new URL(base).port);
+      route.terminal(daemonPort, 'tok-wait', async () => {
+        onBeforeEnter();
+        return sharedBeforeSend;
+      });
+
+      // 1) Client aborts while context() is still pending -> handler exits & removes closing listener immediately
+      const ac1 = new AbortController();
+      const p1 = fetch(`${base}/v1internal:generateContent`, { method: 'POST', body: genBody, signal: ac1.signal });
+      const p1Check = expect(p1).rejects.toThrow();
+      await ctxEntered;
+      ac1.abort();
+      await p1Check;
+      await check(() => expect(getEventListeners(closingSignal, 'abort')).toHaveLength(0));
+
+      // Resolving the shared context promise later delivers cleanly for a second request
+      const p2 = fetch(`${base}/v1internal:generateContent`, { method: 'POST', body: genBody });
+      resolveCtx('shared-extra-rules');
+      const r2 = await p2;
+      expect(r2.status).toBe(200);
+      expect(upstreamBodies).toHaveLength(1);
+      expect(upstreamBodies[0]).toContain('shared-extra-rules');
+      expect(getEventListeners(closingSignal, 'abort')).toHaveLength(0);
+
+      // 2) Client aborts while beforeSend() is still pending -> forwardTerminal exits & removes closing listener immediately
+      const ac3 = new AbortController();
+      const p3 = fetch(`http://127.0.0.1:${routePort}/${SERVICE}/SendUserCascadeMessage`, {
+        method: 'POST',
+        headers: { 'x-codeium-csrf-token': 'tok-wait', 'content-type': 'application/proto' },
+        body: 'first-aborted',
+        signal: ac3.signal,
+      });
+      const p3Check = expect(p3).rejects.toThrow();
+      await beforeEntered;
+      ac3.abort();
+      await p3Check;
+      await check(() => expect(getEventListeners(closingSignal, 'abort')).toHaveLength(0));
+
+      // Resolving the shared beforeSend promise later lets a subsequent terminal send succeed
+      const p4 = fetch(`http://127.0.0.1:${routePort}/${SERVICE}/SendUserCascadeMessage`, {
+        method: 'POST',
+        headers: { 'x-codeium-csrf-token': 'tok-wait', 'content-type': 'application/proto' },
+        body: 'second-live',
+      });
+      resolveBefore();
+      const r4 = await p4;
+      expect(r4.status).toBe(200);
+      expect(daemonBodies).toHaveLength(1);
+      expect(daemonBodies[0]).toContain('second-live');
+      expect(getEventListeners(closingSignal, 'abort')).toHaveLength(0);
+    } finally {
+      resolveCtx('');
+      resolveBefore();
+      route.close();
+      upstream.closeAllConnections();
+      upstream.close();
+      daemon.closeAllConnections();
+      daemon.close();
+    }
+  });
+
+  it('T-431: AgyClient.connect timeout during stalled WebSocket handshake never triggers uncaughtException', async () => {
+    const serverSockets = new Set<net.Socket>();
+    const blackhole = net.createServer((s) => {
+      serverSockets.add(s);
+      s.resume();
+      s.on('close', () => serverSockets.delete(s));
+      s.on('error', () => undefined);
+    });
+    await new Promise<void>((r) => blackhole.listen(0, '127.0.0.1', r));
+    const port = (blackhole.address() as net.AddressInfo).port;
+    const uncaught: Error[] = [];
+    const onUncaught = (err: Error) => {
+      uncaught.push(err);
+    };
+    process.on('uncaughtException', onUncaught);
+    try {
+      for (let i = 0; i < 3; i++) {
+        await expect(AgyClient.connect(`ws://127.0.0.1:${port}`, 'tok', 60)).rejects.toThrow(/держатель Antigravity/);
+      }
+      await new Promise((r) => setTimeout(r, 100));
+      expect(uncaught).toEqual([]);
+      await check(() => expect(serverSockets.size).toBe(0));
+    } finally {
+      process.off('uncaughtException', onUncaught);
+      for (const s of serverSockets) s.destroy();
+      blackhole.close();
+    }
+  });
+
+  it('T-431: stalled direct TCP connect, stalled direct TLS handshake and stalled SOCKS5 still fail with 504 on connectTimeoutMs', async () => {
+    const genBody = JSON.stringify({ request: { labels: { cascade_id: 'c-stall' }, contents: [] }, model: 'm' });
+
+    // 1) Stalled direct TCP connect (socket never emits `connect`) -> 504 on connectTimeoutMs + socket destroyed
+    const dialedSockets: net.Socket[] = [];
+    const stalledTcpRoute = new CascadeRoute(
+      { CLOUD_CODE_URL: 'http://127.0.0.1:9999' },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+      {
+        connectTimeoutMs: 150,
+        timeoutMs: 5_000,
+        dial: () => {
+          const s = new net.Socket();
+          dialedSockets.push(s);
+          return s;
+        },
+      },
+    );
+
+    // 2) Stalled direct TLS handshake (server accepts TCP but never answers TLS ClientHello) -> 504 on connectTimeoutMs
+    const tlsStallSockets = new Set<net.Socket>();
+    const tlsStallServer = net.createServer((s) => {
+      tlsStallSockets.add(s);
+      s.resume();
+      s.on('close', () => tlsStallSockets.delete(s));
+      s.on('error', () => undefined);
+    });
+    await new Promise<void>((r) => tlsStallServer.listen(0, '127.0.0.1', r));
+    const tlsStallPort = (tlsStallServer.address() as net.AddressInfo).port;
+    const stalledTlsRoute = new CascadeRoute(
+      { CLOUD_CODE_URL: `https://127.0.0.1:${tlsStallPort}` },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+      { connectTimeoutMs: 150, timeoutMs: 5_000 },
+    );
+
+    // 3) Stalled SOCKS5 proxy on streamGenerateContent -> 504 on connectTimeoutMs
+    const socksStallSockets = new Set<net.Socket>();
+    const socksStallServer = net.createServer((s) => {
+      socksStallSockets.add(s);
+      s.resume();
+      s.on('close', () => socksStallSockets.delete(s));
+      s.on('error', () => undefined);
+    });
+    await new Promise<void>((r) => socksStallServer.listen(0, '127.0.0.1', r));
+    const socksStallPort = (socksStallServer.address() as net.AddressInfo).port;
+    const stalledSocksRoute = new CascadeRoute(
+      { CLOUD_CODE_URL: 'https://remote.cloud.invalid:443', HTTPS_PROXY: `socks5://127.0.0.1:${socksStallPort}` },
+      'bridge-tok',
+      async () => '',
+      false,
+      () => true,
+      { connectTimeoutMs: 150, timeoutMs: 5_000 },
+    );
+
+    try {
+      const tcpBase = await stalledTcpRoute.listen();
+      const tTcp = Date.now();
+      const rTcpStream = await fetch(`${tcpBase}/v1internal:streamGenerateContent?alt=sse`, { method: 'POST', body: genBody });
+      expect(rTcpStream.status).toBe(504);
+      expect(Date.now() - tTcp).toBeLessThan(3_000);
+      const rTcpGen = await fetch(`${tcpBase}/v1internal:generateContent`, { method: 'POST', body: genBody });
+      expect(rTcpGen.status).toBe(504);
+      expect(dialedSockets.length).toBeGreaterThanOrEqual(2);
+      expect(dialedSockets.every((s) => s.destroyed)).toBe(true);
+
+      const tlsBase = await stalledTlsRoute.listen();
+      const tTls = Date.now();
+      const rTls = await fetch(`${tlsBase}/v1internal:streamGenerateContent?alt=sse`, { method: 'POST', body: genBody });
+      expect(rTls.status).toBe(504);
+      expect(Date.now() - tTls).toBeLessThan(3_000);
+      await check(() => expect(tlsStallSockets.size).toBe(0));
+
+      const socksBase = await stalledSocksRoute.listen();
+      const tSocks = Date.now();
+      const rSocks = await fetch(`${socksBase}/v1internal:streamGenerateContent?alt=sse`, { method: 'POST', body: genBody });
+      expect(rSocks.status).toBe(504);
+      expect(Date.now() - tSocks).toBeLessThan(3_000);
+      await check(() => expect(socksStallSockets.size).toBe(0));
+    } finally {
+      stalledTcpRoute.close();
+      stalledTlsRoute.close();
+      stalledSocksRoute.close();
+      for (const s of dialedSockets) s.destroy();
+      for (const s of tlsStallSockets) s.destroy();
+      for (const s of socksStallSockets) s.destroy();
+      tlsStallServer.close();
+      socksStallServer.close();
+    }
+  }, 20_000);
 });

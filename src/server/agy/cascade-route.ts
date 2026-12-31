@@ -5,9 +5,8 @@
  */
 import fs from 'node:fs';
 import http from 'node:http';
-import https from 'node:https';
-import type net from 'node:net';
-import type { Duplex } from 'node:stream';
+import net from 'node:net';
+import type { Duplex, Readable } from 'node:stream';
 import type tls from 'node:tls';
 import { randomBytes } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
@@ -18,7 +17,7 @@ import { terminalEnvironment } from './cascade-config.js';
 import { SERVICE } from './ls.js';
 import { AGY_HTTP_TIMEOUT_MS, cloudCodeUrl } from '../helpers/agy.js';
 import { SseReader } from '../providers/bridge/sse.js';
-import { overTls, savedAgentNetwork } from '../providers/net.js';
+import { guardSocket, overTlsGuarded, savedAgentNetwork, type SocketGuard } from '../providers/net.js';
 import { PROXY_ENV_VARS } from '../voice/network.js';
 import { ProxyError, isLoopbackHost, openTunnel, parseProxy, type Proxy } from '../voice/proxy.js';
 import { isObj, str } from './items.js';
@@ -30,16 +29,46 @@ type ResolvedProxy = Proxy & { kind: ProxyKind };
 export interface CascadeRouteOptions {
   /** Override QED settings file (defaults to `settingsPath(env)` only when `env.QED_HOME` is set). */
   settingsFile?: string;
-  /** Total timeout budget for non-streaming Cloud Code requests (defaults to `AGY_HTTP_TIMEOUT_MS`). */
+  /** Total timeout budget for short metadata/control Cloud Code requests (defaults to `AGY_HTTP_TIMEOUT_MS`). */
   timeoutMs?: number;
-  /** Connect/tunnel timeout for streaming generation requests (defaults to `AGY_HTTP_TIMEOUT_MS`). */
+  /** TCP/proxy/TLS connect timeout applied strictly during new socket establishment (defaults to `AGY_HTTP_TIMEOUT_MS`). */
   connectTimeoutMs?: number;
   /** Extra TLS options for upstream HTTPS connections (e.g., ephemeral CA in tests). */
   tlsOptions?: Pick<tls.ConnectionOptions, 'ca' | 'rejectUnauthorized'>;
+  /** Custom TCP dialer for direct connections (defaults to `net.connect`; useful in tests for stalled TCP connects). */
+  dial?: (opts: net.TcpNetConnectOpts) => net.Socket;
 }
 
-interface TunnelConnectOptions extends http.ClientRequestArgs {
-  tunnelSignal?: AbortSignal;
+interface RouteConnectOptions extends http.ClientRequestArgs {
+  connectSignal?: AbortSignal;
+  connectTimeoutMs?: number;
+}
+
+const TIMEOUT_MESSAGE = 'Переходник Antigravity не дождался ответа вовремя';
+
+const LONG_RPC_RE =
+  /^(?:(?:bidi|noStream|batch)?generate|generations?$|stream|(?:raw|internal|batch)?predict|completeCode|countTokens|computeTokens|(?:batch)?embed)/i;
+
+/**
+ * Matches long-running Cloud Code / Gemini generation, streaming, image/prediction and large-payload
+ * token counting routes that must NOT be capped by the short 15s metadata response timeout.
+ * Connect/TLS/proxy establishment is still bounded by `connectTimeoutMs`.
+ */
+export function isLongGenerationRoute(route: string): boolean {
+  const qIdx = route.indexOf('?');
+  const pathname = (qIdx >= 0 ? route.slice(0, qIdx) : route).replace(/\/+$/, '');
+  const query = qIdx >= 0 ? route.slice(qIdx + 1) : '';
+  if (/(?:^|&)alt=sse(?:&|$)/i.test(query)) return true;
+  const segment = pathname.slice(pathname.lastIndexOf('/') + 1);
+  const colon = segment.lastIndexOf(':');
+  const method = colon >= 0 ? segment.slice(colon + 1) : segment;
+  return LONG_RPC_RE.test(method);
+}
+
+function timeoutError(): Error {
+  const err = new Error(TIMEOUT_MESSAGE);
+  err.name = 'TimeoutError';
+  return err;
 }
 
 function abortError(reason?: unknown): Error {
@@ -47,6 +76,36 @@ function abortError(reason?: unknown): Error {
   const err = new Error(typeof reason === 'string' && reason ? reason : 'запрос прерван');
   err.name = 'AbortError';
   return err;
+}
+
+const MAX_TIMER_MS = 2_147_483_647;
+
+function positiveTimeout(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= MAX_TIMER_MS ? value : fallback;
+}
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(abortError(signal.reason));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => undefined);
+      reject(abortError(signal.reason));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 function hasAnyProxyEnv(env: NodeJS.ProcessEnv): boolean {
@@ -124,14 +183,87 @@ export function resolveRouteProxy(
   return { ...parsed.proxy, kind: parsed.proxy.kind ?? 'http' };
 }
 
-/** Keep-alive HTTP agent that tunnels connections through `openTunnel` (HTTP/HTTPS/SOCKS4/SOCKS5) + `overTls`. */
-class TunnelAgent extends http.Agent {
+function openDirect(
+  host: string,
+  port: number,
+  signal?: AbortSignal,
+  dial: (opts: net.TcpNetConnectOpts) => net.Socket = net.connect,
+): Promise<{ sock: net.Socket; guard: SocketGuard }> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError(signal.reason));
+      return;
+    }
+    const sock = dial({ host, port, keepAlive: true, keepAliveInitialDelay: 1_000 });
+    sock.setNoDelay(true);
+    let settled = false;
+    const cleanup = () => {
+      sock.removeListener('connect', onConnect);
+      sock.removeListener('error', onError);
+      sock.removeListener('close', onClose);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onConnect = () => {
+      if (settled) return;
+      settled = true;
+      // Attach transit guard BEFORE removing connect listeners so there is never an unhandled
+      // error/close window between `connect` and handing the socket to TLS or http.Agent.
+      const guard = guardSocket(sock);
+      cleanup();
+      resolve({ sock, guard });
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      sock.on('error', () => undefined);
+      sock.destroy();
+      reject(signal?.aborted ? abortError(signal.reason) : err);
+    };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(signal?.aborted ? abortError(signal.reason) : new Error('соединение закрыто до установления'));
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      const err = abortError(signal?.reason);
+      cleanup();
+      sock.on('error', () => undefined);
+      sock.destroy();
+      reject(err);
+    };
+    sock.once('connect', onConnect);
+    sock.once('error', onError);
+    sock.once('close', onClose);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Keep-alive HTTP agent for both direct (`openDirect`) and proxied (`openTunnel`) upstreams,
+ * optionally wrapped with `overTls`. Applies `connectTimeoutMs` and `connectSignal` strictly
+ * to the TCP/proxy/TLS handshake and detaches both before the socket enters the keep-alive pool
+ * so slow generation headers/TTFB never trigger a false 504 timeout and reused sockets are never
+ * destroyed by an earlier request's connect timer.
+ */
+class RouteAgent extends http.Agent {
+  private destroyed = false;
+
   constructor(
-    private readonly proxy: ResolvedProxy,
+    private readonly proxy: ResolvedProxy | null,
     private readonly secure: boolean,
     private readonly tlsOptions?: Pick<tls.ConnectionOptions, 'ca' | 'rejectUnauthorized'>,
+    private readonly dial?: (opts: net.TcpNetConnectOpts) => net.Socket,
   ) {
     super({ keepAlive: true });
+  }
+
+  override destroy(): void {
+    this.destroyed = true;
+    super.destroy();
   }
 
   override createConnection(
@@ -139,31 +271,77 @@ class TunnelAgent extends http.Agent {
     cb?: (err: Error | null, stream: Duplex) => void,
   ): Duplex | null | undefined {
     const callback = (err: Error | null, sock?: net.Socket) => cb?.(err, sock as unknown as Duplex);
-    const opts = options as TunnelConnectOptions;
-    const reqSignal = opts.tunnelSignal;
+    const opts = options as RouteConnectOptions;
+    const reqSignal = opts.connectSignal;
+    if (this.destroyed) {
+      queueMicrotask(() => callback(abortError('Переходник Antigravity остановлен')));
+      return undefined;
+    }
     if (reqSignal?.aborted) {
       queueMicrotask(() => callback(abortError(reqSignal.reason)));
       return undefined;
     }
     const host = String(opts.host ?? opts.hostname ?? '').replace(/^\[|\]$/g, '');
     const port = Number(opts.port) || (this.secure ? 443 : 80);
-    // Handshake-only signal: detached before the socket enters the keep-alive pool so a later
+    // Handshake-only abort controller: detached before the socket enters the keep-alive pool so a
     // timeout/abort of the first request can never destroy a socket reused by another request.
     const connectAbort = new AbortController();
     const onAbort = () => connectAbort.abort(abortError(reqSignal?.reason));
     reqSignal?.addEventListener('abort', onAbort, { once: true });
-    const detach = () => reqSignal?.removeEventListener('abort', onAbort);
+    let timer: NodeJS.Timeout | undefined;
+    if (typeof opts.connectTimeoutMs === 'number' && Number.isFinite(opts.connectTimeoutMs) && opts.connectTimeoutMs > 0 && opts.connectTimeoutMs <= MAX_TIMER_MS) {
+      timer = setTimeout(() => connectAbort.abort(timeoutError()), opts.connectTimeoutMs);
+      timer.unref?.();
+    }
+    const detach = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      reqSignal?.removeEventListener('abort', onAbort);
+    };
 
-    openTunnel(this.proxy, host, port, connectAbort.signal)
-      .then((sock) => (this.secure ? overTls(sock, host, connectAbort.signal, this.tlsOptions) : sock))
+    const rawConnect: Promise<{ sock: net.Socket; guard: SocketGuard }> = this.proxy
+      ? openTunnel(this.proxy, host, port, connectAbort.signal).then((sock) => ({ sock, guard: guardSocket(sock) }))
+      : openDirect(host, port, connectAbort.signal, this.dial);
+
+    rawConnect
+      .then(({ sock, guard }) => {
+        const transitErr =
+          guard.error ?? (guard.closed || sock.destroyed ? new Error('соединение закрыто до установления') : null);
+        if (transitErr) {
+          sock.on('error', () => undefined);
+          guard.release();
+          sock.destroy();
+          throw transitErr;
+        }
+        if (!this.secure) return { sock, guard };
+        // Keep `guard` attached until `overTlsGuarded` synchronously subscribes on the TLS wrapper, then release it.
+        const tlsPromise = overTlsGuarded(sock, host, connectAbort.signal, this.tlsOptions);
+        guard.release();
+        return tlsPromise;
+      })
       .then(
-        (sock) => {
+        ({ sock, guard }) => {
           detach();
-          if (reqSignal?.aborted) {
+          const transitErr =
+            guard.error ?? (guard.closed || sock.destroyed ? new Error('соединение закрыто до установления') : null);
+          if (this.destroyed || connectAbort.signal.aborted || reqSignal?.aborted || transitErr) {
+            sock.on('error', () => undefined);
+            guard.release();
             sock.destroy();
-            callback(abortError(reqSignal.reason));
+            const reason = connectAbort.signal.aborted
+              ? connectAbort.signal.reason
+              : reqSignal?.aborted
+                ? reqSignal.reason
+                : this.destroyed
+                  ? 'Переходник Antigravity остановлен'
+                  : transitErr!;
+            callback(reason instanceof Error ? reason : abortError(reason));
             return;
           }
+          // Release transit guard synchronously right before handing the live socket to http.Agent.
+          guard.release();
           callback(null, sock);
         },
         (err: Error) => {
@@ -175,26 +353,65 @@ class TunnelAgent extends http.Agent {
   }
 }
 
-async function readBody(req: AsyncIterable<Buffer>): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > 128 * 1024 * 1024) throw new Error('Слишком большой запрос Antigravity');
-    chunks.push(chunk);
+async function readBody(req: http.IncomingMessage, signal: AbortSignal, gzip = false): Promise<Buffer> {
+  if (signal.aborted) throw abortError(signal.reason);
+  const gunzip = gzip ? createGunzip() : null;
+  const source: Readable = gunzip ? req.pipe(gunzip) : req;
+  const onAbort = () => {
+    if (gunzip) {
+      req.unpipe(gunzip);
+      gunzip.destroy(abortError(signal.reason));
+    } else {
+      req.destroy(abortError(signal.reason));
+    }
+  };
+  const onReqError = (err: Error) => gunzip?.destroy(err);
+  const onReqAborted = () => gunzip?.destroy(new Error('клиент отключился'));
+  signal.addEventListener('abort', onAbort, { once: true });
+  if (gunzip) {
+    req.on('error', onReqError);
+    req.on('aborted', onReqAborted);
   }
-  return Buffer.concat(chunks);
+  try {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of source) {
+      size += (chunk as Buffer).length;
+      if (size > 128 * 1024 * 1024) throw new Error('Слишком большой запрос Antigravity');
+      chunks.push(chunk as Buffer);
+    }
+    if (signal.aborted) throw abortError(signal.reason);
+    return Buffer.concat(chunks);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    if (gunzip) {
+      req.off('error', onReqError);
+      req.off('aborted', onReqAborted);
+      req.unpipe(gunzip);
+      if (!gunzip.destroyed) gunzip.destroy();
+    }
+  }
 }
 
-async function generation(req: http.IncomingMessage): Promise<{ body: Obj; raw: Buffer }> {
-  const raw = await readBody(req);
+async function generation(req: http.IncomingMessage, signal: AbortSignal): Promise<{ body: Obj; raw: Buffer }> {
+  const raw = await readBody(req, signal);
   const body = JSON.parse(raw.toString('utf8'));
   if (!isObj(body) || !isObj(body.request)) throw new Error('Неизвестный формат запроса Antigravity');
   return { body, raw };
 }
 
 function isTimeoutError(err: unknown): boolean {
-  return err instanceof Error && (err.name === 'TimeoutError' || /не дождался ответа|не получил настройки вовремя/i.test(err.message));
+  if (!(err instanceof Error)) return false;
+  const code = (err as NodeJS.ErrnoException).code;
+  if (
+    err.name === 'TimeoutError' ||
+    code === 'ETIMEDOUT' ||
+    /не дождался ответа|не получил настройки вовремя/i.test(err.message)
+  ) {
+    return true;
+  }
+  if ('cause' in err && err.cause && err.cause !== err) return isTimeoutError(err.cause);
+  return false;
 }
 
 export class CascadeRoute {
@@ -225,15 +442,11 @@ export class CascadeRoute {
     opts: CascadeRouteOptions = {},
   ) {
     this.upstream = new URL(cloudCodeUrl(env));
-    this.timeoutMs = opts.timeoutMs ?? AGY_HTTP_TIMEOUT_MS;
-    this.connectTimeoutMs = opts.connectTimeoutMs ?? AGY_HTTP_TIMEOUT_MS;
+    this.timeoutMs = positiveTimeout(opts.timeoutMs, AGY_HTTP_TIMEOUT_MS);
+    this.connectTimeoutMs = positiveTimeout(opts.connectTimeoutMs, AGY_HTTP_TIMEOUT_MS);
     const secure = this.upstream.protocol === 'https:';
     this.proxy = resolveRouteProxy(this.upstream, env, opts.settingsFile);
-    this.agent = this.proxy
-      ? new TunnelAgent(this.proxy, secure, opts.tlsOptions)
-      : secure
-        ? new https.Agent({ keepAlive: true, ...opts.tlsOptions })
-        : new http.Agent({ keepAlive: true });
+    this.agent = new RouteAgent(this.proxy, secure, opts.tlsOptions, opts.dial);
   }
 
   async listen(): Promise<string> {
@@ -283,20 +496,23 @@ export class CascadeRoute {
     else this.closing.signal.addEventListener('abort', onClosing, { once: true });
     res.on('close', onPrematureClose);
     req.on('aborted', onPrematureClose);
+    let reqTimer: NodeJS.Timeout | undefined;
+    let out: http.ClientRequest | undefined;
+    let cleanupPipe: (() => void) | undefined;
     try {
       let data: Buffer | undefined;
       const generate = /^\/v1(?:internal|beta)?:(streamGenerateContent|generateContent|countTokens)\/?(?:\?|$)/i.exec(route);
       const action = generate?.[1].toLowerCase();
-      const isStreamingGen = action === 'streamgeneratecontent' || action === 'generatecontent';
-      const reqSignal = isStreamingGen
-        ? abort.signal
-        : AbortSignal.any([abort.signal, AbortSignal.timeout(this.timeoutMs)]);
-      const connectSignal = isStreamingGen
-        ? AbortSignal.any([abort.signal, AbortSignal.timeout(this.connectTimeoutMs)])
-        : reqSignal;
+      const isLongGen = isLongGenerationRoute(route);
+      if (!isLongGen) {
+        reqTimer = setTimeout(() => abort.abort(timeoutError()), this.timeoutMs);
+        reqTimer.unref?.();
+      }
+      const reqSignal = abort.signal;
+      const connectTimeoutMs = isLongGen ? this.connectTimeoutMs : Math.min(this.connectTimeoutMs, this.timeoutMs);
 
       if (action && (action !== 'counttokens' || provider)) {
-        const { body, raw } = await generation(req);
+        const { body, raw } = await generation(req, reqSignal);
         data = raw;
         const inner = body.request as Obj;
         const labels = isObj(inner.labels) ? inner.labels : {};
@@ -308,7 +524,10 @@ export class CascadeRoute {
         }
         if (action !== 'counttokens' && body.requestType === 'agent') {
           const index = labels.last_step_index;
-          const extra = await this.context(id, typeof index === 'number' || (typeof index === 'string' && /^\d+$/.test(index)) ? Number(index) : -1);
+          const extra = await raceAbort(
+            this.context(id, typeof index === 'number' || (typeof index === 'string' && /^\d+$/.test(index)) ? Number(index) : -1),
+            reqSignal,
+          );
           if (extra) {
             const system = isObj(inner.systemInstruction) ? inner.systemInstruction : { role: 'user' };
             system.parts = [...(Array.isArray(system.parts) ? system.parts : []), { text: extra }];
@@ -337,9 +556,8 @@ export class CascadeRoute {
       const host = this.upstream.hostname.replace(/^\[|\]$/g, '');
       const port = Number(this.upstream.port) || (secure ? 443 : 80);
       const reqPath = this.upstream.pathname.replace(/\/$/, '') + route;
-      // When tunneling through `TunnelAgent`, the agent performs `openTunnel` + `overTls`, so use `http.request`.
-      const transport = this.proxy ? http : (secure ? https : http);
-      const reqOpts: TunnelConnectOptions = {
+      // `RouteAgent` performs `openDirect` or `openTunnel` plus `overTls` when `secure`, so always use `http.request`.
+      const reqOpts: RouteConnectOptions = {
         hostname: host,
         port,
         path: reqPath,
@@ -347,30 +565,48 @@ export class CascadeRoute {
         headers,
         signal: reqSignal,
         agent: this.agent,
-        ...(this.proxy ? { tunnelSignal: connectSignal } : {}),
+        connectSignal: reqSignal,
+        connectTimeoutMs,
       };
       const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
-        const out = transport.request(reqOpts, (incoming) => {
-          if (isStreamingGen) out.setTimeout(0);
-          resolve(incoming);
+        const reqOut = http.request(reqOpts, resolve);
+        out = reqOut;
+        const onReqError = (err: Error) => reqOut.destroy(err);
+        const detachPipe = () => {
+          req.off('error', onReqError);
+          reqOut.off('finish', detachPipe);
+          reqOut.off('close', detachPipe);
+          if (!data) req.unpipe(reqOut);
+        };
+        cleanupPipe = detachPipe;
+        reqOut.once('finish', detachPipe);
+        reqOut.once('close', detachPipe);
+        reqOut.on('error', (err) => {
+          detachPipe();
+          reject(err);
         });
-        out.on('error', reject);
-        if (isStreamingGen && !this.proxy) {
-          out.setTimeout(this.connectTimeoutMs, () => {
-            const err = new Error('Переходник Antigravity не дождался ответа вовремя');
-            err.name = 'TimeoutError';
-            out.destroy(err);
-          });
-        }
-        if (data) out.end(data);
+        if (data) reqOut.end(data);
         else {
-          req.on('error', (err) => out.destroy(err));
-          req.pipe(out);
+          req.on('error', onReqError);
+          req.pipe(reqOut);
         }
       });
       res.writeHead(response.statusCode ?? 502, response.headers);
       await pipeline(response, res, { signal: reqSignal });
     } finally {
+      cleanupPipe?.();
+      // If upstream responded early (e.g. HTTP 413) before the request body finished uploading,
+      // destroy the unfinished ClientRequest so the underlying socket cannot leak or desync keep-alive,
+      // and drain the paused incoming body so a subsequent request on the client's keep-alive socket does not hang.
+      if (out && !out.writableFinished && !out.destroyed) {
+        out.on('error', () => undefined);
+        out.destroy();
+      }
+      if (!req.readableEnded && !req.destroyed) {
+        req.on('error', () => undefined);
+        req.resume();
+      }
+      if (reqTimer !== undefined) clearTimeout(reqTimer);
       this.closing.signal.removeEventListener('abort', onClosing);
       res.off('close', onPrematureClose);
       req.off('aborted', onPrematureClose);
@@ -387,25 +623,27 @@ export class CascadeRoute {
     else this.closing.signal.addEventListener('abort', onClosing, { once: true });
     res.on('close', onPrematureClose);
     req.on('aborted', onPrematureClose);
+    let out: http.ClientRequest | undefined;
+    let cleanupPipe: (() => void) | undefined;
     try {
       const headers = { ...req.headers, host: '127.0.0.1:' + port };
       let data: Buffer | undefined;
       if (req.url === `/${SERVICE}/SendUserCascadeMessage`) {
-        await this.daemon?.beforeSend();
+        if (this.daemon) await raceAbort(this.daemon.beforeSend(), abort.signal);
         if (res.destroyed || abort.signal.aborted) return;
         const encoding = headers['content-encoding'];
         if (headers['content-type'] !== 'application/proto' || (encoding && encoding !== 'gzip' && encoding !== 'identity')) {
           res.writeHead(415).end();
           return;
         }
-        const raw = await readBody(encoding === 'gzip' ? req.pipe(createGunzip()) : req);
+        const raw = await readBody(req, abort.signal, encoding === 'gzip');
         data = Buffer.concat([raw, terminalEnvironment(this.env)]);
         delete headers['content-encoding'];
         delete headers['transfer-encoding'];
         headers['content-length'] = String(data.length);
       }
       const upstream = await new Promise<http.IncomingMessage>((resolve, reject) => {
-        const out = http.request({
+        const reqOut = http.request({
           hostname: '127.0.0.1',
           port,
           path: req.url,
@@ -414,16 +652,39 @@ export class CascadeRoute {
           agent: false,
           signal: abort.signal,
         }, resolve);
-        out.on('error', reject);
-        if (data) out.end(data);
+        out = reqOut;
+        const onReqError = (err: Error) => reqOut.destroy(err);
+        const detachPipe = () => {
+          req.off('error', onReqError);
+          reqOut.off('finish', detachPipe);
+          reqOut.off('close', detachPipe);
+          if (!data) req.unpipe(reqOut);
+        };
+        cleanupPipe = detachPipe;
+        reqOut.once('finish', detachPipe);
+        reqOut.once('close', detachPipe);
+        reqOut.on('error', (err) => {
+          detachPipe();
+          reject(err);
+        });
+        if (data) reqOut.end(data);
         else {
-          req.on('error', (err) => out.destroy(err));
-          req.pipe(out);
+          req.on('error', onReqError);
+          req.pipe(reqOut);
         }
       });
       res.writeHead(upstream.statusCode ?? 502, upstream.headers);
       await pipeline(upstream, res, { signal: abort.signal });
     } finally {
+      cleanupPipe?.();
+      if (out && !out.writableFinished && !out.destroyed) {
+        out.on('error', () => undefined);
+        out.destroy();
+      }
+      if (!req.readableEnded && !req.destroyed) {
+        req.on('error', () => undefined);
+        req.resume();
+      }
       this.closing.signal.removeEventListener('abort', onClosing);
       res.off('close', onPrematureClose);
       req.off('aborted', onPrematureClose);

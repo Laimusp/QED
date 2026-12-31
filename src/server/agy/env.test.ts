@@ -13,6 +13,12 @@ describe('Antigravity without machine-specific defaults', () => {
     const url = sampleLoginUrl('http://localhost:8022', 'user', 'secret');
     expect(cloudCodeUrl({ CLOUD_CODE_URL: ' ' + url }, 'linux')).toBe(url);
     expect(localProxy(url)).toEqual({ host: 'localhost', port: 8022 });
+    expect(localProxy('http://127.0.0.2:9999')).toEqual({ host: '127.0.0.2', port: 9999 });
+    expect(localProxy('http://localhost.:9999')).toEqual({ host: 'localhost.', port: 9999 });
+    expect(localProxy('http://[::1]:9999')).toEqual({ host: '::1', port: 9999 });
+    expect(localProxy('http://[::ffff:127.0.0.1]:9999')).toEqual({ host: '::ffff:7f00:1', port: 9999 });
+    expect(localProxy('https://[::ffff:192.0.2.1]:443')).toBeNull();
+    expect(localProxy('https://cloudcode-pa.googleapis.com')).toBeNull();
     expect(geoDownText(url)).not.toContain('secret');
     expect(agyFailure('UNSUPPORTED_LOCATION').text).not.toMatch(/гео-прокси/);
   });
