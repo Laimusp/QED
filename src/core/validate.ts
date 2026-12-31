@@ -36,6 +36,7 @@ import {
   listRecordsForTask,
   mainCheckoutOf,
   parseRecordFile,
+  parseRecordText,
   readRecord,
   readTask,
   recordExists,
@@ -88,6 +89,8 @@ export interface ValidateContext {
   /** lookup overrides (tests, in-memory validation) */
   getTask?: (id: string) => Task | null;
   recordExists?: (id: string) => boolean;
+  /** invoked when `--run` relied on historical `SPEC.md` commit fallback (prevents writing a fresh stamp) */
+  onHistoricalFallback?: () => void;
   /** the records the unrevised check looks at (`unrevisedRecords`); default — this folder's and the main checkout's */
   records?: readonly DecisionRecord[];
   /** the files the record's task changed (`taskChanges`); null — take the record's key files; default — from git */
@@ -163,7 +166,7 @@ export function validateRecord(rec: DecisionRecord, ctx: ValidateContext): strin
       if (sources.size < 2)
         v.push(`все доказательства из одного источника — для класса ${rec.class} нужен второй: другой вид (test:, code:, doc:) или code: из другого файла`);
     }
-    if (ctx.run) v.push(...runEvidence(parsed, ctx.root));
+    if (ctx.run) v.push(...runEvidence(parsed, ctx.root, { record: rec, getTask, onHistoricalFallback: ctx.onHistoricalFallback }));
   }
 
   // ---- class 1/2 ------------------------------------------------------------------
@@ -442,9 +445,220 @@ export function docContainsQuote(content: string, quote: string): boolean {
   return bare.length > 0 && bare !== needle && hay.includes(bare);
 }
 
+const FENCE_RE = /^\s*(`{3,}|~{3,})/;
+const SPEC_LINK_RE = /\]\((docs\/spec\/[a-z0-9-]+\.md)(?:#[^)\s]*)?\)/g;
+
+function safeRealpath(p: string): string | null {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return null;
+  }
+}
+
+function isInsideDir(dirReal: string, candidateReal: string): boolean {
+  const rel = path.relative(dirReal, candidateReal);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/** True when `abs` refers to the repository root's `SPEC.md` (case-insensitive on Windows). */
+export function isRootSpecPath(root: string, abs: string, platform: NodeJS.Platform = process.platform): boolean {
+  const rel = path.relative(path.resolve(root), path.resolve(abs)).replace(/\\/g, '/');
+  return platform === 'win32' ? rel.toLowerCase() === 'spec.md' : rel === 'SPEC.md';
+}
+
+/** Unique strict `docs/spec/<kebab>.md` markdown links (with optional `#anchor`) outside fenced code blocks. */
+function extractSplitSpecLinks(content: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  let fence: string | null = null;
+  for (const line of content.split(/\r?\n/)) {
+    const f = FENCE_RE.exec(line);
+    if (f) {
+      if (fence === null) fence = f[1];
+      else if (f[1][0] === fence[0] && f[1].length >= fence.length) fence = null;
+      continue;
+    }
+    if (fence !== null) continue;
+    for (const [, target] of line.matchAll(SPEC_LINK_RE)) {
+      if (seen.has(target)) continue;
+      seen.add(target);
+      out.push(target);
+    }
+  }
+  return out;
+}
+
+/** Linked `docs/spec/<kebab>.md` files when `abs` is the repository's split `SPEC.md` index (with realpath containment). */
+function splitSpecDocPaths(root: string, abs: string, content: string): string[] {
+  if (!isRootSpecPath(root, abs)) return [];
+  const rootReal = safeRealpath(root);
+  if (!rootReal) return [];
+  const specDirReal = safeRealpath(path.join(rootReal, 'docs', 'spec'));
+  if (!specDirReal || !isInsideDir(rootReal, specDirReal)) return [];
+  const out: string[] = [];
+  for (const target of extractSplitSpecLinks(content)) {
+    const partAbs = insideRoot(root, target);
+    if (!partAbs) continue;
+    try {
+      if (!fs.statSync(partAbs).isFile()) continue;
+    } catch {
+      continue;
+    }
+    const partReal = safeRealpath(partAbs);
+    if (!partReal || !isInsideDir(rootReal, partReal) || !isInsideDir(specDirReal, partReal)) continue;
+    out.push(partAbs);
+  }
+  return out;
+}
+
+/** True when `root/SPEC.md` currently exists as a split index pointing to at least one real `docs/spec/<kebab>.md`. */
+function hasActiveSplitSpec(root: string): boolean {
+  const rootReal = safeRealpath(root);
+  if (!rootReal) return false;
+  const specAbs = path.join(path.resolve(root), 'SPEC.md');
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(specAbs);
+  } catch {
+    return false;
+  }
+  if (!st.isFile() || st.size > STATE_HASH_MAX_BYTES) return false;
+  const specReal = safeRealpath(specAbs);
+  if (!specReal || !isInsideDir(rootReal, specReal)) return false;
+  try {
+    const content = fs.readFileSync(specAbs, 'utf8');
+    return splitSpecDocPaths(root, specAbs, content).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Resolves a path relative to `root` into a git-root-relative path at `topLevel(root)` (safe for nested `--repo`). */
+function gitRelPath(root: string, relToRoot: string): { top: string; rel: string } | null {
+  const top = topLevel(root);
+  if (!top) return null;
+  const topReal = safeRealpath(top) ?? path.resolve(top);
+  const rootReal = safeRealpath(root) ?? path.resolve(root);
+  const abs = path.resolve(rootReal, relToRoot);
+  const rel = path.relative(topReal, abs).replace(/\\/g, '/');
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  return { top: topReal, rel };
+}
+
+function gitShowAt(root: string, sha: string, relToRoot: string): string | null {
+  const g = gitRelPath(root, relToRoot);
+  if (!g) return null;
+  const r = git(['show', `${sha}:${g.rel}`], g.top);
+  return r.code === 0 ? r.stdout : null;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function closingCommitSubjectMatches(subject: string, taskId: string, recordId: string): boolean {
+  const re = new RegExp(`^${escapeRegExp(taskId)}: .*(?:^|\\s)\\[${escapeRegExp(recordId)}\\](?:\\s|$)`);
+  return re.test(subject);
+}
+
+function recordContainsSpecCodeHead(root: string, body: string, line: number): boolean {
+  const ev = findSection(parseSections(body), SECTION.evidence);
+  if (!ev) return false;
+  for (const raw of nonEmptyLines(ev.content)) {
+    const parsed = parseEvidence(raw);
+    if (!parsed || parsed.type !== 'code' || parsed.extra !== 'HEAD' || parsed.n !== line) continue;
+    const abs = insideRoot(root, parsed.subject.replace(/\\/g, '/'));
+    if (abs && isRootSpecPath(root, abs)) return true;
+  }
+  return false;
+}
+
+export interface RunEvidenceOptions {
+  /** Decision record being validated; enables legacy pre-split `code: SPEC.md:<line>@HEAD` fallback for accepted closed (`done`) tasks. */
+  record?: Pick<DecisionRecord, 'id' | 'task' | 'status' | 'path'>;
+  /** Task lookup override (defaults to reading from `root`). */
+  getTask?: (id: string) => Task | null;
+  /** Invoked when a legacy pre-split `code: SPEC.md:<line>@HEAD` line passed via historical commit fallback. */
+  onHistoricalFallback?: () => void;
+}
+
+interface PreSplitSpecSnapshot {
+  recordBody: string;
+  specText: string;
+}
+
+/**
+ * Unique pre-split closing commit snapshot for an accepted, clean committed decision record of a closed (`done`) task
+ * in a repo whose current `SPEC.md` is an active split index linking `docs/spec/*.md`.
+ * Returns null if the closing commit is missing, ambiguous (> 1 matching commits), or if `SPEC.md` was already split in that commit.
+ */
+function historicalPreSplitSpec(
+  root: string,
+  rec?: Pick<DecisionRecord, 'id' | 'task' | 'status' | 'path'>,
+  getTask?: (id: string) => Task | null,
+): PreSplitSpecSnapshot | null {
+  if (!rec || rec.status !== 'accepted' || !rec.path || !isRepo(root)) return null;
+  const task = safeTask(getTask ?? defaultGetTask(root), rec.task);
+  if (!task || task.status !== 'done') return null;
+  if (!hasActiveSplitSpec(root)) return null;
+
+  const abs = insideRoot(root, rec.path);
+  if (!abs) return null;
+  const relToRoot = path.relative(path.resolve(root), abs).replace(/\\/g, '/');
+  const g = gitRelPath(root, relToRoot);
+  if (!g) return null;
+  const st = git(['status', '--porcelain', '--untracked-files=all', '--', g.rel], g.top);
+  if (st.code !== 0 || st.stdout.trim() !== '') return null;
+
+  const log = git(['log', '--no-merges', '--fixed-strings', `--grep=[${rec.id}]`, '--format=%H\t%s'], g.top);
+  if (log.code !== 0) return null;
+
+  const matches: PreSplitSpecSnapshot[] = [];
+  for (const row of log.stdout.split(/\r?\n/)) {
+    if (!row.trim()) continue;
+    const tab = row.indexOf('\t');
+    if (tab < 0) continue;
+    const sha = row.slice(0, tab).trim();
+    const subject = row.slice(tab + 1).trim();
+    if (!/^[0-9a-f]{7,64}$/i.test(sha)) continue;
+    if (!closingCommitSubjectMatches(subject, rec.task, rec.id)) continue;
+
+    const recShow = git(['show', `${sha}:${g.rel}`], g.top);
+    if (recShow.code !== 0) continue;
+    let committedRec: DecisionRecord;
+    try {
+      committedRec = parseRecordText(recShow.stdout, rec.path);
+    } catch {
+      continue;
+    }
+    if (committedRec.id !== rec.id || committedRec.task !== rec.task || committedRec.status !== 'accepted') continue;
+
+    const histSpec = gitShowAt(root, sha, 'SPEC.md');
+    if (histSpec === null) continue;
+    // Only pre-split records qualify: if SPEC.md in the closing commit already linked docs/spec/*.md, refuse fallback.
+    if (extractSplitSpecLinks(histSpec).length > 0) continue;
+
+    matches.push({ recordBody: committedRec.body, specText: histSpec });
+    if (matches.length > 1) return null; // ambiguous closing commits
+  }
+
+  return matches.length === 1 ? matches[0] : null;
+}
+
 /** Re-checks evidence against the repo at `root` (SPEC §«Запись решения» «validate --run»). */
-export function runEvidence(items: Evidence[], root: string): string[] {
+export function runEvidence(items: Evidence[], root: string, opts?: RunEvidenceOptions): string[] {
   const v: string[] = [];
+  let histChecked = false;
+  let histSnapshot: PreSplitSpecSnapshot | null = null;
+  const getHistSnapshot = (): PreSplitSpecSnapshot | null => {
+    if (!histChecked) {
+      histChecked = true;
+      histSnapshot = historicalPreSplitSpec(root, opts?.record, opts?.getTask);
+    }
+    return histSnapshot;
+  };
+
   for (const e of items) {
     if (e.type === 'test') {
       const r = spawnSync(e.subject, { shell: true, cwd: root, windowsHide: true, timeout: RUN_TIMEOUT_MS, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -457,11 +671,26 @@ export function runEvidence(items: Evidence[], root: string): string[] {
       const line = e.n ?? 0;
       if (e.extra === 'HEAD') {
         const abs = insideRoot(root, rel);
-        if (!abs) v.push(`code: ${rel} — вне папки проекта, нужен путь внутри неё`);
-        else if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) v.push(`code: файла ${rel} нет — проверь путь`);
-        else {
-          const n = countLines(fs.readFileSync(abs, 'utf8'));
-          if (line < 1 || line > n) v.push(`code: ${rel}:${line} — в файле ${plural(n, 'строка', 'строки', 'строк')}, проверь номер строки`);
+        if (!abs) {
+          v.push(`code: ${rel} — вне папки проекта, нужен путь внутри неё`);
+        } else {
+          let err: string | null = null;
+          if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+            err = `code: файла ${rel} нет — проверь путь`;
+          } else {
+            const n = countLines(fs.readFileSync(abs, 'utf8'));
+            if (line < 1 || line > n) err = `code: ${rel}:${line} — в файле ${plural(n, 'строка', 'строки', 'строк')}, проверь номер строки`;
+          }
+          if (err) {
+            const snap = isRootSpecPath(root, abs) ? getHistSnapshot() : null;
+            const histOk =
+              snap !== null &&
+              recordContainsSpecCodeHead(root, snap.recordBody, line) &&
+              line >= 1 &&
+              line <= countLines(snap.specText);
+            if (histOk) opts?.onHistoricalFallback?.();
+            else v.push(err);
+          }
         }
       } else {
         const r = git(['show', `${e.extra}:${rel}`], root);
@@ -474,6 +703,7 @@ export function runEvidence(items: Evidence[], root: string): string[] {
     } else if (e.type === 'doc') {
       if (/^[a-z][a-z0-9+.-]*:\/\//i.test(e.subject)) continue; // URL: not checked
       const abs = path.isAbsolute(e.subject) ? e.subject : path.resolve(root, e.subject);
+      const quote = (e.extra ?? '').trim();
       let stat: fs.Stats | null = null;
       try {
         stat = fs.statSync(abs);
@@ -490,9 +720,17 @@ export function runEvidence(items: Evidence[], root: string): string[] {
           v.push(`doc: файл ${e.subject} не читается — проверь путь`);
           continue;
         }
-        const quote = (e.extra ?? '').trim();
         if (!docContainsQuote(content, quote)) {
-          v.push(`doc: цитата «${shorten(quote, 60)}» не найдена в файле ${e.subject} — впиши точную цитату из файла`);
+          const inParts =
+            stat.size <= STATE_HASH_MAX_BYTES &&
+            splitSpecDocPaths(root, abs, content).some((partAbs) => {
+              try {
+                return docContainsQuote(fs.readFileSync(partAbs, 'utf8'), quote);
+              } catch {
+                return false;
+              }
+            });
+          if (!inParts) v.push(`doc: цитата «${shorten(quote, 60)}» не найдена в файле ${e.subject} — впиши точную цитату из файла`);
         }
       }
     }
@@ -708,6 +946,20 @@ export function evidenceStateHash(rec: DecisionRecord, root: string): string {
       } else if (parsed.type === 'doc' && !/^[a-z][a-z0-9+.-]*:\/\//i.test(parsed.subject)) {
         const abs = path.isAbsolute(parsed.subject) ? parsed.subject : path.resolve(root, parsed.subject);
         feedFileHash(h, `doc:${parsed.subject}`, abs);
+        if (isRootSpecPath(root, abs)) {
+          try {
+            const st = fs.statSync(abs);
+            if (st.isFile() && st.size <= STATE_HASH_MAX_BYTES) {
+              const content = fs.readFileSync(abs, 'utf8');
+              for (const partAbs of splitSpecDocPaths(root, abs, content)) {
+                const partRel = path.relative(path.resolve(root), partAbs).replace(/\\/g, '/');
+                feedFileHash(h, `doc-part:${partRel}`, partAbs);
+              }
+            }
+          } catch {
+            /* ignore unreadable doc */
+          }
+        }
       }
     }
   }
@@ -779,14 +1031,22 @@ export function validateTargets(root: string, target: string, run = false): Vali
   const pinCache = run ? new Map<string, string | null>() : undefined;
   return resolveTargets(root, target).map((rec) => {
     let r = rec;
-    const violations = validateRecord(r, { root, run });
+    let usedHistorical = false;
+    const violations = validateRecord(r, {
+      root,
+      run,
+      onHistoricalFallback: () => {
+        usedHistorical = true;
+      },
+    });
     if (run) {
       if (violations.length === 0) {
         if (canPinRecord(root, r)) {
           const pinned = pinCodeBody(r.body, root, pinCache);
           if (pinned.pinned > 0) r = writePinnedBody(root, r, pinned.body);
         }
-        writeValidationStamp(root, r);
+        if (usedHistorical) clearValidationStamp(root, r.id);
+        else writeValidationStamp(root, r);
       } else {
         clearValidationStamp(root, r.id);
       }

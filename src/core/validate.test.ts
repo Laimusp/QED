@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commit, headHash } from '../shared/git.js';
@@ -11,6 +12,7 @@ import {
   flattenViolations,
   flattenWarnings,
   hasFreshValidation,
+  isRootSpecPath,
   pinCodeBody,
   recordWarnings,
   resolveTargets,
@@ -419,6 +421,256 @@ describe('--run', () => {
     // Editing the record text invalidates the stamp
     fs.writeFileSync(p, fs.readFileSync(p, 'utf8') + '\n', 'utf8');
     expect(hasFreshValidation(root, parseRecordFile(p), now + 1000)).toBe(false);
+  });
+
+  it('T-425: resolves live doc: SPEC.md via docs/spec/*.md links and restricts historical fallback to pre-split code: SPEC.md:<line>@HEAD', () => {
+    const root = makeRepo();
+    addTask(root, 'Кэш ответов API');
+    writeTask(root, { ...readTask(root, 'T-001'), status: 'done' });
+    // Commit 1: monolithic SPEC.md (10 lines, not split yet) + another file + closed task record
+    const bigSpec = Array.from({ length: 10 }, (_, i) => (i === 7 ? 'Старое правило в строке 8' : `Строка ${i + 1}`)).join('\n') + '\n';
+    writeFile(root, 'SPEC.md', bigSpec);
+    writeFile(root, 'src/other.ts', Array.from({ length: 10 }, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n');
+    writeFile(root, 'CHANGELOG.md', 'Секретная строка из журнала изменений\n');
+    const recPath = putRecord(root, {
+      id: 'D-2026-10-21-T001',
+      task: 'T-001',
+      status: 'accepted',
+      evidence: ['code: SPEC.md:9@HEAD', 'doc: SPEC.md — Старое правило в строке 8'],
+    });
+    commit(root, 'T-001: Кэш ответов API [D-2026-10-21-T001]');
+
+    // Commit 2: split SPEC.md into short index + docs/spec/sessions.md (with #anchor), plus traversal link attempt
+    writeFile(
+      root,
+      'SPEC.md',
+      '# Индекс\n\n- [docs/spec/sessions.md](docs/spec/sessions.md#чаты) — сессии\n- [bad](docs/spec/../../CHANGELOG.md)\n',
+    );
+    writeFile(root, 'docs/spec/sessions.md', '# Сессии\n\n## Сессии\nСтарое правило в строке 8\nПеренесённая фраза\n');
+    commit(root, 'split SPEC.md');
+
+    // Direct runEvidence resolves strict docs/spec/*.md links (including #anchor), rejects invented quotes and traversal links
+    const ev = (s: string) => parseEvidence(s)!;
+    expect(runEvidence([ev('doc: SPEC.md — Перенесённая фраза')], root)).toEqual([]);
+    expect(runEvidence([ev('doc: SPEC.md — выдуманная фраза')], root)).toEqual([
+      'doc: цитата «выдуманная фраза» не найдена в файле SPEC.md — впиши точную цитату из файла',
+    ]);
+    expect(runEvidence([ev('doc: SPEC.md — Секретная строка из журнала изменений')], root)).toEqual([
+      'doc: цитата «Секретная строка из журнала изменений» не найдена в файле SPEC.md — впиши точную цитату из файла',
+    ]);
+
+    // Case-insensitive root SPEC.md matching on Windows, case-sensitive on POSIX
+    expect(isRootSpecPath(root, path.join(root, 'spec.md'), 'win32')).toBe(true);
+    expect(isRootSpecPath(root, path.join(root, 'spec.md'), 'linux')).toBe(false);
+    if (process.platform === 'win32') {
+      expect(runEvidence([ev('doc: spec.md — Перенесённая фраза')], root)).toEqual([]);
+    }
+
+    // Closed task pre-split accepted record passes repeated validate --run (live doc via docs/spec + historical code: SPEC.md:9@HEAD),
+    // and MUST NOT write a fresh validation stamp
+    expect(validateTargets(root, 'D-2026-10-21-T001', true)[0].violations).toEqual([]);
+    expect(hasFreshValidation(root, parseRecordFile(recPath))).toBe(false);
+    expect(validateTargets(root, 'D-2026-10-21-T001', true)[0].violations).toEqual([]);
+    expect(hasFreshValidation(root, parseRecordFile(recPath))).toBe(false);
+
+    // NO historical fallback for doc: SPEC.md — deleting a quote from live docs/spec/*.md strictly fails!
+    addTask(root, 'Вторая закрытая задача');
+    writeTask(root, { ...readTask(root, 'T-002'), status: 'done' });
+    putRecord(root, {
+      id: 'D-2026-10-22-T002',
+      task: 'T-002',
+      status: 'accepted',
+      evidence: ['doc: SPEC.md — Перенесённая фраза'],
+    });
+    commit(root, 'T-002: Вторая закрытая задача [D-2026-10-22-T002]');
+    writeFile(root, 'docs/spec/sessions.md', '# Сессии\n\n## Сессии\nСтарое правило в строке 8\nСовсем другой текст\n');
+    commit(root, 'rewrite sessions.md');
+    expect(validateTargets(root, 'D-2026-10-22-T002', true)[0].violations).toEqual([
+      'doc: цитата «Перенесённая фраза» не найдена в файле SPEC.md — впиши точную цитату из файла',
+    ]);
+
+    // Post-split record MUST NOT get historical fallback for code: SPEC.md:<line>@HEAD (SPEC.md already had docs/spec/ links at closing commit)
+    addTask(root, 'После разделения');
+    writeTask(root, { ...readTask(root, 'T-003'), status: 'done' });
+    writeFile(
+      root,
+      'SPEC.md',
+      Array.from({ length: 10 }, (_, i) => (i === 2 ? '- [docs/spec/sessions.md](docs/spec/sessions.md)' : `Строка ${i + 1}`)).join('\n') + '\n',
+    );
+    putRecord(root, {
+      id: 'D-2026-10-23-T003',
+      task: 'T-003',
+      status: 'accepted',
+      evidence: ['code: SPEC.md:9@HEAD'],
+    });
+    commit(root, 'T-003: После разделения [D-2026-10-23-T003]');
+    writeFile(root, 'SPEC.md', '# Короткий индекс\n\n- [docs/spec/sessions.md](docs/spec/sessions.md)\n');
+    commit(root, 'shrink post-split SPEC.md');
+    expect(validateTargets(root, 'D-2026-10-23-T003', true)[0].violations).toEqual([
+      'code: SPEC.md:9 — в файле 3 строки, проверь номер строки',
+    ]);
+
+    // Open task (even with committed accepted record on pre-split SPEC.md!) MUST NOT use historical fallback
+    addTask(root, 'Открытая задача');
+    writeTask(root, { ...readTask(root, 'T-004'), status: 'doing' });
+    writeFile(root, 'SPEC.md', bigSpec);
+    putRecord(root, {
+      id: 'D-2026-10-24-T004',
+      task: 'T-004',
+      status: 'accepted',
+      evidence: ['code: SPEC.md:9@HEAD'],
+    });
+    commit(root, 'T-004: Открытая задача [D-2026-10-24-T004]');
+    writeFile(root, 'SPEC.md', '# Короткий индекс\n\n- [docs/spec/sessions.md](docs/spec/sessions.md)\n');
+    commit(root, 'shrink SPEC.md again');
+    expect(validateTargets(root, 'D-2026-10-24-T004', true)[0].violations).toEqual([
+      'code: SPEC.md:9 — в файле 3 строки, проверь номер строки',
+    ]);
+
+    // Non-SPEC.md files MUST NOT use historical fallback even for a closed task
+    addTask(root, 'Закрытая с кодом');
+    writeTask(root, { ...readTask(root, 'T-005'), status: 'done' });
+    putRecord(root, {
+      id: 'D-2026-10-25-T005',
+      task: 'T-005',
+      status: 'accepted',
+      evidence: ['code: src/other.ts:9@HEAD'],
+    });
+    commit(root, 'T-005: Закрытая с кодом [D-2026-10-25-T005]');
+    writeFile(root, 'src/other.ts', 'export const onlyOne = 1;\n');
+    commit(root, 'shrink src/other.ts');
+    expect(validateTargets(root, 'D-2026-10-25-T005', true)[0].violations).toEqual([
+      'code: src/other.ts:9 — в файле 1 строка, проверь номер строки',
+    ]);
+
+    // rejected / superseded records MUST NOT use historical fallback even for closed tasks
+    for (const [idx, st] of (['rejected', 'superseded'] as const).entries()) {
+      const n = 6 + idx;
+      const tid = `T-00${n}`;
+      const rid = `D-2026-10-2${n}-T00${n}`;
+      addTask(root, `Статус ${st}`);
+      writeTask(root, { ...readTask(root, tid), status: 'done' });
+      writeFile(root, 'SPEC.md', bigSpec);
+      putRecord(root, { id: rid, task: tid, status: st, evidence: ['code: SPEC.md:9@HEAD'] });
+      commit(root, `${tid}: ${st} [${rid}]`);
+      writeFile(root, 'SPEC.md', '# Короткий индекс\n\n- [docs/spec/sessions.md](docs/spec/sessions.md)\n');
+      commit(root, `resplit after ${tid}`);
+      expect(validateTargets(root, rid, true)[0].violations).toEqual([
+        'code: SPEC.md:9 — в файле 3 строки, проверь номер строки',
+      ]);
+    }
+
+    // Closing commit strictly matches `^<TASK_ID>: .*[<RECORD_ID>]` even when the record file was added earlier;
+    // a later unrelated commit mentioning `[D-...]` does not poison or trigger fallback
+    addTask(root, 'Ранняя запись');
+    writeTask(root, { ...readTask(root, 'T-008'), status: 'done' });
+    writeFile(root, 'SPEC.md', '# Короткий\n');
+    putRecord(root, {
+      id: 'D-2026-10-28-T008',
+      task: 'T-008',
+      status: 'accepted',
+      evidence: ['code: SPEC.md:9@HEAD'],
+    });
+    commit(root, 'ранний коммит файла записи');
+    writeFile(root, 'SPEC.md', bigSpec);
+    commit(root, 'T-008: Ранняя запись [D-2026-10-28-T008]');
+    writeFile(root, 'SPEC.md', '# Короткий индекс\n\n- [docs/spec/sessions.md](docs/spec/sessions.md)\n');
+    commit(root, 'chore: упомянуть [D-2026-10-28-T008] в чужом коммите');
+    expect(validateTargets(root, 'D-2026-10-28-T008', true)[0].violations).toEqual([]);
+
+    // Ambiguous multiple closing commits with the same `^T-009: .*[D-...]` MUST reject fallback
+    addTask(root, 'Два коммита');
+    writeTask(root, { ...readTask(root, 'T-009'), status: 'done' });
+    writeFile(root, 'SPEC.md', bigSpec);
+    putRecord(root, {
+      id: 'D-2026-10-29-T009',
+      task: 'T-009',
+      status: 'accepted',
+      evidence: ['code: SPEC.md:9@HEAD'],
+    });
+    commit(root, 'T-009: Два коммита [D-2026-10-29-T009]');
+    writeFile(root, 'SPEC.md', bigSpec + 'Строка 11\n');
+    commit(root, 'T-009: Повтор [D-2026-10-29-T009]');
+    writeFile(root, 'SPEC.md', '# Короткий индекс\n\n- [docs/spec/sessions.md](docs/spec/sessions.md)\n');
+    commit(root, 'split after T-009');
+    expect(validateTargets(root, 'D-2026-10-29-T009', true)[0].violations).toEqual([
+      'code: SPEC.md:9 — в файле 3 строки, проверь номер строки',
+    ]);
+
+    // Deleted or non-index SPEC.md disables historical fallback completely
+    writeFile(root, 'SPEC.md', '# Обычный файл без ссылок на разделы\n');
+    expect(validateTargets(root, 'D-2026-10-21-T001', true)[0].violations).toEqual([
+      'code: SPEC.md:9 — в файле 1 строка, проверь номер строки',
+      'doc: цитата «Старое правило в строке 8» не найдена в файле SPEC.md — впиши точную цитату из файла',
+    ]);
+    fs.rmSync(path.join(root, 'SPEC.md'));
+    expect(validateTargets(root, 'D-2026-10-21-T001', true)[0].violations).toEqual([
+      'code: файла SPEC.md нет — проверь путь',
+      'doc: файла SPEC.md нет — проверь путь',
+    ]);
+    writeFile(root, 'SPEC.md', '# Короткий индекс\n\n- [docs/spec/sessions.md](docs/spec/sessions.md)\n');
+
+    // Accepted record with uncommitted local edits MUST NOT use historical fallback
+    fs.writeFileSync(recPath, fs.readFileSync(recPath, 'utf8') + '\n', 'utf8');
+    expect(validateTargets(root, 'D-2026-10-21-T001', true)[0].violations).toEqual([
+      'code: SPEC.md:9 — в файле 3 строки, проверь номер строки',
+    ]);
+  });
+
+  it('T-425: applies the same 2 MiB size limit before expanding SPEC.md links in runEvidence and evidenceStateHash', () => {
+    const root = makeRepo();
+    writeFile(root, 'docs/spec/sessions.md', 'Цитата внутри тематического файла\n');
+    const pad = 'a'.repeat(2 * 1024 * 1024 + 64);
+    writeFile(root, 'SPEC.md', `# Индекс\n\n- [docs/spec/sessions.md](docs/spec/sessions.md)\n${pad}\n`);
+    const ev = (s: string) => parseEvidence(s)!;
+    expect(runEvidence([ev('doc: SPEC.md — Цитата внутри тематического файла')], root)).toEqual([
+      'doc: цитата «Цитата внутри тематического файла» не найдена в файле SPEC.md — впиши точную цитату из файла',
+    ]);
+  });
+
+  it('T-425: rejects docs/spec symlink or junction pointing outside the repository root', () => {
+    const root = makeRepo();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-outside-spec-'));
+    try {
+      fs.writeFileSync(path.join(outside, 'sessions.md'), 'Внешняя секретная цитата\n', 'utf8');
+      fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
+      fs.symlinkSync(outside, path.join(root, 'docs', 'spec'), process.platform === 'win32' ? 'junction' : 'dir');
+      writeFile(root, 'SPEC.md', '# Индекс\n\n- [docs/spec/sessions.md](docs/spec/sessions.md)\n');
+      const ev = (s: string) => parseEvidence(s)!;
+      expect(runEvidence([ev('doc: SPEC.md — Внешняя секретная цитата')], root)).toEqual([
+        'doc: цитата «Внешняя секретная цитата» не найдена в файле SPEC.md — впиши точную цитату из файла',
+      ]);
+    } finally {
+      try {
+        fs.rmSync(path.join(root, 'docs', 'spec'), { force: true });
+      } catch {
+        /* ignore cleanup */
+      }
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('T-425: resolves historical SPEC.md relative to topLevel(root) in a nested subproject', () => {
+    const gitRoot = makeRepo();
+    const sub = path.join(gitRoot, 'sub');
+    fs.mkdirSync(path.join(sub, '.qed', 'tasks'), { recursive: true });
+    fs.mkdirSync(path.join(sub, '.qed', 'decisions'), { recursive: true });
+    writeFile(gitRoot, 'SPEC.md', '# Root repo spec\nТолько две строки\n');
+    writeFile(sub, 'SPEC.md', Array.from({ length: 12 }, (_, i) => (i === 9 ? 'Цитата подпроекта' : `Подстрока ${i + 1}`)).join('\n') + '\n');
+    addTask(sub, 'Вложенная задача');
+    writeTask(sub, { ...readTask(sub, 'T-001'), status: 'done' });
+    putRecord(sub, {
+      id: 'D-2026-10-25-T001',
+      task: 'T-001',
+      status: 'accepted',
+      evidence: ['code: SPEC.md:10@HEAD', 'doc: SPEC.md — Цитата подпроекта'],
+    });
+    commit(gitRoot, 'T-001: Вложенная задача [D-2026-10-25-T001]');
+    // Split sub/SPEC.md into a short index + sub/docs/spec/sessions.md keeping the quote live
+    writeFile(sub, 'SPEC.md', '# Короткий индекс подпроекта\n\n- [docs/spec/sessions.md](docs/spec/sessions.md)\n');
+    writeFile(sub, 'docs/spec/sessions.md', '# Часть\n\n## Часть\nЦитата подпроекта\n');
+    commit(gitRoot, 'split sub/SPEC.md');
+    expect(validateTargets(sub, 'D-2026-10-25-T001', true)[0].violations).toEqual([]);
   });
 });
 
