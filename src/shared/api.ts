@@ -5391,6 +5391,13 @@ export interface PeerSendRequest {
   wake_on_finish?: boolean;
   intent?: PeerMessageIntent;
   auto_close_authorized?: boolean;
+  /**
+   * Optional review gate for `intent: "close_task"` (T-432):
+   * - `true`: strictly require a recorded clean, non-stale review;
+   * - `false`: skip review verification even if an earlier review failed/had findings/is stale;
+   * - omitted: review is optional (closing without review is allowed), but if a review WAS run it must be clean and non-stale.
+   */
+  require_review?: boolean;
   tests_green?: boolean;
   checks_evidence?: string;
   skip_release?: boolean;

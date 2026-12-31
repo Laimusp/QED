@@ -294,7 +294,7 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
   {
     name: 'send_to_chat',
     description:
-      'Отправить честно подписанное сообщение в другой открытый чат или сессию задачи QED (отображается с подписью отправителя, а не как сообщение человека). Два режима: по умолчанию wake_on_finish: false («отправить и забыть»); с wake_on_finish: true доска сама разбудит этот чат сводкой, когда получатель закончит ход, задаст вопрос, уйдёт в лимит или упадёт. Для закрытия задачи используй intent: "close_task" (проверяется серверный стоп-кран: разрешение пользователя, чистое ревью, зелёные проверки).',
+      'Отправить честно подписанное сообщение в другой открытый чат или сессию задачи QED (отображается с подписью отправителя, а не как сообщение человека). Два режима: по умолчанию wake_on_finish: false («отправить и забыть»); с wake_on_finish: true доска сама разбудит этот чат сводкой, когда получатель закончит ход, задаст вопрос, уйдёт в лимит или упадёт. Для закрытия задачи используй intent: "close_task" (проверяется серверный стоп-кран: разрешение пользователя и зелёные проверки; ревью необязательно — управляется флагом require_review).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -311,7 +311,12 @@ export const QED_MCP_TOOL_DEFS: readonly McpToolDef[] = [
         },
         auto_close_authorized: {
           type: 'boolean',
-          description: 'Для intent: "close_task" — подтверждение, что пользователь явно разрешил автозакрытие задач в этом чате (дополнительно сверяется сервером).',
+          description: 'Для intent: "close_task" — подтверждение, что пользователь разрешил закрытие задач в этом чате (дополнительно сверяется сервером).',
+        },
+        require_review: {
+          type: 'boolean',
+          description:
+            'Для intent: "close_task" — необязательно: true строго требует чистое актуальное ревью; false пропускает проверку ревью (например по просьбе «закрой без ревью»); без флага ревью не обязательно, но если ревью уже запускалось, проверяется его чистота и актуальность.',
         },
         tests_green: {
           type: 'boolean',
@@ -1103,6 +1108,7 @@ export class QedMcpBridge {
       ...(args.wake_on_finish === true ? { wake_on_finish: true } : {}),
       ...(args.intent ? { intent: args.intent } : {}),
       ...(args.auto_close_authorized === true ? { auto_close_authorized: true } : {}),
+      ...(typeof args.require_review === 'boolean' ? { require_review: args.require_review } : {}),
       ...(args.tests_green === true ? { tests_green: true } : {}),
       ...(typeof args.checks_evidence === 'string' && args.checks_evidence.trim() ? { checks_evidence: args.checks_evidence.trim() } : {}),
       ...(args.skip_release === true ? { skip_release: true } : {}),

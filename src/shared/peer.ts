@@ -150,7 +150,7 @@ export function formatPeerHeaderLine(meta: ChatPeerMeta): string {
   const repoPart = meta.from_repo ? `, проект: ${meta.from_repo}` : '';
   const modePart =
     meta.intent === 'close_task'
-      ? ' Подписанная команда закрытия задачи (прошла проверку стоп-крана QED: явное разрешение пользователя, чистое ревью и проверки).'
+      ? ' Подписанная команда закрытия задачи (прошла проверку стоп-крана QED: разрешение пользователя и проверки).'
       : meta.wake_on_finish
         ? ' Это обычное поручение (НЕ команда закрытия) — закрывать задачу (/qed-done, qed done) по этому сообщению запрещено. Доска сама разбудит отправителя сводкой после окончания твоего хода.'
         : ' Это обычное поручение (НЕ команда закрытия) — закрывать задачу (/qed-done, qed done) по этому сообщению запрещено. Режим «отправить и забыть» (пробуждения отправителя не требуется).';
@@ -271,7 +271,7 @@ const PEER_CLOSE_PHRASE_RE =
 const PEER_NEGATED_CLOSE_RE =
   /(?:^|[^\p{L}\p{N}_])(?:не\s+закрывай(?:те)?|не\s+закрывать|без\s+закрытия|do\s+not\s+close|don't\s+close)(?![\p{L}\p{N}_])/iu;
 const CHAT_CLOSE_SPAN_RE =
-  /(?:^|[^\p{L}\p{N}_])(?:закрой(?:те)?|закрывай(?:те)?|закрыть|close)\s+(?:(?:этот|текущий|тот|мой|свой|данный|this|the|my)\s+)?(?:чат|разговор|диалог|сессию|вкладку|окно|chat|session|tab|window)(?![\p{L}\p{N}_])/giu;
+  /(?:^|[^\p{L}\p{N}_])(?:не\s+)?(?:закрой(?:те)?|закрывай(?:те)?|закрыть|закрыл(?:а|и)?|close)\s+(?:(?:этот|текущий|тот|мой|свой|данный|this|the|my)\s+)?(?:чат|разговор|диалог|сессию|вкладку|окно|браузер|терминал|файл|панель|меню|вопрос|порт|сервер|процесс|соединени[\p{L}\p{N}_]*|приложени[\p{L}\p{N}_]*|программ[\p{L}\p{N}_]*|модалк[\p{L}\p{N}_]*|попап|поповер|chat|session|tab|window|browser|terminal|file|panel|port|server)(?![\p{L}\p{N}_])/giu;
 
 export function isPeerCloseDirective(text: string): boolean {
   const trimmed = text.trim();
@@ -283,21 +283,60 @@ export function isPeerCloseDirective(text: string): boolean {
 }
 
 /**
- * Detects whether a genuine human message in a chat explicitly grants or revokes permission for that chat
- * to auto-close tasks on behalf of the user (stop-cock condition #1, T-429).
- * Fail-closed: questions, prohibitions, meta-mentions of auto-close, and «Закрой этот чат» never grant `allow`.
+ * Detects whether a genuine human message in a chat grants or revokes permission for that chat
+ * to auto-close tasks on behalf of the user (stop-cock condition #1, T-429 / T-432).
+ *
+ * Designed for natural Russian/English speech and voice dictation (ASR):
+ * - splits mixed sentences so «я разрешаю автозакрытие, а почему...?» keeps the declarative grant;
+ * - understands varied phrasing, reversed word order, Cyrillic «Т-431», and ASR slips like «закрыл следующую»;
+ * - stays fail-safe on explicit prohibitions, pure meta-questions, and non-task closes («Закрой этот чат»).
  */
 const HUMAN_CLOSE_DENY_RE =
-  /(?:^|[^\p{L}\p{N}_])(?:не\s+закрывай(?:те)?|не\s+закрывать|не\s+надо\s+закрывать|не\s+стоит\s+закрывать|не\s+разреша(?:ю|ем)\s+(?:закры|автозакры)[\p{L}\p{N}_]*|запреща(?:ю|ем)\s+(?:закры|автозакры)[\p{L}\p{N}_]*|запрети(?:те)?\s+(?:закры|автозакры)[\p{L}\p{N}_]*|без\s+закрытия|сам\s+закрою|сама\s+закрою|не\s+трогай\s+закрытие|(?:отмени|отключи|выключи|убери|останови|не\s+включай)(?:те)?\s+автозакрыт[\p{L}\p{N}_]*|стоп(?:\s+на)?\s+автозакрыт[\p{L}\p{N}_]*|do\s+not\s+close|don't\s+close|without\s+closing|(?:no|disable|forbid|stop)\s+auto[- ]?close)(?![\p{L}\p{N}_])/iu;
+  /(?:^|[^\p{L}\p{N}_])(?:не\s+закрывай(?:те)?|не\s+закрывать|не\s+закрой(?:те)?|не\s+закрываем|не\s+(?:надо|стоит|нужно)\s+(?:авто[- ]?)?закры(?:ва(?:ть)?|ти[\p{L}\p{N}_]*)|нельзя\s+(?:авто[- ]?)?закрыва(?:ть)?|не\s+разреша(?:ю|ем)(?:\s+[\p{L}\p{N}_-]+){0,2}\s+(?:закры|авто[- ]?закры)[\p{L}\p{N}_]*|не\s+даю(?:\s+[\p{L}\p{N}_-]+){0,3}\s+(?:закры|авто[- ]?закры)[\p{L}\p{N}_]*|(?:нет|без)\s+(?:разрешени[\p{L}\p{N}_]*|добра|прав[\p{L}\p{N}_]*|согласи[\p{L}\p{N}_]*)(?:\s+[\p{L}\p{N}_-]+){0,2}\s+(?:закры|авто[- ]?закры)[\p{L}\p{N}_]*|запреща(?:ю|ем)(?:\s+[\p{L}\p{N}_-]+){0,2}\s+(?:закры|авто[- ]?закры)[\p{L}\p{N}_]*|запрети(?:те)?(?:\s+[\p{L}\p{N}_-]+){0,2}\s+(?:закры|авто[- ]?закры)[\p{L}\p{N}_]*|без\s+(?:авто[- ]?)?закрыти[\p{L}\p{N}_]*|сам(?:а)?\s+закрою|закрою\s+сам(?:а)?|не\s+трогай\s+(?:авто[- ]?)?закрыти[\p{L}\p{N}_]*|(?:отмени|отключи|выключи|убери|останови|сними|сбрось|не\s+включай)(?:те)?(?:\s+[\p{L}\p{N}_-]+){0,2}\s+авто[- ]?закрыт[\p{L}\p{N}_]*|авто[- ]?закрыт[\p{L}\p{N}_]*(?:\s+[\p{L}\p{N}_-]+){0,2}\s+(?:отмени|отключи|выключи|убери|останови|стоп|выкл|нет|не\s+(?:надо|нужно|стоит|включай|разреша(?:ю|ем))|запрещ[\p{L}\p{N}_]*)|стоп(?:\s+на)?\s+авто[- ]?закрыт[\p{L}\p{N}_]*|do\s+not\s+close|don't\s+close|without\s+closing|(?:no|disable|forbid|stop|cancel|revoke)\s+auto[- ]?close|auto[- ]?close\s+(?:off|disabled?))(?![\p{L}\p{N}_])/iu;
+
+const QUESTION_HARD_DENY_RE =
+  /(?:^|[^\p{L}\p{N}_])(?:не\s+закрывай(?:те)?|не\s+закрывать|без\s+(?:авто[- ]?)?закрыти[\p{L}\p{N}_]*|запреща(?:ю|ем))(?![\p{L}\p{N}_])/iu;
+
 const QUESTION_LEAD_RE =
-  /^\s*(?:как|почему|зачем|где|когда|можно\s+ли|работает\s+ли|нужно\s+ли|стоит\s+ли|что\s+(?:делает|такое|значит)|объясни(?:те)?|расскажи(?:те)?|покажи(?:те)?|how|why|what|can\s+i|does)(?![\p{L}\p{N}_])/iu;
+  /^\s*(?:а\s+)?(?:как|почему|зачем|где|когда|кто|сколько|какой|какая|какие|что\s+(?:делает|такое|значит|с|там|происходит)|объясни(?:те)?|расскажи(?:те)?|покажи(?:те)?|подскажи(?:те)?|how|why|what|where|when|who|can\s+i|does|is\s+auto|are\s+you)(?![\p{L}\p{N}_])/iu;
+
+const INTERROGATIVE_LI_RE =
+  /(?:^|[^\p{L}\p{N}_])(?:можно|нужно|надо|стоит|работает|есть|будет|удастся|получится|включен[оа]?|разрешен[оа]?|закро[ею]т)\s+ли(?![\p{L}\p{N}_])/iu;
+
+const EXPLICIT_DIRECT_GRANT_RE =
+  /(?:^|[^\p{L}\p{N}_])(?:(?:я\s+(?:же\s+)?)?(?:разреша(?:ю|ем)|даю(?:\s+[\p{L}\p{N}_-]+){0,2}\s+(?:разрешени[\p{L}\p{N}_]*|добро|согласи[\p{L}\p{N}_]*|прав[\p{L}\p{N}_]*)|включа(?:ю|ем)|одобря(?:ю|ем)|подтвержда(?:ю|ем))|можешь\s+(?:сам\s+)?закры(?:ть|вать)|можете\s+(?:сами\s+)?закры(?:ть|вать)|давай(?:те)?\s+закроем|закроешь(?:\s|$|[,.;!?])|закрой(?:те)?(?:\s|$|[,.;!?])|закрывай(?:те)?(?:\s|$|[,.;!?])|allow\s+auto[- ]?close|enable\s+auto[- ]?close|can\s+you\s+close)(?![\p{L}\p{N}_])/iu;
+
 const HUMAN_AUTOCLOSE_ENABLE_RE =
-  /(?:^|[^\p{L}\p{N}_])(?:(?:включи(?:те)?|разреша(?:ю|ем)|разреши(?:те)?|даю\s+добро\s+на|можно)\s+автозакрыт[\p{L}\p{N}_]*|с\s+автозакрытием|(?:enable|allow)\s+auto[- ]?close)(?![\p{L}\p{N}_])/iu;
+  /(?:^|[^\p{L}\p{N}_])(?:(?:включ(?:и(?:те)?|ай(?:те)?|аю|аем|ить)|вкл|разреша(?:ю|ем)|разреши(?:те)?|разрешил(?:а|и)?|даю(?:\s+[\p{L}\p{N}_-]+){0,2}\s+(?:добро|разрешени[\p{L}\p{N}_]*|согласи[\p{L}\p{N}_]*|прав[\p{L}\p{N}_]*|доступ|контроль)|дал(?:а|и)?(?:\s+[\p{L}\p{N}_-]+){0,2}\s+(?:добро|разрешени[\p{L}\p{N}_]*|согласи[\p{L}\p{N}_]*)|можно|можешь|можете|допуска(?:ю|ем)|одобря(?:ю|ем)|подтвержда(?:ю|ем)|поставь(?:те)?|ставь(?:те)?|используй(?:те)?|enable|allow|grant|permit|turn\s+on)(?:\s+[\p{L}\p{N}_-]+){0,3}\s+(?:авто[- ]?закрыт[\p{L}\p{N}_]*|авто[- ]?закрыва[\p{L}\p{N}_]*|auto[- ]?close)|(?:авто[- ]?закрыт[\p{L}\p{N}_]*|авто[- ]?закрыва[\p{L}\p{N}_]*|auto[- ]?close)(?:\s+[\p{L}\p{N}_-]+){0,3}\s+(?:включ(?:и(?:те)?|ай(?:те)?|аю|аем)|вкл|разреша(?:ю|ем)|разреши(?:те)?|разрешен[оа]?|даю|можно|да|ок|on|yes|true|enabled?|allowed?)|с\s+авто[- ]?закрытием|авто[- ]?закрывай(?:те)?|with\s+auto[- ]?close)(?![\p{L}\p{N}_])/iu;
+
 const HUMAN_TASK_CLOSE_ALLOW_RE =
-  /(?:^|[^\p{L}\p{N}_])(?:(?:закрой(?:те)?|закрывай(?:те)?|можешь\s+закры(?:ть|вать)|разреша(?:ю|ем)\s+закры(?:ть|вать)|доведи(?:те)?\s+до\s+закрытия)\s+(?:(?:эту|эти|все|любые|обе|готов[\p{L}\p{N}_]*|проверенн[\p{L}\p{N}_]*|чист[\p{L}\p{N}_]*)\s+)?(?:задач[\p{L}\p{N}_]*|T-\d{3,}|её|ее|их)|(?:и|потом|затем|дальше|,)\s*(?:закрой(?:те)?|закрывай(?:те)?)(?=\s|$|[,.;!])|(?:после\s+(?:чистого\s+)?ревью|при\s+чистом\s+ревью|если\s+вс[её]\s+(?:чисто|зел[её]н[\p{L}\p{N}_]*|ок))\s*[,—–-]?\s*(?:закрой(?:те)?|закрывай(?:те)?|можешь\s+закры(?:ть|вать))|(?:закрой(?:те)?|закрывай(?:те)?)\s+(?:после\s+(?:чистого\s+)?ревью|при\s+чистом\s+ревью)|до\s+закрытия|close\s+(?:the\s+)?(?:tasks?|T-\d{3,}|it))(?![\p{L}\p{N}_])/iu;
+  /(?:^|[^\p{L}\p{N}_])(?:(?:разреша(?:ю|ем)|разреши(?:те)?|даю(?:\s+[\p{L}\p{N}_-]+){0,2}\s+(?:добро|разрешени[\p{L}\p{N}_]*|согласи[\p{L}\p{N}_]*|прав[\p{L}\p{N}_]*)|можно|можешь|можете|допуска(?:ю|ем)|одобря(?:ю|ем)|давай(?:те)?|надо|нужно|пора|прошу|хочу|будешь)(?:\s+[\p{L}\p{N}_-]+){0,3}\s+(?:закры(?:ть|вать|вай(?:те)?|ти[\p{L}\p{N}_]*)|закро(?:й(?:те)?|ем|ешь))|закрой(?:те)?|закрывай(?:те)?|закроешь|доведи(?:те)?\s+до\s+закрытия|до\s+закрытия|(?:close|auto[- ]?close)(?:\s+[\p{L}\p{N}_-]+){0,2}\s+(?:the\s+)?(?:tasks?|t-\d{3,}|it|them|next|all|without\s+review)|(?:and|then)\s+close(?=\s|$|[,.;!?]))(?![\p{L}\p{N}_])/iu;
+
+const INFINITIVE_CLOSE_CMD_RE =
+  /(?:^\s*|(?:^|[^\p{L}\p{N}_])(?:и|потом|затем|дальше|тогда|,)\s+)закрыть(?:\s+[\p{L}\p{N}_-]+){0,3}\s*(?:задач[\p{L}\p{N}_]*|[tт][- ]?\d{3,}|следующ[\p{L}\p{N}_]*|текущ[\p{L}\p{N}_]*|эту|эти|её|ее|их|все|всё|обе|без\s+ревью|после\s+(?:чистого\s+)?ревью|$)/iu;
+
+const ASR_PAST_CLOSE_RE =
+  /(?:^|[^\p{L}\p{N}_])(?:(?:и|потом|затем|дальше)\s+закрыл(?=\s|$|[,.;!?])|закрыл(?:\s+[\p{L}\p{N}_-]+){0,2}\s+(?:следующ[\p{L}\p{N}_]*|без\s+ревью|после\s+(?:чистого\s+)?ревью|автоматически))(?![\p{L}\p{N}_])/iu;
+
+const PAST_REPORT_PREFIX_RE =
+  /(?:^|[^\p{L}\p{N}_])(?:я|он|она|мы|они|ты|уже|вчера|ранее|раньше|давно|недавно|только\s+что|успел|смог|не)\s+(?:уже\s+)?закрыл(?![\p{L}\p{N}_])/iu;
+
 const BROAD_CLOSE_SCOPE_RE =
-  /(?:^|[^\p{L}\p{N}_])(?:все\s+задач[\p{L}\p{N}_]*|любые\s+задач[\p{L}\p{N}_]*|потом\s+следующ[\p{L}\p{N}_]*|дальше\s+следующ[\p{L}\p{N}_]*|по\s+очереди|автозакрыт[\p{L}\p{N}_]*|all\s+tasks|auto[- ]?close)(?![\p{L}\p{N}_])/iu;
-const TASK_REF_GLOBAL_RE = /(?:^|[^\p{L}\p{N}_])(T-\d{3,})(?![\p{L}\p{N}_])/giu;
+  /(?:^|[^\p{L}\p{N}_])(?:все\s+задач[\p{L}\p{N}_]*|всех\s+задач[\p{L}\p{N}_]*|(?:закрой|закрывай)(?:те)?\s+все(?![\p{L}\p{N}_])|любые(?:\s+задач[\p{L}\p{N}_]*)?|люб[\p{L}\p{N}_]+\s+задач[\p{L}\p{N}_]*|следующ[\p{L}\p{N}_]*|текущ[\p{L}\p{N}_]*|остальн[\p{L}\p{N}_]*|дальнейш[\p{L}\p{N}_]*|по\s+очереди|по\s+списку|цепочк[\p{L}\p{N}_]*|авто[- ]?закрыт[\p{L}\p{N}_]*|авто[- ]?закрыва[\p{L}\p{N}_]*|автоматически|без\s+спроса|all\s+tasks?|any\s+tasks?|next\s+task|auto[- ]?close|automatically)(?![\p{L}\p{N}_])/iu;
+
+/** Matches both Latin `T-431` and Cyrillic voice-ASR `Т-431` / `т 431`. */
+const TASK_REF_GLOBAL_RE = /(?:^|[^\p{L}\p{N}_])[TТ][- ]?(\d{3,})(?![\p{L}\p{N}_])/giu;
+
+/** Clause split points inside a single sentence (mixed question + directive, comma-less «а почему», or contrast). */
+const SUBCLAUSE_SPLIT_RE =
+  /\s*(?:[,—–]\s*(?=(?:а\s+)?(?:почему|как|зачем|где|когда|что|кто|сколько|можно\s+ли|нужно\s+ли|стоит\s+ли|надо\s+ли|работает\s+ли|но|однако|только|хотя|я\s+(?:же\s+)?(?:разреша|даю|включа|запреща|не\s+разреша|сам)|даю\s+(?:разрешени|добро|согласи|прав)|разреша(?:ю|ем)|запреща(?:ю|ем)|не\s+закрыва|без\s+(?:авто[- ]?)?закрыт|отключи|выключи|отмени|включи|закрой|закрывай|закрыл|ок|ладно|хорошо|how|why|what|where|when|but|don't|do\s+not)(?![\p{L}\p{N}_]))|\s+(?=а\s+(?:почему|как|зачем|где|когда|что|кто|сколько|можно\s+ли|нужно\s+ли|стоит\s+ли)(?![\p{L}\p{N}_])))/iu;
+
+function isMetaQuestionClause(part: string): boolean {
+  if (QUESTION_LEAD_RE.test(part)) return true;
+  if (INTERROGATIVE_LI_RE.test(part)) return true;
+  if (part.endsWith('?') && !EXPLICIT_DIRECT_GRANT_RE.test(part)) return true;
+  return false;
+}
 
 export function detectHumanClosePermission(text: string): HumanCloseDirective | null {
   const clean = text.trim();
@@ -305,11 +344,13 @@ export function detectHumanClosePermission(text: string): HumanCloseDirective | 
 
   const nonQuestionParts: string[] = [];
   let hasExplicitDeny = false;
-  for (const part of splitClauses(clean)) {
-    const isQuestion = part.endsWith('?') || QUESTION_LEAD_RE.test(part);
+  for (const rawPart of splitClauses(clean)) {
+    const part = rawPart.replace(CHAT_CLOSE_SPAN_RE, ' ').trim();
+    if (!part) continue;
+    const isQuestion = isMetaQuestionClause(part);
     if (!isQuestion && HUMAN_CLOSE_DENY_RE.test(part)) {
       hasExplicitDeny = true;
-    } else if (isQuestion && /(?:^|[^\p{L}\p{N}_])(?:не\s+закрывай(?:те)?|без\s+закрытия|запреща(?:ю|ем))(?![\p{L}\p{N}_])/iu.test(part)) {
+    } else if (isQuestion && QUESTION_HARD_DENY_RE.test(part)) {
       hasExplicitDeny = true;
     }
     if (!isQuestion) nonQuestionParts.push(part);
@@ -317,41 +358,51 @@ export function detectHumanClosePermission(text: string): HumanCloseDirective | 
   if (hasExplicitDeny) return { action: 'deny', tasks: [], broad: true };
   if (!nonQuestionParts.length) return null;
 
-  const nonQuestionText = nonQuestionParts.join(' ');
-  const withoutChatClose = nonQuestionText.replace(CHAT_CLOSE_SPAN_RE, ' ').trim();
-  if (!withoutChatClose) return null;
+  const nonQuestionText = nonQuestionParts.join(' ').trim();
+  if (!nonQuestionText) return null;
 
-  const allowsAutoClose = HUMAN_AUTOCLOSE_ENABLE_RE.test(withoutChatClose);
-  const allowsTaskClose = HUMAN_TASK_CLOSE_ALLOW_RE.test(withoutChatClose);
+  const allowsAutoClose = HUMAN_AUTOCLOSE_ENABLE_RE.test(nonQuestionText);
+  const allowsTaskClose =
+    HUMAN_TASK_CLOSE_ALLOW_RE.test(nonQuestionText) ||
+    INFINITIVE_CLOSE_CMD_RE.test(nonQuestionText) ||
+    (ASR_PAST_CLOSE_RE.test(nonQuestionText) && !PAST_REPORT_PREFIX_RE.test(nonQuestionText));
   if (!allowsAutoClose && !allowsTaskClose) return null;
 
   const tasks: string[] = [];
-  for (const m of withoutChatClose.matchAll(TASK_REF_GLOBAL_RE)) {
-    const id = m[1]!.toUpperCase();
+  for (const m of nonQuestionText.matchAll(TASK_REF_GLOBAL_RE)) {
+    const id = `T-${m[1]!}`;
     if (!tasks.includes(id)) tasks.push(id);
   }
-  const broad = allowsAutoClose || tasks.length === 0 || BROAD_CLOSE_SCOPE_RE.test(withoutChatClose);
+  const broad = allowsAutoClose || tasks.length === 0 || BROAD_CLOSE_SCOPE_RE.test(nonQuestionText);
   return { action: 'allow', tasks, broad };
 }
 
-/** Splits text into sentence/line clauses without RegExp lookbehind (Safari 16.0 safe). */
+/** Splits text into sentence and mixed-intent sub-clauses without RegExp lookbehind (Safari 16.0 safe). */
 function splitClauses(text: string): string[] {
-  const out: string[] = [];
+  const sentences: string[] = [];
   let cur = '';
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     if (ch === '\n' || ch === '\r') {
-      if (cur.trim()) out.push(cur.trim());
+      if (cur.trim()) sentences.push(cur.trim());
       cur = '';
       continue;
     }
     cur += ch;
-    if ((ch === '.' || ch === '!' || ch === '?') && (i + 1 === text.length || /\s/.test(text[i + 1]!))) {
-      if (cur.trim()) out.push(cur.trim());
+    if ((ch === '.' || ch === '!' || ch === '?' || ch === ';') && (i + 1 === text.length || /\s/.test(text[i + 1]!))) {
+      if (cur.trim()) sentences.push(cur.trim());
       cur = '';
     }
   }
-  if (cur.trim()) out.push(cur.trim());
+  if (cur.trim()) sentences.push(cur.trim());
+
+  const out: string[] = [];
+  for (const sentence of sentences) {
+    for (const sub of sentence.split(SUBCLAUSE_SPLIT_RE)) {
+      const trimmed = sub.trim();
+      if (trimmed) out.push(trimmed);
+    }
+  }
   return out;
 }
 

@@ -132,6 +132,152 @@ describe('shared/peer protocol (T-429)', () => {
     expect(detectHumanClosePermission('Посмотри статус T-430')).toBeNull();
   });
 
+  it('T-432: handles live voice formulations, mixed questions, Cyrillic task IDs, and ASR slips while staying fail-safe', () => {
+    // Real voice phrases that previously failed T-429 regexes
+    expect(detectHumanClosePermission('даю разрешение на автозакрытие')).toEqual({
+      action: 'allow',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('даю тебе разрешение на автозакрытие')).toEqual({
+      action: 'allow',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('закрыл следующую')).toEqual({
+      action: 'allow',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('я разрешаю автозакрытие, а почему...?')).toEqual({
+      action: 'allow',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('я разрешаю автозакрытие, а почему не закрылась T-431?')).toEqual({
+      action: 'allow',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('я разрешаю автозакрытие а почему не сработало?')).toEqual({
+      action: 'allow',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('почему не закрылось, я же даю разрешение на автозакрытие?')).toEqual({
+      action: 'allow',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('закрой T-431 без ревью')).toEqual({
+      action: 'allow',
+      tasks: ['T-431'],
+      broad: false,
+    });
+    expect(detectHumanClosePermission('закрой Т-431 без ревью')).toEqual({
+      action: 'allow',
+      tasks: ['T-431'],
+      broad: false,
+    });
+    expect(detectHumanClosePermission('закрой пожалуйста т 431')).toEqual({
+      action: 'allow',
+      tasks: ['T-431'],
+      broad: false,
+    });
+    expect(detectHumanClosePermission('Можешь закрыть T-431?')).toEqual({
+      action: 'allow',
+      tasks: ['T-431'],
+      broad: false,
+    });
+    expect(detectHumanClosePermission('Закрой задачу и перезагрузи сервер')).toEqual({
+      action: 'allow',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('Автозакрытие разрешаю')).toEqual({
+      action: 'allow',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('Даю разрешение на закрытие задач')).toEqual({
+      action: 'allow',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('Давай закроем T-431 без ревью')).toEqual({
+      action: 'allow',
+      tasks: ['T-431'],
+      broad: false,
+    });
+    expect(detectHumanClosePermission('Закрыть T-431 без ревью')).toEqual({
+      action: 'allow',
+      tasks: ['T-431'],
+      broad: false,
+    });
+    expect(detectHumanClosePermission('Закрой этот чат и закрой T-431')).toEqual({
+      action: 'allow',
+      tasks: ['T-431'],
+      broad: false,
+    });
+    expect(detectHumanClosePermission('Если все чисто, закрой T-430')).toEqual({
+      action: 'allow',
+      tasks: ['T-430'],
+      broad: false,
+    });
+
+    // Fail-safe denials
+    expect(detectHumanClosePermission('Без автозакрытия, пожалуйста')).toEqual({
+      action: 'deny',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('Автозакрытие выключи')).toEqual({
+      action: 'deny',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('Не разрешаю тебе закрывать задачи')).toEqual({
+      action: 'deny',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('Закрой T-431, а T-432 не закрывай')).toEqual({
+      action: 'deny',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('У тебя нет разрешения на автозакрытие')).toEqual({
+      action: 'deny',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('Не даю разрешение на автозакрытие')).toEqual({
+      action: 'deny',
+      tasks: [],
+      broad: true,
+    });
+    expect(detectHumanClosePermission('Автозакрытие не нужно')).toEqual({
+      action: 'deny',
+      tasks: [],
+      broad: true,
+    });
+
+    // Fail-safe nulls: pure meta-questions, topic mentions, past tense reports, non-task closes
+    expect(detectHumanClosePermission('Проверь разрешение на автозакрытие')).toBeNull();
+    expect(detectHumanClosePermission('Как включить автозакрытие?')).toBeNull();
+    expect(detectHumanClosePermission('Можно ли включить автозакрытие?')).toBeNull();
+    expect(detectHumanClosePermission('Нужно ли закрывать T-430?')).toBeNull();
+    expect(detectHumanClosePermission('Автозакрытие включено?')).toBeNull();
+    expect(detectHumanClosePermission('Ты закрываешь задачи?')).toBeNull();
+    expect(detectHumanClosePermission('Почини автозакрытие в T-432')).toBeNull();
+    expect(detectHumanClosePermission('Упрости автозакрытие')).toBeNull();
+    expect(detectHumanClosePermission('Я уже закрыл T-430 вчера')).toBeNull();
+    expect(detectHumanClosePermission('Не удалось закрыть T-431')).toBeNull();
+    expect(detectHumanClosePermission('Не закрывай этот чат')).toBeNull();
+    expect(detectHumanClosePermission('Закрой вкладку и открой T-430')).toBeNull();
+    expect(detectHumanClosePermission('Закрой порт 4242')).toBeNull();
+  });
+
   it('normalizes consecutive blank lines in peer body and preserves oversized peer envelopes intact until HMAC verification', () => {
     expect(sanitizePeerBody('абзац 1\r\n\r\n\r\n\r\nабзац 2')).toBe('абзац 1\n\nабзац 2');
     const bigBody = 'А'.repeat(110_000);

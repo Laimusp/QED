@@ -14,7 +14,7 @@ import { promptText } from './agy/chat.js';
 import { CHAT_MESSAGE_MAX, parseLine, queuedByPerson, queuedMessage } from './chat/parse.js';
 import { mapItem } from './codex/items.js';
 import { PeerChatManager, formatPeerWakeEnvelope, verifyChecksAfterLastEdit, type PeerChatHost } from './peer-chat.js';
-import { chatReadCommand } from './peer-cli.js';
+import { chatReadCommand, chatSendCommand } from './peer-cli.js';
 import { classifyReviewVerdict } from './review-brief.js';
 
 const temps: string[] = [];
@@ -847,6 +847,133 @@ describe('PeerChatManager (T-429)', () => {
       if (prevQ === undefined) delete process.env.QED_SESSION;
       else process.env.QED_SESSION = prevQ;
       if (srv) await new Promise<void>((r) => srv!.close(() => r()));
+    }
+  });
+
+  it('T-432: allows intent: close_task without mandatory review, supports require_review true/false, and honors voice permissions', async () => {
+    const repo = initTempGitRepo();
+    const h = createHarness(repo);
+    let openedHistoryFor: string[] = [];
+    h.host.openChatHistory = (id) => {
+      openedHistoryFor.push(id);
+    };
+    h.sessions.set(DISPATCHER, makeSession({ session_id: DISPATCHER, chat: true, chat_title: 'Диспетчер', agent: 'codex' }));
+    h.sessions.set(TASK_SESS, makeSession({ session_id: TASK_SESS, task: 'T-442', cwd: repo }));
+    const task442 = makeTask('T-442', { title: 'Быстрый фикс' });
+    h.tasks.set('T-442', task442);
+    h.chats.set(TASK_SESS, [
+      { kind: 'tool', id: 'e1', at: nowIso(), name: 'Edit', title: 'app.ts', status: 'ok' },
+      { kind: 'tool', id: 't1', at: nowIso(), name: 'Bash', title: 'npm test', status: 'ok' },
+    ]);
+
+    // 1. Live voice phrase with Cyrillic task ID authorizes closing T-442 WITHOUT any review
+    h.mgr.onHumanMessage(DISPATCHER, 'Закрой Т-442 без ревью');
+    const noReviewClose = await h.mgr.send({
+      from_session: DISPATCHER,
+      target: 'T-442',
+      intent: 'close_task',
+      auto_close_authorized: true,
+      tests_green: true,
+      checks_evidence: 'npm test ok',
+      message: 'Закрываю без ревью по просьбе пользователя.',
+    });
+    expect(noReviewClose.ok).toBe(true);
+    expect(noReviewClose.intent).toBe('close_task');
+    expect(h.closeRequests).toHaveLength(1);
+
+    // 2. Explicit require_review: true STILL blocks when no review was recorded
+    await expect(
+      h.mgr.send({
+        from_session: DISPATCHER,
+        target: 'T-442',
+        intent: 'close_task',
+        auto_close_authorized: true,
+        require_review: true,
+        tests_green: true,
+        checks_evidence: 'npm test ok',
+        message: 'Требую строгое ревью.',
+      }),
+    ).rejects.toThrow(/не зафиксировано ревью/i);
+
+    // 3. When a non-clean review WAS recorded, default still blocks, but require_review: false explicitly overrides it
+    const treeHash = git(['rev-parse', 'HEAD^{tree}'], repo).stdout.trim();
+    const failedOutcome = classifyReviewVerdict(task442, [{ agent: 'codex', status: 'done', result: '   ' }], { treeHash });
+    expect(failedOutcome.verdict).toBe('failed');
+    h.mgr.onReviewCompleted(repo, task442, failedOutcome, { deliveredToTask: false });
+
+    await expect(
+      h.mgr.send({
+        from_session: DISPATCHER,
+        target: 'T-442',
+        intent: 'close_task',
+        auto_close_authorized: true,
+        tests_green: true,
+        checks_evidence: 'npm test ok',
+        message: 'Попытка без require_review: false.',
+      }),
+    ).rejects.toThrow(/не чистое/i);
+
+    // Retry via require_review: false succeeds AND persists requireReview: false across prepareClosePrompt retries
+    const skipRes = await h.mgr.send({
+      from_session: DISPATCHER,
+      target: 'T-442',
+      intent: 'close_task',
+      auto_close_authorized: true,
+      require_review: false,
+      tests_green: true,
+      checks_evidence: 'npm test ok',
+      message: 'Закрывай без ревью.',
+    });
+    expect(skipRes.ok).toBe(true);
+    const retryPrepared = h.mgr.prepareClosePrompt(repo, 'T-442', TASK_SESS);
+    expect(retryPrepared && 'prompt' in retryPrepared).toBe(true);
+
+    // 4. Live voice mixed-question & ASR permissions work end-to-end across tasks (broad scope)
+    h.mgr.onHumanMessage(DISPATCHER, 'Стой, запрещаю автозакрытие');
+    expect(h.mgr.hasHumanCloseAuthorization(DISPATCHER, { root: repo, taskId: 'T-442' })).toBe(false);
+
+    h.mgr.onHumanMessage(DISPATCHER, 'я разрешаю автозакрытие, а почему не закрылась прошлая?');
+    expect(h.mgr.hasHumanCloseAuthorization(DISPATCHER, { root: repo, taskId: 'T-442' })).toBe(true);
+    expect(h.mgr.hasHumanCloseAuthorization(DISPATCHER, { root: repo, taskId: 'T-499' })).toBe(true);
+
+    h.mgr.onHumanMessage(DISPATCHER, 'отключи автозакрытие');
+    expect(h.mgr.hasHumanCloseAuthorization(DISPATCHER, { root: repo, taskId: 'T-499' })).toBe(false);
+
+    h.mgr.onHumanMessage(DISPATCHER, 'даю разрешение на автозакрытие');
+    expect(h.mgr.hasHumanCloseAuthorization(DISPATCHER, { root: repo, taskId: 'T-499' })).toBe(true);
+
+    h.mgr.onHumanMessage(DISPATCHER, 'без автозакрытия');
+    expect(h.mgr.hasHumanCloseAuthorization(DISPATCHER, { root: repo, taskId: 'T-499' })).toBe(false);
+
+    h.mgr.onHumanMessage(DISPATCHER, 'закрыл следующую');
+    expect(h.mgr.hasHumanCloseAuthorization(DISPATCHER, { root: repo, taskId: 'T-499' })).toBe(true);
+
+    // 5. Fallback history scan opens chat history when cached closeAuth is absent
+    const FRESH_DISP = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    h.sessions.set(FRESH_DISP, makeSession({ session_id: FRESH_DISP, chat: true, agent: 'codex' }));
+    h.chats.set(FRESH_DISP, [
+      { kind: 'user', id: 'u:hist', at: nowIso(), text: 'даю разрешение на автозакрытие, а почему раньше не работало?' },
+    ]);
+    openedHistoryFor = [];
+    expect(h.mgr.hasHumanCloseAuthorization(FRESH_DISP, { root: repo, taskId: 'T-442' })).toBe(true);
+    expect(openedHistoryFor).toContain(FRESH_DISP);
+
+    // 6. CLI rejects conflicting --require-review and --skip-review together
+    const prevQ = process.env.QED_SESSION;
+    process.env.QED_SESSION = DISPATCHER;
+    try {
+      await expect(
+        chatSendCommand('T-442', {
+          text: 'Закрывай',
+          close: true,
+          authorized: true,
+          requireReview: true,
+          skipReview: true,
+        }),
+      ).rejects.toThrow(/--require-review.*--skip-review/i);
+    } finally {
+      if (prevQ === undefined) delete process.env.QED_SESSION;
+      else process.env.QED_SESSION = prevQ;
     }
   });
 });

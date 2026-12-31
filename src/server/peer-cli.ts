@@ -178,6 +178,8 @@ export async function chatSendCommand(
     wake?: boolean;
     close?: boolean;
     authorized?: boolean;
+    requireReview?: boolean;
+    skipReview?: boolean;
     testsGreen?: boolean;
     checks?: string;
     noRelease?: boolean;
@@ -189,6 +191,9 @@ export async function chatSendCommand(
   } = {},
 ): Promise<PeerSendResponse> {
   const caller = requireCallerSession();
+  if (opts.requireReview && opts.skipReview) {
+    throw new ValidationFailure(['нельзя указывать одновременно --require-review и --skip-review']);
+  }
   const message = readMessageInput(opts);
   const port = serverPort(opts.port);
   const project = projectOf(opts.repo ?? process.cwd());
@@ -200,6 +205,7 @@ export async function chatSendCommand(
     ...(opts.wake ? { wake_on_finish: true } : {}),
     ...(opts.close ? { intent: 'close_task' } : {}),
     ...(opts.authorized ? { auto_close_authorized: true } : {}),
+    ...(opts.requireReview ? { require_review: true } : opts.skipReview ? { require_review: false } : {}),
     ...(opts.testsGreen ? { tests_green: true } : {}),
     ...(opts.checks ? { checks_evidence: opts.checks } : {}),
     ...(opts.noRelease ? { skip_release: true } : {}),

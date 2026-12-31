@@ -15,9 +15,9 @@
  * - Server-enforced guards:
  *     - anti-ping-pong per-pair hop cap, transitive chain cap, and hourly cap (all reset on human message);
  *     - anti-close-bypass (text filter + execution-boundary lock in `qed done` until human input or signed `close_task`);
- *     - auto-close stop-cock on `intent: "close_task"` (scoped explicit human authorization by project/tasks,
- *       non-stale clean review with zero failed/empty/skipped reviewers, category-aware green checks after last edit,
- *       and live re-verification + re-signing on MergeQueue retries);
+ *     - auto-close stop-cock on `intent: "close_task"` (scoped human authorization by project/tasks,
+ *       optional review with clean/non-stale check when a review exists unless `require_review: false`,
+ *       category-aware green checks after last edit, and live re-verification + re-signing on MergeQueue retries);
  *     - persisted turn-generation + settle barrier guarding against late turn-end callbacks and restarts.
  */
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -263,6 +263,7 @@ interface PendingPeerClose {
   taskId: string;
   rawMsg: string;
   autoCloseAuthorized: boolean;
+  requireReview?: boolean;
   testsGreen: boolean;
   checksEvidence?: string;
   wakeOnFinish: boolean;
@@ -1053,6 +1054,7 @@ export class PeerChatManager {
       const info = this.host.getSession(id);
       const root = this.host.sessionRoot(id) ?? null;
       const scopeRepo = info?.loose ? null : root;
+      this.host.openChatHistory(id);
       for (const it of this.host.chatItems(id)) {
         if (it.kind !== 'user' || it.peer) continue;
         const next = this.applyCloseDirective(auth, detectHumanClosePermission(it.text), it.text, scopeRepo);
@@ -1247,6 +1249,9 @@ export class PeerChatManager {
     if (!isPeerMessageIntent(intent)) {
       throw new HttpError(400, { error: `неизвестный intent «${String(req.intent)}» → укажи message или close_task` });
     }
+    if (req.require_review !== undefined && typeof req.require_review !== 'boolean') {
+      throw new HttpError(400, { error: 'require_review должен быть логическим значением (true или false)' });
+    }
     const rawMsg = typeof req.message === 'string' ? req.message.trim() : '';
     if (!rawMsg) throw new HttpError(400, { error: 'текст сообщения пустой → передай message' });
     if (rawMsg.length > PEER_MESSAGE_MAX) {
@@ -1276,7 +1281,7 @@ export class PeerChatManager {
     if (intent === 'message' && target.info.task && isPeerCloseDirective(rawMsg)) {
       throw new HttpError(409, {
         error:
-          'команду закрытия задачи нельзя передавать обычным сообщением → используй intent: "close_task" (проходит серверный стоп-кран: разрешение пользователя, чистое ревью и зелёные проверки)',
+          'команду закрытия задачи нельзя передавать обычным сообщением → используй intent: "close_task" (проходит серверный стоп-кран: разрешение пользователя и зелёные проверки; ревью необязательно)',
       });
     }
 
@@ -1369,6 +1374,7 @@ export class PeerChatManager {
           taskId: closeCard.id,
           rawMsg,
           autoCloseAuthorized: req.auto_close_authorized === true,
+          ...(typeof req.require_review === 'boolean' ? { requireReview: req.require_review } : {}),
           testsGreen: req.tests_green === true,
           ...(req.checks_evidence?.trim() ? { checksEvidence: req.checks_evidence.trim() } : {}),
           wakeOnFinish,
@@ -1489,6 +1495,7 @@ export class PeerChatManager {
           message: pending.rawMsg,
           intent: 'close_task',
           auto_close_authorized: pending.autoCloseAuthorized,
+          ...(typeof pending.requireReview === 'boolean' ? { require_review: pending.requireReview } : {}),
           tests_green: pending.testsGreen,
           checks_evidence: pending.checksEvidence,
         },
@@ -1625,7 +1632,7 @@ export class PeerChatManager {
     }
     if (this.host.hasActiveReview(target.root, card.id)) {
       throw new HttpError(409, {
-        error: `стоп-кран автозакрытия: ревью задачи ${card.id} ещё идёт или стоит в очереди → дождись его итога`,
+        error: `стоп-кран автозакрытия: ревью задачи ${card.id} ещё идёт или стоит в очереди → дождись его итога или останови qed review ${card.id} --stop`,
       });
     }
     if (asksPerson(target.info.last_ask)) {
@@ -1634,7 +1641,7 @@ export class PeerChatManager {
       });
     }
 
-    // Condition 1: explicit scoped human authorization in dispatcher chat (project + task scope).
+    // Condition 1: scoped human authorization in dispatcher chat (project + task scope).
     if (
       req.auto_close_authorized !== true ||
       !this.hasHumanCloseAuthorization(callerId, { root: target.root, taskId: card.id })
@@ -1645,29 +1652,37 @@ export class PeerChatManager {
       });
     }
 
-    // Condition 2: verified clean, non-stale review on the current code.
-    const review = this.state.reviews[taskKeyOf(target.root, card.id)];
-    if (!review) {
-      throw new HttpError(409, {
-        error: `стоп-кран автозакрытия: для ${card.id} не зафиксировано ревью → сначала запусти qed review ${card.id} --watch`,
-      });
-    }
-    if (review.verdict !== 'clean') {
-      throw new HttpError(409, {
-        error: `стоп-кран автозакрытия: последнее ревью ${card.id} не чистое (${review.verdict}: ${review.reason}) → исправь замечания и проведи повторное ревью`,
-      });
-    }
-    const stale = isReviewStale({
-      mainRoot: target.root,
-      task: card,
-      cwdOverride: this.host.taskCwd(target.root, card.id),
-      treeHash: review.treeHash,
-      analysisHash: review.analysisHash,
-    });
-    if (stale) {
-      throw new HttpError(409, {
-        error: `стоп-кран автозакрытия: файлы задачи ${card.id} менялись после последнего чистого ревью → проведи повторное ревью`,
-      });
+    // Condition 2: review is optional by default (T-432).
+    // - require_review === false: skip review checks (e.g. user asked «закрой без ревью»).
+    // - require_review === true: strictly require a clean, non-stale review.
+    // - undefined (default): no review is required; if a review WAS recorded, verify it is clean and non-stale.
+    if (req.require_review !== false) {
+      const review = this.state.reviews[taskKeyOf(target.root, card.id)];
+      if (!review) {
+        if (req.require_review === true) {
+          throw new HttpError(409, {
+            error: `стоп-кран автозакрытия: для ${card.id} не зафиксировано ревью → сначала запусти qed review ${card.id} --watch или передай require_review: false`,
+          });
+        }
+      } else {
+        if (review.verdict !== 'clean') {
+          throw new HttpError(409, {
+            error: `стоп-кран автозакрытия: последнее ревью ${card.id} не чистое (${review.verdict}: ${review.reason}) → исправь замечания и проведи повторное ревью (или передай require_review: false, если пользователь разрешил закрыть без ревью)`,
+          });
+        }
+        const stale = isReviewStale({
+          mainRoot: target.root,
+          task: card,
+          cwdOverride: this.host.taskCwd(target.root, card.id),
+          treeHash: review.treeHash,
+          analysisHash: review.analysisHash,
+        });
+        if (stale) {
+          throw new HttpError(409, {
+            error: `стоп-кран автозакрытия: файлы задачи ${card.id} менялись после последнего чистого ревью → проведи повторное ревью (или передай require_review: false, если пользователь разрешил закрыть без ревью)`,
+          });
+        }
+      }
     }
 
     // Condition 3: verified green tests / checks after last edit for implementation tasks.
