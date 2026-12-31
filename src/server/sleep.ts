@@ -126,6 +126,8 @@ export interface SleepHost {
 export interface SleepHold {
   readonly id: string | null;
   respond(): void;
+  /** Releases this hold from the gate that created it (including per-account gates, T-418). */
+  drop?: () => void;
 }
 
 interface BurnSample {
@@ -147,7 +149,8 @@ export class LimitSleepGate {
   private last: LimitsResponse | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
-  private ticking = false;
+  private tickGen: number | null = null;
+  private gen = 0;
   private offRead: (() => void) | null = null;
   private readonly now: () => number;
   private readonly agent: AgentKind;
@@ -164,6 +167,7 @@ export class LimitSleepGate {
   start(): void {
     if (this.started) return;
     this.started = true;
+    this.gen++;
     this.offRead = this.host.limits.onRead((r) => this.evaluate(r));
     this.schedule(0);
   }
@@ -174,6 +178,7 @@ export class LimitSleepGate {
    */
   stop(): void {
     this.started = false;
+    this.gen++;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     this.offRead?.();
@@ -182,6 +187,13 @@ export class LimitSleepGate {
 
   current(): LimitSleep | null {
     return this.sleep;
+  }
+
+  /** Wake-up ISO timestamp while `id` has at least one held call on this gate; null otherwise. */
+  heldUntil(id: string): string | null {
+    if (!this.sleep) return null;
+    for (const h of this.holds) if (h.id === id) return this.sleep.until;
+    return null;
   }
 
   /** Effective sleep threshold for this agent right now while `limit_sleep` is on; null when the setting is off (T-273). */
@@ -211,7 +223,7 @@ export class LimitSleepGate {
    */
   hold(id: string | null, respond: () => void): SleepHold | null {
     if (!this.sleep) return null;
-    const h: SleepHold = { id, respond };
+    const h: SleepHold = { id, respond, drop: () => this.drop(h) };
     const first = id != null && !this.heldIds().has(id);
     this.holds.add(h);
     if (first) this.host.held(id, this.sleep.until);
@@ -233,19 +245,20 @@ export class LimitSleepGate {
 
   /** One look: the setting, the clock, the numbers; then the next look. Public for tests (they call it without `start`). */
   async tick(): Promise<void> {
-    if (this.ticking) return;
-    this.ticking = true;
+    const gen = this.gen;
+    if (this.tickGen === gen) return;
+    this.tickGen = gen;
     try {
-      await this.look();
+      await this.look(gen);
     } catch (e) {
-      this.host.log(`${this.tag}: ${(e as Error).message}`);
+      if (this.gen === gen) this.host.log(`${this.tag}: ${(e as Error).message}`);
     } finally {
-      this.ticking = false;
+      if (this.tickGen === gen) this.tickGen = null;
     }
-    if (this.started) this.schedule(this.nextDelay());
+    if (this.started && this.gen === gen) this.schedule(this.nextDelay());
   }
 
-  private async look(): Promise<void> {
+  private async look(gen: number): Promise<void> {
     if (!this.host.enabled()) {
       this.woken.clear();
       if (this.sleep) this.wake('off');
@@ -253,12 +266,16 @@ export class LimitSleepGate {
     }
     if (!this.sleep) {
       // when live data from active sessions is fresh, avoid 1-minute /api/oauth/usage polling (T-273)
-      this.evaluate(await this.host.limits.get(this.near() && !this.liveFresh()));
+      const r = await this.host.limits.get(this.near() && !this.liveFresh());
+      if (this.gen !== gen) return;
+      this.evaluate(r);
       return;
     }
     if (this.now() < Date.parse(this.sleep.until) + SLEEP_WAKE_GRACE_MS) return;
     // the reset is behind: the numbers either show the window over or hold it on (a later reset, a new window spent)
-    this.evaluate(await this.host.limits.get(true));
+    const r = await this.host.limits.get(true);
+    if (this.gen !== gen) return;
+    this.evaluate(r);
     if (this.sleep && this.now() >= Date.parse(this.sleep.until) + SLEEP_WAKE_GRACE_MS) this.wake('reset');
   }
 
@@ -334,7 +351,7 @@ export class LimitSleepGate {
     }
     this.host.changed(this.sleep, prev);
     // the next look comes for the new wake-up
-    if (this.started && !this.ticking) this.schedule(this.nextDelay());
+    if (this.started && this.tickGen !== this.gen) this.schedule(this.nextDelay());
   }
 
   private wake(why: WakeReason): void {

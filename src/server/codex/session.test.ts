@@ -24,6 +24,7 @@ import { CodexSession, LIMIT_BACK_NOTE, READY_WAIT_MS, codexSkillRoots, develope
 import { approvalDedupeKey } from './approvals.js';
 import type { CodexSandbox } from './policy.js';
 import { App, parsePtyMeta } from '../app.js';
+import { rewindDrivenSession, type RewindDrivenHost } from '../chat/rewind-service.js';
 import type { AdoptedPty, PtyBackend } from '../pty.js';
 import { killChild } from '../proc.js';
 
@@ -2570,24 +2571,24 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
         { kind: 'text', id: 'new-t', at: '', text: 'ответ нового' },
       ];
       let rewoundTo = '';
-      const fakeApp = {
+      const fakeHost: RewindDrivenHost = {
         chatInputBlock: () => null,
-        sessions: { get: () => ({ session_id: id, agent: 'codex', state: 'waiting' }) },
+        sessions: { get: () => ({ session_id: id, agent: 'codex', state: 'waiting' } as SessionInfo) },
         chat: { items: () => itemsWithClear, readNow: async () => undefined },
         agents: {
-          of: () => ({
-            has: () => true,
-            turnOf: (_owner: string, itemId: string) => (itemId === 'new-u' ? 't-new' : null),
-            rewind: async (_owner: string, to: string) => {
-              rewoundTo = to;
-              return { files: false, kept: [] };
-            },
-          }),
+          of: () =>
+            ({
+              has: () => true,
+              turnOf: (_owner: string, itemId: string) => (itemId === 'new-u' ? 't-new' : null),
+              rewind: async (_owner: string, to: string) => {
+                rewoundTo = to;
+                return { files: false, kept: [] };
+              },
+            }) as unknown as ReturnType<RewindDrivenHost['agents']['of']>,
         },
         log: () => undefined,
       };
-      const callRewindDriven = (to: string) =>
-        (App.prototype as unknown as { rewindDriven: (o: string, to: string, f: boolean) => Promise<{ text: string; files: boolean }> }).rewindDriven.call(fakeApp, id, to, false);
+      const callRewindDriven = (to: string) => rewindDrivenSession(fakeHost, id, to, false);
 
       // 1) Open question BEFORE `clear` does NOT block rewinding `new-t` AFTER `clear`!
       const res = await callRewindDriven('new-t');
@@ -2834,22 +2835,21 @@ describe('item-level rewind, mid-turn file undo, legacy fallback, rollback, and 
         { kind: 'user', id: 'u-keep-text', at: '', text: 'важный текст пользователя' },
         { kind: 'text', id: 'a-1', at: '', text: 'ответ' },
       ];
-      const fakeApp = {
+      const fakeHost: RewindDrivenHost = {
         chatInputBlock: () => null,
-        sessions: { get: () => ({ session_id: id, agent: 'codex', state: 'waiting' }) },
+        sessions: { get: () => ({ session_id: id, agent: 'codex', state: 'waiting' } as SessionInfo) },
         chat: { items: () => items, readNow: async () => undefined },
         agents: {
-          of: () => ({
-            has: () => true,
-            turnOf: () => 't-1',
-            rewind: async () => ({ files: false, kept: [], warning: 'разговор откачен, но лента чата не обновилась → обнови страницу' }),
-          }),
+          of: () =>
+            ({
+              has: () => true,
+              turnOf: () => 't-1',
+              rewind: async () => ({ files: false, kept: [], warning: 'разговор откачен, но лента чата не обновилась → обнови страницу' }),
+            }) as unknown as ReturnType<RewindDrivenHost['agents']['of']>,
         },
         log: () => undefined,
       };
-      const r = await (
-        App.prototype as unknown as { rewindDriven: (o: string, to: string, f: boolean) => Promise<{ text: string; files: boolean; warning?: string }> }
-      ).rewindDriven.call(fakeApp, id, 'u-keep-text', false);
+      const r = await rewindDrivenSession(fakeHost, id, 'u-keep-text', false);
       expect(r).toEqual({
         text: 'важный текст пользователя',
         files: false,

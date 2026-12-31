@@ -8,43 +8,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  AGY_BOARD_SUBAGENT_DENY_REASON,
-  BOARD_SUBAGENT_DEPTH_DENY_REASON,
-  CHAT_HISTORY_MAX,
-  CHAT_PASTE_BYTES_MAX,
-  CHAT_SEND_MAX,
-  CLAUDE_BOARD_SUBAGENT_DENY_REASON,
   END_REASON_CHAT_CLOSED,
   END_REASON_IDLE,
+  END_REASON_KILLED,
   END_REASON_TASK_CLOSED,
-  LAUNCH_AGENT_SETTINGS,
   LINK_WAIT_MAX_SEC,
-  MODELS_RETRY_MS,
   SESSION_ORDER_LOOSE,
-  SUBAGENT_DEPTH_MAX,
-  SUBAGENT_PROMPT_MAX,
   TASK_IMAGE_NAME_RE,
   TASK_TEXT_MAX,
-  PROFILE_ID_RE,
   agentOf,
-  capsOf,
-  isAgentKind,
-  isAgyBuiltinSubagentException,
-  isAgyEffort,
-  isClaudeBuiltinSubagentException,
-  isCodexEffort,
   isDrivenAgent,
   isIdleAsleep,
-  isLongPasteMode,
-  profileAgent,
-  profileCodexEffort,
-  profileLayoutSwitch,
-  profileSendMode,
-  profileUsesBackgroundPrompt,
   type AgentKind,
   type DrivenAgent,
-  type ModelProfile,
-  isModelValue,
   type ActiveMergeEntry,
   type AgentsIngest,
   type AgyEffort,
@@ -56,11 +32,8 @@ import {
   type ChatFileDbResponse,
   type ChatFileSaveResponse,
   type ChatPasteInput,
-  CHAT_DB_ROWS_MAX,
-  chatFileEditable,
   type ChatRewindResponse,
   type CloseChatResponse,
-  type CodexEffort,
   type CodexModelsResponse,
   type CommandsResponse,
   type CreateSessionRequest,
@@ -71,7 +44,6 @@ import {
   type ErrorResponse,
   type HealthResponse,
   type HookIngest,
-  type LimitSleep,
   type LiveLimitsIngest,
   type LinkWaitResponse,
   type LongPasteMode,
@@ -89,35 +61,24 @@ import {
   type ProjectsUpdate,
   type RecordSummary,
   type ServerMessage,
-  type SessionAgyRequest,
   type SessionClosing,
   type RoleRulesRequest,
   type RoleRulesResponse,
   type SessionInfo,
-  type SubagentAccessLevel,
   type SessionOrder,
   type SessionOrderUpdate,
-  type SubagentCallDeliveryRequest,
   type SubagentCallDeliveryResponse,
   type TrustRequest,
   type TrustResponse,
 } from '../shared/api.js';
 import { isDeferredTrusted } from '../shared/deferred-trust.js';
-import { asksPerson } from '../shared/asks.js';
-import {
-  buildHomeGuardContext,
-  checkClaudeToolWrite,
-  isHomeGuardEnabled,
-  resolveStorageDirs,
-  type HomeGuardContext,
-  type ResolvedStorageDirs,
-} from '../shared/homeguard.js';
+import type { HomeGuardContext, ResolvedStorageDirs } from '../shared/homeguard.js';
 import { git, headHash, isRepo, refusedRepo, trustArgs, trustableRepo } from '../shared/git.js';
 import { needsRelease } from '../shared/glob.js';
 import { acquireMergeLock } from '../shared/mainlock.js';
 import { claudeHomeDir, syncClaudeSkills } from '../shared/skills.js';
 import { TRUST_STEP, commandWords, projectCommands, trustCommands, untrustedCommands } from '../shared/trust.js';
-import { AGENT_LABEL, AGENT_WHO, BACKGROUND_PEER, CHAT_REF, CHAT_UNTITLED, LOOSE_REF, REVIEWED_LABEL, TASK_ACTION_LABEL, TASK_STATUS_LABEL, idleSleepDuration, oneLine, plural, shorten, taskRef, unsupportedModelEffortError } from '../shared/labels.js';
+import { AGENT_LABEL, AGENT_WHO, CHAT_REF, CHAT_UNTITLED, LOOSE_REF, REVIEWED_LABEL, TASK_ACTION_LABEL, TASK_STATUS_LABEL, oneLine, shorten, taskRef } from '../shared/labels.js';
 import {
   DEFAULT_CONFIG,
   LIMIT_ERROR,
@@ -130,7 +91,6 @@ import {
   hasSessionCrons,
   inputOriginOf,
   isTaskKind,
-  isTaskNotification,
   nowIso,
   parseSections,
   withNotesOf,
@@ -169,52 +129,46 @@ import {
   writeSession,
   writeTask,
 } from '../shared/store.js';
-import { profileFile, profilesDir, providerNameOf, qedHome, readProfiles, readProviderModelProfiles, readRoles } from '../shared/settings.js';
-import { rolesContext, type SessionChoice } from '../shared/roles.js';
-import { isCodexQuestionReplyText } from '../shared/quick-reply.js';
+import { qedHome } from '../shared/settings.js';
 import { DEV_UI_PORT } from './origin.js';
 import { AgentRows } from './agents.js';
-import { ChatRefusal, LET_GO, heldAskLine, parseAskInput, parsePermissionInput, parsePlanPermission, permissionAllowedBody, type HookAnswer } from './chat/asks.js';
-import { REWIND_BUSY, REWIND_FILES_CLAUDE, REWIND_GONE, REWIND_NOT_HERE, REWIND_RUNNING, REWIND_STARTING, rewindFiles, rewindInTerminal, rewindTarget } from './chat/rewind.js';
-import { ChatHub, parseDisplayInput } from './chat/hub.js';
-import { namedFileEntries, openInProgram, saveFileBytes } from './chat/files.js';
-import { AttachmentStore, MCP_ATTACH_FILE_TOOL, codexGeneratedImageDirs, isAllowedUserUploadPath, isCodexGeneratedImageExt, verifyServingPath, type AttachSecurityContext } from './chat/attachments.js';
-import { readDb } from './chat/sqlite.js';
+import { ChatRefusal, type HookAnswer } from './chat/asks.js';
+import { ChatHub } from './chat/hub.js';
+import { AttachmentStore, type AttachSecurityContext } from './chat/attachments.js';
 import { ChatImages, decodeImages, imageExt } from './chat/images.js';
-import { ChatUploads, appendAttachedFiles, chatUploadsRoot, chatUploadsSessionDir, decodeUploadFiles, type DecodedUploadFile } from './chat/uploads.js';
-import { ChatMessageFiles, MessageOriginals, fileReferencePrompt, isChatCommand, messageFilesRoot, ruToEnLayout, type StoredUserFile } from './chat/delivery.js';
-import { ChatPasteFiles, PASTES_SUBDIR, decodePastes, expandPastePlaceholders, pasteFilesRoot, pasteFilesSessionDir, safePasteSessionName, type SavedPasteFile } from './chat/pastes.js';
-import { ChatInput, SEND_NOT_LIVE, SEND_WINDOW_OPEN, pasteText, type ChatDeliveryOutcome, type Pictures } from './chat/input.js';
+import { ChatUploads } from './chat/uploads.js';
+import { ChatMessageFiles, MessageOriginals } from './chat/delivery.js';
+import { ChatPasteFiles } from './chat/pastes.js';
+import { ChatInput, SEND_NOT_LIVE, type ChatDeliveryOutcome } from './chat/input.js';
 import { isKeptSubagent, SubagentManager, type KeptSubagent } from './subagent.js';
-import { canAutoAllowReadOnlyClaudePermission, isReadOnlyClaudeTool } from './readonly-policy.js';
-import { QedMcpBridge, type UserInputTicket } from './mcp/server.js';
-import { ESC_SETTLE_MS, createJournalChat } from './chat/journal.js';
-import { journalFile, samePath } from './chat/paths.js';
-import { agyTranscript, agyMainHome } from '../shared/agypaths.js';
-import { agyHostDir, readHostSpec as readAgyHostSpec } from './agy/launch.js';
-import { codexHostDir } from './codex/session.js';
-import { keepRewindMark, rewindMark, writeRewindMark } from './chat/rewindmark.js';
-import { compactionAfter, planCut } from './chat/journalcut.js';
+import { QedMcpBridge } from './mcp/server.js';
+import { createJournalChat } from './chat/journal.js';
+import { journalFile } from './chat/paths.js';
+import { keepRewindMark } from './chat/rewindmark.js';
 import type { CreateJournalChat, UserImageBytes } from './chat/types.js';
-import { WindowWatch } from './chat/window.js';
-import { ChatTitles, SESSION_ID_RE, codexThreadName, drivenConversation, pastChats, readAgyTranscriptMeta, shownAgyTitle, shownCodexTitle } from './chats.js';
+import { ChatFilesService } from './chat/files-service.js';
+import { CHAT_TITLE_RECHECK_MS, ChatInteractionService, ESC_TURN_LOOK_MS } from './chat/interactions.js';
+import { ChatMessagingService } from './chat/messaging.js';
+import { ChatRewindService } from './chat/rewind-service.js';
+import { ChatTitles, SESSION_ID_RE, codexThreadName, shownAgyTitle, shownCodexTitle } from './chats.js';
 import { gitAsync } from './gitasync.js';
 import { GitHeadCache } from './gitcache.js';
-import { ChatNotesQueue, type NotesReport } from './chatnotes.js';
+import { ChatNotesQueue } from './chatnotes.js';
 import { buildGraph, isLiveState } from './graph.js';
 import { HelperRegistry } from './helpers/registry.js';
 import { isCompaction } from './hooks.js';
+import { HttpError } from './http-error.js';
+import { IdleWakeCoordinator } from './idle-wake.js';
+import { AGY_LIMIT_SLEEP_TAG, CODEX_LIMIT_SLEEP_TAG, LIMIT_SLEEP_TAG, LimitSleepCoordinator, type SleepLimits } from './limit-sleep.js';
+import { SubagentBridge } from './subagent-bridge.js';
+import { CODEX_NOT_READY, AgentDriverCoordinator, agentNotReady } from './agent/coordinator.js';
 import { CODEX_RENEW_TIMEOUT_MS, VoiceService } from './voice/service.js';
 import { ProvidersService } from './providers/service.js';
 import { Bridge } from './providers/bridge/server.js';
 import { loadOrCreateBridgeSecret } from './providers/bridge-token.js';
 import { bridgeBase } from './providers/launch.js';
-import { agyEffortsOf, agyTarget, providerAgyModels } from './providers/agy.js';
-import { codexTarget, providerCodexModels } from './providers/codex.js';
 import { OverlapWatch } from './overlaps.js';
 import { listFixMarks, listPlans, readOverlaps } from '../shared/coord.js';
-import { serviceById } from './providers/services.js';
-import { readProviders } from './providers/store.js';
 import { LimitsService, readClaudeLogin } from './limits.js';
 import { AccountManager } from './accounts/service.js';
 import { codexAuthFile } from './voice/codex.js';
@@ -232,7 +186,7 @@ import { PTY_HOST_PROTOCOL } from './ptyhost.js';
 import { pidLooksLikeSession, processName } from './proc.js';
 import { takeSessionLock, takeSessionLockAsync, taskOpenLock } from './session-lock.js';
 import { checkRestartBuild } from './relaunch.js';
-import { ServerRestart, chatRestart } from './restart.js';
+import { ServerRestart } from './restart.js';
 import { restartFiles, saveRestartProject, type RestartArgs } from './restart-files.js';
 import { UpdateService } from './update/service.js';
 import { StaleService, toSummary } from './records.js';
@@ -244,43 +198,32 @@ import type { PushNotice } from './remote/notifier.js';
 import { ReviewService } from './review-service.js';
 import { PeerChatManager } from './peer-chat.js';
 import { KeyedOrder, Mutex, cliRunner, outputLines, parseJsonOut, type Runner } from './runner.js';
-import { MOVE_SETTLE_MS, alreadyOpen, goMove, moveChat, openSession, relaunchSession, scrubEnv, switchProfile, switchStyle, wakeIdleSession, type OpenedSession } from './sessions.js';
+import { MOVE_SETTLE_MS, alreadyOpen, goMove, moveChat, openSession, relaunchSession, switchProfile, switchStyle, wakeIdleSession, type OpenedSession } from './sessions.js';
 import { parseSessionLaunchInput } from './model-selection.js';
-import { IdleSleepService, SUBAGENT_IDLE_SLEEP_MINUTES } from './idlesleep.js';
+import type { IdleSleepService } from './idlesleep.js';
 import { PresenceService } from './presence/service.js';
 import type { DiscordAppIconResolver } from './presence/appicon.js';
 import type { DiscordDetectableCache } from './presence/detectable.js';
 import type { DiscordIpcClient } from './presence/ipc.js';
 import type { OsMonitor, OsSample } from './presence/win32.js';
 import { readSettings, settingsPath } from './settings.js';
-import { subagentAnswer, subagentStartType } from './subagents.js';
 import { DraftStore } from './drafts.js';
-import { CodexLimits } from './codex/limits.js';
-import { AgyLimits } from './agy/limits.js';
-import { CodexModelsService } from './codex/models.js';
-import { AgyModelsService, agyChoiceProblem, agyModelOf, agySessionChange, agySplitChoice, applyAgyChange } from './agy/models.js';
-import { agyCommand } from './agy/bin.js';
-import { cloudCodeUrl, geoProblem } from './agy/env.js';
-import { CodexSessions } from './codex/registry.js';
-import { CodexDriver, codexProfileText } from './codex/driver.js';
-import { AgyDriver, agyProfileText } from './agy/driver.js';
+import type { CodexLimits } from './codex/limits.js';
+import type { AgyLimits } from './agy/limits.js';
+import type { CodexModelsService } from './codex/models.js';
+import type { AgyModelsService } from './agy/models.js';
+import type { CodexSessions } from './codex/registry.js';
 import { clearProfileCache, dropSubagentProfile, pruneDisabledAgySkills, pruneServerProfiles, pruneSubagentProfiles } from './agy/profile.js';
-import type { AgyTurnOutcome } from './agy/session.js';
-import { runQedHook } from './agent/hooks.js';
-import { AgentRegistry, type AgentHost, type DriverSendOptions, type SystemWakeResult } from './agent/driver.js';
-import { writeProviderCatalog } from './codex/catalog.js';
-import { hostEnv, threadParams } from './codex/launch.js';
-import { isWindowsWithoutWsl, warmupWslCheck } from './codex/wsl.js';
-import { allowedCodexSandbox, isCodexSandbox, reconcileAdoptedSandbox, type CodexSandbox } from './codex/policy.js';
-import { codexSkillRoots, type CodexApp } from './codex/session.js';
-import { LimitSleepGate, sleepNoticeText, wakeNoticeText, type SleepHold, type SleepHost, type SleepLoad, type WakeReason } from './sleep.js';
+import type { AgentHost, AgentRegistry, DriverSendOptions, SystemWakeResult } from './agent/driver.js';
+import { warmupWslCheck } from './codex/wsl.js';
+import { isCodexSandbox, type CodexSandbox } from './codex/policy.js';
+import { codexSkillRoots } from './codex/session.js';
+import type { LimitSleepGate, SleepHold, SleepLoad } from './sleep.js';
 import {
   CONTINUING_END_REASONS,
-  END_REASON_KILLED,
   END_REASON_SHUTDOWN,
   END_REASON_RESTART,
   SessionRegistry,
-  askText,
   isLandedCheckPending,
   loadRecord,
   loadRecords,
@@ -298,16 +241,17 @@ import {
 import { startWatcher, type WatchEvent, type Watcher } from './watcher.js';
 import { mergeLinkFields, worktreeExists } from './worktree.js';
 
-export class HttpError extends Error {
-  constructor(public readonly status: number, public readonly body: unknown) {
-    super(bodyMessage(body));
-    this.name = 'HttpError';
-  }
-}
-function bodyMessage(body: unknown): string {
-  if (body && typeof body === 'object' && 'error' in body) return String((body as { error: unknown }).error);
-  return `HTTP ${JSON.stringify(body).slice(0, 200)}`;
-}
+export {
+  HttpError,
+  LIMIT_SLEEP_TAG,
+  CODEX_LIMIT_SLEEP_TAG,
+  AGY_LIMIT_SLEEP_TAG,
+  CODEX_NOT_READY,
+  agentNotReady,
+  ESC_TURN_LOOK_MS,
+  CHAT_TITLE_RECHECK_MS,
+  type SleepLimits,
+};
 
 function isInsideDir(target: string, dir: string): boolean {
   const norm = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
@@ -426,12 +370,6 @@ export interface App {
   emit(event: 'draft', session: string, text: string, from: unknown, pastes?: readonly DraftPaste[]): boolean;
 }
 
-/** The phone's notice of the sleep at the limit (T-101): its wake-up replaces it. */
-export const LIMIT_SLEEP_TAG = 'limit-sleep';
-/** …and of the sleep at Codex's own limit (T-232): its own notice, Claude's stays as it is. */
-export const CODEX_LIMIT_SLEEP_TAG = 'codex-limit-sleep';
-/** …and at Antigravity's (T-249). */
-export const AGY_LIMIT_SLEEP_TAG = 'agy-limit-sleep';
 /** `qed notify` while «Сообщения агента на телефон» is off (T-201, T-300, T-385): what to do, for Claude to tell the person. */
 export const NOTIFY_OFF_ERROR = 'сообщения на телефон выключены в настройках → включить: Настройки → Чаты и лимиты → «Сообщения агента на телефон»';
 
@@ -532,12 +470,6 @@ export const ENDED_PTY_RELEASE_MS = 5 * 60_000;
 /** Maximum exited/crashed ptys retained simultaneously before the oldest is released immediately. */
 export const ENDED_PTY_KEEP = 20;
 const UNRESUMABLE_MAX = 500;
-const AGY_TITLES_MAX = 500;
-/**
- * After the chat's Esc (T-106) the journal is looked at this long for a turn Claude Code began with a message from its
- * queue (its `dequeue` comes ~10 ms after the Esc, T-085, T-099) before the session is shown stopped.
- */
-export const ESC_TURN_LOOK_MS = 80;
 
 type OpenResult = OpenedSession;
 
@@ -568,11 +500,7 @@ export class App extends EventEmitter {
   readonly codexLimits: CodexLimits;
   /** Antigravity's own quota for the sleep of its sessions (T-252): the registry's read of Google, shared with the main gauge */
   readonly agyLimits: AgyLimits;
-  /**
-   * the sleep at each driven agent's own limit (T-232 Codex, T-249 by agent, `registerSleep`): its numbers and its gate
-   * — the sessions on that agent start no turn until its reset; `serve` starts them (`sleepGates`)
-   */
-  private readonly agentSleeps = new Map<DrivenAgent, { limits: SleepLimits; gate: LimitSleepGate }>();
+  private readonly limitSleep: LimitSleepCoordinator;
   /** the conclusions of ended chats into project memory (T-176): `serve` starts it — an App of a test runs none */
   readonly chatNotes: ChatNotesQueue;
   readonly models: ModelsService;
@@ -604,11 +532,6 @@ export class App extends EventEmitter {
   private readonly removedWorktreeSessions = new Map<string, { root: string; info: SessionInfo }>();
   /** the access from other devices (T-034): `qed serve` sets it, tests run without it (null) */
   remote: RemoteService | null = null;
-  /**
-   * session (owner) → where the person typed last (`device`, T-314, `noteOrigin`) and where the message Claude works on
-   * came from (`msg`: fixed when its hook read it — a permission answered later from another device moves nothing)
-   */
-  private readonly origins = new Map<string, { device: string | null; told: boolean; msg?: string | null }>();
   private readonly watchEnabled: boolean;
   /** a folder dialog is on screen (one at a time) */
   private pickingDialog = false;
@@ -709,22 +632,9 @@ export class App extends EventEmitter {
    * board may attach (it gets the screen once Claude Code runs), a message of the chat waits for it (`restartWaits`)
    */
   private readonly starting = new Set<string>();
-  /** sessions whose «Терминал» tab was opened while still starting (before driver.spawn): forwarded on spawn */
-  private readonly terminalWanted = new Set<string>();
-  /** per-session chain preserving submission order for driven agents across async startup / image saves */
-  private readonly drivenQueue = new Map<string, Promise<unknown>>();
-  /** cancel hooks for messages waiting on `restartWaits` (Esc during background startup) */
-  private readonly startingCancels = new Map<string, Set<() => void>>();
   /** chats whose move waits for Claude (T-205, `SessionInfo.move`) and has it waiting now: the timer that moves them */
   private readonly moveTimers = new Map<string, NodeJS.Timeout>();
   private readonly moveSettleMs: number;
-  /** regular chats requested to close by the agent once the current turn finishes (T-335) */
-  private readonly pendingChatCloses = new Map<string, { timer: NodeJS.Timeout | null; graceTimer: NodeJS.Timeout | null; exiting: boolean }>();
-  /**
-   * ptys whose Claude Code got a message of the chat since it was started (T-152): while it starts, the message sits in
-   * its input (Claude Code takes what was typed before it is ready) and is in no journal yet — a new launch would lose it
-   */
-  private readonly chatWritten = new Set<string>();
   /** rows of Claude Code's agents panel of each live pty (`qed hook agents`) and their silence timers */
   private readonly agentRows = new AgentRows(
     (id, rows) => this.onAgentRows(id, rows),
@@ -774,7 +684,6 @@ export class App extends EventEmitter {
   readonly deferred: DeferredStarts;
   /** automatic idle sleep of free board sessions and finished subagents (T-312, T-408): `serve` starts it, tests drive `tick()` directly */
   readonly idleSleep: IdleSleepService;
-  private readonly idleSubagentMs?: number;
   /** smart work presence tracker & optional Discord Rich Presence (T-316): off by default, never depends on IdleSleepService */
   readonly presence: PresenceService;
   /** T-239: the pass over the branches of the tasks in work (`qed overlaps`) */
@@ -787,126 +696,50 @@ export class App extends EventEmitter {
   readonly stats: StatsService;
   /** Official harness multi-account manager & login wizards (T-418) */
   readonly accounts: AccountManager;
-  /** Per-account secondary limit-sleep gates keyed by `${agent}:${accountId}` (T-418) */
-  private readonly accountSleeps = new Map<string, LimitSleepGate>();
-  /**
-   * `last_ask` the chat gave a session while a question or the plan waits in it (`onChatAsks`): the session is
-   * «ждёт тебя» then — Claude Code shows no window, so no Notification says it
-   */
-  private readonly chatWaits = new Map<string, string>();
   /** `shutdown()` runs: held questions are let go, the sessions' states are the exit's */
   private stopping = false;
-  /** when the last turn or conversation of each session began (its UserPromptSubmit, SessionStart), ms */
-  private readonly turnAt = new Map<string, number>();
-  /** sessions the person stopped (Esc) while the chat held a question: when it is closed they wait, not work */
-  private readonly stoppedHeld = new Set<string>();
-  /** sessions the chat shows a permission of (`SessionInfo.permission`, T-095): once none is held it goes */
-  private readonly permWaits = new Set<string>();
-  /**
-   * since when each session is `needs_input`, ms: a step of its journal after that means its window was answered in
-   * the terminal (T-095). A session seen in that state only now (the server started) — from the first step seen
-   */
-  private readonly needsSince = new Map<string, number>();
-  /**
-   * the state each session had before its window (`needs_input`) and what it waited for then: a window of an agent
-   * while Claude waits for its background work, answered, leaves it waiting, not working (T-126)
-   */
-  private readonly needsFrom = new Map<string, Pick<SessionInfo, 'state' | 'background_kinds'>>();
-  /** the state each session was told to the boards with last (`publish`): where a window came from */
-  private readonly shownState = new Map<string, Pick<SessionInfo, 'state' | 'background_kinds'>>();
-  /** engine-reported background kinds of each parent session without QED live child subagent overlay (T-337) */
-  private readonly ownBackground = new Map<string, string[]>();
-  /** parent sessions currently held in `background` (or overlaid with `'subagent'`) due to running QED child subagents (T-337) */
-  private readonly subagentHeldBg = new Set<string>();
-  /** the sessions whose window is open (`needs_input`): its close is read off the terminal's screen (T-126) */
-  private readonly windows: WindowWatch;
   /** the names of the chats without a task, read from their journals (T-060) */
   readonly chatTitles: ChatTitles;
-  /** a name looked for again a while after the person's message: Claude Code names a chat during its first turn */
-  private readonly titleTimers = new Map<string, NodeJS.Timeout>();
-  private readonly namingChats = new Set<string>();
-  /** Claude Code sessions whose last Stop reported active `session_crons` (survives Esc / StopFailure, T-312) */
-  private readonly sessionCrons = new Set<string>();
-  /** in-flight wakes of idle-asleep sessions coalesced per owner id (T-312) */
-  private readonly waking = new Map<string, Promise<SessionInfo>>();
-  /** waiters for a waking Claude Code process to emit SessionStart or bracketed paste enable (T-312) */
-  private readonly claudeReadyWaits = new Map<string, Set<{ resolve(): void; reject(err: Error): void }>>();
-  private readonly claudeReadySeen = new Set<string>();
-  private readonly claudeWakeReadyMs: number;
+  private readonly subagentBridge: SubagentBridge;
+  private readonly agentDrivers: AgentDriverCoordinator;
+  private readonly idleWake: IdleWakeCoordinator;
+  private readonly chatInteractions: ChatInteractionService;
+  private readonly chatMessaging: ChatMessagingService;
+  private readonly chatFiles: ChatFilesService;
+  private readonly chatRewind: ChatRewindService;
 
   private backgroundAsleep(): boolean {
-    const settings = readSettings(this.settingsFile);
-    return !!this.sleepOf(settings.link_agent ?? settings.chat_agent)?.current();
+    return this.limitSleep.backgroundAsleep();
   }
 
   /** The sleep at Codex's limit (T-232): its gate (`sleepOf('codex')`). */
   get codexSleep(): LimitSleepGate {
-    return this.agentSleeps.get('codex')!.gate;
+    return this.limitSleep.codexSleep;
   }
 
-  /**
-   * The sleep at the own limit of `agent` (T-249; Codex's since T-232): a gate on `limits` and the same setting
-   * `limit_sleep` as Claude's. The boards learn it by WS (`agentSleepEvent`) and in the state (`AGENT_SLEEP_STATE`), the
-   * phone by its own notice (`AGENT_SLEEP_TAG`); when it begins, the agent's driver hears it (`sleepBegan`). A session's
-   * turn waits at it (`agentHost(agent).sleepHold`); `limits.hit` reads the numbers past the cache after a turn failed
-   * on the limit (`agentHost(agent).limitHit`). Registered again — the new one replaces the old.
-   */
+  /** The sleep at the own limit of `agent` (T-249; Codex's since T-232): delegates to `LimitSleepCoordinator`. */
   registerSleep(agent: DrivenAgent, limits: SleepLimits): LimitSleepGate {
-    const gate = new LimitSleepGate({
-      agent,
-      limits,
-      enabled: () => readSettings(this.settingsFile).limit_sleep,
-      load: () => this.sleepLoad(agent),
-      changed: (s, prev, why) => this.onAgentSleepChanged(agent, s, prev, why),
-      held: (id, until) => this.onSessionHeld(id, until),
-      log: this.log,
-    });
-    this.agentSleeps.get(agent)?.gate.stop();
-    this.agentSleeps.set(agent, { limits, gate });
-    return gate;
+    return this.limitSleep.registerSleep(agent, limits);
   }
 
   /** The gate of the sleep at the limit of `agent`: Claude Code's (`sleep`), a driven agent's; null — none registered. */
   sleepOf(agent: AgentKind): LimitSleepGate | null {
-    return agent === 'claude' ? this.sleep : (this.agentSleeps.get(agent)?.gate ?? null);
+    return this.limitSleep.sleepOf(agent);
   }
 
   /** Per-account limit sleep gate (T-418): active/default account uses the primary gate; secondary accounts isolate in `accountSleeps`. */
   sleepGateFor(agent: AgentKind, accountId?: string | null): LimitSleepGate | null {
-    const activeId = this.accounts?.store.activeId(agent) ?? null;
-    if (!accountId || !activeId || accountId === activeId) return this.sleepOf(agent);
-    const acc = this.accounts.store.get(agent, accountId);
-    if (acc && acc.auth_kind !== 'subscription') return null;
-    const key = `${agent}:${accountId}`;
-    let gate = this.accountSleeps.get(key);
-    if (!gate) {
-      if (agent === 'antigravity') return this.sleepOf('antigravity');
-      const limits = agent === 'claude' ? this.accounts.claudeLimitsFor(accountId) : this.accounts.codexLimitsFor(accountId);
-      gate = new LimitSleepGate({
-        agent,
-        limits,
-        enabled: () => readSettings(this.settingsFile).limit_sleep,
-        load: () => this.sleepLoad(agent, accountId),
-        changed: () => undefined,
-        held: (id, until) => this.onSessionHeld(id, until),
-        log: this.log,
-      });
-      gate.start();
-      this.accountSleeps.set(key, gate);
-    }
-    return gate;
+    return this.limitSleep.sleepGateFor(agent, accountId);
   }
 
   /** Every gate of the sleep at the limit: Claude's first, then the driven agents' (start, stop, the setting changed). */
   sleepGates(): LimitSleepGate[] {
-    return [this.sleep, ...[...this.agentSleeps.values()].map((s) => s.gate), ...this.accountSleeps.values()];
+    return this.limitSleep.sleepGates();
   }
 
   /** The sleeps of the driven agents in the state (`AppState.codex_limit_sleep`, `agy_limit_sleep`): each registered one. */
   private agentSleepState(): Pick<AppState, 'codex_limit_sleep' | 'agy_limit_sleep'> {
-    const out: Pick<AppState, 'codex_limit_sleep' | 'agy_limit_sleep'> = {};
-    for (const [agent, s] of this.agentSleeps) out[AGENT_SLEEP_STATE[agent]] = s.gate.current();
-    return out;
+    return this.limitSleep.agentSleepState();
   }
 
   constructor(opts: AppOptions) {
@@ -915,8 +748,7 @@ export class App extends EventEmitter {
     this.dev = opts.dev === true;
     this.moveSettleMs = opts.moveSettleMs ?? MOVE_SETTLE_MS;
     this.endedPtyReleaseMs = opts.endedPtyReleaseMs ?? ENDED_PTY_RELEASE_MS;
-    this.claudeWakeReadyMs = opts.claudeWakeReadyMs ?? 15_000;
-    this.idleSubagentMs = opts.idleSubagentMs;
+    const claudeWakeReadyMs = opts.claudeWakeReadyMs ?? 15_000;
     const runner = opts.runner ?? cliRunner();
     this.runner = {
       run: async (args, options) => {
@@ -1000,30 +832,42 @@ export class App extends EventEmitter {
         return this.pty.isLive(id) || (!!info && isLiveState(info.state));
       },
       log: this.log,
-      told: (r) => this.onChatNotes(r),
+      told: (r) => this.chatInteractions.onChatNotes(r),
       paused: () => this.backgroundAsleep(),
       runEnv: () => this.backgroundEnv(),
       title: async ({ root, session, journal }) => {
         const file = readSession(root, session);
         if (file?.agent === 'codex' && file.codex_thread) return shownCodexTitle(codexThreadName(file.codex_thread), this.chatTitles.saved(file.codex_thread));
         // a chat on Antigravity (T-253): no name of QED's nor of agy's — the command takes the person's first words of its transcript
-        if (file?.agent === 'antigravity' && file.agy_session) return shownAgyTitle(file.agy_session, this.chatTitles, this.agyTitles.get(file.agy_session) ?? '');
+        if (file?.agent === 'antigravity' && file.agy_session) return shownAgyTitle(file.agy_session, this.chatTitles, this.agentDrivers.agyTitleOf(file.agy_session));
         const meta = (await this.chatTitles.read(journal))?.meta;
         return meta?.manual ? meta.title : this.chatTitles.saved(session);
       },
     });
-    this.sleep = new LimitSleepGate({
+    this.limitSleep = new LimitSleepCoordinator({
+      settingsFile: this.settingsFile,
       limits: this.limits,
-      enabled: () => readSettings(this.settingsFile).limit_sleep,
-      load: () => this.sleepLoad('claude'),
-      changed: (s, prev, why) => this.onSleepChanged(s, prev, why),
-      held: (id, until) => this.onSessionHeld(id, until),
+      accounts: this.accounts,
+      sessions: this.sessions,
+      pty: this.pty,
       log: this.log,
+      broadcast: (m) => this.broadcast(m),
+      emitNotice: (n) => this.emit('notice', n),
+      toast: (level, message) => this.toast(level, message),
+      publish: (info) => this.publish(info),
+      providers: () => this.providers,
+      agents: () => this.agents,
+      subagents: () => this.subagents,
+      peerChat: () => this.peerChat,
+      presence: () => this.presence,
+      codexLimitsRequest: (accountId) => this.codex?.limitsRequest(accountId) ?? null,
+      claudeRunningAgents: (id) => this.agentRows.running(id),
+      codexRunningAgents: (id) => this.codex.runningAgentCount(id),
+      effectiveBackgroundKinds: (info) => this.subagentBridge.effectiveBackgroundKinds(info),
+      isStopping: () => this.stopping,
     });
-    // the sessions on Codex spend Codex's login (T-232): a gate of their own, the same setting
-    this.codexLimits = new CodexLimits({ request: () => this.codex?.limitsRequest(this.accounts.store.activeId('codex')) ?? null, log: this.log });
-    this.registerSleep('codex', this.codexLimits);
-    // the sleep at Antigravity's limit (T-252) registers once the models' registry is there: its numbers are the registry's
+    this.sleep = this.limitSleep.sleep;
+    this.codexLimits = this.limitSleep.codexLimits;
     // in the open project: its own .claude/settings.json may narrow the list, and linking runs there too
     this.models = opts.models ?? new ModelsService({ cwd: () => this.root ?? os.homedir(), env: () => this.accounts.envForSync('claude'), log: this.log });
     this.commands = opts.commands ?? new CommandsService({ log: this.log });
@@ -1035,7 +879,7 @@ export class App extends EventEmitter {
         settingsFile: this.settingsFile,
         // T-241, T-261: active non-Claude agents' limits are read beside the second opinion, with Claude alongside them
         mainAgent: () => readSettings(this.settingsFile).chat_agent,
-        wantedAgents: () => this.limitAgents(),
+        wantedAgents: () => this.limitSleep.limitAgents(),
         claudeLimits: this.limits,
         readClaudeLogin: () => {
           const activeId = this.accounts.store.activeId('claude');
@@ -1053,25 +897,7 @@ export class App extends EventEmitter {
         // T-363: plan changed in limits and automatic refresh failed — invalidate 30-min cache so next read retries sooner
         onAgyPlanModelsFailed: () => this.agyModels?.invalidate(),
       });
-    // the numbers the sessions on Codex read for their sleep are the main gauge's too (T-241): no second request
-    this.codexLimits.onRead((r) => {
-      this.helpers.noteCodexLimits(r);
-      this.accounts.noteCodexLimits(null, r);
-    });
-    this.helpers.onAgyLimits((l) => {
-      const plan = this.helpers.list().find((h) => h.id === 'antigravity')?.plan || undefined;
-      this.accounts.noteAgyLimits(null, l, plan);
-    });
-    // the sessions on Antigravity spend Google's quota of their login (T-252): the gate reads it through the registry —
-    // one read for the main gauge, the second opinion and the sleep — while Antigravity is active on the board or runs a session
-    this.agyLimits = new AgyLimits({
-      source: { read: (mode) => this.helpers.agyLimitsFor(mode), onRead: (fn) => this.helpers.onAgyLimits(fn) },
-      wanted: () =>
-        this.limitAgents().has('antigravity') ||
-        this.sessions.list().some((i) => i.agent === 'antigravity' && this.pty.isLive(i.session_id)),
-      log: this.log,
-    });
-    this.registerSleep('antigravity', this.agyLimits);
+    this.agyLimits = this.limitSleep.attachAgyLimits(this.helpers);
     this.voice =
       opts.voice ??
       new VoiceService({
@@ -1117,69 +943,77 @@ export class App extends EventEmitter {
         running: () => ({ port: this.port, pid: process.pid, launcherPid: launcherPid(), protocol: PTY_HOST_PROTOCOL, project: this.root ?? '' }),
       });
     this.watchEnabled = opts.watch !== false;
-    this.codex = new CodexSessions(this.codexApp());
-    this.agents = new AgentRegistry();
-    this.agents.register(new CodexDriver(this.codex, this.settingsFile));
-    // agy names its conversations itself (T-253): its title is only a fallback of the chat's name (`agyChatTitle`); the
-    // driver hands its host on to the sessions (`AgyApp.titled`)
-    const agyDriver = new AgyDriver(
-      Object.assign(this.agentHost('antigravity'), {
-        settingsFile: this.settingsFile,
-        titled: (id: string, title: string) => this.agyTitled(id, title),
-        onTurnEnded: (id: string, outcome: AgyTurnOutcome) => {
-          if (outcome.status === 'interrupted' || outcome.status === 'failed') this.cancelChatClose(id);
-          this.subagents.onAgyTurnEnded(id, outcome);
-          this.maybeFireQueuedReview(id, outcome.status === 'completed');
-          const info = this.sessions.get(id);
-          if (info && !info.parent_session) {
-            this.peerChat.onTargetTurnEnded(id, outcome);
-            this.peerChat.onWatcherIdleForWake(id);
-          }
-        },
-        profilePrompt: (info: SessionInfo) => this.profilePromptOf(info),
-        rolesPrompt: (info: SessionInfo) => this.rolesPromptOf(info),
-        providerModels: () => providerAgyModels(readProviders(this.settingsFile)),
-        agyModelName: (id: string) => agyModelOf(id, this.agyModels.known() ?? [], null)?.name,
-        onAgySessionModels: (ids: readonly string[]) => this.noteAgySessionModels(ids),
-        resolveOriginalText: (id: string, raw: string, atIso?: string) => this.resolveOriginalText(id, raw, atIso),
-      }),
-    );
-    this.agents.register(agyDriver);
-    // T-303: wire Antigravity's local Gemini bridge (`/llm/agy/<sessionId>`) to the live session's token & chosen provider/model
-    this.bridge.agy.setResolver((sid) => {
-      const s = agyDriver.sessions.get(sid);
-      const info = this.sessions.get(sid);
-      if (!s || !s.bridgeToken || !info || info.agent !== 'antigravity') return null;
-      return { token: s.bridgeToken, provider: info.agy_provider ?? null, model: info.agy_model ?? null, effort: info.agy_effort ?? null };
-    });
-    this.codexModels =
-      opts.codexModels ??
-      new CodexModelsService({
-        log: this.log,
-        version: packageVersion(),
-        accountEnv: () => {
-          const id = this.accounts.store.activeId('codex') ?? '';
-          const ov = this.accounts.envForSync('codex');
-          return {
-            key: id,
-            ...(ov.CODEX_HOME ? { env: { ...process.env, ...ov }, extraArgs: ['-c', 'cli_auth_credentials_store="file"'] } : {}),
-          };
-        },
-      });
-    this.agyModels = opts.agyModels ?? new AgyModelsService({ log: this.log });
-    // T-363: push updated Antigravity model lists to every open board and keep HelperRegistry in sync
-    this.agyModels.onUpdate((own, list) => {
-      if (list.ids.length && list.models.length) this.helpers.noteAgyModels(list.ids, list.models);
-      this.broadcastAgyModels(own);
-    });
     this.originals = new MessageOriginals(path.dirname(this.settingsFile), this.log);
     this.messageFiles = new ChatMessageFiles(undefined, this.log);
     this.pasteFiles = new ChatPasteFiles(undefined, this.log);
     this.attachments = new AttachmentStore(this.settingsFile, this.log);
+    this.input = new ChatInput((id, data) => this.pty.write(id, data), undefined, this.log);
+    this.images = new ChatImages(opts.imageDir, undefined, this.log);
+    this.uploads = new ChatUploads(undefined, this.log);
+    this.subagentBridge = new SubagentBridge({
+      settingsFile: this.settingsFile,
+      recentFile: this.recentFile,
+      projects: this.projects,
+      sessions: this.sessions,
+      pty: this.pty,
+      providers: this.providers,
+      originals: this.originals,
+      messageFiles: this.messageFiles,
+      log: this.log,
+      isStopping: () => this.stopping,
+      subagents: () => this.subagents,
+      peerChat: () => this.peerChat,
+      hasOpenInteractiveAsk: (info) => this.hasOpenInteractiveAsk(info),
+      activeProfileOf: (info) => this.chatMessaging.activeProfileOf(info),
+      persistSession: (info) => this.persistSession(info),
+      publish: (info) => this.publish(info),
+      broadcast: (m) => this.broadcast(m),
+    });
+    this.agentDrivers = new AgentDriverCoordinator({
+      settingsFile: this.settingsFile,
+      version: packageVersion(),
+      port: () => this.port,
+      sessions: this.sessions,
+      pty: this.pty,
+      accounts: this.accounts,
+      helpers: this.helpers,
+      bridge: this.bridge,
+      chatTitles: this.chatTitles,
+      limitSleep: this.limitSleep,
+      subagentBridge: this.subagentBridge,
+      log: this.log,
+      broadcast: (m) => this.broadcast(m),
+      persistSession: (info) => this.persistSession(info),
+      publish: (info) => this.publish(info),
+      markIdleChat: (id) => this.markIdleChat(id),
+      isStarting: (id) => this.starting.has(id),
+      ptyMeta: (id) => this.ptyMeta(id),
+      chat: () => this.chat,
+      originals: () => this.originals,
+      subagents: () => this.subagents,
+      peerChat: () => this.peerChat,
+      mcp: () => this.mcp,
+      cancelChatClose: (id) => this.chatInteractions.cancelChatClose(id),
+      maybeFireQueuedReview: (id, completed) => this.maybeFireQueuedReview(id, completed),
+      onSystemWakeStarted: (id) => this.onSystemWakeStarted(id),
+      profilePromptOf: (info) => this.chatMessaging.profilePromptOf(info),
+      profileUsesCustomDelivery: (info) => this.chatMessaging.profileUsesCustomDelivery(info),
+      resolveOriginalText: (id, raw, atIso) => this.resolveOriginalText(id, raw, atIso),
+      refreshChatTitle: (info) => this.refreshChatTitle(info),
+      storageDirs: (settings) => this.storageDirs(settings),
+      homeGuardContext: (cwd) => this.homeGuardContext(cwd),
+      withChat: (what, fn) => this.withChat(what, fn),
+      codexModels: opts.codexModels,
+      agyModels: opts.agyModels,
+    });
+    this.codex = this.agentDrivers.codex;
+    this.agents = this.agentDrivers.agents;
+    this.codexModels = this.agentDrivers.codexModels;
+    this.agyModels = this.agentDrivers.agyModels;
     const journal = opts.createJournal ?? createJournalChat;
     // a session of a driven agent (T-229, T-249): its chat is told by its driver, not by a journal of Claude Code
     this.chat = new ChatHub({
-      createJournal: (o) => this.agents.chatFor(o, (id) => this.sessionInfoForChat(id)) ?? journal(o),
+      createJournal: (o) => this.agents.chatFor(o, (id) => this.chatMessaging.sessionInfoForChat(id)) ?? journal(o),
       log: this.log,
       onLiveAgentBind: (parent, childId, toolUse) => this.subagents.onAgentBound(parent, childId, toolUse),
       resolveUserDisplay: (session, items) => this.originals.resolveUserDisplay(session, items),
@@ -1238,7 +1072,10 @@ export class App extends EventEmitter {
         info.state === 'needs_input' ||
         this.agents.of(info)?.busy(info.session_id) === true ||
         this.input.busy(info.session_id),
-      hasOpenAsk: (info) => this.hasOpenInteractiveAsk(info) || this.chatWaits.has(info.session_id) || this.permWaits.has(info.session_id),
+      hasOpenAsk: (info) =>
+        this.hasOpenInteractiveAsk(info) ||
+        this.chatInteractions.hasChatWait(info.session_id) ||
+        this.chatInteractions.hasPermWait(info.session_id),
       isReadOnly: (id) => this.subagents.isReadOnly(id),
       hasActiveReview: (root, taskId) => this.reviews.hasActiveOrQueued(root, taskId),
       hasWatchedReview: (watcherId) => this.reviews.hasWatchedReview(watcherId),
@@ -1256,14 +1093,6 @@ export class App extends EventEmitter {
       isClosing: () => this.stopping,
     });
     this.mcp = new QedMcpBridge(this);
-    this.chat.on('asks', (id) => this.withChat('вопрос', () => this.onChatAsks(id)));
-    this.chat.on('interrupted', (id, at) => this.withChat('остановка хода', () => this.onChatInterrupted(id, at)));
-    this.chat.on('progress', (id, at) => this.withChat('ход после окна', () => this.onChatProgress(id, at)));
-    // Esc before Claude answered: the message went back into Claude Code's input — no note, no hook says Claude stopped
-    this.chat.on('returned', (id, at) => this.withChat('остановка хода', () => this.onChatInterrupted(id, at)));
-    this.input = new ChatInput((id, data) => this.pty.write(id, data), undefined, this.log);
-    this.images = new ChatImages(opts.imageDir, undefined, this.log);
-    this.uploads = new ChatUploads(undefined, this.log);
     this.reviews = new ReviewService({
       log: this.log,
       root: () => this.root,
@@ -1323,7 +1152,7 @@ export class App extends EventEmitter {
         liveSession: (root, task) => {
           const s = this.sessions.liveForIn(root, task);
           if (!s || s.state === 'starting' || s.state === 'running' || s.state === 'needs_input' || s.state === 'limit') return null;
-          return !this.chatInputBlock(s.session_id) && !this.agents.of(s)?.busy(s.session_id) && !this.input.busy(s.session_id) ? s.session_id : null;
+          return !this.chatMessaging.chatInputBlock(s.session_id) && !this.agents.of(s)?.busy(s.session_id) && !this.input.busy(s.session_id) ? s.session_id : null;
         },
         liveSessions: (root, task) => this.sessions.listAllIn(root).filter((s) => s.task === task && isLiveState(s.state)).map((s) => s.session_id),
         hasSession: (root, task) => !!this.existingTaskSession(root, task) || !!this.sessions.liveForIn(root, task),
@@ -1378,40 +1207,6 @@ export class App extends EventEmitter {
       projectRef: (root, ref) => this.projectRef(root, ref),
       notice: (n) => this.emit('notice', n),
     });
-    this.idleSleep = new IdleSleepService({
-      settings: () => readSettings(this.settingsFile),
-      candidates: () =>
-        this.sessions
-          .liveEverywhere()
-          .filter((s) => this.sessions.isOwned(s.session_id) && this.pty.isLive(s.session_id))
-          .sort((a, b) => (b.subagent_depth ?? (b.parent_session ? 1 : 0)) - (a.subagent_depth ?? (a.parent_session ? 1 : 0))),
-      protectReason: (info) => this.idleProtectReason(info),
-      timeoutMs: (info, cfg) => {
-        if (info.parent_session) {
-          const pState = this.subagentParentState(info.session_id);
-          if (pState === 'dead' || pState === 'asleep') return 0;
-          if (!cfg.idle_sleep) return null;
-          const mainMs = Math.max(1, cfg.idle_sleep_minutes) * 60_000;
-          const subMs = this.idleSubagentMs ?? SUBAGENT_IDLE_SLEEP_MINUTES * 60_000;
-          return Math.min(subMs, mainMs);
-        }
-        if (!cfg.idle_sleep) return null;
-        return Math.max(1, cfg.idle_sleep_minutes) * 60_000;
-      },
-      sleep: (info, idleMinutes) => this.sleepIdleSession(info, idleMinutes),
-      forceKill: (id) => {
-        const info = this.sessions.get(id);
-        if (info?.parent_session) this.subagents.prepareIdleSleep(id);
-        this.agents.of(info)?.prepareClose?.(id);
-        this.pty.kill(id);
-      },
-      isLive: (id) => this.pty.isLive(id),
-      keepRunning: (id) => this.sessions.keepRunning(id),
-      log: this.log,
-      now: opts.idleNow,
-      sweepMs: opts.idleSweepMs,
-      exitGraceMs: opts.idleExitGraceMs,
-    });
     this.presence = new PresenceService({
       settings: () => readSettings(this.settingsFile),
       settingsFile: this.settingsFile,
@@ -1442,6 +1237,142 @@ export class App extends EventEmitter {
       ipc: opts.presenceIpc,
       detectable: opts.presenceDetectable,
       appIcon: opts.presenceAppIcon,
+    });
+    this.idleWake = new IdleWakeCoordinator({
+      settingsFile: this.settingsFile,
+      sessions: this.sessions,
+      pty: this.pty,
+      log: this.log,
+      idleSweepMs: opts.idleSweepMs,
+      idleSubagentMs: opts.idleSubagentMs,
+      idleExitGraceMs: opts.idleExitGraceMs,
+      idleNow: opts.idleNow,
+      claudeWakeReadyMs,
+      isStopping: () => this.stopping,
+      agents: () => this.agents,
+      chat: () => this.chat,
+      input: () => this.input,
+      subagents: () => this.subagents,
+      peerChat: () => this.peerChat,
+      reviews: () => this.reviews,
+      claudeRunningAgents: (id) => this.agentRows.running(id),
+      codexRunningAgents: (id) => this.codex.runningAgentCount(id),
+      hasChatWait: (id) => this.chatInteractions.hasChatWait(id),
+      hasPermWait: (id) => this.chatInteractions.hasPermWait(id),
+      isInTransition: (id) =>
+        this.restarting(id) ||
+        this.starting.has(id) ||
+        this.pendingClosedExits.has(id) ||
+        this.chatInteractions.hasPendingChatClose(id) ||
+        this.closingInBackground.has(id) ||
+        this.stoppedClosingTurns.has(id),
+      isTaskClosingOrReleasing: (root, task) => this.closeRequested(root, task) || this.releaseHolds(root, task),
+      sessionWho: (info, root) => this.sessionWho(info, root),
+      killSession: (id) => this.killSession(id),
+      persistSession: (info) => this.persistSession(info),
+      publish: (info) => this.publish(info),
+      doWake: (owner, wakeOpts) => wakeIdleSession(this, owner, wakeOpts),
+    });
+    this.idleSleep = this.idleWake.idleSleep;
+    this.chatInteractions = new ChatInteractionService({
+      looseRoot: this.looseRoot,
+      sessions: this.sessions,
+      pty: this.pty,
+      runner: this.runner,
+      projects: this.projects,
+      chat: this.chat,
+      input: this.input,
+      originals: this.originals,
+      chatTitles: this.chatTitles,
+      agents: this.agents,
+      subagents: this.subagents,
+      presence: this.presence,
+      log: this.log,
+      root: () => this.root,
+      requireRoot: () => this.requireRoot(),
+      isStopping: () => this.stopping,
+      restarting: (id) => this.restarting(id),
+      hasRunningSubagents: (id) => this.hasRunningSubagents(id),
+      backgroundAsleep: () => this.backgroundAsleep(),
+      backgroundEnv: () => this.backgroundEnv(),
+      conversationOf: (id) => this.conversationOf(id),
+      agyChatTitle: (sessionId, conv) => this.agentDrivers.agyChatTitle(sessionId, conv),
+      sessionTask: (info) => this.sessionTask(info),
+      sessionWho: (info, root) => this.sessionWho(info, root),
+      noteActivity: (id, aOpts) => this.noteActivity(id, aOpts),
+      clearOwnBackground: (id) => this.subagentBridge.clearOwnBackground(id),
+      persistSession: (info) => this.persistSession(info),
+      publish: (info) => this.publish(info),
+      toast: (level, message) => this.toast(level, message),
+      withChat: (what, fn) => this.withChat(what, fn),
+      exitDelayMs: () => closedSessionExitDelayMs(),
+    });
+    this.chatMessaging = new ChatMessagingService({
+      settingsFile: this.settingsFile,
+      sessions: this.sessions,
+      pty: this.pty,
+      accounts: this.accounts,
+      commands: this.commands,
+      chat: this.chat,
+      input: this.input,
+      images: this.images,
+      uploads: this.uploads,
+      originals: this.originals,
+      messageFiles: this.messageFiles,
+      pasteFiles: this.pasteFiles,
+      agents: this.agents,
+      subagents: this.subagents,
+      peerChat: this.peerChat,
+      mcp: this.mcp,
+      merges: this.merges,
+      presence: this.presence,
+      idleSleep: this.idleSleep,
+      root: () => this.root,
+      serverRestart: () => this.serverRestart,
+      isStopping: () => this.stopping,
+      isStarting: (id) => this.starting.has(id),
+      isWaking: (id) => this.idleWake.isWaking(id),
+      restarting: (id) => this.restarting(id),
+      restartWaitOf: (id) => this.restartWaits.get(id),
+      isChatCloseExiting: (id) => this.chatInteractions.isChatCloseExiting(id),
+      hasChatWait: (id) => this.chatInteractions.hasChatWait(id),
+      hasPermWait: (id) => this.chatInteractions.hasPermWait(id),
+      turnAtOf: (id) => this.chatInteractions.turnAtOf(id),
+      sessionTask: (info) => this.sessionTask(info),
+      noteActivity: (id, aOpts) => this.noteActivity(id, aOpts),
+      wakeIdleSession: (id, wOpts) => this.wakeIdleSession(id, wOpts),
+      cancelChatClose: (id) => this.chatInteractions.cancelChatClose(id),
+      flushTerminalWanted: (info) => this.agentDrivers.flushTerminalWanted(info),
+      escStopped: (id, at) => this.chatInteractions.escStopped(id, at),
+      prepareOutgoing: (owner, info, originalText, pastes, pOpts) => this.prepareOutgoing(owner, info, originalText, pastes, pOpts),
+      toast: (level, message) => this.toast(level, message),
+      withChat: (what, fn) => this.withChat(what, fn),
+    });
+    this.chatFiles = new ChatFilesService({
+      settingsFile: this.settingsFile,
+      looseRoot: this.looseRoot,
+      sessions: this.sessions,
+      accounts: this.accounts,
+      chat: this.chat,
+      images: this.images,
+      originals: this.originals,
+      attachments: this.attachments,
+      subagents: this.subagents,
+      log: this.log,
+      openChat: (id) => this.openChat(id),
+    });
+    this.chatRewind = new ChatRewindService({
+      sessions: this.sessions,
+      pty: this.pty,
+      chat: this.chat,
+      input: this.input,
+      agents: this.agents,
+      log: this.log,
+      cancelChatClose: (id) => this.chatInteractions.cancelChatClose(id),
+      chatInputBlock: (id, allow) => this.chatMessaging.chatInputBlock(id, allow),
+      restarting: (id) => this.restarting(id),
+      recoverRewindPastes: (owner, items, itemIds) => this.chatFiles.recoverRewindPastes(owner, items, itemIds),
+      relaunch: (owner, prepare, what) => relaunchSession(this, owner, prepare, what),
     });
     this.build = new BuildWatch({ log: this.log, changed: () => this.scheduleState() });
     this.tempClean = new TempCleanService({
@@ -1475,16 +1406,10 @@ export class App extends EventEmitter {
         if (sameRoot(root, this.root)) this.scheduleState();
       },
     });
-    // a message of the chat reached Claude Code: its line in the journal (UserPromptSubmit tells it too, `ingestHook`)
-    this.chat.on('user', (id, text) => this.input.delivered(id, text));
-    this.windows = new WindowWatch({
-      screen: (id) => this.pty.screen(id),
-      closed: (id, at) => this.withChat('окно закрыто', () => this.onWindowClosed(id, at)),
-    });
     // a window of Claude Code closing redraws its screen: the session waiting on one is looked at
     this.pty.on('data', (id: string, chunk: Buffer) => {
-      this.windows.poke(id);
-      this.onPtyDataReady(id, chunk);
+      this.chatInteractions.pokeWindow(id);
+      this.idleWake.onPtyDataReady(id, chunk);
     });
     this.pty.on('exit', (id, code) => this.onPtyExit(id, code));
     this.pty.on('pid', (id, pid) => this.onPtyPid(id, pid));
@@ -1684,18 +1609,18 @@ export class App extends EventEmitter {
   publish(info: SessionInfo): void {
     const id = info.session_id;
     if (info.parent_session) {
-      this.trackNeeds(info);
+      this.chatInteractions.trackNeeds(info);
       this.subagents.onSessionChanged(info);
       if (this.sessions.belongs(id)) this.broadcast({ type: 'session', session: this.subagents.sessionView(info) });
       if (info.state === 'running' || info.state === 'background') this.sleepOf(agentOf(info))?.checkLoad();
       return;
     }
     const wasBg = info.state === 'background';
-    if (this.applySubagentOverlay(info) && this.sessions.isOwned(id)) this.persistSession(info);
+    if (this.subagentBridge.applySubagentOverlay(info) && this.sessions.isOwned(id)) this.persistSession(info);
     if (info.state !== 'background' && info.background_kinds) delete info.background_kinds;
     this.syncClosing(info);
     this.syncReview(info);
-    this.trackNeeds(info);
+    this.chatInteractions.trackNeeds(info);
     if (this.sessions.belongs(id)) this.broadcast({ type: 'session', session: info });
     else if (this.sessions.isOwned(id)) {
       const root = this.sessions.rootOf(id);
@@ -1718,12 +1643,12 @@ export class App extends EventEmitter {
       this.peerChat.onTargetLimitSleep(id, info.asleep);
     }
     if (info.move || this.moveTimers.has(id)) this.pokeMove(id);
-    if (this.pendingChatCloses.has(id)) this.pokeChatClose(id);
+    if (this.chatInteractions.hasPendingChatClose(id)) this.chatInteractions.pokeChatClose(id);
     if (info.state === 'running' || info.state === 'background') this.sleepOf(agentOf(info))?.checkLoad();
     this.presence.onSessionStateChanged({
       info,
       repoRoot: this.sessions.rootOf(id) ?? null,
-      hasSchedule: this.sessionCrons.has(id),
+      hasSchedule: this.idleWake.hasSessionCron(id),
     });
     this.helpers.mainAgentChanged(true);
   }
@@ -1733,114 +1658,14 @@ export class App extends EventEmitter {
     return this.chat.asks.ofSession(id).length > 0 || this.agents.of(info)?.hasOpenAsk?.(id) === true;
   }
 
-  private recordOwnBackground(info: SessionInfo): void {
-    const id = info.session_id;
-    if (info.parent_session) return;
-    if (info.state === 'background') this.ownBackground.set(id, info.background_kinds?.length ? [...info.background_kinds] : []);
-    else this.ownBackground.delete(id);
-  }
-
-  /**
-   * Overlays running QED child subagents and pending event-driven mailbox wakes onto a parent session's `waiting`/`background` state (T-337, T-391):
-   * keeps the parent in `background` («ждёт субагентов») while any direct QED child subagent is running OR a wake batch
-   * is queued/delivering (eliminates false «ждёт тебя» pushes and early second-opinion starts in the gap before wake),
-   * and restores its own state once done.
-   */
-  private applySubagentOverlay(info: SessionInfo): boolean {
-    const id = info.session_id;
-    if (info.parent_session) return false;
-    const subagentRunning = !this.stopping && (this.subagents.runningCount(id) > 0 || this.subagents.hasPendingWake(id));
-    const peerWaiting =
-      !this.stopping &&
-      (this.peerChat.hasPendingWake(id) || (this.peerChat.activeWatchCount(id) > 0 && !asksPerson(info.last_ask)));
-    const childNeeds = !this.stopping && this.subagents.needsInputCount(id) > 0;
-    const interactive = this.hasOpenInteractiveAsk(info);
-    if ((subagentRunning || peerWaiting) && !childNeeds && !interactive && (info.state === 'waiting' || info.state === 'background')) {
-      const own = this.ownBackground.get(id);
-      const next = own?.length ? [...own] : [];
-      if (subagentRunning && !next.includes('subagent')) next.push('subagent');
-      if (peerWaiting && !next.includes(BACKGROUND_PEER)) next.push(BACKGROUND_PEER);
-      const changed =
-        info.state !== 'background' ||
-        !info.background_kinds ||
-        info.background_kinds.length !== next.length ||
-        info.background_kinds.some((k, i) => k !== next[i]);
-      this.subagentHeldBg.add(id);
-      info.state = 'background';
-      info.background_kinds = next;
-      return changed;
-    }
-    if (this.subagentHeldBg.has(id)) {
-      this.subagentHeldBg.delete(id);
-      if (info.state === 'background') {
-        if (this.ownBackground.has(id)) {
-          const own = this.ownBackground.get(id)!;
-          const prev = info.background_kinds ?? [];
-          const changed = prev.length !== own.length || prev.some((k, i) => k !== own[i]);
-          if (own.length) info.background_kinds = [...own];
-          else delete info.background_kinds;
-          return changed;
-        }
-        info.state = 'waiting';
-        delete info.background_kinds;
-        return true;
-      }
-    }
-    return false;
-  }
-
   /** Reconciles a parent session's `waiting` ↔ `background` state when its QED child subagents start or end (T-337). */
   syncParentSubagentState(parentId: string): void {
-    const owner = this.sessions.resolve(parentId);
-    const info = this.sessions.get(owner);
-    if (!info || this.stopping || !isLiveState(info.state)) return;
-    if (info.parent_session) {
-      if (info.state === 'waiting' && this.sessions.belongs(owner)) this.broadcast({ type: 'session', session: this.subagents.sessionView(info) });
-      return;
-    }
-    if (this.sessions.isOwned(owner) && (info.exit_code !== undefined || !this.pty.isLive(owner))) return;
-    const changed = this.applySubagentOverlay(info);
-    if (!changed) return;
-    if (this.sessions.isOwned(owner)) this.persistSession(info);
-    this.publish(info);
+    this.subagentBridge.syncParentSubagentState(parentId);
   }
 
   /** Active sessions and running subagents spending `agent`'s subscription limit across all projects (T-273, per-account T-418). */
   sleepLoad(agent: AgentKind, accountId?: string | null): SleepLoad {
-    const activeId = this.accounts?.store.activeId(agent) ?? null;
-    const targetAcc = accountId ?? activeId;
-    let sessions = 0;
-    let subagents = 0;
-    for (const s of this.sessions.liveEverywhere()) {
-      if (agentOf(s) !== agent) continue;
-      if (targetAcc && s.account_id && s.account_id !== targetAcc) continue;
-      if (agent === 'claude' && this.onProvider(s.session_id)) continue;
-      if (agent === 'codex' && s.codex_provider) continue;
-      if (agent === 'antigravity' && this.agyLimits.spends(s) === false) continue;
-      if (s.state === 'running') sessions++;
-      const ownKinds = this.subagentHeldBg.has(s.session_id) ? this.ownBackground.get(s.session_id) : s.background_kinds;
-      if (agent === 'claude') {
-        let sub = this.agentRows.running(s.session_id);
-        if (sub === 0 && s.state === 'background' && hasAgentBackground(ownKinds)) sub = 1;
-        subagents += sub;
-      } else if (agent === 'codex') {
-        subagents += this.codex.runningAgentCount(s.session_id);
-      } else if (s.state === 'background' && hasAgentBackground(ownKinds)) {
-        subagents += 1;
-      }
-    }
-    return { sessions, subagents };
-  }
-
-  /** Agents whose limits the board may show in the header or beside it (T-261): main, launch rules, fixed header, live sessions. */
-  private limitAgents(): Set<AgentKind> {
-    const s = readSettings(this.settingsFile);
-    const out = new Set<AgentKind>([s.chat_agent]);
-    for (const key of LAUNCH_AGENT_SETTINGS) if (s[key]) out.add(s[key]);
-    if (!s.limits_dynamic && s.limits_agent) out.add(s.limits_agent);
-    for (const x of this.sessions.list()) if (isLiveState(x.state)) out.add(agentOf(x));
-    for (const { info } of this.sessions.away()) if (isLiveState(info.state)) out.add(agentOf(info));
-    return out;
+    return this.limitSleep.sleepLoad(agent, accountId);
   }
 
   /**
@@ -1879,39 +1704,6 @@ export class App extends EventEmitter {
   /** The Claude Code of the pty `id` is being replaced now (`restartPty`): the old one closing, or the new one not started yet. */
   restarting(id: string): boolean {
     return this.restarts.has(id) || this.restartWaits.has(id);
-  }
-
-  /**
-   * Since when the session is `needs_input` (`needsSince`) and what it was before (`needsFrom`): set when it gets
-   * there, gone when it leaves; its screen is watched for the window to close meanwhile (`windows`).
-   */
-  private trackNeeds(info: SessionInfo): void {
-    const id = info.session_id;
-    // how long it is in its state (T-180): from the first message of the state on; one never sent — `updated`
-    if (this.shownState.get(id)?.state !== info.state || !info.state_since) info.state_since = nowIso();
-    if (info.state !== 'needs_input') {
-      this.needsSince.delete(id);
-      this.needsFrom.delete(id);
-      this.windows.forget(id);
-    } else if (!this.needsSince.has(id)) {
-      this.needsSince.set(id, Date.now());
-      const before = this.shownState.get(id);
-      if (before) this.needsFrom.set(id, before);
-      if (this.sessions.isOwned(id) && !isDrivenAgent(info.agent)) this.windows.watch(id);
-    }
-    this.shownState.set(id, { state: info.state, ...(info.background_kinds && { background_kinds: [...info.background_kinds] }) });
-  }
-
-  /**
-   * The state of a session whose window was answered (T-126): it waited for its background work or for the person
-   * before the window (an agent's window, Claude idle) — it waits so again; otherwise Claude works on.
-   */
-  private afterWindow(info: SessionInfo): void {
-    const from = this.needsFrom.get(info.session_id);
-    if (from?.state === 'background' || from?.state === 'waiting') {
-      info.state = from.state;
-      if (from.background_kinds?.length) info.background_kinds = [...from.background_kinds];
-    } else info.state = 'running';
   }
 
   /** The other projects' live terminals with their project and task title (`AppState.away`), oldest first. */
@@ -3174,7 +2966,7 @@ export class App extends EventEmitter {
     }
     const own = this.sessions.listAllIn(root).filter((s) => s.task === id);
     const sessions = new Set([...task.sessions, ...own.flatMap((s) => [s.session_id, ...this.sessions.aliasesOf(s.session_id)])]);
-    const waitIds = own.flatMap((s) => [s.session_id, ...this.descendantIds(s.session_id)]);
+    const waitIds = own.flatMap((s) => [s.session_id, ...this.idleWake.descendantIds(s.session_id)]);
     const exited = this.ptyExits(waitIds);
     for (const s of own) {
       try {
@@ -3640,7 +3432,7 @@ export class App extends EventEmitter {
 
   /** The chat has sent a message into the Claude Code of `id` since it was started, or one is on its way (T-152). */
   chatHolds(id: string): boolean {
-    return this.chatWritten.has(id) || this.input.busy(id);
+    return this.chatMessaging.chatHolds(id);
   }
 
   /**
@@ -3666,23 +3458,12 @@ export class App extends EventEmitter {
 
   /** A board opened the «Терминал» tab for `id`: tell its driven agent (or remember while still starting). */
   terminalAttached(id: string): void {
-    const owner = this.sessions.resolve(id);
-    const info = this.sessions.get(owner);
-    if (!info) return;
-    const d = this.agents.of(info);
-    if (!d?.terminalAttached) return;
-    if (d.has(owner)) d.terminalAttached(owner);
-    else if (this.starting.has(owner)) this.terminalWanted.add(owner);
+    this.agentDrivers.terminalAttached(id);
   }
 
   /** No board shows the «Терминал» tab for `id` any more: tell its driven agent to return to chat cleanly. */
   terminalDetached(id: string): void {
-    const owner = this.sessions.resolve(id);
-    this.terminalWanted.delete(owner);
-    const info = this.sessions.get(owner);
-    if (!info) return;
-    const d = this.agents.of(info);
-    if (d?.has(owner)) d.terminalDetached?.(owner);
+    this.agentDrivers.terminalDetached(id);
   }
 
   /** The session `id` is being made in the background (T-213): no pty yet, one is on its way. */
@@ -3708,19 +3489,19 @@ export class App extends EventEmitter {
 
   /** `POST /api/sessions/:id/profile` (T-081): the conversation goes on with another model profile (sessions.ts). */
   switchProfile(id: string, body: Record<string, unknown>): Promise<SessionInfo> {
-    this.cancelChatClose(id);
+    this.chatInteractions.cancelChatClose(id);
     return switchProfile(this, id, body);
   }
 
   /** `POST /api/sessions/:id/style` (T-223): the conversation goes on in another style of answers (sessions.ts). */
   switchStyle(id: string, body: Record<string, unknown>): Promise<SessionInfo> {
-    this.cancelChatClose(id);
+    this.chatInteractions.cancelChatClose(id);
     return switchStyle(this, id, body);
   }
 
   /** `POST /api/sessions/:id/move` (T-200): a chat goes into another project or out of every one (sessions.ts). */
   moveChat(id: string, body: Record<string, unknown>): Promise<SessionInfo> {
-    this.cancelChatClose(id);
+    this.chatInteractions.cancelChatClose(id);
     return moveChat(this, id, body);
   }
 
@@ -3729,7 +3510,7 @@ export class App extends EventEmitter {
    * conversation anew; `live` — followed as it is written.
    */
   chatMoved(id: string, cwd: string, file: string, live: boolean): void {
-    this.withChat('перенос', () => this.chat.open(id, { cwd, file, follow: live, pty: live, moved: true }));
+    this.chatMessaging.chatMoved(id, cwd, file, live);
   }
 
   /**
@@ -3805,15 +3586,8 @@ export class App extends EventEmitter {
    * `GET /api/chats`: the past chats of the open project and those without a project (T-200, `PastChat.loose`), the
    * last used first (T-060). No project open — those without one alone.
    */
-  async pastChats(): Promise<PastChat[]> {
-    const resolveOriginal = (sid: string, raw: string) => this.originals.resolveTitle(sid, raw);
-    const [own, loose] = await Promise.all([
-      this.root ? pastChats(this.root, this.sessions, this.chatTitles, process.env, resolveOriginal) : Promise.resolve([]),
-      pastChats(this.looseRoot, this.sessions, this.chatTitles, process.env, resolveOriginal),
-    ]);
-    if (!this.root && !loose.length) this.requireRoot();
-    const all = [...own, ...loose.map((c): PastChat => ({ ...c, loose: true }))];
-    return all.sort((a, b) => (a.used < b.used ? 1 : a.used > b.used ? -1 : 0)).slice(0, CHAT_HISTORY_MAX);
+  pastChats(): Promise<PastChat[]> {
+    return this.chatInteractions.pastChats();
   }
 
   /**
@@ -3821,90 +3595,7 @@ export class App extends EventEmitter {
    * `delayMs` — looked for once more after that (the latest call wins).
    */
   refreshChatTitle(info: SessionInfo, delayMs = 0): void {
-    const id = info.session_id;
-    // a chat runs in the main checkout of its project, or in the folder of the chats without a project (T-200)
-    const root = this.sessions.rootOf(id);
-    if (info.task || !root || !samePath(info.cwd, root)) return;
-    if (delayMs > 0) {
-      const had = this.titleTimers.get(id);
-      if (had) clearTimeout(had);
-      const t = setTimeout(() => {
-        this.titleTimers.delete(id);
-        const now = this.sessions.get(id);
-        if (now) this.refreshChatTitle(now);
-      }, delayMs);
-      t.unref?.();
-      this.titleTimers.set(id, t);
-      return;
-    }
-    const convOf = (s: SessionInfo) => (s.agent === 'codex' || s.agent === 'antigravity' ? drivenConversation(s) : this.conversationOf(s.session_id));
-    const conv = convOf(info);
-    if (!conv) return;
-    const title = info.agent === 'codex'
-      ? Promise.resolve(
-          shownCodexTitle(
-            (() => {
-              const native = codexThreadName(conv);
-              return native ? shorten(this.originals.resolveTitle(id, native), 80) : native;
-            })(),
-            this.chatTitles.saved(conv),
-          ),
-        )
-      : info.agent === 'antigravity'
-        ? this.agyChatTitle(id, conv)
-        : this.chatTitles.read(journalFile(info.cwd, conv)).then((r) => {
-            if (!r?.meta) return '';
-            if (r.meta.manual) return r.meta.title;
-            const saved = this.chatTitles.saved(conv);
-            if (saved) return saved;
-            if (r.meta.title) {
-              const orig = this.originals.resolveTitle(id, r.meta.title);
-              if (orig !== r.meta.title) return shorten(orig, 80);
-            }
-            return r.meta.title || '';
-          });
-    void title
-      .then((title) => {
-        const now = this.sessions.get(id);
-        if (!now || now.task || convOf(now) !== conv) return;
-        if ((now.chat_title ?? '') === title) return;
-        if (title) now.chat_title = title;
-        else delete now.chat_title;
-        this.publish(now);
-      })
-      .catch((e: Error) => this.log(`чат ${id}: название не прочитано: ${e.message}`));
-  }
-
-  /** agy's own titles of the live conversations (T-253, its `session_info_update`): by conversation */
-  private readonly agyTitles = new Map<string, string>();
-
-  /** agy named the conversation of session `id`: the name of the chat may come from it, while QED has none of its own. */
-  private agyTitled(id: string, title: string): void {
-    const info = this.sessions.get(id);
-    const conv = info?.agy_session;
-    if (!info || info.task || info.parent_session || !conv) return;
-    this.agyTitles.delete(conv);
-    this.agyTitles.set(conv, title);
-    while (this.agyTitles.size > AGY_TITLES_MAX) {
-      const oldest = this.agyTitles.keys().next().value;
-      if (oldest === undefined) break;
-      this.agyTitles.delete(oldest);
-    }
-    this.refreshChatTitle(info);
-  }
-
-  /**
-   * The name of a chat on Antigravity (T-253): the person's, else the board's generated one, else agy's own title of the
-   * conversation (an automatic one too), else the person's first words of the transcript.
-   */
-  private async agyChatTitle(sessionId: string, conv: string): Promise<string> {
-    const kept = shownAgyTitle(conv, this.chatTitles, this.agyTitles.get(conv) ?? '');
-    if (kept) return kept;
-    const file = agyTranscript(conv, { ...process.env, QED_HOME: path.dirname(this.settingsFile) });
-    const meta = file ? await readAgyTranscriptMeta(file) : null;
-    if (!meta?.title) return '';
-    const orig = this.originals.resolveTitle(sessionId, meta.title);
-    return orig !== meta.title ? shorten(orig, 80) : meta.title;
+    this.chatInteractions.refreshChatTitle(info, delayMs);
   }
 
   private backgroundEnv(): NodeJS.ProcessEnv {
@@ -3939,41 +3630,6 @@ export class App extends EventEmitter {
     return { when: v.when, not: typeof v.not === 'string' ? v.not : '', handoff: typeof v.handoff === 'string' ? v.handoff : '', by: typeof v.by === 'string' ? v.by : '' };
   }
 
-  private async nameChat(info: SessionInfo, prompt: string): Promise<void> {
-    const id = info.session_id;
-    const root = this.sessions.rootOf(id);
-    const conv = info.agent === 'codex' || info.agent === 'antigravity' ? drivenConversation(info) : this.conversationOf(id);
-    if (!conv || !SESSION_ID_RE.test(conv) || !root || !samePath(root, info.cwd) || !this.sessions.isOwned(id)) return;
-    if (this.namingChats.has(conv) || this.chatTitles.saved(conv) || this.backgroundAsleep()) return;
-    this.namingChats.add(conv);
-    try {
-      if (info.agent === 'codex') {
-        if (shownCodexTitle(codexThreadName(conv), '')) return;
-      } else if (info.agent === 'antigravity') {
-        // agy's own title is automatic (chats.ts): only a person's name keeps the board's from being made
-        if (this.chatTitles.manual(conv)) return;
-      } else {
-        const journal = await this.chatTitles.read(journalFile(info.cwd, conv));
-        if (journal?.meta?.manual) return;
-      }
-      const r = await this.runner.run(['--repo', root, 'chat-title'], {
-        cwd: root,
-        env: this.backgroundEnv(),
-        stdin: prompt.slice(0, 4000),
-        timeoutMs: Math.max(120_000, loadConfig(root).ai.link_timeout_sec * 1000 + 65_000),
-      });
-      const value = (parseJsonOut(r) as { title?: unknown } | null)?.title;
-      if (r.code !== 0 || typeof value !== 'string' || !value.trim()) throw new Error(r.stderr.trim() || 'пустое название');
-      this.chatTitles.save(conv, value);
-      const now = this.sessions.get(id);
-      if (now) this.refreshChatTitle(now);
-    } catch (e) {
-      this.log(`чат ${id}: название не получено: ${(e as Error).message}`);
-    } finally {
-      this.namingChats.delete(conv);
-    }
-  }
-
   /** Writes `.qed/sessions/<id>.json` for a pty-owned session (in its own checkout). Skips child subagents (T-274). */
   persistSession(info: SessionInfo): void {
     if (info.parent_session) return;
@@ -4000,7 +3656,7 @@ export class App extends EventEmitter {
     if (info) {
       const copy: SessionInfo = { ...info };
       // the holder's own word (size, process) and what lives only while this server runs
-      for (const k of ['pid', 'exit_code', 'agent_rows', 'permission', 'closing'] as const) delete copy[k];
+      for (const k of ['pid', 'exit_code', 'agent_rows', 'permission', 'closing', 'asleep'] as const) delete copy[k];
       out.info = copy;
     }
     const transcript = this.chat.transcriptOf(id);
@@ -4012,18 +3668,9 @@ export class App extends EventEmitter {
     else if (this.turnStartStatus.get(id) === 'doing' || this.turnStartStatus.get(id) === RELEASE_TURN) out.closing = 'turn';
     const lastActive = this.idleSleep.lastActiveAt(id);
     if (lastActive !== undefined) out.last_active = lastActive;
-    if (this.sessionCrons.has(id)) out.has_crons = true;
+    if (this.idleWake.hasSessionCron(id)) out.has_crons = true;
     // a session of a driven agent (T-229, T-249, T-348): its host port and trusted sandbox policy for the next server
-    for (const d of this.agents.all()) {
-      const port = d.port(id);
-      if (!port) continue;
-      out.agent_port = port;
-      // a server from before T-249 reads only this one
-      if (d.agent === 'codex') out.codex_port = port;
-      const sandbox = d.sandbox?.(id);
-      if (sandbox) out.agent_sandbox = sandbox;
-      break;
-    }
+    Object.assign(out, this.agentDrivers.ptyMetaFields(id));
     return out;
   }
 
@@ -4048,7 +3695,7 @@ export class App extends EventEmitter {
       }
       const info: SessionInfo = { ...m.info };
       if (info.parent_session && m.child) keptChildren.set(a.id, m.child);
-      for (const k of ['exit_code', 'ended', 'end_reason', 'agent_rows', 'permission', 'pid'] as const) delete info[k];
+      for (const k of ['exit_code', 'ended', 'end_reason', 'agent_rows', 'permission', 'pid', 'asleep'] as const) delete info[k];
       if (a.cols > 0) info.cols = a.cols;
       if (a.rows > 0) info.rows = a.rows;
       if (a.pid > 0) info.pid = a.pid;
@@ -4075,8 +3722,7 @@ export class App extends EventEmitter {
       }
       if (!info.parent_session) adoptedDiskOwn.set(a.id, diskOwnKinds);
       if (m.heldBackground !== undefined && info.state === 'background' && m.info.updated === info.updated) {
-        this.subagentHeldBg.add(a.id);
-        if (m.heldBackground) this.ownBackground.set(a.id, m.heldBackground);
+        this.subagentBridge.restoreHeldBackground(a.id, m.heldBackground);
       }
       const who = this.sessionWho(info, root ?? '');
       // The holder may have accepted a manual stop before the OS reports the exit.
@@ -4096,38 +3742,14 @@ export class App extends EventEmitter {
         delete info.ended;
         delete info.end_reason;
       }
-      const driver = this.agents.of(info);
-      const port = m.agent_port ?? m.codex_port ?? driver?.savedPort?.(a.id) ?? null;
-      if (driver && port !== null) {
-        // a session of a driven agent (T-229, T-249, T-348): its host runs on in the pty — connect again, then the chat follows its conversation.
-        // Restore sandbox strictly from trusted ptyhost metadata intersected with current owner & read-only caps.
-        const childAccess: SubagentAccessLevel = info.parent_session
-          ? (m.child?.accessLevel ?? (m.child?.readOnly === true ? 'sandbox' : this.subagents.accessLevelOf(info.session_id)))
-          : 'full';
-        const readOnly = childAccess !== 'full';
-        const ownerCap = allowedCodexSandbox(readSettings(this.settingsFile), readOnly);
-        const sandbox =
-          driver.agent === 'codex'
-            ? reconcileAdoptedSandbox({ trusted: m.agent_sandbox, ownerCap, readOnly })
-            : undefined;
-        const who2 = who;
-        driver.adopt(a.id, port, info, {
-          log: (line) => this.log(`${who2}: ${line}`),
-          openChat: () => this.withChat('подхват после перезапуска', () => this.chat.open(a.id, { cwd: info.cwd, file: driver.chatFile(a.id), follow: true, pty: true })),
-          onPort: () => {
-            if (this.pty.isLive(a.id)) this.pty.setMeta?.(a.id, this.ptyMeta(a.id));
-          },
-          ...(sandbox ? { sandbox } : {}),
-          ...(info.parent_session ? { accessLevel: childAccess } : {}),
-        });
-        if ((sandbox && sandbox !== m.agent_sandbox) || (port > 0 && !m.agent_port && !m.codex_port)) this.pty.setMeta?.(a.id, this.ptyMeta(a.id));
-      } else
+      if (!this.agentDrivers.adoptSession(a.id, info, m, who)) {
         this.withChat('подхват после перезапуска', () =>
           this.chat.open(a.id, { cwd: info.cwd, file: m.transcript || journalFile(info.cwd, a.id), follow: true, pty: true }),
         );
+      }
       if (m.idle) this.idleChats.add(a.id);
       if (m.resuming) this.resuming.add(a.id);
-      if (hadCrons) this.sessionCrons.add(a.id);
+      if (hadCrons) this.idleWake.setSessionCron(a.id, true);
       const restoredActive = m.last_active ?? Date.parse(info.updated);
       if (Number.isFinite(restoredActive) && restoredActive > 0) this.idleSleep.restore(a.id, restoredActive);
       if (m.closing && m.info.updated === info.updated) {
@@ -4144,31 +3766,7 @@ export class App extends EventEmitter {
       taken++;
     }
     // Re-attach live child subagents to their parents; kill orphaned children whose parent already exited (T-274).
-    const parentsWithRunningChild = new Set<string>();
-    for (const s of this.sessions.liveEverywhere()) {
-      if (s.parent_session && this.pty.isLive(s.parent_session) && (s.state === 'starting' || s.state === 'running' || s.state === 'background')) {
-        parentsWithRunningChild.add(s.parent_session);
-      }
-    }
-    for (const s of this.sessions.liveEverywhere()) {
-      if (s.parent_session || s.state !== 'background' || this.subagentHeldBg.has(s.session_id)) continue;
-      const pid = s.session_id;
-      const diskOwn = adoptedDiskOwn.get(pid) ?? null;
-      if (diskOwn !== null) {
-        if (diskOwn.length) this.ownBackground.set(pid, diskOwn);
-        else {
-          const nonSub = (s.background_kinds ?? []).filter((k) => k !== 'subagent');
-          if (nonSub.length) this.ownBackground.set(pid, nonSub);
-          else if (parentsWithRunningChild.has(pid)) this.subagentHeldBg.add(pid);
-        }
-      } else if (parentsWithRunningChild.has(pid)) {
-        const nonSub = (s.background_kinds ?? []).filter((k) => k !== 'subagent');
-        if (nonSub.length) this.ownBackground.set(pid, nonSub);
-        this.subagentHeldBg.add(pid);
-      } else if (s.background_kinds?.length) {
-        this.ownBackground.set(pid, [...s.background_kinds]);
-      }
-    }
+    this.subagentBridge.reconcileAdoptedBackground(adoptedDiskOwn);
     // Drop orphan branches before adopting any of their descendants, regardless of holder order.
     for (const s of this.sessions.liveEverywhere()) {
       if (s.parent_session && (this.subagentParentState(s.session_id) !== 'live' || !this.pty.isLive(s.parent_session))) {
@@ -4184,7 +3782,7 @@ export class App extends EventEmitter {
     this.subagents.adoptAll(children, keptChildren);
     // Restore historical ended subagent plaques and reconcile subagent-held background state for adopted parents (T-306, T-337)
     for (const s of live) {
-      if (s.parent_session && s.state === 'needs_input') this.trackNeeds(s);
+      if (s.parent_session && s.state === 'needs_input') this.chatInteractions.trackNeeds(s);
       this.subagents.hydrateParent(s.session_id);
       this.syncParentSubagentState(s.session_id);
     }
@@ -4194,70 +3792,14 @@ export class App extends EventEmitter {
     return taken;
   }
 
-  /** Direct and nested child subagent ids of `id`, deepest first (T-274). */
-  private descendantIds(id: string, seen = new Set<string>([id])): string[] {
-    const out: string[] = [];
-    for (const child of this.sessions.childrenOf(id)) {
-      if (seen.has(child.session_id)) continue;
-      seen.add(child.session_id);
-      out.push(...this.descendantIds(child.session_id, seen), child.session_id);
-    }
-    return out;
-  }
-
-  /**
-   * Classifies the ancestor chain of a child subagent (T-408):
-   * `'live'` — every ancestor is live; `'asleep'` — an ancestor is idle-asleep (can wake later);
-   * `'dead'` — an ancestor is missing, crashed, or permanently ended (orphaned branch).
-   */
+  /** Classifies the ancestor chain of a child subagent (T-408). */
   subagentParentState(childId: string): 'live' | 'asleep' | 'dead' {
-    let cur = this.sessions.get(childId)?.parent_session;
-    const seen = new Set<string>([this.sessions.resolve(childId)]);
-    let sawAsleep = false;
-    while (cur) {
-      const owner = this.sessions.resolve(cur);
-      if (seen.has(owner)) return 'dead';
-      seen.add(owner);
-      const p = this.sessions.get(owner);
-      if (!p) return 'dead';
-      if (isIdleAsleep(p)) {
-        sawAsleep = true;
-      } else if (!isLiveState(p.state) || p.exit_code !== undefined) {
-        return 'dead';
-      }
-      cur = p.parent_session;
-    }
-    return sawAsleep ? 'asleep' : 'live';
-  }
-
-  private hasProtectedLiveDescendant(id: string): boolean {
-    for (const cid of this.descendantIds(id)) {
-      if (!this.pty.isLive(cid)) continue;
-      const child = this.sessions.get(cid);
-      if (!child) continue;
-      if (this.idleProtectReason(child) !== null) return true;
-    }
-    return false;
-  }
-
-  /** Gracefully sleeps any remaining unprotected finished live descendants of `parentId`, deepest first (T-408). */
-  private sleepFinishedDescendants(parentId: string): void {
-    for (const cid of this.descendantIds(parentId)) {
-      if (!this.pty.isLive(cid) || this.idleSleep.isSleeping(cid)) continue;
-      const child = this.sessions.get(cid);
-      if (!child || !child.parent_session) continue;
-      if (this.idleProtectReason(child) !== null) continue;
-      this.idleSleep.sleepNow(child);
-    }
+    return this.idleWake.subagentParentState(childId);
   }
 
   /** Immediately puts a single finished unprotected subagent to idle sleep (used by `trimIdleChildren`, T-408). */
   sleepSubagentNow(id: string): boolean {
-    const owner = this.sessions.resolve(id);
-    if (!this.pty.isLive(owner) || this.idleSleep.isSleeping(owner)) return false;
-    const info = this.sessions.get(owner);
-    if (!info?.parent_session || this.idleProtectReason(info) !== null) return false;
-    return this.idleSleep.sleepNow(info);
+    return this.idleWake.sleepSubagentNow(id);
   }
 
   /** Cascade-closes all child subagents of `parentId` (T-274). */
@@ -4338,7 +3880,7 @@ export class App extends EventEmitter {
   private onPtySpawnError(id: string, message: string): void {
     this.releaseOpening(id);
     this.idleSleep.onExit(id);
-    this.failClaudeReady(id, new ChatRefusal(409, SEND_NOT_LIVE));
+    this.idleWake.failClaudeReady(id, new ChatRefusal(409, SEND_NOT_LIVE));
     const info = this.sessions.get(id);
     if (!info || info.exit_code !== undefined) {
       this.releasePtyNow(id);
@@ -4384,15 +3926,14 @@ export class App extends EventEmitter {
       this.restarts.delete(id);
       clearTimeout(again.timer);
       this.cancelEndedPtyRelease(id);
-      this.dropChatClose(id);
+      this.chatInteractions.onRestartReset(id);
       this.idleSleep.onExit(id);
-      this.sessionCrons.delete(id);
+      this.idleWake.setSessionCron(id, false);
       this.idleChats.delete(id);
-      this.chatWritten.delete(id);
+      this.chatMessaging.onRestartReset(id);
       this.resuming.delete(id);
       this.agentRows.forget(id);
-      this.permWaits.delete(id);
-      this.ownBackground.delete(id);
+      this.subagentBridge.clearOwnBackground(id);
       const info = this.sessions.get(id);
       if (info) {
         delete info.agent_rows;
@@ -4402,23 +3943,17 @@ export class App extends EventEmitter {
       setImmediate(() => void again.run());
       return;
     }
-    this.sessionCrons.delete(id);
-    this.failClaudeReady(id, new ChatRefusal(409, SEND_NOT_LIVE));
+    this.idleWake.setSessionCron(id, false);
+    this.idleWake.failClaudeReady(id, new ChatRefusal(409, SEND_NOT_LIVE));
     this.idleChats.delete(id);
-    this.chatWritten.delete(id);
-    this.terminalWanted.delete(id);
-    this.drivenQueue.delete(id);
+    this.chatMessaging.onPtyExit(id);
     this.releaseOpening(id);
     this.stoppedClosingTurns.delete(id);
-    this.dropChatClose(id);
+    this.chatInteractions.onPtyExitBeforeChatEnd(id);
     this.turnStartStatus.delete(id);
     this.closingInBackground.delete(id);
-    this.startingCancels.delete(id);
-    this.ownBackground.delete(id);
-    this.subagentHeldBg.delete(id);
-    // a session of a driven agent (T-229, T-249, T-375): its host went with the pty — close the driver connection;
-    // `markExit` + `persistSession` below record the exit state and reason directly without running a late `session-end` hook
-    for (const d of this.agents.all()) if (d.has(id)) d.ended(id);
+    this.subagentBridge.clearSession(id);
+    this.agentDrivers.onPtyExit(id);
     if (this.resuming.delete(id)) {
       this.markUnresumable(id);
       this.log(`сессия ${id}: Claude Code не продолжил разговор (вышел до начала) — задача откроется с новым`);
@@ -4435,7 +3970,7 @@ export class App extends EventEmitter {
     // Close all child subagents whenever a parent session exits, except on idle sleep where finished
     // descendants are slept preserving resume metadata and Antigravity subagent profiles (T-274, T-408).
     if (info?.end_reason === END_REASON_IDLE) {
-      this.sleepFinishedDescendants(id);
+      this.idleWake.sleepFinishedDescendants(id);
     } else {
       this.killChildren(id);
     }
@@ -4446,14 +3981,14 @@ export class App extends EventEmitter {
     }
     delete info.agent_rows; // no Claude Code, no panel: the terminal of the ended session goes back to its own size
     delete info.permission;
-    this.permWaits.delete(id);
+    this.chatInteractions.onPtyExitAfterMarkExit(id);
     this.persistSession(info);
     this.publish(info);
     if (info.parent_session) {
       this.subagents.onPtyExit(id, code, killed);
       this.releasePtyNow(id);
       this.idleSleep.onExit(id);
-      if (this.pendingChatCloses.has(info.parent_session)) this.pokeChatClose(info.parent_session);
+      if (this.chatInteractions.hasPendingChatClose(info.parent_session)) this.chatInteractions.pokeChatClose(info.parent_session);
       return;
     }
     // a chat without a task ended: what it found out goes into the memory of its project (T-176);
@@ -4480,20 +4015,6 @@ export class App extends EventEmitter {
     if (info.end_reason !== END_REASON_IDLE) {
       this.peerChat.onTargetSessionEnded(id, info.end_reason);
     }
-  }
-
-  /**
-   * A run of `qed chat-notes` that wrote lines (T-176): one toast — the chat and how many lines went to which project.
-   * A failed run only once it was the last try (`final`): a limit hit or a merge going would otherwise toast three times.
-   */
-  private onChatNotes(r: NotesReport): void {
-    const chat = `«${shorten(r.title || CHAT_UNTITLED, 50)}»`;
-    const lines = r.saved.reduce((n, s) => n + s.lines.length, 0);
-    if (lines) {
-      const where = r.saved.map((s) => `${sameRoot(s.root, r.root) ? this.projects.name(s.root) : `${this.projects.name(s.root)} (другой проект)`} — ${s.lines.length} ${plural(s.lines.length, ['строка', 'строки', 'строк'])}`);
-      this.toast('info', `Выводы чата ${chat} — в память проекта: ${where.join('; ')}`);
-    }
-    if (r.error && r.final) this.toast('warn', `Выводы чата ${chat} не записаны: ${shorten(r.error, 160)}`);
   }
 
   /** DELETE semantics: kill if live, persist «killed» on disk (preserving crashed state and task/chat close reasons), forget, tell clients. */
@@ -4525,7 +4046,6 @@ export class App extends EventEmitter {
       this.pendingClosedExits.delete(id);
     }
     this.stoppedClosingTurns.delete(id);
-    this.dropChatClose(id);
     this.turnStartStatus.delete(id);
     this.closingInBackground.delete(id);
     const wasLive = isLiveState(info.state);
@@ -4560,8 +4080,8 @@ export class App extends EventEmitter {
     this.idleSleep.forget(id);
     this.mcp.forgetParent(id);
     this.presence.onSessionEnded(id);
-    this.sessionCrons.delete(id);
-    this.failClaudeReady(id, new ChatRefusal(409, SEND_NOT_LIVE));
+    this.idleWake.setSessionCron(id, false);
+    this.idleWake.failClaudeReady(id, new ChatRefusal(409, SEND_NOT_LIVE));
     this.subagents.onSessionRemoved(id);
     if (info.parent_session && info.agent === 'antigravity') {
       // Windows holds files until `agy.exe` finishes shutting down: remove isolated profile shortly after kill (T-275)
@@ -4574,24 +4094,17 @@ export class App extends EventEmitter {
       timer.unref?.();
       this.profileDropTimers.set(id, timer);
     }
-    if (info.agy_session) this.agyTitles.delete(info.agy_session);
+    if (info.agy_session) this.agentDrivers.forgetAgyTitle(info.agy_session);
     this.sessions.remove(id);
     if (!this.removedWorktreeSessions.has(id)) this.pty.release(id);
     this.idleChats.delete(id);
-    this.chatWritten.delete(id);
+    this.chatMessaging.onSessionRemoved(id);
     // closed by the person before Claude Code started: no failure of the conversation
     this.resuming.delete(id);
     this.agentRows.forget(id);
     this.withChat('сессия убрана', () => this.chat.remove(id));
-    this.turnAt.delete(id);
-    this.stoppedHeld.delete(id);
-    this.permWaits.delete(id);
-    this.needsSince.delete(id);
-    this.needsFrom.delete(id);
-    this.shownState.delete(id);
-    this.ownBackground.delete(id);
-    this.subagentHeldBg.delete(id);
-    this.windows.forget(id);
+    this.chatInteractions.onSessionRemoved(id);
+    this.subagentBridge.clearSession(id);
     this.drafts.forget(id);
     this.reviews.onSessionEnded(id);
     this.removeSessionOrder(id);
@@ -4632,17 +4145,7 @@ export class App extends EventEmitter {
 
   /** `POST /hook/limits`: live Claude `rate_limits` from `statusLine` (`qed hook status`, T-273, per-account T-418). */
   ingestLiveLimits(ingest: LiveLimitsIngest): boolean {
-    const own = ingest.qed_session && this.sessions.isOwned(ingest.qed_session) ? ingest.qed_session : ingest.session_id;
-    const id = own ? this.sessions.resolve(own) : null;
-    if (id && this.onProvider(id)) return false;
-    const info = id ? this.sessions.get(id) : undefined;
-    const accountId = info?.account_id ?? null;
-    const activeId = this.accounts.store.activeId('claude');
-    if (accountId && activeId && accountId !== activeId) {
-      return this.accounts.ingestClaudeLiveLimits(accountId, ingest.windows);
-    }
-    this.accounts.ingestClaudeLiveLimits(accountId, ingest.windows);
-    return this.limits.ingestLive(ingest.windows);
+    return this.limitSleep.ingestLiveLimits(ingest);
   }
 
   /**
@@ -4661,11 +4164,7 @@ export class App extends EventEmitter {
 
   /** The pty of `info` started: its chat follows the journal Claude Code is to write (a hook's transcript path wins). */
   startChat(info: SessionInfo): void {
-    this.noteActivity(info.session_id);
-    this.subagents.hydrateParent(info.session_id);
-    const file = this.chatFileOf(info);
-    this.withChat('запуск', () => this.chat.open(info.session_id, { cwd: info.cwd, file, follow: true, pty: true }));
-    if (this.terminalWanted.delete(info.session_id)) this.agents.of(info)?.terminalAttached?.(info.session_id);
+    this.chatMessaging.startChat(info);
   }
 
   /**
@@ -4674,537 +4173,98 @@ export class App extends EventEmitter {
    * `MergeQueue`) so the work presence tracker ignores them (T-316).
    */
   typeInto(session: string, text: string, opts?: { system?: boolean }): Promise<void> {
-    if (opts?.system) this.presence.markSystemInput(this.sessions.resolve(session));
-    const info = this.sessions.get(session);
-    // the terminal of a driven agent takes no «/qed-…» of QED's (`AGENT_CAPS.terminal_commands`): its driver sends the skill
-    if (isDrivenAgent(info?.agent)) {
-      const d = this.agents.of(info);
-      if (d?.queuesInput?.(session)) {
-        if (!info || info.exit_code !== undefined || !this.pty.isLive(session) || !d.has(session)) return Promise.reject(new ChatRefusal(409, SEND_NOT_LIVE));
-        return d.send(session, text, []);
-      }
-      const refused = this.chatInputBlock(session);
-      if (refused) return Promise.reject(new ChatRefusal(409, refused));
-      if (!d?.has(session)) return Promise.reject(new ChatRefusal(409, SEND_NOT_LIVE));
-      return d.send(session, text, []);
-    }
-    return this.input.send(session, text, () => this.chatInputBlock(session));
+    return this.chatMessaging.typeInto(session, text, opts);
   }
 
-  /** The «file» the chat of `info` follows: its driver's channel (a driven agent), else Claude Code's journal. */
-  private chatFileOf(info: SessionInfo): string {
-    return (
-      this.agents.of(info)?.chatFile(info.session_id) ??
-      journalFile(info.cwd, info.session_id, { ...process.env, ...this.accounts.envForSync('claude', info.account_id) })
-    );
-  }
-
-  /**
-   * What every driven agent's session needs of the App (T-249, agent/driver.ts `AgentHost`): its driver takes it at
-   * its construction. The sleep and the limit hit — of the agent's own registered sleep (`registerSleep`).
-   */
+  /** What every driven agent's session needs of the App (T-249, agent/driver.ts `AgentHost`). */
   agentHost(agent: DrivenAgent): AgentHost {
-    return {
-      log: (line) => this.log(line),
-      version: packageVersion(),
-      info: (id) => this.sessions.get(id),
-      changed: (info) => {
-        if (!info.parent_session) {
-          if (info.state === 'background' && !this.subagentHeldBg.has(info.session_id)) this.recordOwnBackground(info);
-          else if (info.state !== 'background' && info.state !== 'needs_input' && !this.hasOpenInteractiveAsk(info)) {
-            this.ownBackground.delete(info.session_id);
-          }
-          this.applySubagentOverlay(info);
-          if (info.state !== 'background' && info.background_kinds) delete info.background_kinds;
-        }
-        this.persistSession(info);
-        this.publish(info);
-      },
-      live: (id) => this.pty.isLive(id),
-      markIdle: (id) => this.markIdleChat(id),
-      runHook: runQedHook(this.log, AGENT_LABEL[agent]),
-      port: () => this.port,
-      sleepHold: (id, respond) => {
-        const sleep = this.agentSleeps.get(agent);
-        const info = this.sessions.get(id);
-        // a session that spends another quota of its agent works on (T-252: Antigravity on a model of another group)
-        if (!sleep || (info && sleep.limits.spends?.(info) === false)) return null;
-        const gate = this.sleepGateFor(agent, info?.account_id);
-        if (!gate) return null;
-        const h = gate.hold(id, respond);
-        return h ? { drop: () => gate.drop(h) } : null;
-      },
-      limitHit: async () => {
-        await this.agentSleeps.get(agent)?.limits.hit?.();
-      },
-      quotaOf: (model) => this.agentSleeps.get(agent)?.limits.quotaOf?.(model) ?? null,
-      hasRunningSubagents: (id) => this.subagents.activeCount(id) > 0 || this.subagents.hasPendingWake(id),
-      onTerminalUserInput: (id) => {
-        this.mcp.confirmUserInput(id);
-        this.subagents.onParentHumanTurnStarted(id);
-      },
-      onParentIdleForWake: (id) => {
-        this.subagents.onParentIdleForWake(id);
-        this.peerChat.onWatcherIdleForWake(id);
-      },
-      onSystemWakeStarted: (id) => this.onSystemWakeStarted(id),
-    };
+    return this.agentDrivers.agentHost(agent);
   }
 
   /** Delivers a signed peer-chat envelope into a top-level target session without triggering human shortcuts or presence (T-429). */
-  async deliverPeerMessage(targetId: string, envelope: string): Promise<void> {
-    const owner = this.sessions.resolve(targetId);
-    const info = this.sessions.get(owner);
-    if (!info || info.exit_code !== undefined || !this.pty.isLive(owner)) {
-      throw new HttpError(409, { error: SEND_NOT_LIVE });
-    }
-    this.cancelChatClose(owner);
-    try {
-      await this.typeInto(owner, envelope, { system: true });
-    } catch (e) {
-      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) }) : e;
-    }
+  deliverPeerMessage(targetId: string, envelope: string): Promise<void> {
+    return this.chatMessaging.deliverPeerMessage(targetId, envelope);
   }
 
   /** Delivers a `<qed-peer-wake>` notification to an idle Claude Code watcher session (T-429). */
-  async deliverClaudePeerWake(watcherId: string, envelope: string): Promise<SystemWakeResult> {
-    if (this.stopping) return { status: 'deferred', reason: 'not_ready' };
-    const owner = this.sessions.resolve(watcherId);
-    const info = this.sessions.get(owner);
-    if (!info || !this.pty.isLive(owner) || this.pendingChatCloses.get(owner)?.exiting) {
-      return { status: 'deferred', reason: 'not_ready' };
-    }
-    if (this.restarting(owner) || this.starting.has(owner) || this.waking.has(owner)) {
-      return { status: 'deferred', reason: 'not_ready' };
-    }
-    if (this.chat.asks.ofSession(owner).length > 0 || this.chatWaits.has(owner) || this.permWaits.has(owner)) {
-      return { status: 'deferred', reason: 'open_ask' };
-    }
-    if (info.asleep || info.state === 'limit') {
-      return { status: 'deferred', reason: 'limit_sleep' };
-    }
-    if (info.state === 'running' || info.state === 'starting' || this.input.busy(owner)) {
-      return { status: 'deferred', reason: 'busy' };
-    }
-    const refused = this.chatInputBlock(owner);
-    if (refused) return { status: 'deferred', reason: 'busy' };
-    try {
-      this.presence.markSystemInput(owner);
-      await this.input.send(owner, envelope, () => this.chatInputBlock(owner));
-      this.onSystemWakeStarted(owner);
-      return { status: 'delivered' };
-    } catch (e) {
-      return { status: 'failed', error: (e as Error).message || 'не удалось доставить пробуждение Claude Code' };
-    }
+  deliverClaudePeerWake(watcherId: string, envelope: string): Promise<SystemWakeResult> {
+    return this.chatMessaging.deliverClaudePeerWake(watcherId, envelope);
   }
 
   /** Delivers a hidden subagent mailbox wake to a driven parent session, strictly bypassing `prepareOutgoing` and `MessageOriginals` (T-391). */
-  async deliverSystemWake(id: string, payload: string): Promise<SystemWakeResult> {
-    if (this.stopping) return { status: 'deferred', reason: 'not_ready' };
-    const owner = this.sessions.resolve(id);
-    const info = this.sessions.get(owner);
-    if (!info || !this.pty.isLive(owner) || this.pendingChatCloses.get(owner)?.exiting) {
-      return { status: 'deferred', reason: 'not_ready' };
-    }
-    const driver = this.agents.of(info);
-    if (!driver?.deliverSystemWake || !driver.has(owner)) {
-      return { status: 'deferred', reason: 'not_ready' };
-    }
-    if (this.restarting(owner) || this.starting.has(owner) || this.waking.has(owner)) {
-      return { status: 'deferred', reason: 'not_ready' };
-    }
-    if (this.chat.asks.ofSession(owner).length > 0 || this.chatWaits.has(owner) || this.permWaits.has(owner)) {
-      return { status: 'deferred', reason: 'open_ask' };
-    }
-    return driver.deliverSystemWake(owner, payload);
+  deliverSystemWake(id: string, payload: string): Promise<SystemWakeResult> {
+    return this.chatMessaging.deliverSystemWake(id, payload);
   }
 
   /** Marks a hidden system wake turn so work presence never treats it as human input (T-391). */
   private onSystemWakeStarted(id: string): void {
-    const owner = this.sessions.resolve(id);
-    const info = this.sessions.get(owner);
-    if (!info || info.parent_session) return;
-    this.presence.markSystemInput(owner);
-    this.noteActivity(owner);
+    this.chatMessaging.onSystemWakeStarted(id);
   }
 
-  /** Profile instructions for a driven agent session when `info.profile` matches its agent (T-283). */
-  /**
-   * The agent roles of a main session of Codex or Antigravity (T-293, src/shared/roles.ts `rolesContext`): its thread's
-   * instructions carry them, so they live through the agent's compaction; a role on the session's own model is left
-   * out; a live child subagent gets none. Read at the thread's start: a change applies to the next one.
-   */
+  /** True while `sid` has live QED child subagents, pending mailbox wakes, or native Claude/Codex subagents still working or awaiting input. */
+  private hasRunningSubagents(sid: string): boolean {
+    return this.idleWake.hasRunningSubagents(sid);
+  }
+
+  /** The agent roles of a main session of Codex or Antigravity (T-293, src/shared/roles.ts `rolesContext`). */
   rolesPromptOf(info: SessionInfo): string | undefined {
-    if (info.parent_session) return undefined;
-    try {
-      const agent = agentOf(info);
-      const choice: SessionChoice =
-        agent === 'codex'
-          ? { agent, profile: info.profile ?? null, model: info.codex_model ?? null, provider: info.codex_provider ?? null }
-          : agent === 'antigravity'
-            ? { agent, profile: info.profile ?? null, model: info.agy_model ?? null, provider: info.agy_provider ?? null }
-            : { agent, profile: info.profile ?? null };
-      const profiles = [...readProfiles(this.settingsFile), ...readProviderModelProfiles(this.settingsFile)];
-      const text = rolesContext(readRoles(this.settingsFile), choice, profiles, providerNameOf(this.settingsFile), readSettings(this.settingsFile)).text;
-      return text || undefined;
-    } catch (e) {
-      this.log(`сессия ${info.session_id}: роли агентов не прочитаны: ${(e as Error).message}`);
-      return undefined;
-    }
-  }
-
-  private activeProfileOf(info: SessionInfo | undefined): ModelProfile | null {
-    if (!info?.profile) return null;
-    return readProfiles(this.settingsFile).find((x) => x.id === info.profile && profileAgent(x) === agentOf(info)) ?? null;
-  }
-
-  private profilePromptOf(info: SessionInfo): string | undefined {
-    const p = this.activeProfileOf(info);
-    return profileUsesBackgroundPrompt(p) ? p!.prompt : undefined;
+    return this.subagentBridge.rolesPromptOf(info);
   }
 
   /** Whether `info`'s active profile uses custom delivery (`layout_switch` or `send_mode=file`). */
   profileUsesCustomDelivery(info: SessionInfo | undefined): boolean {
-    const p = this.activeProfileOf(info);
-    return !!p && (profileLayoutSwitch(p) || profileSendMode(p) === 'file');
+    return this.chatMessaging.profileUsesCustomDelivery(info);
   }
 
   /** Resolves a raw sent/journal text back to its recorded readable original for `session` (T-328, T-367). */
   resolveOriginalText(session: string, raw: string, atIso?: string): string {
-    return this.originals.resolveRawText(session, raw, atIso);
+    return this.chatMessaging.resolveOriginalText(session, raw, atIso);
   }
 
-  /**
-   * Applies long-paste expansion (T-406) and the active profile's outgoing message transforms (T-328: layout switch
-   * and/or file delivery), recording the compact original text (and any saved TXT files) in `this.originals` before
-   * handing the message to the agent. Plain profiles without pastes, empty texts and chat commands pass through unchanged.
-   */
-  async prepareOutgoing(
+  /** Applies long-paste expansion (T-406) and active profile outgoing message transforms (T-328). */
+  prepareOutgoing(
     owner: string,
     info: SessionInfo | undefined,
     originalText: string,
     pastes: readonly ChatPasteInput[] = [],
     opts: { pasteMode?: LongPasteMode; maxChars?: number } = {},
   ): Promise<{ text: string; rollback: () => Promise<void> }> {
-    const noop = { text: originalText, rollback: async () => {} };
-    const hasPastes = pastes.length > 0;
-    if (!hasPastes && (!originalText.trim() || isChatCommand(originalText) || isCodexQuestionReplyText(originalText))) return noop;
-    const prof = this.activeProfileOf(info);
-    const layout = !!prof && profileLayoutSwitch(prof);
-    const viaFile = !!prof && profileSendMode(prof) === 'file';
-    if (!hasPastes && !layout && !viaFile) return noop;
-
-    let savedPastes: SavedPasteFile[] = [];
-    const writtenPastePaths: string[] = [];
-    let body = originalText;
-    let displayOriginal = originalText;
-    const mode: LongPasteMode = opts.pasteMode ?? readSettings(this.settingsFile).long_paste_mode;
-
-    if (hasPastes) {
-      // Ensure every supplied paste has a placeholder in the message (append missing tokens cleanly for API callers).
-      for (const p of pastes) {
-        if (!displayOriginal.includes(p.token)) {
-          displayOriginal = displayOriginal.trim() ? `${displayOriginal}\n${p.token}` : p.token;
-        }
-      }
-      try {
-        savedPastes = await this.pasteFiles.save(info?.cwd ?? '', owner, pastes, { layoutSwitch: layout });
-      } catch (e) {
-        throw new Error(`текстовая вставка не сохранена в файл: ${(e as Error).message}`);
-      }
-      for (const s of savedPastes) writtenPastePaths.push(...s.writtenPaths);
-      const replacements = new Map<string, string>();
-      for (const s of savedPastes) {
-        if (mode === 'file') {
-          replacements.set(s.token, `\`${s.agentPath}\``);
-        } else {
-          replacements.set(s.token, layout ? ruToEnLayout(s.text) : s.text);
-        }
-      }
-      body = expandPastePlaceholders(displayOriginal, replacements, layout ? ruToEnLayout : undefined);
-      const maxChars = opts.maxChars ?? (info?.parent_session ? SUBAGENT_PROMPT_MAX : CHAT_SEND_MAX);
-      if (mode === 'inline' && !viaFile && body.length > maxChars) {
-        await this.pasteFiles.remove(writtenPastePaths);
-        throw new ChatRefusal(
-          400,
-          `сообщение с развёрнутыми вставками длиннее ${groupDigits(maxChars)} символов — сократи текст или переключи отправку длинной вставки на «Файлом» в настройках`,
-        );
-      }
-    } else {
-      body = layout ? ruToEnLayout(originalText) : originalText;
-    }
-
-    let filePath: string | undefined;
-    let sent = body;
-    if (viaFile) {
-      try {
-        filePath = await this.messageFiles.save(info?.cwd ?? '', owner, body);
-      } catch (e) {
-        await this.pasteFiles.remove(writtenPastePaths);
-        throw new Error(`сообщение не сохранено во временный файл: ${(e as Error).message}`);
-      }
-      sent = fileReferencePrompt(filePath);
-    }
-    const storedFiles: StoredUserFile[] = savedPastes.map((s) => s.viewerFile);
-    if (sent === displayOriginal && !storedFiles.length) return noop;
-    const rec = this.originals.record(owner, sent, displayOriginal, new Date().toISOString(), filePath, storedFiles);
-    let rolledBack = false;
-    return {
-      text: sent,
-      rollback: async () => {
-        if (rolledBack) return;
-        rolledBack = true;
-        this.originals.drop(owner, rec.id);
-        if (filePath) await this.messageFiles.remove(filePath);
-        if (writtenPastePaths.length) await this.pasteFiles.remove(writtenPastePaths);
-      },
-    };
+    return this.chatMessaging.prepareOutgoing(owner, info, originalText, pastes, opts);
   }
 
-  /**
-   * Returns a denial explanation when `board_subagents` is enabled and an engine tries to invoke an ordinary
-   * built-in subagent instead of QED's live board subagents (`MCP qed` / `qed agent`), or `null` when allowed
-   * (switch off, special built-in exception such as Antigravity `image-generator`, or non-spawn tool like `SendMessage`).
-   */
+  /** Returns a denial explanation when `board_subagents` blocks an ordinary built-in subagent call (T-373). */
   boardSubagentDenial(
     info: Pick<SessionInfo, 'subagent_depth'>,
     engine: 'claude' | 'antigravity' | undefined,
     tool: string | undefined,
     subagentType: string | undefined,
   ): string | null {
-    if (readSettings(this.settingsFile).board_subagents === false) return null;
-    if (engine === 'antigravity' && tool === 'invoke_subagent') {
-      if (isAgyBuiltinSubagentException(subagentType)) return null;
-      return (info.subagent_depth ?? 0) >= SUBAGENT_DEPTH_MAX ? BOARD_SUBAGENT_DEPTH_DENY_REASON : AGY_BOARD_SUBAGENT_DENY_REASON;
-    }
-    if (engine === 'claude' && (tool === 'Agent' || tool === 'Task')) {
-      if (isClaudeBuiltinSubagentException(subagentType)) return null;
-      return (info.subagent_depth ?? 0) >= SUBAGENT_DEPTH_MAX ? BOARD_SUBAGENT_DEPTH_DENY_REASON : CLAUDE_BOARD_SUBAGENT_DENY_REASON;
-    }
-    return null;
+    return this.subagentBridge.boardSubagentDenial(info, engine, tool, subagentType);
   }
 
   /** Resolved effective storage directories (`projects_dir`, `artifacts_dir`, `reports/`, `scratch/`) for this board (T-376). */
-  storageDirs(settings: BoardSettings = readSettings(this.settingsFile)): ResolvedStorageDirs {
-    return resolveStorageDirs(settings, {
-      qedHomeDir: path.dirname(this.settingsFile),
-      projectsFile: this.projects.file,
-      recentFile: this.recentFile,
-    });
+  storageDirs(settings?: BoardSettings): ResolvedStorageDirs {
+    return this.subagentBridge.storageDirs(settings);
   }
 
-  /** Active home-root/system write guard context, or `null` when disabled via setting or `QED_ALLOW_HOME_WRITE=1` (T-376). */
-  homeGuardContext(cwd?: string, settings: BoardSettings = readSettings(this.settingsFile)): HomeGuardContext | null {
-    if (!isHomeGuardEnabled(settings, process.env)) return null;
-    return buildHomeGuardContext(settings, {
-      qedHomeDir: path.dirname(this.settingsFile),
-      projectsFile: this.projects.file,
-      recentFile: this.recentFile,
-      ...(cwd ? { cwd } : {}),
-    });
+  /** Active home-root/system write guard context, or `null` when disabled (T-376). */
+  homeGuardContext(cwd?: string, settings?: BoardSettings): HomeGuardContext | null {
+    return this.subagentBridge.homeGuardContext(cwd, settings);
   }
 
-  /**
-   * `POST /hook/guard` synchronous Claude Code PreToolUse write guard (T-376): blocks stray writes to home root (~),
-   * new 1st-level folders in ~, nonexistent 1st-level subfolders in ~, drive roots and OS system folders.
-   */
+  /** `POST /hook/guard` synchronous Claude Code PreToolUse write guard (T-376). */
   homeGuardHookDecision(header: string | undefined, body: unknown): HookAnswer | null {
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
-    const b = body as Record<string, unknown>;
-    const event = typeof b.hook_event_name === 'string' ? b.hook_event_name : 'PreToolUse';
-    if (event !== 'PreToolUse') return null;
-    const tool = typeof b.tool_name === 'string' ? b.tool_name.trim() : '';
-    if (!tool) return null;
-    let sessionCwd: string | undefined;
-    for (const raw of [header, claudeSessionOf(body)]) {
-      if (!raw) continue;
-      const owner = this.sessions.resolve(raw);
-      const found = this.sessions.get(owner);
-      if (found?.cwd) {
-        sessionCwd = found.cwd;
-        break;
-      }
-    }
-    const payloadCwd = typeof b.cwd === 'string' && b.cwd.trim() ? b.cwd.trim() : undefined;
-    const ctx = this.homeGuardContext(payloadCwd ?? sessionCwd);
-    if (!ctx) return null;
-    const verdict = checkClaudeToolWrite(tool, b.tool_input, ctx);
-    if (verdict.allow) return null;
-    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: verdict.reason } };
+    return this.subagentBridge.homeGuardHookDecision(header, body);
   }
 
-  /**
-   * `POST /hook/ask` guard for top-level and child Claude Code sessions (T-373): denies ordinary `Agent`/`Task`
-   * PreToolUse calls when `board_subagents` is enabled, even if `~/.claude/settings.json` lacks `qed hook agent-call`.
-   * Never returns `updatedInput`, so it cannot race with `qed hook agent-call` when allowed.
-   */
+  /** `POST /hook/ask` guard for top-level and child Claude Code sessions (T-373). */
   boardSubagentHookDecision(header: string | undefined, body: unknown): HookAnswer | null {
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
-    const b = body as Record<string, unknown>;
-    const event = typeof b.hook_event_name === 'string' ? b.hook_event_name : 'PreToolUse';
-    if (event !== 'PreToolUse') return null;
-    const tool = typeof b.tool_name === 'string' ? b.tool_name.trim() : '';
-    if (tool !== 'Agent' && tool !== 'Task') return null;
-    let info: SessionInfo | undefined;
-    for (const raw of [header, claudeSessionOf(body)]) {
-      if (!raw) continue;
-      const owner = this.sessions.resolve(raw);
-      const found = this.sessions.get(owner);
-      if (found) {
-        info = found;
-        break;
-      }
-    }
-    if (!info) return null;
-    const input = b.tool_input && typeof b.tool_input === 'object' && !Array.isArray(b.tool_input)
-      ? (b.tool_input as Record<string, unknown>)
-      : null;
-    const subagentType = typeof input?.subagent_type === 'string' ? input.subagent_type.trim() : undefined;
-    const reason = this.boardSubagentDenial(info, 'claude', tool, subagentType);
-    if (!reason) return null;
-    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+    return this.subagentBridge.boardSubagentHookDecision(header, body);
   }
 
-  /**
-   * Applies board-subagent priority blocking (T-373) and the active profile's outgoing message transforms
-   * (`layout_switch` and/or `send_mode=file`, T-367) to a built-in engine subagent call (`POST /hook/subagent-call`):
-   * Antigravity (`invoke_subagent`/`send_message`/`swarm`) and Claude Code (`Agent`/`Task`/`SendMessage`).
-   * Records readable originals in `this.originals` (RAM + disk) when transformed.
-   */
-  async prepareSubagentCall(header: string | undefined, raw: unknown): Promise<SubagentCallDeliveryResponse> {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { transformed: false, text: '' };
-    const body = raw as Partial<SubagentCallDeliveryRequest>;
-    const text = typeof body.text === 'string' ? body.text : '';
-    const original = typeof body.original === 'string' && body.original ? body.original : text;
-    if (!header) return { transformed: false, text };
-    const owner = this.sessions.resolve(header);
-    const info = this.sessions.get(owner);
-    if (!info) return { transformed: false, text };
-    // Read-only children are denied subagent tools by readonly hooks; never write orphan temp files or originals.
-    if (this.subagents.isReadOnly(owner)) return { transformed: false, text };
-    const denyReason = this.boardSubagentDenial(
-      info,
-      body.engine,
-      typeof body.tool === 'string' ? body.tool.trim() : undefined,
-      typeof body.subagent_type === 'string' ? body.subagent_type.trim() : undefined,
-    );
-    if (denyReason) return { transformed: false, text, deny: true, reason: denyReason };
-    if (!text.trim() || isChatCommand(original)) return { transformed: false, text };
-    const prof = this.activeProfileOf(info);
-    if (!prof) return { transformed: false, text };
-    const layout = profileLayoutSwitch(prof);
-    const viaFile = profileSendMode(prof) === 'file';
-    if (!layout && !viaFile) return { transformed: false, text };
-
-    const layoutBody = layout ? ruToEnLayout(text) : text;
-    const nonSelfNote =
-      'Note: Cyrillic text below is typed on an English QWERTY keyboard layout (Russian JCUKEN keys mapped to Latin QWERTY). Decode it mentally and follow the task.';
-    const hasBgPrompt = profileUsesBackgroundPrompt(prof) && !this.subagents.isNoPrompt(owner);
-    const needLayoutNote = layout && layoutBody !== text && (body.external_system_prompt === true || !hasBgPrompt);
-    const effectiveBody = needLayoutNote ? `${nonSelfNote}\n\n${layoutBody}` : layoutBody;
-    let filePath: string | undefined;
-    let sent = effectiveBody;
-    if (viaFile) {
-      const cwd = info.cwd || (typeof body.cwd === 'string' ? body.cwd.trim() : '');
-      filePath = await this.messageFiles.save(cwd, owner, effectiveBody);
-      sent = fileReferencePrompt(filePath);
-    }
-    if (sent === text) return { transformed: false, text };
-    this.originals.record(owner, sent, original, new Date().toISOString(), filePath);
-    return { transformed: true, text: sent, ...(filePath ? { file: filePath } : {}) };
-  }
-
-  /** Per-session `model_catalog_json` for a Codex thread on a QED provider (T-323); undefined for built-in OpenAI models. */
-  private codexProviderCatalog(info: SessionInfo): string | undefined {
-    if (!info.codex_provider) return undefined;
-    const provider = readProviders(this.settingsFile).find((p) => p.id === info.codex_provider);
-    if (!provider) return undefined;
-    try {
-      return writeProviderCatalog(info.session_id, provider) ?? undefined;
-    } catch (e) {
-      this.log(`сессия ${info.session_id}: каталог моделей Codex не записан: ${(e as Error).message}`);
-      return undefined;
-    }
-  }
-
-  /** What a session on Codex needs of the App (codex/session.ts `CodexApp`): the common host and Codex's own. */
-  private codexApp(): CodexApp {
-    const host = this.agentHost('codex');
-    return {
-      log: host.log,
-      version: host.version,
-      info: host.info,
-      changed: host.changed,
-      hookEnv: (info) => hostEnv(info, this.port, process.env, this.settingsFile),
-      live: host.live,
-      markIdle: host.markIdle,
-      runHook: host.runHook,
-      port: host.port,
-      onTerminalUserInput: host.onTerminalUserInput,
-      onParentIdleForWake: host.onParentIdleForWake,
-      onSystemWakeStarted: host.onSystemWakeStarted,
-      policyCeiling: (info) => {
-        const readOnly = !!info.parent_session && this.subagents.isReadOnly(info.session_id);
-        return allowedCodexSandbox(readSettings(this.settingsFile), readOnly);
-      },
-      accessLevel: (info) => (info.parent_session ? this.subagents.accessLevelOf(info.session_id) : 'full'),
-      canAutoAllowReadOnly: (info) => (info.parent_session ? this.subagents.canAutoAllowReadOnly(info.session_id) : false),
-      onPolicyChanged: (id) => {
-        if (this.pty.isLive(id)) this.pty.setMeta?.(id, this.ptyMeta(id));
-      },
-      writableRoots: () => [this.storageDirs().artifactsDir],
-      homeGuard: (cwd) => this.homeGuardContext(cwd),
-      threadParams: (info) => {
-        const childAccess: SubagentAccessLevel = info.parent_session ? this.subagents.accessLevelOf(info.session_id) : 'full';
-        const readOnly = childAccess !== 'full';
-        const settings = readSettings(this.settingsFile);
-        const sandbox = allowedCodexSandbox(settings, readOnly);
-        return threadParams(
-          info,
-          undefined,
-          sandbox,
-          this.profilePromptOf(info),
-          this.rolesPromptOf(info),
-          this.codexProviderCatalog(info),
-          settings.disabled_skills,
-          this.profileUsesCustomDelivery(info),
-          settings.board_subagents !== false,
-          { dirs: this.storageDirs(settings), protectHomeRoot: settings.protect_home_root !== false },
-          info.parent_session ? childAccess : undefined,
-          settings.subagent_delivery !== 'wait',
-          isWindowsWithoutWsl(),
-        );
-      },
-      skillRoots: () => {
-        const disabled = readSettings(this.settingsFile).disabled_skills ?? [];
-        return codexSkillRoots(disabled, { stageDir: path.join(path.dirname(this.settingsFile), 'codex-skills') });
-      },
-      providerCatalog: (info) => this.codexProviderCatalog(info),
-      // the sleep at Codex's limit (T-232): a turn a session would start waits at its gate
-      sleepHold: host.sleepHold,
-      limitHit: () => this.codexLimits.hit(),
-      limitsUpdated: (params, accountId) => {
-        this.accounts.ingestCodexLiveLimits(accountId, params);
-        const activeId = this.accounts.store.activeId('codex');
-        if (!accountId || !activeId || accountId === activeId) {
-          this.codexLimits.update(params);
-        }
-      },
-      accountEnv: (accountId) => {
-        const ov = this.accounts.envForSync('codex', accountId);
-        return ov.CODEX_HOME ? { ...process.env, ...ov } : process.env;
-      },
-      onTurnEnded: (id, outcome) => {
-        if (outcome.status === 'interrupted' || outcome.status === 'failed') this.cancelChatClose(id);
-        this.subagents.onCodexTurnEnded(id, outcome);
-        this.maybeFireQueuedReview(id, outcome.status === 'completed');
-        const info = this.sessions.get(id);
-        if (info && !info.parent_session) {
-          this.peerChat.onTargetTurnEnded(id, outcome);
-          this.peerChat.onWatcherIdleForWake(id);
-        }
-      },
-    };
+  /** Applies board-subagent priority blocking (T-373) and profile delivery transforms to built-in subagent calls (T-367). */
+  prepareSubagentCall(header: string | undefined, raw: unknown): Promise<SubagentCallDeliveryResponse> {
+    return this.subagentBridge.prepareSubagentCall(header, raw);
   }
 
   /** The chat never costs the board its sessions: a failure of it is a line in the journal. */
@@ -5216,1559 +4276,148 @@ export class App extends EventEmitter {
     }
   }
 
-  /**
-   * `chat-open` of a board: the chat of the session, opened now when it has none — a session that ended before this
-   * server started (known from its file), one started outside the board, one of another project; its journal is
-   * followed while the session lives. The terminal's own id (an alias after /clear resolves to it); null — the server
-   * does not know the session.
-   */
-  /** Session metadata for opening a chat channel: live/registered session, else persisted historical child subagent (T-306). */
-  private sessionInfoForChat(id: string): SessionInfo | undefined {
-    return this.sessions.get(id) ?? this.subagents.historicalSession(id);
-  }
-
   /** Opens the chat of `id` for a board (live, ended, or persisted historical child subagent, T-306). */
   openChat(id: string): string | null {
-    const owner = this.sessions.resolve(id);
-    const info = this.sessions.get(owner);
-    if (!info) {
-      const hist = this.subagents.historicalSession(owner);
-      if (!hist) return null;
-      this.subagents.hydrateParent(hist.session_id);
-      if (!this.chat.has(hist.session_id)) {
-        const file =
-          this.agents.of(hist)?.chatFile(hist.session_id) ??
-          this.subagents.historicalTranscript(hist.session_id) ??
-          journalFile(hist.cwd, hist.session_id);
-        this.chat.open(hist.session_id, { cwd: hist.cwd, file, follow: false, pty: false });
-      }
-      return hist.session_id;
-    }
-    this.subagents.hydrateParent(owner);
-    const pty = this.pty.isLive(owner);
-    if (!this.chat.has(owner) || pty) {
-      const follow = pty || (!this.sessions.isOwned(owner) && isLiveState(info.state));
-      const file = this.chatFileOf(info);
-      this.chat.open(owner, { cwd: info.cwd, file, follow, pty });
-    }
-    return owner;
+    return this.chatMessaging.openChat(id);
   }
 
-  /**
-   * The session a chat hook of Claude Code names: its header (env QED_SESSION of the pty), else its own session id (an
-   * alias after /clear resolves to the terminal) — one with a chat here; null — none.
-   */
-  private chatSessionOf(header: string | undefined, claudeId: string): string | null {
-    for (const id of [header, claudeId]) {
-      if (!id) continue;
-      const owner = this.sessions.resolve(id);
-      if (this.chat.has(owner)) return owner;
-    }
-    return null;
-  }
-
-  /** `POST /hook/display`: a batch of the text Claude prints (its answer went out before: Claude Code waits for it). */
+  /** `POST /hook/display`: a batch of the text Claude prints. */
   chatDisplay(header: string | undefined, body: unknown): void {
-    const d = parseDisplayInput(body);
-    if (!d) return;
-    const id = this.chatSessionOf(header, claudeSessionOf(body));
-    if (id) {
-      this.chat.display(id, d);
-      this.noteActivity(id);
-    }
+    this.chatInteractions.chatDisplay(header, body);
   }
 
-  /**
-   * `POST /hook/ask` for child Claude Code subagents (T-313):
-   * - `EnterPlanMode` / `ExitPlanMode` are always denied immediately so subagents never hang waiting for plan approval.
-   * - For read-only (`mode: 'plan'`) children, `PreToolUse` / `PermissionRequest` calls are filtered synchronously via
-   *   `isReadOnlyClaudeTool`: allowlisted read-only `Bash`/`PowerShell` commands pass (`LET_GO`), writes/mutations deny.
-   * - Top-level (non-subagent) sessions always return `null` and keep interactive chat buttons (D-2026-10-26-T095/T096).
-   */
+  /** `POST /hook/ask` policy guard for child Claude Code subagents (T-313). */
   subagentHookDecision(header: string | undefined, body: unknown): HookAnswer | null {
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
-    const b = body as Record<string, unknown>;
-    let childId: string | null = null;
-    for (const raw of [header, claudeSessionOf(body)]) {
-      if (!raw) continue;
-      const owner = this.sessions.resolve(raw);
-      if (this.sessions.get(owner)?.parent_session) {
-        childId = owner;
-        break;
-      }
-    }
-    if (!childId) return null;
-
-    const event = typeof b.hook_event_name === 'string' ? b.hook_event_name : 'PreToolUse';
-    const tool = typeof b.tool_name === 'string' ? b.tool_name.trim() : '';
-    const deny = (reason: string): HookAnswer =>
-      event === 'PermissionRequest'
-        ? { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny', message: reason } } }
-        : { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
-
-    if (tool === 'EnterPlanMode' || tool === 'ExitPlanMode') {
-      return deny('Дочерний субагент работает без режима плана — выполни задачу напрямую и верни итоговый ответ текстом.');
-    }
-
-    const accessLevel = this.subagents.accessLevelOf(childId);
-    if (accessLevel !== 'full') {
-      const cwd = this.sessions.get(childId)?.cwd ?? '';
-      if (event === 'PreToolUse') {
-        if (tool === 'AskUserQuestion') return null;
-        const verdict = isReadOnlyClaudeTool(b, { accessLevel, cwd, checkReadPaths: true });
-        return verdict.allow ? LET_GO : deny(verdict.reason);
-      }
-      if (event === 'PermissionRequest') {
-        const verdict = isReadOnlyClaudeTool(b, { accessLevel, cwd });
-        if (!verdict.allow) return deny(verdict.reason);
-        if (canAutoAllowReadOnlyClaudePermission(b, { cwd, allowFull: this.subagents.canAutoAllowReadOnly(childId), accessLevel })) {
-          return permissionAllowedBody();
-        }
-        return null;
-      }
-    }
-
-    return null;
+    return this.subagentBridge.subagentHookDecision(header, body);
   }
 
-  /**
-   * `POST /hook/ask`: a question or the plan of a live board session waits for a board's answer (`respond`, once), a
-   * permission (T-095) — for a board's answer or the one given in Claude Code's window in the terminal; null — nothing
-   * is held (another event, AskUserQuestion's permission, no chat, the process is gone): the hook answers `{}` at once.
-   */
+  /** `POST /hook/ask`: a question, plan, or permission of a live board session waits for a board's answer. */
   chatAsk(header: string | undefined, body: unknown, respond: (answer: HookAnswer) => void): string | null {
-    const a = parseAskInput(body);
-    const p = a ? null : parsePermissionInput(body);
-    const input = a ?? p;
-    if (!input) return null;
-    const id = this.chatSessionOf(header, input.sessionId);
-    if (!id || !this.pty.isLive(id)) return null;
-    return (a ? this.chat.holdAsk(id, a, respond) : this.chat.holdPermission(id, input, respond))?.id ?? null;
+    return this.chatInteractions.chatAsk(header, body, respond);
   }
 
-  /**
-   * `POST /hook/ask` with the PermissionRequest of ExitPlanMode (it follows the plan's held PreToolUse): answered at once
-   * — the board's decision on the plan, or `{}` and Claude Code shows its window; null — not that request.
-   */
+  /** `POST /hook/ask` with the PermissionRequest of ExitPlanMode. */
   chatPlanPermission(header: string | undefined, body: unknown): HookAnswer | null {
-    const p = parsePlanPermission(body);
-    if (!p) return null;
-    const id = this.chatSessionOf(header, p.sessionId);
-    return id ? this.chat.planPermission(id, p) : LET_GO;
+    return this.chatInteractions.chatPlanPermission(header, body);
   }
 
-  /**
-   * `POST /hook/subagent` (T-153): the SubagentStart of an agent of a board session → the instructions of the session's
-   * profile as the agent's context (`subagentAnswer`). The header names the terminal (an id after `/clear` resolves to
-   * it); `{}` — another event, no profile, a profile without instructions.
-   */
+  /** `POST /hook/subagent` (T-153): profile instructions for a Claude Code subagent. */
   chatSubagent(header: string | undefined, body: unknown): HookAnswer {
-    const type = subagentStartType(body);
-    if (type === null) return LET_GO;
-    const named = header ?? claudeSessionOf(body);
-    const owner = named ? this.sessions.resolve(named) : undefined;
-    if (owner && this.subagents.isNoPrompt(owner)) return LET_GO;
-    const profile = owner ? this.sessions.get(owner)?.profile : undefined;
-    const p = profile ? this.providers.findProfile(profile) : null;
-    return subagentAnswer(type, p, p ? profileFile(profilesDir(this.settingsFile), p.id) : '');
+    return this.subagentBridge.chatSubagent(header, body);
   }
 
   /** Claude Code dropped a held request (Esc in the terminal stopped the turn). */
   chatDropAsk(ask: string): void {
-    this.chat.dropAsk(ask);
+    this.chatInteractions.chatDropAsk(ask);
   }
 
   // ---------- the sleep at the limit (T-101) ----------------------------------------------------
 
-  /**
-   * `POST /hook/gate`: a call of a board session (its tool, its agent's tool, a turn) while the agents sleep at the limit
-   * waits for `respond`; awake → null, the hook answers `{}` at once. The header names the terminal (an id after
-   * `/clear` resolves to it); an unknown one is held all the same — the limit is the login's.
-   */
+  /** `POST /hook/gate`: holds a Claude Code call while agents sleep at the limit. */
   sleepHold(header: string | undefined, respond: () => void): SleepHold | null {
-    const id = header ? this.sessions.resolve(header) : null;
-    const known = id && this.sessions.has(id) ? id : null;
-    const info = known ? this.sessions.get(known) : undefined;
-    // a session on a model provider (T-134) spends no Claude login: the sleep at its limit does not hold it
-    if (known && this.onProvider(known)) return null;
-    const gate = this.sleepGateFor('claude', info?.account_id);
-    if (!gate) return null;
-    return gate.hold(known, respond);
+    return this.limitSleep.sleepHold(header, respond);
   }
 
-  /** The session runs on a profile with a model provider (T-134). */
-  private onProvider(id: string): boolean {
-    const profile = this.sessions.get(id)?.profile;
-    return !!profile && !!this.providers.findProfile(profile)?.provider;
-  }
+  // ---------- automatic idle sleep & wake (T-312) / message origin (T-314) ----------------------
 
-  /** The first held call of a session / its last one went: the board says «спит до сброса лимита» on it, or stops. */
-  private onSessionHeld(id: string, until: string | null): void {
-    const info = this.sessions.get(id);
-    if (!info) return;
-    if (until) {
-      if (info.asleep === until) return;
-      info.asleep = until;
-      if (!info.parent_session) this.peerChat.onTargetLimitSleep(id, until);
-    } else {
-      if (!info.asleep) return;
-      delete info.asleep;
-    }
-    this.publish(info);
-  }
-
-  /** Every board learns the sleep; the phone — when it begins, moves its wake-up and ends. */
-  private onSleepChanged(sleep: LimitSleep | null, prev: LimitSleep | null, why?: WakeReason): void {
-    this.broadcast({ type: 'limit-sleep', sleep });
-    if (sleep && (!prev || prev.until !== sleep.until)) this.emit('notice', { tag: LIMIT_SLEEP_TAG, body: sleepNoticeText(sleep, Date.now()), url: '/' });
-    if (!sleep && prev && why) {
-      // replaces the phone's «спят до …»; the board that woke them or switched the sleep off knows it — the toast only for the reset
-      this.emit('notice', { tag: LIMIT_SLEEP_TAG, body: wakeNoticeText(why), url: '/' });
-      if (why === 'reset') {
-        this.toast('info', wakeNoticeText(why));
-        this.presence.onAutoWakeFromLimit();
-      }
-    }
-    if (!sleep && prev) {
-      this.peerChat.onAgentLimitWoke('claude');
-    }
-  }
-
-  /**
-   * The same of the sleep at a driven agent's own limit (T-232 Codex, T-249): the boards, the phone; and a session whose
-   * turn failed on the limit before the numbers showed it takes its place at the gate now (its driver's `sleepBegan`).
-   */
-  private onAgentSleepChanged(agent: DrivenAgent, sleep: LimitSleep | null, prev: LimitSleep | null, why?: WakeReason): void {
-    this.broadcast(agentSleepEvent(agent, sleep));
-    const tag = AGENT_SLEEP_TAG[agent];
-    if (sleep && (!prev || prev.until !== sleep.until)) this.emit('notice', { tag, body: sleepNoticeText(sleep, Date.now()), url: '/' });
-    if (sleep && !prev) this.agents.get(agent)?.sleepBegan();
-    if (!sleep && prev && why) {
-      this.emit('notice', { tag, body: wakeNoticeText(why, agent), url: '/' });
-      if (why === 'reset') {
-        this.toast('info', wakeNoticeText(why, agent));
-        this.presence.onAutoWakeFromLimit();
-      }
-    }
-    if (!sleep && prev) {
-      this.subagents.onAgentLimitWoke(agent);
-      this.peerChat.onAgentLimitWoke(agent);
-    }
-  }
-
-  // ---------- automatic idle sleep & wake (T-312) -----------------------------------------------
-
-  // ---------- where a message came from (T-314) --------------------------------------------------
-
-  /**
-   * A person typed into session `id` (or its owner): from a device (its id) or this PC (null). `qed hook
-   * user-prompt-submit` tells the session (`sessionOrigin`): «сюда», «тут» are that device; `qed device --to here` sends
-   * there. A device's message is told every time; the PC's — once after a device's, then nothing.
-   */
+  /** Records where the person typed into session `id` (device id or null for PC, T-314). */
   noteOrigin(id: string, device: string | null, message = false): void {
-    const owner = this.sessions.resolve(id);
-    const prev = this.origins.get(owner);
-    const told = device === null && (!prev || prev.device === null) ? (prev?.told ?? true) : false;
-    // a new message: the device of the one before is no more «сюда» (its own hook fixes it again)
-    const keep = !message && prev && prev.msg !== undefined;
-    this.origins.delete(owner); // the oldest-used go first past 500
-    this.origins.set(owner, { device, told, ...(keep ? { msg: prev.msg } : {}) });
-    if (this.origins.size > 500) this.origins.delete(this.origins.keys().next().value as string);
+    this.chatMessaging.noteOrigin(id, device, message);
   }
 
-  /**
-   * Where the last message of session `id` came from; `take` — its hook reads it as the message is sent: `tell` is spent
-   * for the PC, and the message's device is fixed for `sessionHere`. null — nobody typed yet.
-   */
+  /** Where the last message of session `id` came from (T-314). */
   sessionOrigin(id: string, take: boolean): { device: string | null; tell: boolean } | null {
-    const o = this.origins.get(this.sessions.resolve(id));
-    if (!o) return null;
-    const tell = o.device !== null || !o.told;
-    if (take) {
-      o.told = true;
-      o.msg = o.device;
-    }
-    return { device: o.device, tell };
+    return this.chatMessaging.sessionOrigin(id, take);
   }
 
-  /**
-   * «Сюда» of session `id` for `qed device`: the device of the message Claude works on (fixed by its hook), else of the
-   * last typing. null — nobody typed yet.
-   */
+  /** «Сюда» of session `id` for `qed device` (T-314). */
   sessionHere(id: string): { device: string | null } | null {
-    const owner = this.sessions.resolve(id);
-    // a subagent of the session: «сюда» is where its parent's message came from
-    const parent = this.sessions.get(owner)?.parent_session;
-    const o = this.origins.get(owner) ?? (parent ? this.origins.get(this.sessions.resolve(parent)) : undefined);
-    if (!o) return null;
-    return { device: o.msg !== undefined ? o.msg : o.device };
+    return this.chatMessaging.sessionHere(id);
   }
 
   /** Records real user or agent activity on `id` (or its owner if an alias), resetting its idle clock. */
   noteActivity(id: string, opts?: { cancelSleep?: boolean }): void {
-    const owner = this.sessions.resolve(id);
-    if (!this.sessions.isOwned(owner)) return;
-    this.idleSleep.touch(owner, undefined, opts);
+    this.idleWake.noteActivity(id, opts);
   }
 
-  /**
-   * Non-null reason why `info` must NOT be put to idle sleep right now (T-312, T-408): active turn, background work,
-   * active subagents (QED or native), pending subagent wakes, active schedule/cron (including Antigravity standing
-   * daemon crons and Claude Code `session_crons`), limit sleep, held question/permission, pending review, close,
-   * release, restart or move. Finished idle child subagents are eligible for short-timeout sleep and do not block
-   * their parent's idle sleep.
-   */
+  /** Non-null reason why `info` must NOT be put to idle sleep right now (T-312, T-408). */
   idleProtectReason(info: SessionInfo): string | null {
-    const id = info.session_id;
-    if (this.stopping || !this.sessions.isOwned(id) || !this.pty.isLive(id)) return 'not-live';
-    if (info.asleep) return 'limit-sleep';
-    const driver = this.agents.of(info);
-    if (info.parent_session) {
-      const parentDead = this.subagentParentState(id) === 'dead';
-      const subReason = this.subagents.idleProtectReason(id, { parentDead });
-      if (subReason) return subReason;
-      const runIdle = this.subagents.idleRunInfo(id);
-      const failedOrStopped = runIdle !== null && (runIdle.status === 'failed' || runIdle.status === 'stopped');
-      if (info.state !== 'waiting' && info.state !== 'limit') {
-        if (!(failedOrStopped && info.state === 'starting' && !this.input.busy(id) && !driver?.busy(id))) return info.state;
-      }
-      if (this.sessions.childrenOf(id).some((c) => !this.subagents.hasRun(c.session_id) && this.pty.isLive(c.session_id))) {
-        return 'qed-subagent';
-      }
-      if (this.agentRows.running(id) > 0) return 'claude-subagent';
-      if (this.sessionCrons.has(id)) return 'session-cron';
-      if (driver?.holdsIdle?.(id)) {
-        if (!(failedOrStopped && !driver.busy(id) && !driver.hasOpenAsk?.(id))) return 'agent-active';
-      }
-      if (this.input.busy(id)) return 'input-busy';
-      if (
-        this.chat.asks.ofSession(id).length > 0 ||
-        this.chatWaits.has(id) ||
-        this.permWaits.has(id) ||
-        driver?.hasOpenAsk?.(id)
-      ) {
-        return 'held-ask';
-      }
-      if (
-        this.restarting(id) ||
-        this.starting.has(id) ||
-        this.waking.has(id) ||
-        this.pendingClosedExits.has(id) ||
-        this.pendingChatCloses.has(id) ||
-        this.closingInBackground.has(id) ||
-        this.stoppedClosingTurns.has(id)
-      ) {
-        return 'transition';
-      }
-      if (info.move) return 'moving';
-      return null;
-    }
-    if (info.state !== 'waiting' && info.state !== 'limit') return info.state;
-    if (this.subagents.activeCount(id) > 0 || this.subagents.hasPendingWake(id)) return 'qed-subagent';
-    if (this.peerChat.activeWatchCount(id) > 0 || this.peerChat.hasPendingWake(id)) return 'peer-watch';
-    if (this.hasProtectedLiveDescendant(id)) return 'qed-subagent';
-    if (this.agentRows.running(id) > 0) return 'claude-subagent';
-    if (this.sessionCrons.has(id)) return 'session-cron';
-    if (driver?.holdsIdle?.(id)) return 'agent-active';
-    if (this.input.busy(id)) return 'input-busy';
-    if (this.chat.asks.ofSession(id).length > 0 || this.chatWaits.has(id) || this.permWaits.has(id)) return 'held-ask';
-    if (
-      this.restarting(id) ||
-      this.starting.has(id) ||
-      this.waking.has(id) ||
-      this.pendingClosedExits.has(id) ||
-      this.pendingChatCloses.has(id) ||
-      this.closingInBackground.has(id) ||
-      this.stoppedClosingTurns.has(id)
-    )
-      return 'transition';
-    if (info.move) return 'moving';
-    const root = this.sessions.rootOf(id);
-    if (info.task && root) {
-      if (this.reviews.hasActiveOrQueued(root, info.task)) return 'review';
-      if (this.closeRequested(root, info.task) || this.releaseHolds(root, info.task)) return 'closing';
-    }
-    return null;
-  }
-
-  /** Gracefully stops a free idle session or finished child subagent while preserving resume metadata (`END_REASON_IDLE`). */
-  private sleepIdleSession(info: SessionInfo, idleMinutes: number): 'graceful' | 'kill' | 'skip' {
-    const id = info.session_id;
-    const agent = agentOf(info);
-    const driver = this.agents.of(info);
-    if (info.parent_session) {
-      this.sleepFinishedDescendants(id);
-      this.subagents.prepareIdleSleep(id);
-      const parentState = this.subagentParentState(id);
-      const who = `субагент «${shorten(info.subagent_desc || id, 40)}»`;
-      if (parentState === 'dead' && !this.sessions.get(this.sessions.resolve(info.parent_session))) {
-        this.log(`сон при простое: осиротевший ${who} (${AGENT_LABEL[agent]}) — родитель закрыт, процесс остановлен`);
-        this.killSession(id);
-        return 'kill';
-      }
-      if (!this.sessions.endAs(id, END_REASON_IDLE)) return 'skip';
-      const why =
-        parentState === 'dead'
-          ? 'родитель не активен'
-          : parentState === 'asleep'
-            ? 'родитель спит'
-            : idleMinutes > 0
-              ? `без активности ${idleSleepDuration(idleMinutes)}`
-              : 'лимит живых субагентов';
-      if (driver) {
-        driver.prepareClose?.(id);
-        if (!this.pty.kill(id)) {
-          this.sessions.keepRunning(id);
-          return 'skip';
-        }
-        this.log(`сон при простое: ${who} (${AGENT_LABEL[agent]}) — ${why}, процесс остановлен`);
-        return 'kill';
-      }
-      const runIdle = this.subagents.idleRunInfo(id);
-      if (runIdle && !runIdle.startedSeen && (runIdle.status === 'failed' || runIdle.status === 'stopped')) {
-        if (!this.pty.kill(id)) {
-          this.sessions.keepRunning(id);
-          return 'skip';
-        }
-        this.log(`сон при простое: ${who} (${AGENT_LABEL[agent]}) — ${why}, процесс остановлен`);
-        return 'kill';
-      }
-      if (!this.pty.write(id, '/exit\r')) {
-        this.sessions.keepRunning(id);
-        return 'skip';
-      }
-      this.log(`сон при простое: ${who} (${AGENT_LABEL[agent]}) — ${why}, процесс остановлен`);
-      return 'graceful';
-    }
-    if (!this.sessions.endAs(id, END_REASON_IDLE)) return 'skip';
-    const root = this.sessions.rootOf(id) ?? '';
-    const who = this.sessionWho(info, root);
-    if (driver) {
-      driver.prepareClose?.(id);
-      if (!this.pty.kill(id)) {
-        this.sessions.keepRunning(id);
-        return 'skip';
-      }
-      this.log(`сон при простое: ${who} (${AGENT_LABEL[agent]}) — без активности ${idleSleepDuration(idleMinutes)}, процесс остановлен`);
-      this.sleepFinishedDescendants(id);
-      return 'kill';
-    }
-    if (!this.pty.write(id, '/exit\r')) {
-      this.sessions.keepRunning(id);
-      return 'skip';
-    }
-    this.log(`сон при простое: ${who} (${AGENT_LABEL[agent]}) — без активности ${idleSleepDuration(idleMinutes)}, процесс остановлен`);
-    this.sleepFinishedDescendants(id);
-    return 'graceful';
+    return this.idleWake.idleProtectReason(info);
   }
 
   /** Wakes an idle-asleep session in place via resume (coalesces concurrent wakes per owner id). */
-  async wakeIdleSession(id: string, opts: { waitReady?: boolean } = {}): Promise<SessionInfo> {
-    const owner = this.sessions.resolve(id);
-    if (this.idleSleep.isSleeping(owner)) await this.idleSleep.waitExit(owner);
-    const inflight = this.waking.get(owner);
-    if (inflight) {
-      const woke = await inflight;
-      if (opts.waitReady) await this.ensureWokeReady(owner);
-      return woke;
-    }
-    const p = wakeIdleSession(this, owner, opts).catch((e: unknown) => {
-      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
-    });
-    this.waking.set(owner, p);
-    try {
-      return await p;
-    } finally {
-      if (this.waking.get(owner) === p) this.waking.delete(owner);
-    }
-  }
-
-  private async ensureWokeReady(owner: string): Promise<void> {
-    const info = this.sessions.get(owner);
-    if (!info || !this.pty.isLive(owner)) return;
-    const driver = this.agents.of(info);
-    try {
-      if (driver) {
-        if (driver.waitReady && !driver.queuesInput?.(owner)) await driver.waitReady(owner);
-        return;
-      }
-      if (info.state === 'starting') await this.waitClaudeReady(owner);
-    } catch (e) {
-      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
-    }
+  wakeIdleSession(id: string, opts: { waitReady?: boolean } = {}): Promise<SessionInfo> {
+    return this.idleWake.wakeIdleSession(id, opts);
   }
 
   /** Clears any prior readiness mark before spawning a waking Claude Code PTY. */
   resetClaudeReady(id: string): void {
-    this.claudeReadySeen.delete(id);
+    this.idleWake.resetClaudeReady(id);
   }
 
   /** Waits until a waking Claude Code process emits SessionStart or enables bracketed paste (`\x1b[?2004h`). */
-  async waitClaudeReady(id: string): Promise<void> {
-    const owner = this.sessions.resolve(id);
-    if (this.claudeWakeReadyMs <= 0 || this.claudeReadySeen.has(owner)) return;
-    const info = this.sessions.get(owner);
-    if (!info || info.state !== 'starting' || !this.pty.isLive(owner)) return;
-    await new Promise<void>((resolve, reject) => {
-      let waiters = this.claudeReadyWaits.get(owner);
-      if (!waiters) {
-        waiters = new Set();
-        this.claudeReadyWaits.set(owner, waiters);
-      }
-      const cleanup = () => {
-        clearTimeout(timer);
-        const set = this.claudeReadyWaits.get(owner);
-        if (!set) return;
-        set.delete(entry);
-        if (!set.size) this.claudeReadyWaits.delete(owner);
-      };
-      const entry = {
-        resolve: () => {
-          cleanup();
-          resolve();
-        },
-        reject: (err: Error) => {
-          cleanup();
-          reject(err);
-        },
-      };
-      const timer = setTimeout(() => entry.resolve(), this.claudeWakeReadyMs);
-      timer.unref?.();
-      waiters.add(entry);
-    });
-  }
-
-  private signalClaudeReady(id: string): void {
-    this.claudeReadySeen.add(id);
-    const waiters = this.claudeReadyWaits.get(id);
-    if (!waiters) return;
-    for (const w of [...waiters]) w.resolve();
-  }
-
-  private failClaudeReady(id: string, err: Error): void {
-    this.claudeReadySeen.delete(id);
-    const waiters = this.claudeReadyWaits.get(id);
-    if (!waiters) return;
-    for (const w of [...waiters]) w.reject(err);
-  }
-
-  private onPtyDataReady(id: string, chunk: Buffer | string): void {
-    if (!this.claudeReadyWaits.has(id) && this.sessions.get(id)?.state !== 'starting') return;
-    const ready = Buffer.isBuffer(chunk) ? chunk.includes('\x1b[?2004h') : typeof chunk === 'string' && chunk.includes('\x1b[?2004h');
-    if (ready) this.signalClaudeReady(id);
+  waitClaudeReady(id: string): Promise<void> {
+    return this.idleWake.waitClaudeReady(id);
   }
 
   /** Closes out any sleeping tab of a task that was closed, dropped, or superseded by a new session. */
   dismissIdleSessionsForTask(root: string, taskId: string, exceptId?: string, reason: string = END_REASON_TASK_CLOSED): void {
-    for (const s of this.sessions.listAllIn(root)) {
-      if (s.task !== taskId || s.session_id === exceptId || !isIdleAsleep(s)) continue;
-      s.end_reason = reason;
-      s.updated = nowIso();
-      this.persistSession(s);
-      this.publish(s);
-    }
+    this.idleWake.dismissIdleSessionsForTask(root, taskId, exceptId, reason);
   }
 
-  /**
-   * `POST /api/sessions/:id/chat` (ChatSendRequest): a message pasted into Claude Code's input and Enter — after the
-   * messages sent before it — or Esc at once; its pictures are written to files first, their paths go after the text.
-   * Esc goes only while Claude works; within ESC_DOUBLE_MS of the last one — only once Claude Code began a turn after
-   * it (took a message from its queue), waited for till that time is over (else nothing goes: on Claude Code's idle
-   * prompt two Esc clear its input or open the rewind); the journal then tells what Claude Code did with the message
-   * (`returned`). 404 — no such session; 409 — it takes no input now (no live process, a window of Claude Code open in
-   * its terminal); 400 — not a message.
-   */
-  /**
-   * `origin` — the device the message comes from (null — this PC; undefined — not told): noted as its turn comes, so its
-   * hook reads it and not the one of a message after it (T-314).
-   */
-  async sendChat(id: string, body: Record<string, unknown>, origin?: string | null): Promise<void> {
-    const owner = this.sessions.resolve(id);
-    const info = this.sessions.get(owner);
-    if (!info) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
-    if (this.pendingChatCloses.get(owner)?.exiting) throw new HttpError(409, { error: 'чат уже закрывается' });
-    this.cancelChatClose(owner);
-    const req = chatSendRequest(body, info.parent_session ? SUBAGENT_PROMPT_MAX : CHAT_SEND_MAX);
-    const directive = !info.parent_session && 'text' in req && !req.images.length && !req.files.length && !req.pastes.length ? chatRestart(req.text) : null;
-    if (directive) {
-      const restart = this.serverRestart;
-      if (!restart || !this.pty.keepsSessions) throw new HttpError(409, { error: 'Перезапуск из чата недоступен: сервер не может сохранить живые сессии' });
-      if (restart.stopping() || !directive.close) {
-        restart.request();
-        return;
-      }
-      const root = this.sessions.rootOf(owner);
-      const task = info.task && root ? this.sessionTask(info) : null;
-      const named = /\bT-\d{3,}\b/i.exec(directive.close)?.[0].toUpperCase();
-      if (!root || !task || (named && named !== task.id))
-        throw new HttpError(409, { error: 'Закрытие с перезапуском нужно попросить в чате самой задачи' });
-      if (task.status !== 'doing' && (task.status !== 'done' || task.merge !== 'waiting'))
-        throw new HttpError(409, { error: `${taskRef(task.id, task.title)}: сейчас нечего закрывать и вливать` });
-      const order = restart.after(root, task, owner, directive.close);
-      if (!order) return;
-      try {
-        if (task.status === 'doing') {
-          this.peerChat.clearPendingClose(root, task.id, { clearLock: true });
-          await this.merges.requestClose(root, task.id, /без выкладки/iu.test(directive.close) ? ['--skip-release'] : [], directive.close);
-        }
-        this.toast('info', 'Перезапущу сервер QED после закрытия задачи и выкладки');
-      } catch (e) {
-        restart.cancel(order);
-        throw e;
-      }
-      return;
-    }
-    if (this.serverRestart?.stopping()) throw new HttpError(409, { error: 'Сервер QED перезапускается → отправь сообщение после его запуска' });
-    // T-312: if the session is currently exiting to idle sleep, wait for exit; then wake transparently on text/image
-    if ('text' in req && !info.parent_session) {
-      if (this.idleSleep.isSleeping(owner)) await this.idleSleep.waitExit(owner);
-      const cur = this.sessions.get(owner);
-      if (cur && isIdleAsleep(cur)) await this.wakeIdleSession(owner, { waitReady: true });
-    }
-    if (!info.parent_session && 'text' in req && !req.images.length && !req.files.length && !req.pastes.length && CLOSE_CHAT.test(req.text.trim())) {
-      const root = this.sessions.rootOf(owner);
-      const target = /\bT-\d{3,}\b/i.exec(req.text)?.[0].toUpperCase() ?? info.task;
-      if (root && target) {
-        this.noteActivity(owner);
-        this.presence.onHumanAction({ kind: 'chat', deviceId: origin ?? null, sessionId: owner, repoRoot: root, anchorSession: true });
-        const flags = /без выкладки/iu.test(req.text) ? ['--skip-release'] : /уже залил/iu.test(req.text) ? ['--already-released'] : [];
-        this.peerChat.clearPendingClose(root, target, { clearLock: true });
-        await this.merges.requestClose(root, target, flags, req.text);
-        return;
-      }
-    }
-    this.noteActivity(owner);
-    if (!info.parent_session) {
-      const isEsc = 'key' in req;
-      this.presence.onHumanAction({
-        kind: isEsc ? 'board' : 'chat',
-        deviceId: origin ?? null,
-        sessionId: owner,
-        repoRoot: this.sessions.rootOf(owner) ?? this.root,
-        anchorSession: !isEsc,
-      });
-    }
-    // T-390: record pending user input BEFORE saving images / `prepareOutgoing` so no new long MCP wait opens past it.
-    // Programmatic subagent launches/resumes call `sendChat(childId, { text })` without `origin`; human input into a child chat supplies `origin` (`null` or device id).
-    const isHumanInput = 'text' in req && (!info.parent_session || origin !== undefined);
-    if (isHumanInput && !info.parent_session && 'text' in req) {
-      this.peerChat.onHumanMessage(owner, req.text);
-    }
-    const inputTicket = isHumanInput ? this.mcp.beginUserInput(owner) : undefined;
-    return this.sendChatMessage(
-      owner,
-      req,
-      origin === undefined || 'key' in req ? undefined : () => this.noteOrigin(owner, origin, true),
-      inputTicket,
-    );
+  /** `POST /api/sessions/:id/chat`: sends a message or Esc into a session's chat. */
+  sendChat(id: string, body: Record<string, unknown>, origin?: string | null): Promise<void> {
+    return this.chatMessaging.sendChat(id, body, origin);
   }
 
   /** Mid-turn steer delivery to a running Claude Code child subagent (`send_to_agent`, T-390). */
-  async sendClaudeSteer(id: string, text: string, onDelivery: (outcome: ChatDeliveryOutcome) => void): Promise<void> {
-    const owner = this.sessions.resolve(id);
-    const info = this.sessions.get(owner);
-    if (!info) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
-    const check = () => this.chatInputBlock(owner);
-    const refused = check();
-    if (refused) throw new HttpError(409, { error: refused });
-    const inputTicket = this.mcp.beginUserInput(owner);
-    let out: { text: string; rollback: () => Promise<void> } | null = null;
-    let handedToInput = false;
-    try {
-      out = await this.prepareOutgoing(owner, info, text);
-      handedToInput = true;
-      await this.input.send(owner, out.text, check, undefined, undefined, (outcome) => {
-        if (outcome === 'failed') inputTicket.cancel();
-        else inputTicket.confirm();
-        onDelivery(outcome);
-      });
-    } catch (e) {
-      if (!handedToInput) inputTicket.cancel();
-      await out?.rollback();
-      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) }) : e;
-    }
+  sendClaudeSteer(id: string, text: string, onDelivery: (outcome: ChatDeliveryOutcome) => void): Promise<void> {
+    return this.chatMessaging.sendClaudeSteer(id, text, onDelivery);
   }
 
   /** Mid-turn steer delivery to a running Codex or Antigravity child subagent (`send_to_agent`, T-390). */
-  async sendDrivenSteer(id: string, text: string, opts: DriverSendOptions): Promise<void> {
-    const owner = this.sessions.resolve(id);
-    const info = this.sessions.get(owner);
-    if (!info) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
-    const d = this.agents.of(info);
-    if (!d?.has(owner)) throw new HttpError(409, { error: SEND_NOT_LIVE });
-    if (!d.queuesInput?.(owner)) {
-      const refused = this.chatInputBlock(owner);
-      if (refused) throw new HttpError(409, { error: refused });
-    }
-    const inputTicket = this.mcp.beginUserInput(owner);
-    let out: { text: string; rollback: () => Promise<void> } | null = null;
-    try {
-      out = await this.prepareOutgoing(owner, info, text);
-      await d.send(owner, out.text, [], {
-        strictDelivery: opts.strictDelivery,
-        onAccepted: () => {
-          inputTicket.confirm();
-          opts.onAccepted?.();
-        },
-      });
-    } catch (e) {
-      await out?.rollback();
-      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) }) : e;
-    } finally {
-      inputTicket.cancel();
-    }
+  sendDrivenSteer(id: string, text: string, opts: DriverSendOptions): Promise<void> {
+    return this.chatMessaging.sendDrivenSteer(id, text, opts);
   }
 
-  private async sendChatMessage(
-    owner: string,
-    req: ReturnType<typeof chatSendRequest>,
-    onTurn?: () => void,
-    inputTicket?: UserInputTicket,
-  ): Promise<void> {
-    if (isDrivenAgent(this.sessions.get(owner)?.agent)) {
-      onTurn?.();
-      return this.sendDriven(owner, req, inputTicket);
-    }
-    let handedToInput = false;
-    try {
-      if ('key' in req) {
-        const refused = this.chatInputBlock(owner);
-        if (refused) throw new ChatRefusal(409, refused);
-        const working = () => this.sessions.get(owner)?.state === 'running' && this.chatInputBlock(owner) === null;
-        if (!working()) return; // nothing to stop
-        // a turn began after the last Esc: the journal shows it, or a UserPromptSubmit came since (a skill from the queue)
-        const began = (since: number, until: number) => this.chat.turnSince(owner, since, until, () => (this.turnAt.get(owner) ?? 0) >= since);
-        const esc = await this.input.esc(owner, began, working);
-        if (esc.outcome === 'dead') throw new ChatRefusal(409, SEND_NOT_LIVE);
-        // a message of the chat on its way: Claude Code's input holds it, and with text there it puts nothing back; our
-        // Enter starts the next turn right away — the session works on
-        if (esc.outcome === 'sent' && !esc.sending) {
-          const at = Date.now();
-          this.chat.stopped(owner, at);
-          await this.escStopped(owner, at);
-        }
-        return;
-      }
-      // the profile of a chat chosen while its Claude Code starts (T-152): the message goes to the new one, which takes
-      // what is typed before it is ready — no refusal for the moment between the two
-      const restarting = this.restartWaits.get(owner);
-      if (restarting) await restarting;
-      this.chatWritten.add(owner);
-      const check = () => this.chatInputBlock(owner);
-      let pictures: Pictures | undefined;
-      if (req.images.length) {
-        const refused = check();
-        if (refused) throw new ChatRefusal(409, refused);
-        const paths = await this.images.save(owner, req.images).catch((e: unknown) => {
-          throw new Error(`картинки не сохранены во временной папке: ${(e as Error).message}`);
-        });
-        pictures = { paths, bytes: req.images.reduce((n, b) => n + b.length, 0) };
-      }
-      const refused = check();
-      if (refused) throw new ChatRefusal(409, refused);
-      const curInfo = this.sessions.get(owner);
-      let savedUploadPaths: string[] = [];
-      if (req.files.length) {
-        const saved = await this.uploads.save(curInfo?.cwd ?? '', owner, req.files).catch((e: unknown) => {
-          throw new Error(`файлы не сохранены: ${(e as Error).message}`);
-        });
-        savedUploadPaths = saved.map((f) => f.path);
-      }
-      let out: { text: string; rollback: () => Promise<void> };
-      try {
-        out = await this.prepareOutgoing(owner, curInfo, req.text, req.pastes, {
-          ...(req.pasteMode ? { pasteMode: req.pasteMode } : {}),
-        });
-      } catch (e) {
-        await this.uploads.remove(savedUploadPaths);
-        throw e;
-      }
-      const wireText = appendAttachedFiles(out.text, savedUploadPaths);
-      if (pictures) this.chat.noteSentImages(owner, out.text, pictures.paths);
-      try {
-        handedToInput = true;
-        await this.input.send(
-          owner,
-          wireText,
-          check,
-          pictures,
-          onTurn,
-          inputTicket
-            ? (outcome) => {
-                if (outcome === 'failed') inputTicket.cancel();
-                else inputTicket.confirm();
-              }
-            : undefined,
-        );
-      } catch (e) {
-        await out.rollback();
-        await this.uploads.remove(savedUploadPaths);
-        throw e;
-      }
-    } catch (e) {
-      if (!handedToInput) inputTicket?.cancel();
-      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
-    }
+  /** `GET /api/codex/models`: Codex's own list plus QED providers reachable by Codex (T-231). */
+  codexModelList(): Promise<CodexModelsResponse> {
+    return this.agentDrivers.codexModelList();
   }
 
-  /**
-   * `sendChat` of a session of a driven agent (T-229 Codex, T-249, T-259): Esc stops the turn (or cancels queued
-   * messages), a message goes as a turn (or into the one running); drivers that support `queuesInput` accept messages
-   * during startup and terminal handoff and deliver them in strict order.
-   */
-  private async sendDriven(owner: string, req: ReturnType<typeof chatSendRequest>, inputTicket?: UserInputTicket): Promise<void> {
-    try {
-      const info0 = this.sessions.get(owner);
-      const d0 = this.agents.of(info0);
-      const canQueue = !!d0?.queuesInput;
-      if ('key' in req) {
-        if (canQueue) {
-          const cancels = this.startingCancels.get(owner);
-          if (cancels) {
-            this.startingCancels.delete(owner);
-            for (const fn of cancels) fn();
-          }
-          if (d0.has(owner)) {
-            await d0.interrupt(owner);
-            return;
-          }
-          if (this.starting.has(owner)) return;
-          throw new ChatRefusal(409, SEND_NOT_LIVE);
-        }
-        const refused = this.chatInputBlock(owner, true);
-        if (refused) throw new ChatRefusal(409, refused);
-        if (!d0?.has(owner)) throw new ChatRefusal(409, SEND_NOT_LIVE);
-        await d0.interrupt(owner);
-        return;
-      }
-      if (!canQueue) {
-        const refused = this.chatInputBlock(owner);
-        if (refused) throw new ChatRefusal(409, refused);
-        if (!d0?.has(owner)) throw new ChatRefusal(409, SEND_NOT_LIVE);
-        this.chatWritten.add(owner);
-        try {
-          let paths: string[] = [];
-          if (req.images.length) {
-            paths = await this.images.save(owner, req.images).catch((e: unknown) => {
-              throw new Error(`картинки не сохранены во временной папке: ${(e as Error).message}`);
-            });
-          }
-          const curInfo = this.sessions.get(owner);
-          let savedUploadPaths: string[] = [];
-          if (req.files.length) {
-            const saved = await this.uploads.save(curInfo?.cwd ?? '', owner, req.files).catch((e: unknown) => {
-              throw new Error(`файлы не сохранены: ${(e as Error).message}`);
-            });
-            savedUploadPaths = saved.map((f) => f.path);
-          }
-          let out: { text: string; rollback: () => Promise<void> };
-          try {
-            out = await this.prepareOutgoing(owner, curInfo, req.text, req.pastes, {
-              ...(req.pasteMode ? { pasteMode: req.pasteMode } : {}),
-            });
-          } catch (e) {
-            await this.uploads.remove(savedUploadPaths);
-            throw e;
-          }
-          const wireText = appendAttachedFiles(out.text, savedUploadPaths);
-          if (paths.length) this.chat.noteSentImages(owner, out.text, paths);
-          const claimedWake = this.subagents.claimWakeForUserTurn(owner);
-          const claimedPeerWake = this.peerChat.claimWakeForUserTurn(owner);
-          const combinedWake = [claimedWake?.envelope, claimedPeerWake?.envelope].filter(Boolean).join('\n\n');
-          let accepted = false;
-          let wakeSkipped = false;
-          try {
-            await d0.send(owner, wireText, paths, {
-              ...(combinedWake
-                ? {
-                    systemWakeContext: combinedWake,
-                    onWakeSkipped: () => {
-                      wakeSkipped = true;
-                      claimedWake?.rollback();
-                      claimedPeerWake?.rollback();
-                    },
-                  }
-                : {}),
-              onAccepted: () => {
-                accepted = true;
-                if (!wakeSkipped) {
-                  claimedWake?.confirm();
-                  claimedPeerWake?.confirm();
-                }
-                inputTicket?.confirm();
-                this.subagents.onParentHumanTurnStarted(owner);
-                this.peerChat.onTargetTurnStarted(owner);
-              },
-            });
-          } catch (e) {
-            if (!accepted && !wakeSkipped) {
-              claimedWake?.rollback();
-              claimedPeerWake?.rollback();
-            }
-            await out.rollback();
-            await this.uploads.remove(savedUploadPaths);
-            throw e;
-          } finally {
-            if (!accepted && !wakeSkipped) {
-              claimedWake?.rollback();
-              claimedPeerWake?.rollback();
-            }
-          }
-        } finally {
-          inputTicket?.cancel();
-          this.chatWritten.delete(owner);
-        }
-        return;
-      }
-      let cancelled = false;
-      let cancelReject!: (err: Error) => void;
-      const cancelPromise = new Promise<never>((_r, reject) => {
-        cancelReject = reject;
-      });
-      cancelPromise.catch(() => undefined);
-      const cancelFn = () => {
-        cancelled = true;
-        cancelReject(new ChatRefusal(409, 'отправка отменена'));
-      };
-      let cancels = this.startingCancels.get(owner);
-      if (!cancels) {
-        cancels = new Set();
-        this.startingCancels.set(owner, cancels);
-      }
-      cancels.add(cancelFn);
-      const dropCancel = () => {
-        const set = this.startingCancels.get(owner);
-        if (!set) return;
-        set.delete(cancelFn);
-        if (!set.size) this.startingCancels.delete(owner);
-      };
-      const prev = this.drivenQueue.get(owner) ?? Promise.resolve();
-      const enqueue = prev.then(async (): Promise<Promise<void>> => {
-        if (cancelled) throw new ChatRefusal(409, 'отправка отменена');
-        const restarting = this.restartWaits.get(owner);
-        if (restarting) await Promise.race([restarting, cancelPromise]);
-        if (cancelled) throw new ChatRefusal(409, 'отправка отменена');
-        const info = this.sessions.get(owner);
-        if (!info || info.exit_code !== undefined || !this.pty.isLive(owner)) throw new ChatRefusal(409, SEND_NOT_LIVE);
-        const d = this.agents.of(info);
-        if (!d?.has(owner)) throw new ChatRefusal(409, SEND_NOT_LIVE);
-        let paths: string[] = [];
-        if (req.images.length) {
-          paths = await this.images.save(owner, req.images).catch((e: unknown) => {
-            throw new Error(`картинки не сохранены во временной папке: ${(e as Error).message}`);
-          });
-        }
-        if (cancelled) throw new ChatRefusal(409, 'отправка отменена');
-        let savedUploadPaths: string[] = [];
-        if (req.files.length) {
-          const saved = await this.uploads.save(info.cwd, owner, req.files).catch((e: unknown) => {
-            throw new Error(`файлы не сохранены: ${(e as Error).message}`);
-          });
-          savedUploadPaths = saved.map((f) => f.path);
-        }
-        if (cancelled) {
-          await this.uploads.remove(savedUploadPaths);
-          throw new ChatRefusal(409, 'отправка отменена');
-        }
-        let out: { text: string; rollback: () => Promise<void> };
-        try {
-          out = await this.prepareOutgoing(owner, info, req.text, req.pastes, {
-            ...(req.pasteMode ? { pasteMode: req.pasteMode } : {}),
-          });
-        } catch (e) {
-          await this.uploads.remove(savedUploadPaths);
-          throw e;
-        }
-        if (cancelled) {
-          await out.rollback();
-          await this.uploads.remove(savedUploadPaths);
-          throw new ChatRefusal(409, 'отправка отменена');
-        }
-        dropCancel();
-        const wireText = appendAttachedFiles(out.text, savedUploadPaths);
-        if (paths.length) this.chat.noteSentImages(owner, out.text, paths);
-        const claimedWake = this.subagents.claimWakeForUserTurn(owner);
-        const claimedPeerWake = this.peerChat.claimWakeForUserTurn(owner);
-        const combinedWake = [claimedWake?.envelope, claimedPeerWake?.envelope].filter(Boolean).join('\n\n');
-        let accepted = false;
-        let wakeSkipped = false;
-        const delivery = d
-          .send(owner, wireText, paths, {
-            ...(combinedWake
-              ? {
-                  systemWakeContext: combinedWake,
-                  onWakeSkipped: () => {
-                    wakeSkipped = true;
-                    claimedWake?.rollback();
-                    claimedPeerWake?.rollback();
-                  },
-                }
-              : {}),
-            onAccepted: () => {
-              accepted = true;
-              if (!wakeSkipped) {
-                claimedWake?.confirm();
-                claimedPeerWake?.confirm();
-              }
-              inputTicket?.confirm();
-              this.subagents.onParentHumanTurnStarted(owner);
-              this.peerChat.onTargetTurnStarted(owner);
-            },
-          })
-          .then(
-            () => {
-              if (!accepted && !wakeSkipped) {
-                claimedWake?.rollback();
-                claimedPeerWake?.rollback();
-              }
-            },
-            async (e: unknown) => {
-              if (!accepted && !wakeSkipped) {
-                claimedWake?.rollback();
-                claimedPeerWake?.rollback();
-              }
-              await out.rollback();
-              await this.uploads.remove(savedUploadPaths);
-              throw e;
-            },
-          );
-        delivery.catch(() => undefined);
-        return delivery;
-      });
-      const tail = enqueue.then(
-        () => undefined,
-        () => undefined,
-      );
-      this.drivenQueue.set(owner, tail);
-      void tail.then(() => {
-        if (this.drivenQueue.get(owner) === tail) this.drivenQueue.delete(owner);
-      });
-      this.chatWritten.add(owner);
-      try {
-        const delivery = await Promise.race([enqueue, cancelPromise]);
-        await delivery;
-      } finally {
-        inputTicket?.cancel();
-        dropCancel();
-        if (!this.drivenQueue.has(owner)) this.chatWritten.delete(owner);
-      }
-    } catch (e) {
-      inputTicket?.cancel();
-      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) }) : e;
-    }
-  }
-
-  /**
-   * The models a session on Codex may take (T-231, GET /api/codex/models): Codex's own list as kept, then the models of
-   * QED's providers Codex can reach (`providerCodexModels`, read anew each time: the settings change them).
-   */
-  async codexModelList(): Promise<CodexModelsResponse> {
-    const own = await this.codexModels.get();
-    return { ...own, models: [...own.models, ...providerCodexModels(readProviders(this.settingsFile), (sid) => serviceById(sid))] };
-  }
-
-  /**
-   * Why model `model` of provider `provider` (null — Codex's own list) cannot be chosen for Codex, in words; null — it can.
-   * Codex's own list unknown yet — any well-formed name of it passes, as before T-231.
-   */
+  /** Why `model` of `provider` cannot be chosen for Codex, in words; null — it can. */
   codexChoiceProblem(model: string, provider: string | null): string | null {
-    if (!provider) {
-      const known = this.codexModels.known();
-      return known?.length && !known.some((m) => m.value === model) ? `модели ${model} нет в списке Codex → выбери из списка` : null;
-    }
-    const t = codexTarget(provider, model, readProviders(this.settingsFile), (sid) => serviceById(sid));
-    if ('problem' in t) return t.problem;
-    return t.model ? null : `модели ${model} нет у провайдера ${t.provider.name} → выбери из списка`;
+    return this.agentDrivers.codexChoiceProblem(model, provider);
   }
 
-  /**
-   * `POST /api/sessions/:id/codex` (T-229, `SessionCodexRequest`): a session on Codex goes on with another model or level
-   * — its next turns take them. A model of another provider (T-231): Codex keeps a conversation on the one it began
-   * on, so it is taken only before the first message — as a new conversation on it (`startOver`); later — 409 with
-   * the way out (a new conversation, then the model).
-   */
-  async setSessionCodex(id: string, body: Record<string, unknown>): Promise<SessionInfo> {
-    const owner = this.sessions.resolve(id);
-    const info = this.sessions.get(owner);
-    if (!info) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
-    if (info.agent !== 'codex') throw new HttpError(409, { error: 'это сессия не на Codex → модель меняется в её меню моделей' });
-    this.cancelChatClose(owner);
-    const model = body.model;
-    const effort = body.effort;
-    const provider = body.provider;
-    const profile = body.profile;
-    if (model !== undefined && model !== null && !isModelValue(model)) throw new HttpError(400, { error: 'модель: нужно имя модели Codex одним словом (null — как решит Codex)' });
-    if (effort !== undefined && effort !== null && !isCodexEffort(effort)) throw new HttpError(400, { error: 'глубина: нужен уровень Codex (null — как у модели)' });
-    if (provider !== undefined && provider !== null && (typeof provider !== 'string' || !PROFILE_ID_RE.test(provider))) throw new HttpError(400, { error: 'провайдер: нужен номер провайдера QED (null — модель Codex)' });
-    if (profile !== undefined && profile !== null && (typeof profile !== 'string' || !PROFILE_ID_RE.test(profile))) throw new HttpError(400, { error: 'профиль: нужен номер профиля строкой или null' });
-    if (typeof provider === 'string' && typeof model !== 'string') throw new HttpError(400, { error: 'провайдер — только вместе с его моделью' });
-    const profiles = readProfiles(this.settingsFile);
-    const prevProfileId = info.profile;
-    const prevProf = prevProfileId ? (profiles.find((x) => x.id === prevProfileId && profileAgent(x) === 'codex') ?? null) : null;
-    let nextProf: ModelProfile | null = null;
-    let nextProfileId: string | undefined = prevProfileId;
-    let m = model as string | null | undefined;
-    let e = effort as CodexEffort | null | undefined;
-    // a model named — its provider with it (none — Codex's own); no model — the provider kept
-    let p: string | null | undefined = m === undefined ? undefined : typeof provider === 'string' ? provider : null;
-    if (typeof profile === 'string') {
-      const found = profiles.find((x) => x.id === profile);
-      if (!found) throw new HttpError(404, { error: 'профиль не найден — возможно, уже удалён' });
-      if (profileAgent(found) !== 'codex') throw new HttpError(400, { error: `профиль «${found.name}» создан для ${AGENT_LABEL[profileAgent(found)]}, а не для Codex` });
-      nextProf = found;
-      nextProfileId = found.id;
-      m = found.model;
-      p = found.provider ?? null;
-      if (e === undefined) e = found.level ? profileCodexEffort(found.level) : (readSettings(this.settingsFile).codex_effort ?? null);
-    } else if (profile === null || m !== undefined) {
-      nextProfileId = undefined;
-    } else {
-      nextProf = prevProf;
-    }
-    if (typeof m === 'string') {
-      const why = this.codexChoiceProblem(m, p ?? null);
-      if (why) throw new HttpError(400, { error: why });
-    }
-    const setProfileField = (pid: string | undefined) => {
-      if (pid) info.profile = pid;
-      else delete info.profile;
-    };
-    const s = this.codex.get(owner);
-    const now = info.codex_provider ?? null;
-    if (p !== undefined && p !== now) {
-      const nameOf = (x: string | null) => (x ? (readProviders(this.settingsFile).find((v) => v.id === x)?.name ?? x) : 'моделях Codex');
-      const later = `разговор идёт на ${nameOf(now)}, а Codex не меняет провайдера начатого разговора → начни новый разговор («/new») и выбери модель до первого сообщения`;
-      if (s && !s.rpc) throw new HttpError(409, { error: CODEX_NOT_READY });
-      if (s?.thread) {
-        if (await s.begun()) throw new HttpError(409, { error: later });
-        const before = { model: info.codex_model ?? null, provider: info.codex_provider ?? null, effort: info.codex_effort ?? null, profile: prevProfileId };
-        setProfileField(nextProfileId);
-        const next = s.setModel(m, e, p);
-        try {
-          await s.startOver();
-        } catch (err) {
-          // the thread stays the old one: so do its model, provider and profile (a provider added after the session started is
-          // not in its app-server's overrides)
-          setProfileField(before.profile);
-          s.setModel(before.model, before.effort, before.provider);
-          throw new HttpError(409, { error: `Codex не начал разговор на этой модели: ${(err as Error).message} → открой новый чат и выбери модель там` });
-        }
-        this.log(`сессия ${owner}: новый разговор Codex на ${nextProf ? `профиле «${nextProf.name}»` : p ? `модели провайдера ${nameOf(p)}` : 'модели Codex'}${m ? ` (${m})` : ''}`);
-        return this.sessions.get(owner) ?? next ?? info;
-      }
-      // not connected (ended): a conversation of it is on Codex's disk — on its provider for good
-      if (info.codex_thread) throw new HttpError(409, { error: later });
-    }
-    setProfileField(nextProfileId);
-    const next = s ? s.setModel(m, e, p) : undefined;
-    if (s && nextProfileId !== prevProfileId) {
-      const allowSubagents = !this.subagents.isReadOnly(owner) && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX;
-      const hadCustomDelivery = !!prevProf && (profileLayoutSwitch(prevProf) || profileSendMode(prevProf) === 'file');
-      const boardSubagents = readSettings(this.settingsFile).board_subagents !== false;
-      const note = codexProfileText(nextProf, profileUsesBackgroundPrompt(prevProf), { hadCustomDelivery, allowSubagents, boardSubagents });
-      if (note) await s.restyle(note).catch((err: unknown) => this.log(`сессия ${owner}: инструкции профиля Codex не переданы: ${(err as Error).message}`));
-    }
-    if (next) return next;
-    // the session's Codex is not connected (ended): what it goes on with next time
-    if (m !== undefined) {
-      if (m) info.codex_model = m;
-      else delete info.codex_model;
-    }
-    if (p !== undefined) {
-      if (p) info.codex_provider = p;
-      else delete info.codex_provider;
-    }
-    if (e !== undefined) {
-      if (e) info.codex_effort = e;
-      else delete info.codex_effort;
-    }
-    this.persistSession(info);
-    this.publish(info);
-    return info;
+  /** `POST /api/sessions/:id/codex`: switches a Codex session's model, effort, provider or profile. */
+  setSessionCodex(id: string, body: Record<string, unknown>): Promise<SessionInfo> {
+    return this.agentDrivers.setSessionCodex(id, body);
   }
 
-  /**
-   * The models a session on Antigravity may take (T-251, T-303, GET /api/agy/models): Antigravity's own families as
-   * kept, then the models of every QED provider Antigravity can reach (`providerAgyModels`, read anew each time).
-   */
-  async agyModelList(): Promise<AgyModelsResponse> {
-    const own = await this.agyModels.get();
-    return { ...own, models: [...own.models, ...providerAgyModels(readProviders(this.settingsFile))] };
+  /** `GET /api/agy/models`: Antigravity's own families plus QED providers reachable by Antigravity (T-251, T-303). */
+  agyModelList(): Promise<AgyModelsResponse> {
+    return this.agentDrivers.agyModelList();
   }
 
-  private broadcastAgyModels(own: AgyModelsResponse = this.agyModels.snapshot()): void {
-    const agy_models: AgyModelsResponse = { ...own, models: [...own.models, ...providerAgyModels(readProviders(this.settingsFile))] };
-    this.broadcast({ type: 'agy-models', agy_models });
-  }
-
-  /**
-   * When a live Antigravity session reports `availableModels` that differ from the cached global list (e.g. Neon access
-   * recovered without a plan-name change, T-363), refresh the global list in the background (single-flight + throttled).
-   */
-  private noteAgySessionModels(ids: readonly string[]): void {
-    if (!ids.length) return;
-    const known = this.agyModels.knownIds();
-    if (!known) return;
-    const knownSet = new Set(known);
-    const sessionSet = new Set(ids);
-    const differs = ids.some((id) => !knownSet.has(id)) || known.some((id) => !sessionSet.has(id));
-    if (!differs) return;
-    void this.agyModels.refresh({ minIntervalMs: MODELS_RETRY_MS }).catch(() => undefined);
-  }
-
-  /**
-   * Why model `model` of provider `provider` (null — Antigravity's own list) and `effort` cannot be chosen for
-   * Antigravity, in words; null — it can.
-   */
+  /** Why `model` of `provider` and `effort` cannot be chosen for Antigravity, in words; null — it can. */
   agyChoiceProblem(model: string, provider: string | null, effort?: AgyEffort | null): string | null {
-    if (!provider) return agyChoiceProblem({ model, effort: effort ?? null }, this.agyModels.known());
-    const t = agyTarget(provider, model, readProviders(this.settingsFile));
-    if ('problem' in t) return t.problem;
-    if (!t.model) return `модели ${model} нет у провайдера ${t.provider.name} → выбери из списка`;
-    const allowed = agyEffortsOf(t.model.levels);
-    if (effort && allowed.length && !allowed.includes(effort)) {
-      return unsupportedModelEffortError(t.model.name || t.model.id, effort, allowed);
-    }
-    return null;
+    return this.agentDrivers.agyChoiceProblem(model, provider, effort);
   }
 
-  /**
-   * `POST /api/sessions/:id/agy` (T-251, T-283, T-303, `SessionAgyRequest`): a session on Antigravity goes on with
-   * another model, provider, level or profile — the session's fields `profile` / `agy_model` / `agy_provider` /
-   * `agy_effort`; its live session switches ACP auth (`gemini-api-key` ↔ `oauth-personal`) and model before its next
-   * turn, and delivers profile instruction changes via `<qed-context>`, so nothing restarts and a turn running keeps
-   * its own.
-   */
-  async setSessionAgy(id: string, body: unknown): Promise<SessionInfo> {
-    const owner = this.sessions.resolve(id);
-    const info = this.sessions.get(owner);
-    if (!info) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
-    if (info.agent !== 'antigravity') throw new HttpError(409, { error: 'это сессия не на Antigravity → модель меняется в её меню моделей' });
-    this.cancelChatClose(owner);
-    const agySess = (this.agents.get('antigravity') as AgyDriver | undefined)?.sessions.get(owner);
-    const globalKnown = this.agyModels.known();
-    const sessionKnown = agySess?.offeredModels() ?? [];
-    const known = globalKnown?.length
-      ? [...globalKnown, ...sessionKnown.filter((m) => !globalKnown.some((k) => k.id === m.id))]
-      : sessionKnown.length
-        ? sessionKnown
-        : null;
-    const choiceProblem = (model: string, provider: string | null, effort?: AgyEffort | null) =>
-      provider ? this.agyChoiceProblem(model, provider, effort) : agyChoiceProblem({ model, effort: effort ?? null }, known);
-    let change: SessionAgyRequest;
-    try {
-      change = agySessionChange(body, known);
-    } catch (e) {
-      throw new HttpError(400, { error: `модель Antigravity: ${(e as Error).message}` });
-    }
-    const profiles = readProfiles(this.settingsFile);
-    const prevProfileId = info.profile;
-    const prevProvider = info.agy_provider ?? null;
-    const prevProf = prevProfileId ? (profiles.find((x) => x.id === prevProfileId && profileAgent(x) === 'antigravity') ?? null) : null;
-    let nextProf: ModelProfile | null = null;
-    let nextProfileId: string | undefined = prevProfileId;
-    if (typeof change.profile === 'string') {
-      const found = profiles.find((x) => x.id === change.profile);
-      if (!found) throw new HttpError(404, { error: 'профиль не найден — возможно, уже удалён' });
-      if (profileAgent(found) !== 'antigravity') throw new HttpError(400, { error: `профиль «${found.name}» создан для ${AGENT_LABEL[profileAgent(found)]}, а не для Antigravity` });
-      const boardEffort = readSettings(this.settingsFile).agy_effort ?? null;
-      const foundProvider = found.provider ?? null;
-      const chosenEffort =
-        change.effort !== undefined
-          ? change.effort
-          : isAgyEffort(found.level)
-            ? found.level
-            : boardEffort && !choiceProblem(found.model, foundProvider, boardEffort)
-              ? boardEffort
-              : null;
-      const split = !foundProvider && known?.length ? agySplitChoice(found.model, chosenEffort, known) : { model: found.model, effort: chosenEffort };
-      const why = split.model ? choiceProblem(split.model, foundProvider, split.effort) : null;
-      if (why) throw new HttpError(400, { error: `модель Antigravity: ${why}` });
-      nextProf = found;
-      nextProfileId = found.id;
-      change = { model: split.model, provider: foundProvider, effort: split.effort };
-    } else if (change.profile === null || change.model !== undefined) {
-      nextProfileId = undefined;
-      if (typeof change.model === 'string') {
-        const why = choiceProblem(change.model, change.provider ?? null, change.effort ?? null);
-        if (why) throw new HttpError(400, { error: `модель Antigravity: ${why}` });
-      }
-    } else {
-      nextProf = prevProf;
-      if (change.effort && info.agy_model) {
-        const why = choiceProblem(info.agy_model, info.agy_provider ?? null, change.effort);
-        if (why) throw new HttpError(400, { error: `модель Antigravity: ${why}` });
-      }
-    }
-    const nextProvider = change.provider !== undefined ? change.provider : prevProvider;
-    // Check a configured local endpoint when returning to Google's Antigravity service.
-    if (prevProvider && !nextProvider && !agyCommand().fake) {
-      const geo = await geoProblem(cloudCodeUrl());
-      if (geo) throw new HttpError(409, { error: `модель Antigravity: ${geo}` });
-    }
-    if (agySess) {
-      try {
-        const note = nextProfileId !== prevProfileId ? agyProfileText(nextProf, profileUsesBackgroundPrompt(prevProf)) : null;
-        await agySess.changeSelection(info, change, note ? { id: nextProfileId, note } : undefined);
-      } catch (e) {
-        throw e instanceof ChatRefusal
-          ? new HttpError(e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) })
-          : new HttpError(409, { error: (e as Error).message });
-      }
-    } else applyAgyChange(info, change);
-    if (nextProfileId) info.profile = nextProfileId;
-    else delete info.profile;
-    this.persistSession(info);
-    this.publish(info);
-    const provName = info.agy_provider ? (readProviders(this.settingsFile).find((x) => x.id === info.agy_provider)?.name ?? info.agy_provider) : '';
-    this.log(
-      `сессия ${owner}: Antigravity дальше на ${nextProf ? `профиле «${nextProf.name}» (${info.agy_model ?? 'своей модели'})` : (info.agy_model ?? 'своей модели')}${provName ? ` (${provName})` : ''}${info.agy_effort ? `, глубина ${info.agy_effort}` : ''}`,
-    );
-    return info;
+  /** `POST /api/sessions/:id/agy`: switches an Antigravity session's model, provider, effort or profile. */
+  setSessionAgy(id: string, body: unknown): Promise<SessionInfo> {
+    return this.agentDrivers.setSessionAgy(id, body);
   }
 
-  /**
-   * `POST /api/sessions/:id/rewind` (ChatRewindRequest, T-078, T-210, T-212): the conversation rewound to item `to` — to
-   * before the person's message (it and all after it go, its text is the answer: the field takes it), or to an item of
-   * Claude's (it stays with its step, all after it goes). The person's message — by Claude Code's keys in its terminal
-   * (~1 s), the rewind's line written into the journal after them (T-210); keys that did not go, and an item of Claude's,
-   * — by a new start of Claude Code on the conversation cut in its journal (a few seconds, T-212). Either way the cut
-   * stays after any later start, and the chat drops the same items on every board (chat/rewind.ts). `files` — the files
-   * Claude changed go back to before the person's message too. In the session's queue of messages: those sent meanwhile
-   * go after it. 404 — no such session; 400 — not a rewind; 409 — not now (Claude works or starts, a window of Claude
-   * Code is open, a message or another rewind on its way), not a place to cut, or Claude Code did not do it (the reason
-   * in plain words).
-   */
-  async rewindChat(id: string, body: Record<string, unknown>): Promise<ChatRewindResponse> {
-    const owner = this.sessions.resolve(id);
-    if (!this.sessions.get(owner)) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
-    this.cancelChatClose(owner);
-    const to = typeof body.to === 'string' ? body.to.trim() : '';
-    if (!to || to.length > 200) throw new HttpError(400, { error: 'откат: не указано сообщение (поле to)' });
-    if (body.files !== undefined && typeof body.files !== 'boolean') throw new HttpError(400, { error: 'откат: files — да или нет' });
-    const files = body.files === true;
-    if (isDrivenAgent(this.sessions.get(owner)?.agent)) return this.rewindDriven(owner, to, files);
-    const block = (): string | null => {
-      const refused = this.chatInputBlock(owner);
-      if (refused) return refused;
-      const state = this.sessions.get(owner)?.state;
-      if (state === 'running') return REWIND_RUNNING;
-      if (state === 'starting') return REWIND_STARTING;
-      return null;
-    };
-    const refused = block() ?? (this.input.busy(owner) || this.restarting(owner) ? REWIND_BUSY : null);
-    if (refused) throw new HttpError(409, { error: refused });
-    const point = await this.chat.cutPoint(owner, to);
-    if (!point) throw new HttpError(409, { error: this.chat.items(owner).some((i) => i.id === to) ? REWIND_NOT_HERE : REWIND_GONE });
-    if (files && !point.person) throw new HttpError(400, { error: `откат: ${REWIND_FILES_CLAUDE}` });
-    const backText = point.person ? (this.chat.displayUserText?.(owner, to, point.person.text) ?? point.person.text) : '';
-    const backPastes = point.person ? this.recoverRewindPastes(owner, this.chat.items(owner), [to]) : [];
-    const file = this.chat.transcriptOf(owner);
-    if (!file) throw new HttpError(409, { error: REWIND_GONE });
-    const mark = rewindMark(file, point.cut, point.leaf);
-    const info = this.sessions.get(owner)!;
-    let filesBack = false;
-    let how = 'start' as 'keys' | 'start';
-    await this.input.exclusive(owner, async () => {
-      const again = block();
-      if (again) throw new HttpError(409, { error: again });
-      // the person's message: Claude Code's own rewind by keys first — no new start; not past a compaction: the Claude
-      // Code running holds nothing before it, its list does not reach there (chat/journalcut.ts)
-      const target = point.person && !(await compactionAfter(file, point.leaf)) ? rewindTarget(this.chat.items(owner), to) : undefined;
-      if (target) {
-        const out = await rewindInTerminal({ write: (data) => this.pty.write(owner, data), screen: () => this.pty.screen(owner), check: block }, target, files);
-        if (out.ok) {
-          how = 'keys';
-          filesBack = out.code;
-          // nothing of it reaches the journal: the rewind's line keeps it for any later `--resume` (T-210)
-          await writeRewindMark(file, mark).catch((e: unknown) => this.log(`чат: откат не записан в журнал ${file}: ${(e as Error)?.message ?? e}`));
-          return;
-        }
-        const now = block();
-        if (now) throw new HttpError(409, { error: now });
-        this.log(`чат: откат клавишами не прошёл — ${out.why}; откатываю новым запуском Claude Code`);
-      }
-      await relaunchSession(
-        this,
-        owner,
-        async (conv) => {
-          const person = files ? point.person : undefined;
-          const backFiles = async () => {
-            if (!person) return;
-            const r = await rewindFiles({ cwd: info.cwd, conv, message: person.line, env: scrubEnv(process.env) });
-            if (!r.ok) throw new HttpError(409, { error: `файлы не вернулись: ${r.why} → откати без файлов; разговор не тронут` });
-            filesBack = true;
-          };
-          // past a compaction the mark alone names a line `--resume` does not load: the journal is cut (chat/journalcut.ts)
-          const cut = await planCut(file, { leaf: point.leaf, ...(person && { files: person.line }) }).catch((e: unknown) => {
-            throw new HttpError(500, { error: `журнал разговора не прочитан: ${(e as Error)?.message ?? e} → разговор не тронут, попробуй ещё раз` });
-          });
-          if (!cut) {
-            await backFiles();
-            await writeRewindMark(file, mark).catch((e: unknown) => {
-              throw new HttpError(500, { error: `журнал разговора не дописан: ${(e as Error)?.message ?? e} → разговор не тронут, попробуй ещё раз` });
-            });
-            return;
-          }
-          try {
-            // `--rewind-files` takes only a message of the conversation Claude Code loads: the journal through it first
-            if (person) await cut.write(person.line);
-            await backFiles();
-            await cut.write(point.leaf, mark);
-          } catch (e) {
-            await cut.restore().catch((r: unknown) => this.log(`чат: журнал ${file} не возвращён как был (прежний — ${cut.backup}): ${(r as Error)?.message ?? r}`));
-            throw e instanceof HttpError ? e : new HttpError(500, { error: `журнал разговора не срезан: ${(e as Error)?.message ?? e} → разговор не тронут, попробуй ещё раз` });
-          }
-          this.log(`чат: журнал срезан по точку отката — после неё было сжатие разговора; прежний журнал — ${cut.backup}`);
-        },
-        'разговор не откатился',
-      );
-    }).catch((e: unknown) => {
-      this.log(`чат: откат разговора не прошёл — ${(e as Error)?.message ?? e}`);
-      throw e;
-    });
-    // the line of the rewind reaches the chat now: the boards drop the items before the answer comes
-    await this.chat.readNow(owner);
-    this.log(`чат: разговор откачен${point.person ? ' до сообщения человека' : ' до ответа Claude'}${how === 'keys' ? ' клавишами' : ' новым запуском'}${filesBack ? ', файлы возвращены' : ''}`);
-    return { text: backText, files: filesBack, ...(backPastes.length ? { pastes: backPastes } : {}) };
+  /** `POST /api/sessions/:id/rewind`: rewinds a conversation (and optionally agent-edited files) to item `to`. */
+  rewindChat(id: string, body: Record<string, unknown>): Promise<ChatRewindResponse> {
+    return this.chatRewind.rewindChat(id, body);
   }
 
-  /**
-   * `GET /api/sessions/:id/commands` (T-078): what Claude Code takes after «/» in the session's folder — its project's
-   * skills and commands count; kept by the server per folder. 404 — no such session.
-   */
+  /** `GET /api/sessions/:id/commands`: slash commands available in the session's folder. */
   sessionCommands(id: string): Promise<CommandsResponse> {
-    const owner = this.sessions.resolve(id);
-    const info = this.sessions.get(owner);
-    if (!info) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
-    const d = this.agents.of(info);
-    if (d) return d.commands(owner);
-    return this.commands.get(info.cwd);
-  }
-
-  /**
-   * The rewind of a session of a driven agent (T-229 Codex, T-249 Antigravity, T-326): to before the person's message
-   * `to` (returns its text into the field), or — when `AGENT_CAPS.rewind === 'items'` — to any rewindable item of the
-   * agent (returns `text: ''`). `files` (T-233, T-254, T-326) reverts the agent's own edits strictly after `to`, by
-   * their diffs; files changed since stay and a chat note names them.
-   */
-  private async rewindDriven(owner: string, to: string, files: boolean): Promise<ChatRewindResponse> {
-    const refused = this.chatInputBlock(owner);
-    if (refused) throw new HttpError(409, { error: refused });
-    const info = this.sessions.get(owner);
-    const caps = capsOf(info);
-    const name = AGENT_LABEL[agentOf(info)];
-    const items = this.chat.items(owner);
-    // UI2: restrict pending-question checks and target lookup to the current conversation (strictly after latest `clear`).
-    let clearAt = -1;
-    for (let i = items.length - 1; i >= 0; i--) {
-      const it = items[i];
-      if (it.kind === 'note' && it.note === 'clear') {
-        clearAt = i;
-        break;
-      }
-    }
-    const conv = clearAt >= 0 ? items.slice(clearAt + 1) : items;
-    if (conv.some((i) => (i.kind === 'question' && !!i.ask && !i.answers && !i.declined) || (i.kind === 'plan' && !!i.ask && !i.outcome))) {
-      throw new HttpError(409, { error: `${name} ждёт ответ на вопрос → ответь или отмени вопрос, потом откатывай` });
-    }
-    const item = conv.find((i) => i.id === to);
-    if (!item) throw new HttpError(409, { error: REWIND_GONE });
-    if (caps.rewind === 'turns' && item.kind !== 'user') throw new HttpError(409, { error: `у ${name} откат — только к сообщению человека → выбери своё сообщение` });
-    if (item.kind === 'note' || (item.kind === 'text' && item.live) || (item.kind === 'user' && item.queued)) {
-      throw new HttpError(409, { error: `это место в разговоре ${name} нельзя откатить → выбери сообщение или шаг ответа` });
-    }
-    const d = this.agents.of(info);
-    if (!d?.has(owner)) throw new HttpError(409, { error: SEND_NOT_LIVE });
-    let text = '';
-    let backPastes: DraftPaste[] = [];
-    if (item.kind === 'user') {
-      // when whole turns go together, `turnOf` groups the turn's messages so nothing typed is lost; item-level steer
-      // messages return their own id from `turnOf` so earlier surviving messages are never merged in
-      const turn = d.turnOf(owner, to);
-      const gone = turn ? conv.filter((i): i is typeof item => i.kind === 'user' && d.turnOf(owner, i.id) === turn) : [item];
-      text =
-        gone
-          .map((i) => this.chat.displayUserText?.(owner, i.id, i.text) ?? i.text)
-          .filter(Boolean)
-          .join('\n\n') || (this.chat.displayUserText?.(owner, item.id, item.text) ?? item.text);
-      backPastes = this.recoverRewindPastes?.(owner, items, gone.map((i) => i.id)) ?? [];
-    }
-    let back = false;
-    let warning: string | undefined;
-    try {
-      const r = await d.rewind(owner, to, files);
-      back = r.files;
-      warning = r.warning;
-      if (r.kept.length) this.log(`чат: при откате не вернулись файлы, их меняли после ${name}: ${r.kept.join(', ')}`);
-    } catch (e) {
-      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
-    }
-    this.log(`чат: разговор ${name} откачен${item.kind === 'user' ? ' до сообщения человека' : ` до ответа ${name}`}${back ? ', файлы возвращены' : ''}`);
-    // Sync the chat channel before replying so boards drop the rewound rows before text returns to the composer.
-    await this.chat.readNow(owner);
-    return { text, files: back, ...(backPastes.length ? { pastes: backPastes } : {}), ...(warning ? { warning } : {}) };
-  }
-
-  /** Upload directories belonging strictly to `owner` (own cwd, loose chats root if moved, fallback tmpdir, T-405). */
-  private userUploadDirsFor(owner: string): string[] {
-    const info = this.sessions.get(owner) ?? this.subagents.historicalSession(owner);
-    const cwd = info?.cwd ?? '';
-    const dirs: string[] = [];
-    if (cwd) dirs.push(chatUploadsSessionDir(cwd, owner));
-    dirs.push(chatUploadsSessionDir(this.looseRoot, owner));
-    dirs.push(chatUploadsSessionDir('', owner));
-    return dirs;
-  }
-
-  /** Per-session directories allowed strictly when serving user-attached paste files of `owner` (T-406). */
-  private userPasteDirsFor(owner: string, storedRealPath?: string): string[] {
-    const info = this.sessions.get(owner) ?? this.subagents.historicalSession(owner);
-    const dirs: string[] = [pasteFilesSessionDir('', owner)];
-    if (info?.cwd) dirs.push(pasteFilesSessionDir(info.cwd, owner));
-    dirs.push(pasteFilesSessionDir(this.looseRoot, owner));
-    // Handle a loose chat moved to a project (or vice versa): allow the recorded session paste folder only if its leaf matches `owner`.
-    if (storedRealPath) {
-      const folder = path.dirname(storedRealPath);
-      const parent = path.dirname(folder);
-      if (path.basename(folder) === safePasteSessionName(owner) && path.basename(parent) === PASTES_SUBDIR) {
-        dirs.push(folder);
-      }
-    }
-    return dirs;
-  }
-
-  /** Best-effort recovery of pasted TXT attachments when rewinding a user message whose files still exist on disk (T-406). */
-  private recoverRewindPastes(owner: string, items: readonly import('../shared/api.js').ChatItem[], itemIds: readonly string[]): DraftPaste[] {
-    if (!this.originals) return [];
-    const out: DraftPaste[] = [];
-    const seenTokens = new Set<string>();
-    for (const id of itemIds) {
-      const files = this.originals.filesForItem(owner, items, id);
-      if (!files?.length) continue;
-      for (const f of files) {
-        if (!f.token || seenTokens.has(f.token)) continue;
-        const check = verifyServingPath(
-          f.path,
-          this.attachSecurityContext(owner, { extraAllowedUserUploadDirs: this.userPasteDirsFor(owner, f.realPath) }),
-          f.realPath,
-        );
-        if (!check.ok) continue;
-        try {
-          const st = fs.statSync(check.realPath);
-          if (!st.isFile() || st.size > CHAT_PASTE_BYTES_MAX) continue;
-          const content = fs.readFileSync(check.realPath, 'utf8');
-          if (!content) continue;
-          const m = /\[Файл\s+(\d+)\]/i.exec(f.token);
-          const index = m ? Number(m[1]) : out.length + 1;
-          seenTokens.add(f.token);
-          out.push({ id: `rewind:${out.length + 1}`, index, token: f.token, name: f.name, text: content });
-        } catch {
-          /* skip unreadable file */
-        }
-      }
-    }
-    return out;
+    return this.chatMessaging.sessionCommands(id);
   }
 
   /** Security context for validating or serving chat attachments for session `id` (T-350, T-405, T-406, T-407). */
@@ -6776,454 +4425,42 @@ export class App extends EventEmitter {
     id: string,
     opts?: { allowUserUploads?: boolean; extraAllowedUserUploadDirs?: readonly string[]; allowCodexGeneratedImages?: boolean },
   ): AttachSecurityContext {
-    const owner = this.sessions.resolve(id);
-    const info = this.sessions.get(owner) ?? this.subagents.historicalSession(owner);
-    const cwd = info?.cwd ?? '';
-    const extraBlockedDirs: string[] = [
-      this.images.rootDir,
-      codexHostDir(),
-      agyHostDir(),
-      messageFilesRoot(''),
-      chatUploadsRoot(''),
-      chatUploadsRoot(this.looseRoot),
-      pasteFilesRoot(''),
-      pasteFilesRoot(this.looseRoot),
-    ];
-    if (cwd) {
-      extraBlockedDirs.push(messageFilesRoot(cwd));
-      extraBlockedDirs.push(chatUploadsRoot(cwd));
-      extraBlockedDirs.push(pasteFilesRoot(cwd));
-    }
-    const allowedScratchDirs: string[] = [];
-    if (info && agentOf(info) === 'antigravity' && info.agy_session) {
-      const serverHome = readAgyHostSpec(owner)?.server?.home;
-      if (serverHome) {
-        allowedScratchDirs.push(path.join(serverHome, '.gemini', 'antigravity-cli', 'brain', info.agy_session, 'scratch'));
-      }
-      allowedScratchDirs.push(path.join(agyMainHome(), '.gemini', 'antigravity-cli', 'brain', info.agy_session, 'scratch'));
-    }
-    const allowedUserUploadDirs = [
-      ...(opts?.allowUserUploads ? this.userUploadDirsFor(owner) : []),
-      ...(opts?.extraAllowedUserUploadDirs ?? []),
-    ];
-    const allowedCodexGeneratedImageDirs =
-      opts?.allowCodexGeneratedImages && info && agentOf(info) === 'codex'
-        ? codexGeneratedImageDirs(os.homedir(), { ...process.env, ...this.accounts.envForSync('codex', info.account_id) })
-        : [];
-    return {
-      cwd,
-      settingsFile: this.settingsFile,
-      qedHomeDir: qedHome(),
-      extraBlockedDirs,
-      ...(allowedScratchDirs.length ? { allowedScratchDirs } : {}),
-      ...(allowedUserUploadDirs.length ? { allowedUserUploadDirs } : {}),
-      ...(allowedCodexGeneratedImageDirs.length ? { allowedCodexGeneratedImageDirs } : {}),
-    };
+    return this.chatFiles.attachSecurityContext(id, opts);
   }
 
-  /**
-   * `GET /api/sessions/:id/file?path=[&item=]` (T-206, T-221, T-350, T-405, T-406, T-407): a file the chat named,
-   * uploaded or pasted by the user in their message, explicitly attached via `SendUserFile` / `mcp__qed__attach_file`,
-   * generated by a confirmed Codex `ImageGeneration` step under `<codexHome>/generated_images/`, or surfaced from an
-   * allowed finished child subagent result — no other path is reachable from here. Re-verifies symlink, TOCTOU and
-   * service-path protections on every request.
-   */
-  async chatFile(id: string, file: string, itemId?: string, opts?: { requireExists?: boolean }): Promise<ChatFile> {
-    if (!file) throw new HttpError(400, { error: 'какой файл — нужен ?path=' });
-    const owner = this.openChat(id);
-    if (!owner) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
-    await this.chat.whenReady(owner);
-    const hits = namedFileEntries(this.chat.composedItems(owner), file, itemId);
-    if (!hits.length) throw new HttpError(404, { error: 'этого файла в чате нет' });
-
-    const info = this.sessions.get(owner) ?? this.subagents.historicalSession(owner);
-    let missingHit: ChatFile | null = null;
-    for (const hit of hits) {
-      let expectedRealPath: string | undefined;
-      let secOwner = owner;
-      let secOpts: { allowUserUploads?: boolean; extraAllowedUserUploadDirs?: readonly string[]; allowCodexGeneratedImages?: boolean } | undefined;
-      if (hit.item.kind === 'user') {
-        const stored = this.originals.findUserFile(owner, hit.file.path);
-        if (stored) {
-          expectedRealPath = stored.realPath;
-          secOpts = { extraAllowedUserUploadDirs: this.userPasteDirsFor(owner, stored.realPath) };
-        } else if (isAllowedUserUploadPath(hit.file.path, this.userUploadDirsFor(owner))) {
-          secOpts = { allowUserUploads: true };
-        } else {
-          continue;
-        }
-      } else if (hit.item.kind === 'tool' && hit.item.name === MCP_ATTACH_FILE_TOOL) {
-        if (hit.item.status !== 'ok') continue;
-        const grant = this.attachments.findGrantForFile(owner, hit.file.path, hit.item.id);
-        if (!grant) continue;
-        expectedRealPath = grant.file.realPath;
-      } else if (hit.item.kind === 'tool' && hit.item.name === 'ImageGeneration') {
-        if (hit.item.status !== 'ok' || hit.file.kind !== 'image' || !isCodexGeneratedImageExt(hit.file.path)) continue;
-        if (info && agentOf(info) === 'codex') {
-          secOpts = { allowCodexGeneratedImages: true };
-        }
-      } else if (hit.item.kind === 'agent') {
-        if (!hit.item.agent || hit.item.status !== 'ok') continue;
-        const access = this.subagents.canParentAccessChildFile(owner, hit.item.agent, hit.file.path);
-        if (!access.allowed) continue;
-        expectedRealPath = access.expectedRealPath;
-        secOwner = hit.item.agent;
-      }
-
-      const check = verifyServingPath(hit.file.path, this.attachSecurityContext(secOwner, secOpts), expectedRealPath);
-      if (check.ok) return hit.file;
-      if (check.kind === 'missing' && !missingHit) missingHit = hit.file;
-    }
-
-    if (missingHit) {
-      if (opts?.requireExists) throw new HttpError(404, { error: 'файла уже нет на диске' });
-      return missingHit;
-    }
-    throw new HttpError(404, { error: 'этого файла в чате нет' });
+  /** `GET /api/sessions/:id/file?path=[&item=]`: resolves and validates a chat-referenced file. */
+  chatFile(id: string, file: string, itemId?: string, opts?: { requireExists?: boolean }): Promise<ChatFile> {
+    return this.chatFiles.chatFile(id, file, itemId, opts);
   }
 
-  /**
-   * `GET /api/sessions/:id/image?item=&index=` (T-329): a picture attached by the person to a chat message of the
-   * session — served from the journal (Claude Code, Antigravity), localImage (Codex), or recently saved upload files
-   * (queued/held messages). 400 — bad query; 404 — no such session or picture.
-   */
-  async chatImage(id: string, item: string, index: number): Promise<UserImageBytes> {
-    if (!item) throw new HttpError(400, { error: 'какое сообщение — нужен ?item=' });
-    if (!Number.isInteger(index) || index < 0 || index >= 64) throw new HttpError(400, { error: 'номер картинки — целое число от 0' });
-    const owner = this.openChat(id);
-    if (!owner) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
-    await this.chat.whenReady(owner);
-    const img = await this.chat.userImage(owner, item, index);
-    if (!img) throw new HttpError(404, { error: 'этой картинки в чате нет' });
-    return img;
+  /** `GET /api/sessions/:id/image?item=&index=`: serves a picture attached by the person to a chat message. */
+  chatImage(id: string, item: string, index: number): Promise<UserImageBytes> {
+    return this.chatFiles.chatImage(id, item, index);
   }
 
-  /**
-   * `POST /api/sessions/:id/file/open` (ChatFileOpenRequest, T-206): a table or a document of the chat opens in its
-   * program on this PC (the device's refusal is the HTTP layer's). 400 — another kind; 404 — as `chatFile`, or the file
-   * is gone from the disk; 409 — it cannot be started (why).
-   */
-  async openChatFile(id: string, body: Record<string, unknown>): Promise<void> {
-    const item = typeof body.item === 'string' && body.item ? body.item : undefined;
-    const f = await this.chatFile(id, typeof body.path === 'string' ? body.path : '', item);
-    if (f.kind !== 'table' && f.kind !== 'doc') throw new HttpError(400, { error: 'в программе ПК открываются только таблицы и документы — остальное открывается в чате' });
-    if (!fs.existsSync(f.path)) throw new HttpError(404, { error: 'файла уже нет на диске' });
-    const why = openInProgram(f.path);
-    if (why) throw new HttpError(409, { error: why });
-    this.log(`открыл файл чата программой ПК: ${f.path}`);
+  /** `POST /api/sessions/:id/file/open`: opens a table or document of the chat in its desktop app. */
+  openChatFile(id: string, body: Record<string, unknown>): Promise<void> {
+    return this.chatFiles.openChatFile(id, body);
   }
 
-  /**
-   * `PUT /api/sessions/:id/file?path=` (T-309): the board saves a file of the chat it edited — a text, a csv, the cells
-   * of a workbook — the PC board and the devices alike. 400 — not a kind the board edits; 404 — as `chatFile`, or the
-   * file is gone; 409 — changed on the disk since the board read it, or a program holds it; 428 — no `If-Match`.
-   */
-  async saveChatFile(id: string, file: string, bytes: Buffer, ifMatch: string | undefined, itemId?: string): Promise<ChatFileSaveResponse> {
-    const f = await this.chatFile(id, file, itemId);
-    if (!chatFileEditable(f.path)) throw new HttpError(400, { error: 'этот файл в чате не правится — открой его в программе' });
-    const r = await saveFileBytes(f.path, bytes, ifMatch);
-    if (!r.ok) throw new HttpError(r.status, { error: r.error, ...(r.code ? { code: r.code } : {}) });
-    this.log(`сохранил файл чата: ${f.path} (${r.size} Б)`);
-    return { etag: r.etag, size: r.size };
+  /** `PUT /api/sessions/:id/file?path=`: saves edits made to an editable chat file. */
+  saveChatFile(id: string, file: string, bytes: Buffer, ifMatch: string | undefined, itemId?: string): Promise<ChatFileSaveResponse> {
+    return this.chatFiles.saveChatFile(id, file, bytes, ifMatch, itemId);
   }
 
-  /**
-   * `GET|POST /api/sessions/:id/file/db` (T-309): a SQLite base of the chat — its tables and a page of rows of one
-   * (`table`), or the rows of the person's query (`sql`), read in a process of its own (sqlite.ts); `signal` — the asker
-   * went away, the read is stopped. 400 — not a base, a wrong or too long query (why); 404 — as `chatFile`.
-   */
-  async chatFileDb(id: string, file: string, ask: { table?: string; offset?: number; limit?: number; sql?: string }, signal?: AbortSignal, itemId?: string): Promise<ChatFileDbResponse> {
-    const f = await this.chatFile(id, file, itemId);
-    const r = await readDb(ask.sql !== undefined ? { mode: 'query', file: f.path, sql: ask.sql } : { mode: 'table', file: f.path, table: ask.table, offset: ask.offset ?? 0, limit: ask.limit ?? CHAT_DB_ROWS_MAX }, undefined, signal);
-    if (!r.ok) throw new HttpError(400, { error: r.error });
-    return r.data;
+  /** `GET|POST /api/sessions/:id/file/db`: reads tables or query rows from a chat SQLite database. */
+  chatFileDb(id: string, file: string, ask: { table?: string; offset?: number; limit?: number; sql?: string }, signal?: AbortSignal, itemId?: string): Promise<ChatFileDbResponse> {
+    return this.chatFiles.chatFileDb(id, file, ask, signal, itemId);
   }
 
-  /**
-   * `POST /api/sessions/:id/answer` (ChatAnswerRequest): the answer to a question or the plan the hook holds — the first
-   * one counts. 404 — no such session; 409 — answered already, or Claude Code waits for it no more; 400 — not an answer.
-   */
-  async answerChat(id: string, body: Record<string, unknown>, origin?: string | null): Promise<void> {
-    const owner = this.sessions.resolve(id);
-    if (!this.sessions.get(owner)) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
-    this.cancelChatClose(owner);
-    const info = this.sessions.get(owner);
-    const noteHumanAnswer = () => {
-      if (!info?.parent_session) {
-        this.presence.onHumanAction({
-          kind: 'answer',
-          deviceId: origin ?? null,
-          sessionId: owner,
-          repoRoot: this.sessions.rootOf(owner) ?? this.root,
-          anchorSession: true,
-        });
-      }
-    };
-    if (isDrivenAgent(info?.agent)) {
-      const ask = typeof body.ask === 'string' ? body.ask : '';
-      if (body.terminal !== undefined && typeof body.terminal !== 'boolean') throw new HttpError(400, { error: 'ответ: поле terminal — true или false' });
-      const d = this.agents.of(info);
-      const closed = `вопрос уже закрыт: ${AGENT_WHO[agentOf(info)]} его больше не ждёт`;
-      // the terminal of the agent has the same question/permission: the chat lets it go, the first answer there counts
-      if (body.terminal === true) {
-        try {
-          if (!d?.toTerminal(owner, ask)) throw new HttpError(409, { error: closed });
-        } catch (e) {
-          throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
-        }
-        this.noteActivity(owner);
-        noteHumanAnswer();
-        return;
-      }
-      if (body.approve !== undefined) {
-        if (!ask) throw new HttpError(400, { error: 'ответ на разрешение: не указан запрос (поле ask)' });
-        if (typeof body.approve !== 'boolean') throw new HttpError(400, { error: 'ответ на разрешение: поле approve — true (разрешить) или false (запретить)' });
-        if (body.feedback !== undefined && typeof body.feedback !== 'string') throw new HttpError(400, { error: 'ответ на разрешение: поле feedback — строка' });
-        const feedback = typeof body.feedback === 'string' ? body.feedback : '';
-        if (feedback.length > CHAT_SEND_MAX) throw new HttpError(400, { error: 'ответ на разрешение слишком длинный' });
-        const permClosed = `разрешение уже не нужно: ${AGENT_WHO[agentOf(info)]} его больше не ждёт`;
-        try {
-          if (!d?.permit || !(await d.permit(owner, ask, body.approve, feedback))) throw new HttpError(409, { error: permClosed });
-        } catch (e) {
-          throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
-        }
-        this.noteActivity(owner);
-        noteHumanAnswer();
-        return;
-      }
-      if (body.answers !== undefined && (!body.answers || typeof body.answers !== 'object' || Array.isArray(body.answers))) throw new HttpError(400, { error: 'ответ: answers — объект «вопрос → ответ»' });
-      try {
-        if (!(await d?.answer(owner, ask, body.answers as Record<string, unknown> | undefined))) throw new HttpError(409, { error: closed });
-      } catch (e) {
-        throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
-      }
-      this.noteActivity(owner);
-      noteHumanAnswer();
-      return;
-    }
-    try {
-      this.chat.answer(owner, body);
-    } catch (e) {
-      throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
-    }
-    this.noteActivity(owner);
-    noteHumanAnswer();
+  /** `POST /api/sessions/:id/answer`: answers a held question, plan, or permission request. */
+  answerChat(id: string, body: Record<string, unknown>, origin?: string | null): Promise<void> {
+    return this.chatInteractions.answerChat(id, body, origin);
   }
 
-  /**
-   * The questions the chat holds for session `id` changed. While one is held the session waits for the person
-   * (`waiting`, `last_ask` = the first question, or that the plan waits): «Ждут тебя», the sound, the push to a phone —
-   * as when Claude asks in its text. Once none is held, a state still the chat's own (`waiting` with its `last_ask`)
-   * goes back to `running`; one a hook set meanwhile stays. After `terminal: true` Claude Code opens its window and its
-   * Notification makes the session `needs_input` itself. A process that is gone keeps the state its exit gives it.
-   * A permission held (T-095) — `needs_input` with it as `permission`, at once (Claude Code's own Notification comes
-   * ~6 s later); once none is — answered here or in the terminal's window — the session works on (`running`), or waits
-   * when the person stopped it there (Esc).
-   */
-  private onChatAsks(id: string): void {
-    const info = this.sessions.get(id);
-    const set = this.chatWaits.get(id);
-    if (!info) {
-      this.chatWaits.delete(id);
-      this.permWaits.delete(id);
-      return;
-    }
-    const live = !this.stopping && this.pty.isLive(id) && info.exit_code === undefined;
-    if (this.permissionAsks(id, info, live)) return;
-    const held = this.chat.asks.ofSession(id).find((a) => a.kind !== 'permission');
-    if (held && live && isLiveState(info.state)) {
-      const ask = askText(heldAskLine(held));
-      this.chatWaits.set(id, ask);
-      if (info.state === 'waiting' && info.last_ask === ask) return;
-      info.state = 'waiting';
-      delete info.background_kinds;
-      info.last_ask = ask;
-      this.persistSession(info);
-      this.publish(info);
-      return;
-    }
-    if (set === undefined) return;
-    this.chatWaits.delete(id);
-    if (info.last_ask !== set) return;
-    // the exit (or the stop) records the end and tells the boards: only the question goes
-    if (!live) {
-      delete info.last_ask;
-      return;
-    }
-    if (info.state !== 'waiting') return;
-    // stopped (Esc) while the question waited: Claude does not work on — the person is waited for, with no question
-    const wasStopped = this.stoppedHeld.delete(id);
-    info.state = wasStopped ? 'waiting' : 'running';
-    this.ownBackground.delete(id);
-    delete info.last_ask;
-    this.persistSession(info);
-    this.publish(info);
-    if (wasStopped && info.parent_session) this.subagents.onInterrupted(id);
-  }
-
-  /**
-   * The permission part of `onChatAsks` (T-095). true — the session's state is a permission's: told here, nothing else
-   * to do. A permission gone (answered, or let go) while none other is held takes `needs_input` back to `running` — or to
-   * `waiting` after the person's Esc — and the question part goes on.
-   */
-  private permissionAsks(id: string, info: SessionInfo, live: boolean): boolean {
-    const perm = live && isLiveState(info.state) ? this.chat.permissionOf(id) : null;
-    if (perm) {
-      this.permWaits.add(id);
-      if (info.state === 'needs_input' && JSON.stringify(info.permission) === JSON.stringify(perm)) return true;
-      info.state = 'needs_input';
-      info.permission = perm;
-      this.persistSession(info);
-      this.publish(info);
-      return true;
-    }
-    if (!this.permWaits.delete(id)) return false;
-    const had = info.permission !== undefined;
-    delete info.permission;
-    const others = this.chat.asks.ofSession(id).length > 0;
-    if (live && info.state === 'needs_input' && !others) {
-      const wasStopped = this.stoppedHeld.delete(id);
-      if (wasStopped) info.state = 'waiting';
-      else this.afterWindow(info);
-      this.persistSession(info);
-      this.publish(info);
-      if (wasStopped && info.parent_session) this.subagents.onInterrupted(id);
-    } else if (had) this.publish(info);
-    return false;
-  }
-
-  /**
-   * The chat's Esc went at `at` (T-106): Claude Code stops the turn on it at once (T-099, checked live), so the boards are
-   * told at once too — not when the journal brings the note of the Esc (the next read, up to 300 ms) or, Esc before
-   * Claude answered, decides that the message came back (ESC_SETTLE_MS). Not when Claude Code goes on with a message from
-   * its queue (T-085): one the chat knows of, or a turn the journal shows within ESC_TURN_LOOK_MS; one it shows later,
-   * till ESC_SETTLE_MS, makes the session work again. A question or a permission the chat holds decides as with the note.
-   */
-  private async escStopped(id: string, at: number): Promise<void> {
-    // a turn after the Esc, not the one it stopped: a message sent the same millisecond is that one
-    const since = at + 1;
-    const also = () => (this.turnAt.get(id) ?? 0) >= since;
-    if (this.chat.items(id).some((i) => i.kind === 'user' && i.queued)) return;
-    try {
-      if (await this.chat.turnSince(id, since, at + ESC_TURN_LOOK_MS, also)) return;
-    } catch {
-      return; // the journal unread: its note tells it, as before
-    }
-    const info = this.sessions.get(id);
-    if (!info || this.stopping || info.exit_code !== undefined || !this.pty.isLive(id) || (info.state !== 'running' && info.state !== 'needs_input')) return;
-    if (this.chat.asks.ofSession(id).length) {
-      this.stoppedHeld.add(id);
-      return;
-    }
-    info.state = 'waiting';
-    delete info.permission;
-    delete info.last_ask;
-    delete info.background_kinds;
-    this.ownBackground.delete(id);
-    this.persistSession(info);
-    this.publish(info);
-    if (info.parent_session) this.subagents.onInterrupted(id);
-    void this.chat
-      .turnSince(id, since, at + ESC_SETTLE_MS, also)
-      .then((began) => {
-        const now = this.sessions.get(id);
-        if (!began || !now || this.stopping || now.state !== 'waiting' || !this.pty.isLive(id)) return;
-        now.state = 'running';
-        this.persistSession(now);
-        this.publish(now);
-      })
-      .catch((e: unknown) => this.log(`чат: после Esc журнал не прочитан (${(e as Error).message ?? e})`));
-  }
-
-  /**
-   * The journal brought the note that the person stopped Claude (Esc), or after the chat's Esc Claude Code put the
-   * message back into its input (`returned`, T-079). Claude Code sends no Stop for it, so the session would stay
-   * «Claude работает» till the next message: a live one still `running` waits for the person now (no `last_ask`). Not when a turn began after the note (a message sent right after the Esc); while the chat holds a
-   * question, its end decides (`stoppedHeld`). The hooks go on as usual. An Esc that took a message waiting in Claude
-   * Code's queue into a new turn comes to no note here (`goesOnAfter` of the journal side): that turn sends no
-   * UserPromptSubmit — it went on Enter, before the Esc.
-   */
-  private onChatInterrupted(id: string, at: string): void {
-    const info = this.sessions.get(id);
-    if (!info || this.stopping || info.exit_code !== undefined || !this.pty.isLive(id)) return;
-    const when = Date.parse(at);
-    if (Number.isFinite(when) && (this.turnAt.get(id) ?? 0) > when) return;
-    if (this.chat.asks.ofSession(id).length) {
-      this.stoppedHeld.add(id);
-      return;
-    }
-    // Esc in a window of Claude Code (a permission the hook did not see, an MCP question): no Stop comes either (T-095)
-    if (info.state !== 'running' && info.state !== 'needs_input') return;
-    this.cancelChatClose(id);
-    info.state = 'waiting';
-    delete info.permission;
-    delete info.last_ask;
-    delete info.background_kinds;
-    this.ownBackground.delete(id);
-    this.persistSession(info);
-    this.publish(info);
-    if (info.parent_session) this.subagents.onInterrupted(id);
-  }
-
-  /**
-   * The journal shows Claude going on at `at` (T-095): a session still `needs_input` since before that had its window
-   * answered in the terminal — Claude Code sends no hook for it (a permission, an MCP question; a Stop only at the end of
-   * the turn), so it works again. A permission the chat holds decides by itself (`permissionAsks`).
-   */
-  private onChatProgress(id: string, at: string): void {
-    const info = this.sessions.get(id);
-    if (!info || info.state !== 'needs_input' || this.stopping || info.exit_code !== undefined || isDrivenAgent(info.agent)) return;
-    if (this.chat.asks.ofSession(id).length) return;
-    const since = this.needsSince.get(id);
-    if (since === undefined) {
-      // seen in that state only now (a server restarted): this step may be older than the window
-      this.needsSince.set(id, Date.now());
-      return;
-    }
-    const when = Date.parse(at);
-    if (!Number.isFinite(when) || when <= since) return;
-    info.state = 'running';
-    delete info.permission;
-    this.persistSession(info);
-    this.publish(info);
-  }
-
-  /**
-   * Claude Code's input box came back on the session's screen at `at` (T-126, chat/window.ts): its window was answered
-   * in the terminal — at once, not when the journal shows the call's result or the next step. The permissions the chat
-   * held from before that answer get `{}` (Claude Code no longer waits for them) and the session's state follows
-   * (`onChatAsks`); a window no hook told of (Claude Code's Notification) — the session goes back to what it did before
-   * it (`afterWindow`). A permission asked after `at` stays: its window may not be drawn yet.
-   */
-  private onWindowClosed(id: string, at: number): void {
-    const info = this.sessions.get(id);
-    if (!info || info.state !== 'needs_input' || this.stopping || info.exit_code !== undefined || !this.pty.isLive(id) || isDrivenAgent(info.agent)) return;
-    this.chat.windowClosed(id, at);
-    if (info.state !== 'needs_input' || this.chat.permissionOf(id)) return;
-    this.afterWindow(info);
-    delete info.permission;
-    this.persistSession(info);
-    this.publish(info);
-  }
-
-  /** Why the session takes no message now (the board's state of it, SPEC §«Сессии, обработчики, живое состояние»); null — it takes one. */
-  private chatInputBlock(id: string, allowWhenNeedsInput = false): string | null {
-    const info = this.sessions.get(id);
-    // a session of a driven agent being made (T-213): its agent is on its way, as just after its start
-    if (isDrivenAgent(info?.agent) && this.starting.has(id)) return agentNotReady(info.agent);
-    if (!info || info.exit_code !== undefined || !this.pty.isLive(id)) return SEND_NOT_LIVE;
-    if (isDrivenAgent(info.agent)) {
-      if (!this.agents.of(info)?.ready(id)) return agentNotReady(info.agent);
-      if (info.state === 'needs_input' && !allowWhenNeedsInput) return SEND_WINDOW_OPEN;
-      return null;
-    }
-    if (info.state === 'needs_input') return SEND_WINDOW_OPEN;
-    return null;
-  }
-
-  /** Immediately enforces live owner tightening of `agent_permissions` (e.g. `full` → `safe`) across active driven sessions (T-348). */
+  /** Immediately enforces live owner tightening of `agent_permissions` across active driven sessions (T-348). */
   onPermissionsTightened(): void {
-    for (const d of this.agents.all()) d.tightenPolicies?.();
+    this.agentDrivers.onPermissionsTightened();
   }
 
   /** `POST /hook`: a session seen for the first time is filed under the repo its cwd belongs to; another repo's → ignored. */
@@ -7237,7 +4474,7 @@ export class App extends EventEmitter {
         ? ingest.qed_session
         : this.sessions.resolve(ingest.session_id);
     const driven = isDrivenAgent(this.sessions.get(ownerId)?.agent);
-    if (driven || this.onProvider(ownerId)) {
+    if (driven || this.limitSleep.onProvider(ownerId)) {
       /* the agent's or provider's own limits, not Claude's */
     } else if (ingest.event === 'stop-failure' && ingest.payload.error === LIMIT_ERROR) this.limits.noteLimitHit();
     else if (ingest.event === 'stop') this.limits.noteTurnEnded();
@@ -7271,12 +4508,12 @@ export class App extends EventEmitter {
       // Claude Code took the conversation it was to go on with
       this.resuming.delete(id);
       if (ingest.event === 'session-start') {
-        this.signalClaudeReady(info.session_id);
-        if (ingest.payload.source === 'clear') this.sessionCrons.delete(info.session_id);
+        this.idleWake.signalClaudeReady(info.session_id);
+        if (ingest.payload.source === 'clear') this.idleWake.setSessionCron(info.session_id, false);
       }
       // a compaction begins neither (T-119): an Esc just before it still stopped the turn
       if (!isCompaction(ingest.event, ingest.payload)) {
-        this.turnAt.set(info.session_id, Date.now());
+        this.chatInteractions.noteTurnStarted(info.session_id);
         // a message the chat sent reached Claude Code: on Enter, a message put in its queue too
         if (ingest.event === 'user-prompt-submit') {
           const matched = this.input.delivered(info.session_id, typeof ingest.payload.prompt === 'string' ? ingest.payload.prompt : undefined);
@@ -7284,15 +4521,13 @@ export class App extends EventEmitter {
             this.mcp.confirmUserInput(info.session_id);
           }
         }
-        this.stoppedHeld.delete(info.session_id);
       }
     }
     // T-312: track Claude Code session_crons across Esc / StopFailure and update idle activity clock
     if (ingest.event === 'stop') {
-      if (hasSessionCrons(ingest.payload)) this.sessionCrons.add(info.session_id);
-      else this.sessionCrons.delete(info.session_id);
+      this.idleWake.setSessionCron(info.session_id, hasSessionCrons(ingest.payload));
     } else if (ingest.event === 'session-end') {
-      this.sessionCrons.delete(info.session_id);
+      this.idleWake.setSessionCron(info.session_id, false);
     }
     const isIdleNotice = ingest.event === 'notification' && ingest.payload.notification_type === 'idle_prompt';
     if (ingest.event !== 'session-end' && !isIdleNotice) {
@@ -7308,34 +4543,16 @@ export class App extends EventEmitter {
       if (ingest.event === 'session-start' && info.state === 'running') info.state = 'waiting';
     }
     if (!info.parent_session) {
-      if (ingest.event === 'stop') this.recordOwnBackground(info);
-      else if (
-        ingest.event === 'user-prompt-submit' ||
-        ingest.event === 'stop-failure' ||
-        ingest.event === 'session-end' ||
-        (ingest.event === 'session-start' && !isCompaction(ingest.event, ingest.payload))
-      ) {
-        this.ownBackground.delete(info.session_id);
-      } else if (
-        isIdleNotice &&
-        this.sessions.isOwned(info.session_id) &&
-        info.state === 'background' &&
-        !this.ownBackground.has(info.session_id) &&
-        (this.subagents.runningCount(info.session_id) === 0 || this.subagents.needsInputCount(info.session_id) > 0)
-      ) {
-        // Guard against an in-flight `idle_prompt` hook reading a stale subagent-held `background` file right as the child ended
-        info.state = 'waiting';
-        delete info.background_kinds;
-      }
+      this.subagentBridge.onHookBackground(info, ingest.event, ingest.payload, isIdleNotice);
     }
-    if (this.pendingChatCloses.has(info.session_id)) {
+    if (this.chatInteractions.hasPendingChatClose(info.session_id)) {
       const cancelByHook =
         (ingest.event === 'user-prompt-submit' && hookOrigin === 'human') ||
         ingest.event === 'stop-failure' ||
         (ingest.event === 'stop' && info.state === 'running') ||
         (ingest.event === 'session-start' && (ingest.payload.source === 'clear' || ingest.payload.source === 'resume')) ||
         (ingest.event === 'session-end' && typeof ingest.payload.reason === 'string' && CONTINUING_END_REASONS.has(ingest.payload.reason));
-      if (cancelByHook) this.cancelChatClose(info.session_id, { force: true });
+      if (cancelByHook) this.chatInteractions.cancelChatClose(info.session_id, { force: true });
     }
     // Update closing-turn state BEFORE `this.publish(info)` so WS `session`/`away` carries the fresh `closing` marker
     // immediately on Stop/prompt transitions (T-378).
@@ -7385,7 +4602,7 @@ export class App extends EventEmitter {
       event: ingest.event,
       payload: ingest.payload,
       repoRoot: this.sessions.rootOf(info.session_id) ?? null,
-      hasSessionCrons: this.sessionCrons.has(info.session_id) || hasSessionCrons(ingest.payload),
+      hasSessionCrons: this.idleWake.hasSessionCron(info.session_id) || hasSessionCrons(ingest.payload),
       isTaskNotification: hookOrigin === 'task_notification',
     });
     if (info.parent_session) {
@@ -7404,7 +4621,7 @@ export class App extends EventEmitter {
       if (ingest.event === 'user-prompt-submit') {
         const rawWords = typeof ingest.payload.prompt === 'string' ? ingest.payload.prompt.trim() : '';
         const words = rawWords ? this.originals.resolveRawText(info.session_id, rawWords).trim() : '';
-        if (words && !words.startsWith('/') && hookOrigin === 'human') void this.nameChat(info, words);
+        if (words && !words.startsWith('/') && hookOrigin === 'human') void this.chatInteractions.nameChat(info, words);
         this.refreshChatTitle(info, CHAT_TITLE_RECHECK_MS);
       }
       else if (ingest.event === 'stop' || ingest.event === 'session-start' || ingest.event === 'session-end') this.refreshChatTitle(info);
@@ -7481,146 +4698,9 @@ export class App extends EventEmitter {
     this.closedExitTimers.set(id, timer);
   }
 
-  /**
-   * `POST /api/sessions/:id/close` (T-335): schedules a graceful close of a regular board chat (project-bound or loose)
-   * requested by the agent itself (MCP `close_chat` or `qed close-chat`). Closes only after the current turn settles
-   * into `waiting`, never mid-turn, and refuses task sessions, child subagents, unowned sessions, and active subagents.
-   */
+  /** `POST /api/sessions/:id/close` (T-335): schedules a graceful close of a regular board chat requested by the agent. */
   requestCloseChat(id: string): CloseChatResponse {
-    const sid = this.sessions.resolve(id);
-    const info = this.sessions.get(sid);
-    if (!info) throw new HttpError(404, { error: 'чат не найден — возможно, уже закрыт' });
-    if (info.parent_session) {
-      throw new HttpError(409, { error: 'дочерний субагент не может закрывать чат — его закрывает родительская сессия' });
-    }
-    if (info.task) {
-      const title = this.sessionTask(info)?.title;
-      throw new HttpError(409, {
-        error: `${taskRef(info.task, title)}: это сессия задачи — закрытие обычного чата для неё не работает; задачу закрывают через карточку или просьбу «закрой задачу»`,
-      });
-    }
-    if (!this.sessions.isOwned(sid)) {
-      throw new HttpError(409, { error: 'этот чат открыт не доской — закрыть можно только чат доски QED' });
-    }
-    if (!isLiveState(info.state) || !this.pty.isLive(sid)) {
-      throw new HttpError(409, { error: 'чат уже закрыт' });
-    }
-    if (this.hasRunningSubagents(sid)) {
-      throw new HttpError(409, { error: 'в этом чате ещё работают субагенты → дождись их окончания, потом закрывай чат' });
-    }
-    if (this.pendingChatCloses.has(sid)) {
-      return { ok: true, session_id: sid, scheduled: true };
-    }
-    this.pendingChatCloses.set(sid, { timer: null, graceTimer: null, exiting: false });
-    const who = this.sessionWho(info, this.sessions.rootOf(sid) ?? '');
-    this.log(`${who}: агент попросил закрыть чат после конца хода`);
-    this.pokeChatClose(sid);
-    return { ok: true, session_id: sid, scheduled: true };
-  }
-
-  /** True while `sid` has live QED child subagents, pending mailbox wakes, or native Claude/Codex subagents still working or awaiting input. */
-  private hasRunningSubagents(sid: string): boolean {
-    // A finished child keeps its terminal for explicit continuation. Only untracked live sessions
-    // need the conservative fallback, otherwise close_chat would refuse forever after a successful wait.
-    return this.subagents.activeCount(sid) > 0 ||
-      this.subagents.hasPendingWake(sid) ||
-      this.peerChat.activeWatchCount(sid) > 0 ||
-      this.peerChat.hasPendingWake(sid) ||
-      this.sessions.childrenOf(sid).some((s) => !this.subagents.hasRun(s.session_id) && isLiveState(s.state)) ||
-      this.agentRows.running(sid) > 0 || this.codex.runningAgentCount(sid) > 0;
-  }
-
-  /** Cancels a scheduled chat close (e.g. user sent a new prompt, pressed Esc, or switched mode). */
-  private cancelChatClose(id: string, opts: { force?: boolean } = {}): void {
-    const sid = this.sessions.resolve(id);
-    const entry = this.pendingChatCloses.get(sid);
-    if (!entry) return;
-    if (entry.exiting && !opts.force) return;
-    if (entry.timer) clearTimeout(entry.timer);
-    if (entry.graceTimer) clearTimeout(entry.graceTimer);
-    this.pendingChatCloses.delete(sid);
-    if (entry.exiting) this.sessions.keepRunning(sid);
-  }
-
-  /** Drops scheduled close timers without calling `keepRunning` (used on exit/kill/shutdown so `endAs` stays intact). */
-  private dropChatClose(id: string): void {
-    const sid = this.sessions.resolve(id);
-    const entry = this.pendingChatCloses.get(sid);
-    if (!entry) return;
-    if (entry.timer) clearTimeout(entry.timer);
-    if (entry.graceTimer) clearTimeout(entry.graceTimer);
-    this.pendingChatCloses.delete(sid);
-  }
-
-  private chatCloseReady(sid: string, entry: { timer: NodeJS.Timeout | null; graceTimer: NodeJS.Timeout | null; exiting: boolean }): SessionInfo | null {
-    if (this.stopping || this.pendingChatCloses.get(sid) !== entry || entry.exiting) return null;
-    const info = this.sessions.get(sid);
-    if (!info || info.task || info.parent_session) return null;
-    if (!this.sessions.isOwned(sid) || !this.pty.isLive(sid)) return null;
-    if (info.state !== 'waiting' || info.move) return null;
-    if (this.hasRunningSubagents(sid)) return null;
-    if (this.agents.of(info)?.busy(sid) || this.input.busy(sid) || this.restarting(sid)) return null;
-    if (this.chat.asks.ofSession(sid).length > 0 || this.chatWaits.has(sid) || this.permWaits.has(sid)) return null;
-    return info;
-  }
-
-  private pokeChatClose(id: string): void {
-    const sid = this.sessions.resolve(id);
-    const entry = this.pendingChatCloses.get(sid);
-    if (!entry || entry.exiting) return;
-    if (!this.chatCloseReady(sid, entry)) {
-      if (entry.timer) {
-        clearTimeout(entry.timer);
-        entry.timer = null;
-      }
-      return;
-    }
-    if (entry.timer) return;
-    entry.timer = setTimeout(() => this.finishChatClose(sid, entry), closedSessionExitDelayMs());
-    entry.timer.unref?.();
-  }
-
-  private finishChatClose(sid: string, entry: { timer: NodeJS.Timeout | null; graceTimer: NodeJS.Timeout | null; exiting: boolean }): void {
-    entry.timer = null;
-    const info = this.chatCloseReady(sid, entry);
-    if (!info) return;
-    if (!this.sessions.endAs(sid, END_REASON_CHAT_CLOSED)) {
-      this.pendingChatCloses.delete(sid);
-      return;
-    }
-    entry.exiting = true;
-    const who = this.sessionWho(info, this.sessions.rootOf(sid) ?? '');
-    const driver = this.agents.of(info);
-    if (driver) {
-      driver.prepareClose?.(sid);
-      if (this.pty.kill(sid)) {
-        this.log(`${who}: чат закрыт по просьбе агента (${AGENT_LABEL[agentOf(info)]})`);
-      } else {
-        this.sessions.keepRunning(sid);
-        this.pendingChatCloses.delete(sid);
-      }
-      return;
-    }
-    if (!this.pty.write(sid, '/exit\r')) {
-      this.sessions.keepRunning(sid);
-      this.pendingChatCloses.delete(sid);
-      return;
-    }
-    this.log(`${who}: чат закрывается по просьбе агента (${AGENT_LABEL[agentOf(info)]})`);
-    entry.graceTimer = setTimeout(() => {
-      entry.graceTimer = null;
-      if (this.stopping || this.pendingChatCloses.get(sid) !== entry) return;
-      if (this.pty.isLive(sid)) {
-        this.sessions.endAs(sid, END_REASON_CHAT_CLOSED);
-        if (!this.pty.kill(sid)) {
-          this.sessions.keepRunning(sid);
-          this.pendingChatCloses.delete(sid);
-        }
-      } else {
-        this.pendingChatCloses.delete(sid);
-      }
-    }, chatExitGraceMs());
-    entry.graceTimer.unref?.();
+    return this.chatInteractions.requestCloseChat(id);
   }
 
   private tidyAfterExit(root: string, info: SessionInfo): void {
@@ -7721,19 +4801,7 @@ export class App extends EventEmitter {
           // by its own project, as every session change: a terminal of another project is `away` (T-167), never
           // a row among the open project's tabs
           if (info) {
-            if (!info.parent_session) {
-              if (info.state === 'background') {
-                if (this.subagentHeldBg.has(info.session_id)) {
-                  const diskOwn = awaitedWork({ background_tasks: f.background_tasks });
-                  if (diskOwn.length) this.ownBackground.set(info.session_id, diskOwn);
-                  else this.ownBackground.delete(info.session_id);
-                } else {
-                  this.recordOwnBackground(info);
-                }
-              } else if (info.state !== 'needs_input') {
-                this.ownBackground.delete(info.session_id);
-              }
-            }
+            if (!info.parent_session) this.subagentBridge.onWatchedSessionFile(info, f);
             this.publish(info);
           }
           return;
@@ -7820,7 +4888,7 @@ export class App extends EventEmitter {
   private restartBusy(): boolean {
     if (
       !this.onShutdownRequest || this.activeRequests || this.activeCommands || this.cardOrder.busy().length ||
-      this.opening.size || this.restartWaits.size || this.pendingClosedExits.size || this.pendingChatCloses.size || this.merges.inProgress() || this.update.inProgress()
+      this.opening.size || this.restartWaits.size || this.pendingClosedExits.size || this.chatInteractions.pendingChatCloseCount() || this.merges.inProgress() || this.update.inProgress()
     ) return true;
     return this.sessions.liveEverywhere().some(
       (s) => this.input.busy(s.session_id) || this.agents.all().some((d) => d.busy(s.session_id)) || (s.state !== 'waiting' && s.state !== 'limit'),
@@ -7903,6 +4971,8 @@ export class App extends EventEmitter {
    */
   async shutdown(opts: { keep?: boolean } = {}): Promise<void> {
     this.stopping = true;
+    // Stop limit-sleep polling immediately (keeping held calls held) so no late limits read can wake a session during shutdown awaits.
+    this.limitSleep.stop();
     // Signal background temp cleanup immediately so any active pacing sleep or dir handle exits in parallel with shutdown.
     this.tempClean.stop();
     this.stats.stop();
@@ -7920,40 +4990,31 @@ export class App extends EventEmitter {
     this.merges.stop();
     this.serverRestart?.stop();
     this.deferred.stop();
-    this.idleSleep.stop();
+    this.idleWake.dispose();
     this.reviews.dispose();
     this.peerChat.dispose();
     this.presence.stop();
     this.overlaps.stop();
-    for (const id of [...this.claudeReadyWaits.keys()]) this.failClaudeReady(id, new ChatRefusal(409, SEND_NOT_LIVE));
     this.build.stop();
     await this.tempClean.waitIdle(500);
-    for (const gate of this.sleepGates()) gate.stop();
     this.update.stop();
     this.chatNotes.stop();
     this.cancelScheduledState();
     this.runner.shutdown?.();
-    this.agyLimits.dispose();
+    this.limitSleep.disposeAgy();
     this.helpers.dispose();
     await this.accounts.dispose();
-    this.accountSleeps.clear();
-    this.codexModels.dispose();
+    this.limitSleep.clearAccountSleeps();
+    this.agentDrivers.disposeModels();
     this.providers.shutdown();
     this.voice.local.close();
     this.agentRows.stop();
-    this.windows.stop();
-    for (const t of this.titleTimers.values()) clearTimeout(t);
-    this.titleTimers.clear();
+    this.chatInteractions.stopTimers();
     for (const t of this.moveTimers.values()) clearTimeout(t);
     this.moveTimers.clear();
     for (const t of this.closedExitTimers.values()) clearTimeout(t);
     this.closedExitTimers.clear();
     this.pendingClosedExits.clear();
-    for (const entry of this.pendingChatCloses.values()) {
-      if (entry.timer) clearTimeout(entry.timer);
-      if (entry.graceTimer) clearTimeout(entry.graceTimer);
-    }
-    this.pendingChatCloses.clear();
     for (const t of this.profileDropTimers.values()) clearTimeout(t);
     this.profileDropTimers.clear();
     const endedPtyIds = [...this.endedPtyTimers.keys()];
@@ -7967,17 +5028,17 @@ export class App extends EventEmitter {
     if (keep) for (const id of this.pty.liveIds()) {
       const meta = this.ptyMeta(id);
       if (meta.info?.parent_session) meta.child = this.subagents.keptState(id);
-      if (this.subagentHeldBg.has(id)) meta.heldBackground = this.ownBackground.get(id) ?? null;
+      const heldBg = this.subagentBridge.keptHeldBackground(id);
+      if (heldBg !== undefined) meta.heldBackground = heldBg;
       this.pty.setMeta?.(id, meta);
     }
     this.stopAwayClosePoll();
     this.stoppedClosingTurns.clear();
-    this.ownBackground.clear();
-    this.subagentHeldBg.clear();
+    this.subagentBridge.clearAll();
     this.subagents.dispose();
     this.withChat('остановка', () => this.chat.shutdown());
-    // the hosts of the driven agents' sessions run on in their ptys (kept) or go with them: only the connections close
-    for (const d of this.agents.all()) d.dispose();
+    this.chatInteractions.dispose();
+    this.agentDrivers.disposeDrivers();
     if (keep) {
       await this.pty.detach?.();
       return;
@@ -8051,38 +5112,6 @@ export function parsePtyMeta(v: unknown): Omit<PtyMeta, 'v' | 'info'> & { info: 
   return out;
 }
 
-/** A message to a session on Codex before its app-server is connected (it starts, or the server took it up a moment ago). */
-export const CODEX_NOT_READY = 'Codex ещё запускается → подожди пару секунд и отправь снова';
-
-/** The same of any driven agent (T-249): «Antigravity ещё запускается → …»; Codex's is `CODEX_NOT_READY`. */
-export function agentNotReady(agent: DrivenAgent): string {
-  return `${AGENT_WHO[agent]} ещё запускается → подожди пару секунд и отправь снова`;
-}
-
-/** `background_kinds` values representing active subagents/workflows rather than shell commands or timers (T-273). */
-const AGENT_BACKGROUND_KINDS: ReadonlySet<string> = new Set(['subagent', 'workflow', 'teammate', 'cloud session']);
-function hasAgentBackground(kinds?: readonly string[]): boolean {
-  return !!kinds?.some((k) => AGENT_BACKGROUND_KINDS.has(k));
-}
-
-/**
- * The numbers a driven agent's sleep watches (`App.registerSleep`): `hit` — read past the cache after a turn failed on
- * the limit; `spends` — false: the session spends another quota of the agent, its turns do not wait (T-252); `quotaOf`
- * — the quota of a model by fresh numbers (`AgentHost.quotaOf`).
- */
-export type SleepLimits = SleepHost['limits'] & { hit?(): Promise<void>; spends?(info: SessionInfo): boolean; quotaOf?(model?: string): 'spent' | 'left' | null };
-
-/** Each driven agent's sleep in the state (`AppState`). */
-const AGENT_SLEEP_STATE = { codex: 'codex_limit_sleep', antigravity: 'agy_limit_sleep' } as const satisfies Record<DrivenAgent, keyof AppState>;
-
-/** …its phone notice (Codex's since T-232: `CODEX_LIMIT_SLEEP_TAG`). */
-const AGENT_SLEEP_TAG: Record<DrivenAgent, string> = { codex: CODEX_LIMIT_SLEEP_TAG, antigravity: AGY_LIMIT_SLEEP_TAG };
-
-/** …and its WS message. */
-function agentSleepEvent(agent: DrivenAgent, sleep: LimitSleep | null): ServerMessage {
-  return agent === 'codex' ? { type: 'codex-limit-sleep', sleep } : { type: 'agy-limit-sleep', sleep };
-}
-
 /** A stale pass that changed more flags than this tells the boards with one `state`, not a `record` each. */
 export const STALE_RECORDS_ONE_BY_ONE = 3;
 
@@ -8091,9 +5120,6 @@ export const STATE_SETTLE_MS = 150;
 export const STATE_MAX_WAIT_MS = 1000;
 /** A worktree appeared or went: the state waits for git to fill the folder (its `.qed/` comes over a few ms). */
 export const WORKTREE_SETTLE_MS = 500;
-
-/** A chat's name looked for again this long after the person's message (Claude Code names it a few seconds in). */
-export const CHAT_TITLE_RECHECK_MS = 12_000;
 
 /** The type a picture of a task is served with, by its file's kind (T-094). */
 const IMAGE_TYPE: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
@@ -8115,8 +5141,6 @@ export const BOARD_LOCK_WAIT_MS = 3_000;
  * name it: a closing whose merge — and its result — is still to come (T-162). Options before the subcommand
  * (`qed --repo "…" done`) count too.
  */
-const CLOSE_CHAT = /^(?:закрой(?:те)?(?: задачу)?|закрывай|заверши|запиши решение|уже залил,? закрывай|(?:[/$](?:qed-)?|qed )done)(?:\s+T-\d{3,})?(?: без выкладки)?[.!]?$/iu;
-
 export const CLOSING_COMMAND_RE = /\bqed(?:\.cmd)?(?:\s+--?[\w-]+(?:(?:\s+|=)(?:"[^"]*"|'[^']*'|(?!done\b|merge\b)[^\s-]\S*))?)*\s+(?:done|merge)\b/i;
 
 /** The Stop payload leaves a closing running in the background (`CLOSING_COMMAND_RE` in a shell of `background_tasks`). */
@@ -8160,17 +5184,10 @@ function writeSessionFile(checkout: string, info: SessionInfo): SessionFile {
   return writeSession(checkout, sessionFileOver(info, readSession(checkout, info.session_id)));
 }
 
-/** Console prefix of a toast (the log line keeps the level). */
 /** Pause between Claude's last word in a closed task and `/exit`: the summary renders first (env QED_EXIT_DELAY_MS — for tests). */
 function closedSessionExitDelayMs(): number {
   const v = Number(process.env.QED_EXIT_DELAY_MS);
   return process.env.QED_EXIT_DELAY_MS && Number.isFinite(v) && v >= 0 ? v : 3000;
-}
-
-/** Grace wait after `/exit` in a Claude Code chat closed by agent before forcing `pty.kill` (env QED_CHAT_EXIT_GRACE_MS — for tests). */
-function chatExitGraceMs(): number {
-  const v = Number(process.env.QED_CHAT_EXIT_GRACE_MS);
-  return process.env.QED_CHAT_EXIT_GRACE_MS && Number.isFinite(v) && v >= 0 ? v : 8000;
 }
 
 const TOAST_LOG_LABEL: Record<'info' | 'warn' | 'error', string> = { info: 'уведомление', warn: 'предупреждение', error: 'ошибка' };
@@ -8292,51 +5309,6 @@ function requestKind(v: unknown): TaskKind {
   if (isTaskKind(v)) return v;
   if (v === undefined || v === null || v === '') throw new HttpError(400, { error: 'не указан вид задачи (поле kind) — бывает analysis или task' });
   throw new HttpError(400, { error: `вид задачи: «${typeof v === 'string' ? v : JSON.stringify(v)}» — бывает analysis или task` });
-}
-
-/** `session_id` of a hook's input: Claude Code's id of the session ('' — none). */
-function claudeSessionOf(body: unknown): string {
-  const v = body && typeof body === 'object' ? (body as { session_id?: unknown }).session_id : undefined;
-  return typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v) ? v : '';
-}
-
-/**
- * The body of `POST /api/sessions/:id/chat`: `{key: 'esc'}`, or `{text, images, files}` — something to send once
- * control characters are taken out, ≤ CHAT_SEND_MAX, pictures (`decodeImages`) and/or files (`decodeUploadFiles`);
- * with attachments the text may be empty or absent; else 400.
- */
-function chatSendRequest(
-  b: Record<string, unknown>,
-  maxChars: number = CHAT_SEND_MAX,
-): { key: 'esc' } | { text: string; images: Buffer[]; files: DecodedUploadFile[]; pastes: ChatPasteInput[]; pasteMode?: LongPasteMode } {
-  if (b.key !== undefined) {
-    if (b.key !== 'esc') throw new HttpError(400, { error: 'клавиша: бывает только esc' });
-    if (b.text !== undefined || b.images !== undefined || b.files !== undefined || b.pastes !== undefined) {
-      throw new HttpError(400, { error: 'сообщение: либо text и вложения, либо key — не вместе' });
-    }
-    return { key: 'esc' };
-  }
-  let images: Buffer[];
-  let files: DecodedUploadFile[];
-  let pastes: ChatPasteInput[];
-  try {
-    images = decodeImages(b.images);
-    const imagesBytes = images.reduce((n, buf) => n + buf.length, 0);
-    files = decodeUploadFiles(b.files, images.length, imagesBytes);
-    pastes = decodePastes(b.pastes);
-  } catch (e) {
-    throw e instanceof ChatRefusal ? new HttpError(e.status, { error: e.message }) : e;
-  }
-  if (b.paste_mode !== undefined && !isLongPasteMode(b.paste_mode)) {
-    throw new HttpError(400, { error: 'режим длинной вставки: нужен file или inline (поле paste_mode)' });
-  }
-  const pasteMode = b.paste_mode;
-  const hasAttachments = images.length > 0 || files.length > 0 || pastes.length > 0;
-  const text = b.text === undefined && hasAttachments ? '' : b.text;
-  if (typeof text !== 'string') throw new HttpError(400, { error: 'сообщение: не указан текст (поле text)' });
-  if (text.length > maxChars) throw new HttpError(400, { error: `сообщение длиннее ${groupDigits(maxChars)} символов` });
-  if (!pasteText(text).trim() && !hasAttachments) throw new HttpError(400, { error: 'сообщение пустое' });
-  return { text, images, files, pastes, ...(pasteMode ? { pasteMode } : {}) };
 }
 
 /** The record of a `builds_on` entry to drop (`unuse`): one line as the card holds it, else 400. */

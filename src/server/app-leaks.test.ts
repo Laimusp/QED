@@ -2,10 +2,14 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { END_REASON_TASK_CLOSED, type SessionInfo } from '../shared/api.js';
-import { App } from './app.js';
-import type { PtyBackend, PtySpawnOptions } from './pty.js';
+import type { StoredAccount } from '../shared/accounts.js';
+import { App, type PtyMeta } from './app.js';
+import { GEMINI_GROUP } from './helpers/agy.js';
+import type { LimitSleepCoordinator } from './limit-sleep.js';
+import type { AdoptedPty, PtyBackend, PtySpawnOptions } from './pty.js';
+import type { LimitSleepGate } from './sleep.js';
 import { SessionRegistry, TOMBSTONES_MAX } from './state.js';
 
 class FakePty extends EventEmitter implements PtyBackend {
@@ -180,5 +184,275 @@ describe('App PTY release, shutdown timers & bounded collections (T-281)', () =>
     expect(tombstones.size).toBe(TOMBSTONES_MAX);
     expect(tombstones.has('s-0')).toBe(false);
     expect(tombstones.has(`s-${total - 1}`)).toBe(true);
+  });
+
+  it('keeps active sleeping per-account LimitSleepGates holding until accounts.dispose completes, forbids spawning new gates during shutdown, and detaches ChatHub listeners', async () => {
+    const pty = new FakePty();
+    const { app, dir } = makeApp(pty);
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ limit_sleep: true }));
+    const now = new Date().toISOString();
+    const mkAccount = (id: string, label: string, priority: number): StoredAccount => ({
+      id,
+      agent: 'claude',
+      label,
+      storage: 'isolated',
+      auth_method: 'claudeai',
+      auth_kind: 'subscription',
+      priority,
+      auto_eligible: true,
+      created_at: now,
+    });
+    app.accounts.store.upsert(mkAccount('claude-main0001', 'Основной', 1), { activate: true });
+    app.accounts.store.upsert(mkAccount('claude-sec00001', 'Второй', 2));
+    app.accounts.store.upsert(mkAccount('claude-sec00002', 'Третий', 3));
+    // Antigravity account switch: live session still references the previous account_id while a newer account is active.
+    app.accounts.store.upsert({
+      id: 'agy-old00001',
+      agent: 'antigravity',
+      label: 'Старый AGY',
+      storage: 'isolated',
+      auth_method: 'google_browser',
+      auth_kind: 'subscription',
+      priority: 1,
+      auto_eligible: true,
+      created_at: now,
+    });
+    app.accounts.store.upsert(
+      {
+        id: 'agy-new00002',
+        agent: 'antigravity',
+        label: 'Новый AGY',
+        storage: 'isolated',
+        auth_method: 'google_browser',
+        auth_kind: 'subscription',
+        priority: 2,
+        auto_eligible: true,
+        created_at: now,
+      },
+      { activate: true },
+    );
+
+    // Register sessions on secondary Claude accounts and an Antigravity session on the previous account_id.
+    pty.spawn({ id: 'sess-sec-1', file: 'x', args: [], cwd: dir, env: {}, cols: 80, rows: 24 });
+    app.sessions.register(sessionInfo('sess-sec-1', dir, { account_id: 'claude-sec00001' }), dir);
+    pty.spawn({ id: 'sess-sec-2', file: 'x', args: [], cwd: dir, env: {}, cols: 80, rows: 24 });
+    app.sessions.register(sessionInfo('sess-sec-2', dir, { account_id: 'claude-sec00002' }), dir);
+    pty.spawn({ id: 'sess-agy-old', file: 'x', args: [], cwd: dir, env: {}, cols: 80, rows: 24 });
+    app.sessions.register(sessionInfo('sess-agy-old', dir, { agent: 'antigravity', account_id: 'agy-old00001' }), dir);
+
+    const existingGate = app.sleepGateFor('claude', 'claude-sec00001');
+    expect(existingGate).not.toBeNull();
+    // Put the secondary Claude account's gate and the shared Antigravity gate into real active sleep.
+    const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+    expect(app.ingestLiveLimits({ session_id: 'sess-sec-1', windows: [{ kind: 'five_hour', used: 100, resets_at: resetsAt }] })).toBe(true);
+    expect(existingGate!.current()).not.toBeNull();
+    vi.spyOn(app.helpers, 'agyLimitsFor').mockResolvedValue({
+      id: 'antigravity',
+      fetched_at: now,
+      windows: [{ group: GEMINI_GROUP, kind: 'five_hour', used: 100, resets_at: resetsAt }],
+    });
+    const agyGate = app.sleepOf('antigravity');
+    expect(agyGate).not.toBeNull();
+    await agyGate!.tick();
+    expect(agyGate!.current()).not.toBeNull();
+    const stopSpy = vi.spyOn(existingGate!, 'stop');
+
+    const limitSleep = (app as unknown as { limitSleep: LimitSleepCoordinator }).limitSleep;
+    const accountSleeps = (limitSleep as unknown as { accountSleeps: Map<string, LimitSleepGate> }).accountSleeps;
+    expect(accountSleeps.size).toBe(1);
+
+    // Verify ChatInteractionService attached all 5 ChatHub listeners before shutdown.
+    expect(app.chat.listenerCount('asks')).toBeGreaterThanOrEqual(1);
+    expect(app.chat.listenerCount('interrupted')).toBeGreaterThanOrEqual(1);
+    expect(app.chat.listenerCount('progress')).toBeGreaterThanOrEqual(1);
+    expect(app.chat.listenerCount('returned')).toBeGreaterThanOrEqual(1);
+    expect(app.chat.listenerCount('user')).toBeGreaterThanOrEqual(1);
+
+    // Pause `accounts.dispose()` mid-shutdown to simulate a concurrent `/hook/gate` request in the window.
+    let reachedDispose!: () => void;
+    const disposeReached = new Promise<void>((r) => {
+      reachedDispose = r;
+    });
+    let releaseDispose!: () => void;
+    const disposeHold = new Promise<void>((r) => {
+      releaseDispose = r;
+    });
+    const origDispose = app.accounts.dispose.bind(app.accounts);
+    vi.spyOn(app.accounts, 'dispose').mockImplementation(async () => {
+      reachedDispose();
+      await disposeHold;
+      await origDispose();
+    });
+    const limitsFactorySpy = vi.spyOn(app.accounts, 'claudeLimitsFor');
+    const earlyRespond = vi.fn();
+    const midShutdownRespond = vi.fn();
+    const agyEarlyRespond = vi.fn();
+    const agyMidRespond = vi.fn();
+
+    const shutdownPromise = app.shutdown();
+    apps.pop();
+
+    try {
+      // Immediately after shutdown() starts (before any await): limitSleep.stop() has already run;
+      // existing sleeping gates (secondary Claude + shared Antigravity after account switch) still hold calls;
+      // no new secondary gate can be created.
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+      expect(app.sleepHold('sess-sec-1', earlyRespond)).not.toBeNull();
+      expect(earlyRespond).not.toHaveBeenCalled();
+      expect(app.sleepGateFor('antigravity', 'agy-old00001')).toBe(agyGate);
+      expect(limitSleep.agentSleepHold('antigravity', 'sess-agy-old', agyEarlyRespond)).not.toBeNull();
+      expect(agyEarlyRespond).not.toHaveBeenCalled();
+      expect(app.sleepHold('sess-sec-2', () => undefined)).toBeNull();
+      expect(app.sleepGateFor('claude', 'claude-sec00002')).toBeNull();
+      expect(accountSleeps.size).toBe(1);
+
+      await disposeReached;
+      // During `await accounts.dispose()`: existing gates are stopped and still retained with their active sleep;
+      // sleeping sessions keep being held, and no new gate can be created.
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+      expect(accountSleeps.has('claude:claude-sec00001')).toBe(true);
+      expect(existingGate!.current()).not.toBeNull();
+      expect(app.sleepHold('sess-sec-1', midShutdownRespond)).not.toBeNull();
+      expect(midShutdownRespond).not.toHaveBeenCalled();
+      expect(app.sleepGateFor('antigravity', 'agy-old00001')).toBe(agyGate);
+      expect(limitSleep.agentSleepHold('antigravity', 'sess-agy-old', agyMidRespond)).not.toBeNull();
+      expect(agyMidRespond).not.toHaveBeenCalled();
+      expect(app.sleepHold('sess-sec-2', () => undefined)).toBeNull();
+      expect(app.sleepGateFor('claude', 'claude-sec00002')).toBeNull();
+      expect(accountSleeps.size).toBe(1);
+      expect(limitsFactorySpy).not.toHaveBeenCalled();
+    } finally {
+      releaseDispose();
+      pty.triggerExit('sess-sec-1', 0);
+      pty.triggerExit('sess-sec-2', 0);
+      pty.triggerExit('sess-agy-old', 0);
+      await shutdownPromise;
+    }
+
+    // After shutdown completes: held calls were never released, per-account gates cleared,
+    // still refuses creating new ones, and ChatHub listeners are detached.
+    expect(earlyRespond).not.toHaveBeenCalled();
+    expect(midShutdownRespond).not.toHaveBeenCalled();
+    expect(agyEarlyRespond).not.toHaveBeenCalled();
+    expect(agyMidRespond).not.toHaveBeenCalled();
+    expect(accountSleeps.size).toBe(0);
+    expect(app.sleepGateFor('claude', 'claude-sec00002')).toBeNull();
+    expect(app.chat.listenerCount('asks')).toBe(0);
+    expect(app.chat.listenerCount('interrupted')).toBe(0);
+    expect(app.chat.listenerCount('progress')).toBe(0);
+    expect(app.chat.listenerCount('returned')).toBe(0);
+    expect(app.chat.listenerCount('user')).toBe(0);
+  });
+
+  it('stops limitSleep before the first shutdown await so late limits cannot wake a sleeping session during delayed beginShutdown', async () => {
+    const pty = new FakePty();
+    const { app, dir } = makeApp(pty);
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ limit_sleep: true }));
+    pty.spawn({ id: 'sess-begin-shutdown', file: 'x', args: [], cwd: dir, env: {}, cols: 80, rows: 24 });
+    app.sessions.register(sessionInfo('sess-begin-shutdown', dir), dir);
+
+    const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+    app.sleep.start();
+    expect(app.ingestLiveLimits({ session_id: 'sess-begin-shutdown', windows: [{ kind: 'five_hour', used: 100, resets_at: resetsAt }] })).toBe(true);
+    expect(app.sleep.current()).not.toBeNull();
+
+    const respond = vi.fn();
+    expect(app.sleepHold('sess-begin-shutdown', respond)).not.toBeNull();
+    expect(app.sessions.get('sess-begin-shutdown')?.asleep).toBe(app.sleep.current()!.until);
+
+    const stopSpy = vi.spyOn(app.sleep, 'stop');
+    let reachedBegin!: () => void;
+    const beginReached = new Promise<void>((r) => {
+      reachedBegin = r;
+    });
+    let releaseBegin!: () => void;
+    const beginHold = new Promise<void>((r) => {
+      releaseBegin = r;
+    });
+    const origBegin = app.subagents.beginShutdown.bind(app.subagents);
+    vi.spyOn(app.subagents, 'beginShutdown').mockImplementation(async (keep) => {
+      reachedBegin();
+      await beginHold;
+      await origBegin(keep);
+    });
+
+    const shutdownPromise = app.shutdown();
+    apps.pop();
+
+    try {
+      await beginReached;
+      // limitSleep.stop() must already have executed before beginShutdown() awaited.
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+
+      // A late fresh limits push during beginShutdown() must NOT wake the gate or release the held session.
+      const rolledReset = new Date(Date.now() + 5 * 3_600_000).toISOString();
+      app.limits.ingestLive([{ kind: 'five_hour', used: 5, resets_at: rolledReset }]);
+      expect(app.sleep.current()).not.toBeNull();
+      expect(respond).not.toHaveBeenCalled();
+      expect(app.sessions.get('sess-begin-shutdown')?.asleep).toBe(app.sleep.current()!.until);
+    } finally {
+      releaseBegin();
+      pty.triggerExit('sess-begin-shutdown', 0);
+      await shutdownPromise;
+    }
+
+    expect(respond).not.toHaveBeenCalled();
+  });
+
+  it('omits asleep from saved PTY metadata on shutdown({keep:true}) and strips stale asleep during adoptPtys', async () => {
+    class KeepFakePty extends FakePty {
+      readonly keepsSessions = true;
+      readonly metas = new Map<string, unknown>();
+      private adoptedList: AdoptedPty[] = [];
+      constructor(adoptedList: AdoptedPty[] = []) {
+        super();
+        this.adoptedList = adoptedList;
+      }
+      setMeta(id: string, meta: unknown): void {
+        this.metas.set(id, meta);
+      }
+      adopted(): AdoptedPty[] {
+        return this.adoptedList;
+      }
+      async detach(): Promise<void> {}
+    }
+
+    // 1) shutdown({ keep: true }) must not persist ephemeral `asleep` into PTY metadata.
+    const keepPty = new KeepFakePty();
+    const { app, dir } = makeApp(keepPty);
+    keepPty.spawn({ id: 'sess-keep-asleep', file: 'x', args: [], cwd: dir, env: {}, cols: 80, rows: 24 });
+    const staleUntil = new Date(Date.now() + 3_600_000).toISOString();
+    app.sessions.register(sessionInfo('sess-keep-asleep', dir, { asleep: staleUntil }), dir);
+    expect(app.ptyMeta('sess-keep-asleep').info?.asleep).toBeUndefined();
+
+    await app.shutdown({ keep: true });
+    apps.pop();
+
+    const saved = keepPty.metas.get('sess-keep-asleep') as PtyMeta | undefined;
+    expect(saved?.info?.session_id).toBe('sess-keep-asleep');
+    expect(saved?.info?.asleep).toBeUndefined();
+
+    // 2) adoptPtys() must also strip stale `asleep` from older server snapshots that persisted it.
+    const legacyPty = new KeepFakePty([
+      {
+        id: 'sess-legacy-asleep',
+        pid: 4321,
+        live: true,
+        killed: false,
+        cols: 80,
+        rows: 24,
+        meta: {
+          v: 1,
+          root: dir,
+          info: sessionInfo('sess-legacy-asleep', dir, { asleep: staleUntil }),
+        },
+      },
+    ]);
+    legacyPty.spawn({ id: 'sess-legacy-asleep', file: 'x', args: [], cwd: dir, env: {}, cols: 80, rows: 24 });
+    const { app: app2 } = makeApp(legacyPty);
+    expect(app2.adoptPtys()).toBe(1);
+    expect(app2.sessions.get('sess-legacy-asleep')?.asleep).toBeUndefined();
+    await app2.shutdown({ keep: true });
+    apps.pop();
   });
 });

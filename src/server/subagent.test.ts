@@ -1742,7 +1742,7 @@ describe('live inter-environment subagents (T-274, T-275)', () => {
       }).catch(() => null);
       await vi.waitFor(() => expect(srv.app.chat.liveAgentOf(parentId, cid)?.state).toBe('needs_input'));
       // Simulate Esc interrupting while permission is held, then Claude Code cancelling the hook HTTP request
-      (srv.app as unknown as { onChatInterrupted(id: string, at: string): void }).onChatInterrupted(cid, new Date().toISOString());
+      srv.app.chat.emit('interrupted', cid, new Date().toISOString());
       ac3.abort();
       await heldPerm3;
       await vi.waitFor(() => expect(srv.app.subagents.status(cid).status).toBe('interrupted'));

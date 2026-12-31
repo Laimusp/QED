@@ -2,10 +2,11 @@
  * The sleep at the limit (T-101): when the agents fall asleep and wake, what holds them, the reads it asks for. The gate
  * runs on a fake LimitsService and its own clock; the hook route and «Разбудить сейчас» run on a real server.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { StoredAccount } from '../shared/accounts.js';
 import { CHAT_SESSION_HEADER, LIMITS_REFRESH_MIN_MS, LIMITS_TTL_MS, ROUTES, type AgentKind, type AppState, type LimitSleep, type LimitsResponse, type LimitWindow, type SessionInfo } from '../shared/api.js';
 import { LimitsService } from './limits.js';
 import { startServer, type RunningServer } from './serve.js';
@@ -556,6 +557,341 @@ describe('T-273: adaptive sleep threshold, live freshness, emergency sleep, and 
     } finally {
       await server.close();
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('HTTP end-to-end: aborting /hook/gate for a secondary Claude account drops the hold from the secondary gate and clears asleep', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-sleep-sec-cancel-'));
+    const settingsFile = path.join(tmp, 'settings.json');
+    fs.writeFileSync(settingsFile, JSON.stringify({ limit_sleep: true }));
+    const futureReset = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const limits = new LimitsService({
+      readLogin: () => ({ token: 'sk-ant-oat01-test', expiresAt: null, scopes: ['user:inference', 'user:profile'] }),
+      fetch: async () => Response.json({ five_hour: { utilization: 10, resets_at: futureReset }, seven_day: { utilization: 10, resets_at: null } }),
+    });
+    const server = await startServer({ root: null, port: 0, staticDir: null, recentFile: path.join(tmp, 'recent.json'), settingsFile, log: () => {}, limits, watch: false, limitSleep: true });
+    try {
+      const now = new Date().toISOString();
+      const mkAccount = (id: string, label: string, priority: number): StoredAccount => ({
+        id,
+        agent: 'claude',
+        label,
+        storage: 'isolated',
+        auth_method: 'claudeai',
+        auth_kind: 'subscription',
+        priority,
+        auto_eligible: true,
+        created_at: now,
+      });
+      server.app.accounts.store.upsert(mkAccount('claude-main0001', 'Основной', 1), { activate: true });
+      server.app.accounts.store.upsert(mkAccount('claude-sec00001', 'Второй', 2));
+
+      const secSession = 'aaaaaaaa-1111-4000-8000-000000000002';
+      server.app.sessions.register(
+        {
+          session_id: secSession,
+          task: null,
+          cwd: tmp,
+          state: 'running',
+          started: now,
+          updated: now,
+          cols: 80,
+          rows: 24,
+          worktree: false,
+          account_id: 'claude-sec00001',
+        },
+        tmp,
+      );
+
+      const secGate = server.app.sleepGateFor('claude', 'claude-sec00001');
+      expect(secGate).not.toBeNull();
+      expect(
+        server.app.ingestLiveLimits({
+          session_id: secSession,
+          windows: [{ kind: 'five_hour', used: 100, resets_at: futureReset }],
+        }),
+      ).toBe(true);
+      expect(secGate!.current()).not.toBeNull();
+      expect(server.app.sleep.current()).toBeNull();
+
+      const ac = new AbortController();
+      const res = await fetch(`${server.url}${ROUTES.hookGate}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [CHAT_SESSION_HEADER]: secSession },
+        body: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash' }),
+        signal: ac.signal,
+      });
+      expect(res.status).toBe(200);
+      const bodyPromise = res.text().catch(() => null);
+
+      const holds = (secGate as unknown as { holds: Set<unknown> }).holds;
+      expect(holds.size).toBe(1);
+      expect(server.app.sessions.get(secSession)?.asleep).toBe(secGate!.current()!.until);
+
+      // Aborting the hook request must drop the hold from the secondary gate (not app.sleep) and clear `asleep`.
+      ac.abort();
+      await bodyPromise;
+
+      await vi.waitFor(() => {
+        expect(holds.size).toBe(0);
+        expect(server.app.sessions.get(secSession)?.asleep).toBeUndefined();
+      });
+    } finally {
+      await server.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('HTTP end-to-end: switching active account between two held /hook/gate calls preserves asleep until every holding gate drops', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-sleep-acc-switch-'));
+    const settingsFile = path.join(tmp, 'settings.json');
+    fs.writeFileSync(settingsFile, JSON.stringify({ limit_sleep: true }));
+    const secReset = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const mainReset = new Date(Date.now() + 3 * 3600_000).toISOString();
+    const limits = new LimitsService({
+      readLogin: () => ({ token: 'sk-ant-oat01-test', expiresAt: null, scopes: ['user:inference', 'user:profile'] }),
+      fetch: async () => Response.json({ five_hour: { utilization: 99.5, resets_at: mainReset }, seven_day: { utilization: 10, resets_at: null } }),
+    });
+    const server = await startServer({ root: null, port: 0, staticDir: null, recentFile: path.join(tmp, 'recent.json'), settingsFile, log: () => {}, limits, watch: false, limitSleep: true });
+    try {
+      await vi.waitFor(() => expect(server.app.sleep.current()).not.toBeNull());
+      const mainUntil = server.app.sleep.current()!.until;
+
+      const now = new Date().toISOString();
+      const mkAccount = (id: string, label: string, priority: number): StoredAccount => ({
+        id,
+        agent: 'claude',
+        label,
+        storage: 'isolated',
+        auth_method: 'claudeai',
+        auth_kind: 'subscription',
+        priority,
+        auto_eligible: true,
+        created_at: now,
+      });
+      server.app.accounts.store.upsert(mkAccount('claude-main0001', 'Основной', 1), { activate: true });
+      server.app.accounts.store.upsert(mkAccount('claude-sec00001', 'Второй', 2));
+
+      const sess = 'bbbbbbbb-2222-4000-8000-000000000002';
+      server.app.sessions.register(
+        {
+          session_id: sess,
+          task: null,
+          cwd: tmp,
+          state: 'running',
+          started: now,
+          updated: now,
+          cols: 80,
+          rows: 24,
+          worktree: false,
+          account_id: 'claude-sec00001',
+        },
+        tmp,
+      );
+
+      const secGate = server.app.sleepGateFor('claude', 'claude-sec00001');
+      expect(secGate).not.toBeNull();
+      expect(
+        server.app.ingestLiveLimits({
+          session_id: sess,
+          windows: [{ kind: 'five_hour', used: 100, resets_at: secReset }],
+        }),
+      ).toBe(true);
+      const secUntil = secGate!.current()!.until;
+
+      const secHolds = (secGate as unknown as { holds: Set<unknown> }).holds;
+      const mainHolds = (server.app.sleep as unknown as { holds: Set<unknown> }).holds;
+
+      const controllers: AbortController[] = [];
+      const openGate = async (ac: AbortController) => {
+        controllers.push(ac);
+        const res = await fetch(`${server.url}${ROUTES.hookGate}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', [CHAT_SESSION_HEADER]: sess },
+          body: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash' }),
+          signal: ac.signal,
+        });
+        expect(res.status).toBe(200);
+        return res.text().catch(() => null);
+      };
+
+      try {
+        // 1) Hold #1 lands on secondary gate while claude-main0001 is active.
+        const ac1 = new AbortController();
+        const body1 = openGate(ac1);
+        await vi.waitFor(() => expect(secHolds.size).toBe(1));
+        expect(mainHolds.size).toBe(0);
+        expect(server.app.sessions.get(sess)?.asleep).toBe(secUntil);
+
+        // 2) Switch active account to claude-sec00001: hold #2 lands on primary gate.
+        server.app.accounts.store.setActive('claude', 'claude-sec00001');
+        const ac2 = new AbortController();
+        const body2 = openGate(ac2);
+        await vi.waitFor(() => expect(mainHolds.size).toBe(1));
+        expect(secHolds.size).toBe(1);
+        expect(server.app.sessions.get(sess)?.asleep).toBe(mainUntil);
+
+        // 3) Cancel hold #1 (secondary gate): asleep MUST stay set because primary gate still holds the session.
+        ac1.abort();
+        await body1;
+        await vi.waitFor(() => expect(secHolds.size).toBe(0));
+        expect(mainHolds.size).toBe(1);
+        expect(server.app.sessions.get(sess)?.asleep).toBe(mainUntil);
+
+        // 4) Switch active account back and open hold #3 on secondary gate, then cancel primary hold #2 first:
+        //    asleep MUST stay set with secondary gate's until until hold #3 is also cancelled.
+        server.app.accounts.store.setActive('claude', 'claude-main0001');
+        const ac3 = new AbortController();
+        const body3 = openGate(ac3);
+        await vi.waitFor(() => expect(secHolds.size).toBe(1));
+        expect(mainHolds.size).toBe(1);
+
+        ac2.abort();
+        await body2;
+        await vi.waitFor(() => expect(mainHolds.size).toBe(0));
+        expect(secHolds.size).toBe(1);
+        expect(server.app.sessions.get(sess)?.asleep).toBe(secUntil);
+
+        // 5) Cancel the last remaining hold #3: asleep finally clears.
+        ac3.abort();
+        await body3;
+        await vi.waitFor(() => {
+          expect(secHolds.size).toBe(0);
+          expect(mainHolds.size).toBe(0);
+          expect(server.app.sessions.get(sess)?.asleep).toBeUndefined();
+        });
+      } finally {
+        for (const ac of controllers) ac.abort();
+      }
+    } finally {
+      await server.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('stop() while tick() awaits limits.get(true) suppresses late wake() and preserves held calls', async () => {
+    let now = T0;
+    const readers = new Set<(r: LimitsResponse) => void>();
+    let resolvePending: ((r: LimitsResponse) => void) | null = null;
+    let getReached!: () => void;
+    const pendingReached = new Promise<void>((r) => {
+      getReached = r;
+    });
+    let callCount = 0;
+    const limits = {
+      get: (_refresh = false): Promise<LimitsResponse> => {
+        callCount++;
+        if (callCount === 1) {
+          return Promise.resolve(answer([win('five_hour', 100, RESET_5H)], now));
+        }
+        getReached();
+        return new Promise<LimitsResponse>((resolve) => {
+          resolvePending = resolve;
+        });
+      },
+      onRead: (fn: (r: LimitsResponse) => void) => {
+        readers.add(fn);
+        return () => readers.delete(fn);
+      },
+    };
+    const changes: Array<{ sleep: LimitSleep | null; prev: LimitSleep | null; why?: WakeReason }> = [];
+    const held: Array<[string, string | null]> = [];
+    const gate = new LimitSleepGate({
+      limits,
+      enabled: () => true,
+      changed: (sleep, prev, why) => changes.push({ sleep, prev, why }),
+      held: (id, until) => held.push([id, until]),
+      log: () => undefined,
+      now: () => now,
+    });
+
+    try {
+      // Start watching so onRead is subscribed, enter active sleep via initial read, and hold a session call.
+      gate.start();
+      await vi.waitFor(() => expect(gate.current()).not.toBeNull());
+      expect(readers.size).toBe(1);
+      const respond = vi.fn();
+      expect(gate.hold('s-stop-race', respond)).not.toBeNull();
+
+      // Advance past reset + grace so next tick() awaits limits.get(true) to confirm wake.
+      now = Date.parse(RESET_5H) + SLEEP_WAKE_GRACE_MS + 1_000;
+      const tickPromise = gate.tick();
+      await pendingReached;
+
+      // Call stop() while limits.get(true) is still in flight, then resolve it with low fresh limits.
+      gate.stop();
+      expect(readers.size).toBe(0);
+      const freshAfterReset = answer([win('five_hour', 5, new Date(now + 5 * 3600_000).toISOString())], now);
+      for (const fn of readers) fn(freshAfterReset);
+      resolvePending!(freshAfterReset);
+      await tickPromise;
+
+      // Late resolution after stop() must NOT wake the gate or release held calls.
+      expect(gate.current()).not.toBeNull();
+      expect(respond).not.toHaveBeenCalled();
+      expect(changes).toHaveLength(1);
+      expect(held).toEqual([['s-stop-race', RESET_5H]]);
+    } finally {
+      gate.stop();
+    }
+  });
+
+  it('stop() followed by start() while an earlier limits.get() is still pending starts the new generation cleanly and schedules its next timer', async () => {
+    const now = T0;
+    const resolvers: Array<(r: LimitsResponse) => void> = [];
+    let onCall: (() => void) | null = null;
+    const waitCalls = (n: number) =>
+      new Promise<void>((resolve) => {
+        if (resolvers.length >= n) return resolve();
+        onCall = () => {
+          if (resolvers.length >= n) {
+            onCall = null;
+            resolve();
+          }
+        };
+      });
+    const limits = {
+      get: (_refresh = false): Promise<LimitsResponse> =>
+        new Promise<LimitsResponse>((resolve) => {
+          resolvers.push(resolve);
+          onCall?.();
+        }),
+      onRead: () => () => undefined,
+    };
+    const gate = new LimitSleepGate({
+      limits,
+      enabled: () => true,
+      changed: () => undefined,
+      held: () => undefined,
+      log: () => undefined,
+      now: () => now,
+    });
+
+    try {
+      // Generation 1 starts and awaits limits.get().
+      gate.start();
+      await waitCalls(1);
+
+      // Stop and restart while generation 1's limits.get() is still in flight.
+      gate.stop();
+      gate.start();
+
+      // Generation 2 MUST run its own limits.get() rather than being blocked by generation 1's in-flight tick.
+      await waitCalls(2);
+
+      // Resolving generation 1 late must neither apply stale numbers nor clear generation 2's tick state.
+      resolvers[0](answer([win('five_hour', 100, RESET_5H)], now));
+      await new Promise((r) => setTimeout(r, 10));
+      expect(gate.current()).toBeNull();
+
+      // Resolving generation 2 applies the new numbers and schedules the next timer.
+      resolvers[1](answer([win('five_hour', 100, RESET_5H)], now));
+      await vi.waitFor(() => {
+        expect(gate.current()).not.toBeNull();
+        expect((gate as unknown as { timer: ReturnType<typeof setTimeout> | null }).timer).not.toBeNull();
+      });
+    } finally {
+      gate.stop();
     }
   });
 });

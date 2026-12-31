@@ -1573,7 +1573,8 @@ function holdGate(app: App, req: http.IncomingMessage, res: http.ServerResponse)
     if (keepalive) clearInterval(keepalive);
     if (done) return;
     done = true;
-    app.sleep.drop(hold);
+    if (hold.drop) hold.drop();
+    else app.sleep.drop(hold);
   });
 }
 
