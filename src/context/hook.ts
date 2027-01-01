@@ -649,29 +649,24 @@ export function storageRule(storage?: StorageContext): string {
 }
 
 /**
- * The rule of a task started at once on the person's word in a chat (T-207, `qed open --now`, the note `startedNow`):
- * the chat that made it gave the description, the criteria and the links, so its start asks nothing — no description,
- * no open dependency, no subagents (working alone needs no question) — the summary and the work go at once. A task
- * begun on another task's branch (`qed open --base`, `startBases`): how to take that task's newer work, and that its
- * closing waits for it. A deferred task the board's server started at its time (T-202, `qed start --timer`, the note
- * `startedByTimer`): nobody sits at its session — it asks nothing at all, works by the card and waits for the person
- * with its result. It rides with the card, so it comes back after `/clear`; '' — none. No «готово»/«сделано».
+ * The rule of an autostarted task — started at once on the person's word in a chat (T-207, `qed open --now`, the note
+ * `startedNow`) or by the board's server at its scheduled time (T-202, `qed start --timer`, `startedByTimer`).
+ * Since T-436 both follow the exact same rules as an ordinary task (description, dependencies, neighbor overlaps,
+ * questions during work, active agent roles from settings, closing), except default subagent behavior: do not launch or
+ * ask about ordinary subagents on your own initiative, unless the task, criteria or user's words directly order using
+ * subagents. A task begun on another task's branch (`qed open --base`, `startBases`) also gets its branch note. It
+ * rides with the card, so it comes back after `/clear`; '' — none. No «готово»/«сделано»/«заверш».
  */
 export function startNowRule(t: Task, titleOf: TitleOf = noTitles): string {
   const parts: string[] = [];
-  if (startedByTimer(t))
+  const auto: string[] = [];
+  if (startedByTimer(t)) auto.push('Отложенная задача запущена доской по времени (заметка «отложенная задача запущена по времени…»)');
+  if (startedNow(t)) auto.push('Задачу начали сразу по слову пользователя (заметка «сразу в работу…»)');
+  if (auto.length)
     parts.push(
-      'Отложенная задача: её запустила доска по времени (заметка «отложенная задача запущена по времени…»), пользователя рядом нет. ' +
-        'Ничего не спрашивай — ни на старте, ни по ходу: описание и критерии в карточке, незакрытые задачи, от которых она зависит, её не держат, обычных субагентов не зови — работай сам (активные роли агентов с автовызовом можно звать без вопроса). ' +
-        'Выбор, о котором спросил бы, сделай сам и назови в итоге. Короткий старт (в стиле «СДВГ» — 1 строка без 6-строчной анкеты) и сразу работа; в конце — итог: что проверил, что нашёл, что изменил — и строка закрытия: она позовёт пользователя, жди его. ' +
-        'Сообщение на телефон (`qed notify`, навык qed-notify) — если о нём просит текст задачи. Упёрся в то, что без пользователя не решить, — итог того, что успел, и «Тебе: …» с тем, что нужно.',
-    );
-  if (startedNow(t))
-    parts.push(
-      'Задачу начали сразу по слову пользователя (заметка «сразу в работу…»): на старте ничего не спрашивай — описание и критерии в карточке, ' +
-        'незакрытые задачи, от которых она зависит, её не держат, обычных субагентов не зови — работай сам; ' +
-        'исключение — активные роли агентов из настроек (автовызов — зови сразу без вопроса, по согласию — спроси одной строкой «Тебе: …» до их части работы); ' +
-        'короткий старт (в стиле «СДВГ» — 1 строка без 6-строчной анкеты) и сразу работа.',
+      `${auto.join('; ')}. ` +
+        'Правила поведения те же, что у обычной задачи (описание, зависимости, пересечения с соседями, вопросы по ходу, активные роли агентов из настроек и итог — один в один), кроме субагентов по умолчанию: ' +
+        'обычных субагентов по своей инициативе не запускай и не спрашивай о них — работай сам, но если в самой задаче, критериях или словах пользователя есть прямой приказ использовать субагентов — обязательно используй их (без вопроса, одной строкой скажи, что запускаешь).',
     );
   const bases = startBases(t);
   if (bases.length)
@@ -1222,12 +1217,15 @@ export function linksFailedNotice(t: Task): string {
 
 /**
  * The tasks `t` depends on that are not closed — what `qed start` would have stopped at (an analysis never holds; a
- * closed one with its branch not merged does), with their state; a card that is not there — «(не найдена)».
+ * base task from `qed start --base` is open by design and never holds; a closed one with its branch not merged does),
+ * with their state; a card that is not there — «(не найдена)».
  */
 export function openDependencyRefs(t: Task, live: readonly Task[]): string[] {
   const byId = new Map(live.map((x) => [x.id, x]));
+  const bases = new Set(startBases(t));
   const out: string[] = [];
   for (const id of t.depends_on) {
+    if (bases.has(id)) continue;
     const d = byId.get(id);
     if (!d) out.push(`${id} (не найдена)`);
     else if (taskKind(d) === 'analysis') continue;
@@ -1275,13 +1273,7 @@ export function linksFoundNotice(root: string, t: Task, out: HookResult, told: r
     ...(kind === 'analysis' ? [analysisRule(t.id)] : []),
     ...(lines.length ? ['Связи:', ...lines] : ['Связи: нет']),
     ...(open.length
-      ? [
-          startedByTimer(t)
-            ? `Не закрыты задачи, от которых она зависит: ${open.join(', ')} — отложенную задачу доска запустила по времени без них: не спрашивай.`
-            : startedNow(t)
-            ? `Не закрыты задачи, от которых она зависит: ${open.join(', ')} — задачу начали без них по слову пользователя: не спрашивай.`
-            : `Не закрыты задачи, от которых она зависит: ${open.join(', ')} — спроси пользователя, начинать ли без них; согласие — заметкой в карточку (qed note).`,
-        ]
+      ? [`Не закрыты задачи, от которых она зависит: ${open.join(', ')} — спроси пользователя, начинать ли без них; согласие — заметкой в карточку (qed note).`]
       : []),
   ].join('\n');
   let forms: Array<[string, string, string]> = [['', '', '']];

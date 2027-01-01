@@ -101,7 +101,7 @@ describe('a deferred task starts by itself: the server and the real CLI (T-202)'
       expect(card.sessions).toEqual([s!.session_id]);
       expect(fs.readFileSync(taskPath(wt, due.id), 'utf8')).not.toContain('start_at');
       expect(startedByTimer(card)).toBe(true);
-      expect(card.body).toMatch(/— отложенная задача запущена по времени 01\.01\.2026 в 07:00 UTC \(с опозданием на \d+ д(?: \d+ ч)?\): на старте без вопросов\n/);
+      expect(card.body).toMatch(/— отложенная задача запущена по времени 01\.01\.2026 в 07:00 UTC \(с опозданием на \d+ д(?: \d+ ч)?\)\n/);
       // the board shows that copy, so the next pass finds nothing due and starts nothing
       expect(loadTask(root, due.id)).toMatchObject({ status: 'doing' });
       expect(loadTask(root, due.id)?.start_at).toBeUndefined();

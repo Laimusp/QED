@@ -24,7 +24,7 @@ describe('the mark of a deferred task (T-202)', () => {
     expect(laterText(DUE, DUE - 60_000)).toBe('сегодня в 10:00');
     expect(laterText(DUE, DUE)).toBe('запускается');
     expect(laterText(DUE, DUE + 3_600_000)).toBe('запускается');
-    expect(laterHint(DUE)).toBe('Отложенная задача: доска сама запустит её 10.11.2026 в 10:00 Asia/Riyadh, пока QED включён; агент ничего не спросит');
+    expect(laterHint(DUE)).toBe('Отложенная задача: доска сама запустит её 10.11.2026 в 10:00 Asia/Riyadh, пока QED включён');
     expect(clock(AT, NOW)).toBe('10.11 10:00');
     setState({ settings: { settings: { time_zone: null }, system_time_zone: 'America/Los_Angeles' } as SettingsResponse });
     expect(laterText(DUE, NOW)).toBe('сегодня в 23:00');

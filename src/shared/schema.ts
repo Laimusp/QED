@@ -1534,9 +1534,9 @@ export function appendNote(body: string, line: string): string {
 }
 
 /**
- * The words of the note `qed start --now` writes (T-207): the person said in a chat to make the task and start it at
- * once («создай задачу и сразу запусти») — its session asks nothing at the start, and the tasks it depends on that are
- * not closed do not hold it. Read back by `startedNow` (the session's hooks), so the words stay as they are.
+ * The words of the note `qed start --now` writes (T-207, T-436): the person said in a chat to make the task and start
+ * it at once («создай задачу и сразу запусти»). Read back by `startedNow` (the session's hooks), so the words stay as
+ * they are.
  */
 export const START_NOW_NOTE = 'сразу в работу по слову пользователя';
 
@@ -1548,9 +1548,8 @@ export const START_NOW_NOTE = 'сразу в работу по слову пол
 export const START_BASE_RE = /начата с правок (T-\d{3,})\b/gu;
 
 /**
- * The words of the note `qed start --timer` writes (T-202): the board's server started a deferred task at its time —
- * nobody sits at the session, so it asks nothing, works by the card and waits for the person with its result. Read
- * back by `startedByTimer` (the session's hooks), so the words stay as they are.
+ * The words of the note `qed start --timer` writes (T-202, T-436): the board's server started a deferred task at its
+ * time. Read back by `startedByTimer` (the session's hooks), so the words stay as they are.
  */
 export const START_TIMER_NOTE = 'отложенная задача запущена по времени';
 

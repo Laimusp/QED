@@ -1183,6 +1183,30 @@ describe('skill files', () => {
     expect(claimsDone(summaryLine)).toBe(false);
   });
 
+  it('T-436: qed-task and qed-later align autostart rules with ordinary tasks and allow explicitly ordered subagents', () => {
+    const taskSkill = fs.readFileSync(path.join(SKILLS_SRC, 'qed-task', 'SKILL.md'), 'utf8');
+    const taskCreate = fs.readFileSync(path.join(SKILLS_SRC, 'qed-task', 'create.md'), 'utf8');
+    const laterSkill = fs.readFileSync(path.join(SKILLS_SRC, 'qed-later', 'SKILL.md'), 'utf8');
+    for (const [name, text] of [
+      ['qed-task/SKILL.md', taskSkill],
+      ['qed-task/create.md', taskCreate],
+      ['qed-later/SKILL.md', laterSkill],
+    ] as const) {
+      expect(text, name).not.toContain('обычных субагентов не зови');
+      expect(text, name).not.toContain('субагентов не звать');
+      expect(text, name).not.toContain('обычных субагентов не звать');
+      expect(text, name).not.toContain('пересечение с соседом — сузить свой кусок');
+      expect(text, name).not.toContain('Ничего не спрашивать — ни на старте, ни по ходу');
+    }
+    expect(taskSkill).not.toContain('(если не `--now`)');
+    expect(taskSkill).toContain('прямой приказ использовать субагентов — обязательно использовать их');
+    expect(taskCreate).toContain('прямой приказ использовать субагентов — обязательно использовать их');
+    expect(laterSkill).toContain('при прямом приказе в задаче — обязательно использовать их');
+    const deferredSection = /\n## Отложенная задача: запущена по времени\n([\s\S]*?)\n## /.exec(taskCreate);
+    expect(deferredSection).not.toBeNull();
+    expect(claimsDone(deferredSection![1])).toBe(false);
+  });
+
   it('T-296 / T-299: qed-visual skill and its 4 HTML templates install, update, uninstall cleanly, fit Antigravity 24 KB limit, and are cross-device + CSP-safe', () => {
     const skillFile = path.join(SKILLS_SRC, 'qed-visual', 'SKILL.md');
     const text = fs.readFileSync(skillFile, 'utf8');

@@ -96,8 +96,10 @@ describe('start / pause / drop / accept', () => {
     expect(r.task.status).toBe('doing');
     expect(r.forced.map((d) => d.id)).toEqual(['T-001']);
     const body = readTask(root, 'T-002').body;
-    expect(body).toMatch(/## Заметки\n\d\d\.\d\d\.\d{4} \d\d:\d\d — сразу в работу по слову пользователя: на старте без вопросов; начата, хотя не закрыта: T-001 «База»\n$/);
+    expect(body).toMatch(/## Заметки\n\d\d\.\d\d\.\d{4} \d\d:\d\d — сразу в работу по слову пользователя; начата, хотя не закрыта: T-001 «База»\n$/);
     expect(startedNow(readTask(root, 'T-002'))).toBe(true);
+    // backward compatibility: older cards with «: на старте без вопросов» still match `startedNow`
+    expect(startedNow({ body: '## Заметки\n07.11.2026 16:10 — сразу в работу по слову пользователя: на старте без вопросов\n' })).toBe(true);
     expect(startBases(readTask(root, 'T-002'))).toEqual([]);
     // already in work: a repeated start writes nothing more
     start(root, 'T-002', { now: true });
@@ -107,7 +109,7 @@ describe('start / pause / drop / accept', () => {
     addTask(root, 'Надстройка');
     const b = start(root, 'T-003', { now: true, base: 'T-001' });
     expect(b.task.depends_on).toEqual(['T-001']);
-    expect(b.task.body).toMatch(/— сразу в работу по слову пользователя: на старте без вопросов; начата с правок T-001 «База»\n$/);
+    expect(b.task.body).toMatch(/— сразу в работу по слову пользователя; начата с правок T-001 «База»\n$/);
     expect(startBases(readTask(root, 'T-003'))).toEqual(['T-001']);
     // --base alone: the fact without «сразу в работу»
     addTask(root, 'Отдельно');

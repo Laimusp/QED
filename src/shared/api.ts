@@ -873,8 +873,9 @@ export interface CreateSessionRequest {
    */
   loose?: boolean;
   /**
-   * true (T-207, `qed open --now`): the person said in a chat to start the task at once — `qed start --now`: no refusal
-   * for the tasks it depends on that are not closed, and the card's note tells its session to ask nothing at the start
+   * true (T-207, T-436, `qed open --now`): the person said in a chat to start the task at once — `qed start --now`: no
+   * refusal for the tasks it depends on that are not closed; the card's note marks autostart (same rules as an
+   * ordinary task, except no ordinary subagents by default unless directly ordered)
    */
   now?: boolean;
   /**
@@ -892,9 +893,9 @@ export interface CreateSessionRequest {
    */
   background?: boolean;
   /**
-   * true (T-202): the server's own start of a deferred task at its time (`DeferredStarts`) — `qed start --timer`: as
-   * `now`, the card's `start_at` goes and its note tells the session nobody is there to answer. A task that does not
-   * wait for its time any more (started, its time taken away meanwhile) → 409, no session
+   * true (T-202, T-436): the server's own start of a deferred task at its time (`DeferredStarts`) — `qed start --timer`:
+   * as `now`, the card's `start_at` goes and its note marks autostart by time (same rules as an ordinary task, except
+   * no ordinary subagents by default unless directly ordered). A task that does not wait for its time any more → 409
    */
   timer?: boolean;
 }

@@ -183,15 +183,15 @@ export async function linkOnBoard(port: number, root: string, id: string, timeou
 }
 
 /**
- * What a deferred task says of itself (T-202) — after `qed new --at` and `qed defer`: when it starts and that nobody
- * will be there to answer its session, so the card has to hold all it needs. [] — an ordinary task.
+ * What a deferred task says of itself (T-202, T-436) — after `qed new --at` and `qed defer`: when it starts and a
+ * reminder to put what it needs in the card. [] — an ordinary task.
  */
 export function deferredLines(t: Pick<Task, 'start_at'>): string[] {
   const at = startAtMs(t.start_at);
   if (at === null) return [];
   return [
     `${TASK_FIELD_LABEL.start_at}: ${startAtFull(at)} — доска запустит её сама, пока QED включён`,
-    'её сессия ничего не спросит: всё нужное для работы — в тексте задачи и критериях',
+    'всё нужное для работы — в тексте задачи и критериях',
   ];
 }
 

@@ -125,10 +125,10 @@ describe('T-107: links that come after the session start', () => {
     }
   });
 
-  it('T-207: a task started at once on the word in a chat — the start says ask nothing, the open dependency found later holds nothing', async () => {
+  it('T-207 / T-436: a task started with --now follows ordinary task rules (except default subagents) and asks about open dependencies found later', async () => {
     const root = fixtureRepo();
     const t = newCard(root);
-    writeTask(root, { ...t, body: appendNote(t.body, `07.11.2026 16:10 — ${START_NOW_NOTE}: на старте без вопросов; начата с правок T-002 «Кэш ответов API» — закрыть после неё`) });
+    writeTask(root, { ...t, body: appendNote(t.body, `07.11.2026 16:10 — ${START_NOW_NOTE}; начата с правок T-001 «Хранилище задач и решений в репо» — закрыть после неё`) });
     let release: (() => void) | null = null;
     const b = await board((u) =>
       u.searchParams.get('wait') === '0'
@@ -143,25 +143,28 @@ describe('T-107: links that come after the session start', () => {
     try {
       const e = { QED_TASK: 'T-003', QED_PORT: String(b.port) };
       const ctx = context((await start(root, e)).stdout);
-      expect(ctx).toContain('Задачу начали сразу по слову пользователя (заметка «сразу в работу…»): на старте ничего не спрашивай');
-      expect(ctx).toContain('короткий старт (в стиле «СДВГ» — 1 строка без 6-строчной анкеты) и сразу работа.');
-      expect(ctx).toContain('Рабочая копия начата с правок T-002 «Кэш ответов API»: их новые правки — `git merge qed/<номер>` в этой ветке');
+      expect(ctx).toContain('Задачу начали сразу по слову пользователя (заметка «сразу в работу…»)');
+      expect(ctx).toContain('Правила поведения те же, что у обычной задачи');
+      expect(ctx).toContain('обычных субагентов по своей инициативе не запускай и не спрашивай о них — работай сам');
+      expect(ctx).toContain('если в самой задаче, критериях или словах пользователя есть прямой приказ использовать субагентов — обязательно используй их');
+      expect(ctx).not.toContain('на старте ничего не спрашивай');
+      expect(ctx).not.toContain('обычных субагентов не зови');
+      expect(ctx).toContain('Рабочая копия начата с правок T-001 «Хранилище задач и решений в репо»: их новые правки — `git merge qed/<номер>` в этой ветке');
       const held = prompt(root, e, '/qed-task T-003');
       await until(() => release !== null);
       release!();
       const told = context((await held).stdout);
-      expect(told).toContain('Не закрыты задачи, от которых она зависит: T-002 «Кэш ответов API» (в работе) — задачу начали без них по слову пользователя: не спрашивай.');
-      expect(told).not.toContain('спроси пользователя');
-      expect(told).not.toMatch(/готово|сделано|заверш/i);
+      expect(told).toContain('Не закрыты задачи, от которых она зависит: T-002 «Кэш ответов API» (в работе) — спроси пользователя, начинать ли без них; согласие — заметкой в карточку (qed note).');
+      expect(`${ctx}\n${told}`).not.toMatch(/готово|сделано|заверш/i);
     } finally {
       await b.close();
     }
   });
 
-  it('T-202: a deferred task the board started at its time — the start says nobody is there and to ask nothing; an open dependency holds nothing', async () => {
+  it('T-202 / T-436: a deferred task started by timer follows the same rules as an ordinary task (except default subagents) and asks about open dependencies found later', async () => {
     const root = fixtureRepo();
     const t = newCard(root);
-    writeTask(root, { ...t, body: appendNote(t.body, `10.11.2026 10:00 — ${START_TIMER_NOTE} 10.11.2026 в 10:00 UTC: на старте без вопросов`) });
+    writeTask(root, { ...t, body: appendNote(t.body, `10.11.2026 10:00 — ${START_TIMER_NOTE} 10.11.2026 в 10:00 UTC`) });
     let release: (() => void) | null = null;
     const b = await board((u) =>
       u.searchParams.get('wait') === '0'
@@ -176,20 +179,22 @@ describe('T-107: links that come after the session start', () => {
     try {
       const e = { QED_TASK: 'T-003', QED_PORT: String(b.port) };
       const ctx = context((await start(root, e)).stdout);
-      expect(ctx).toContain('Отложенная задача: её запустила доска по времени (заметка «отложенная задача запущена по времени…»), пользователя рядом нет.');
-      expect(ctx).toContain('Ничего не спрашивай — ни на старте, ни по ходу');
-      expect(ctx).toContain('Короткий старт (в стиле «СДВГ» — 1 строка без 6-строчной анкеты) и сразу работа;');
-      expect(ctx).toContain('строка закрытия: она позовёт пользователя, жди его');
-      // the word of a chat is another start: its rule is not there
+      expect(ctx).toContain('Отложенная задача запущена доской по времени (заметка «отложенная задача запущена по времени…»)');
+      expect(ctx).toContain('Правила поведения те же, что у обычной задачи');
+      expect(ctx).toContain('активные роли агентов из настроек');
+      expect(ctx).toContain('обычных субагентов по своей инициативе не запускай и не спрашивай о них — работай сам');
+      expect(ctx).toContain('если в самой задаче, критериях или словах пользователя есть прямой приказ использовать субагентов — обязательно используй их');
+      expect(ctx).not.toContain('пользователя рядом нет');
+      expect(ctx).not.toContain('Ничего не спрашивай');
+      expect(ctx).not.toContain('обычных субагентов не зови');
+      // the word of a chat is another start: its note is not there
       expect(ctx).not.toContain('Задачу начали сразу по слову пользователя');
       const held = prompt(root, e, '/qed-task T-003');
       await until(() => release !== null);
       release!();
       const told = context((await held).stdout);
-      expect(told).toContain('Не закрыты задачи, от которых она зависит: T-002 «Кэш ответов API» (в работе) — отложенную задачу доска запустила по времени без них: не спрашивай.');
-      expect(told).not.toContain('спроси пользователя');
-      expect(`${ctx}
-${told}`).not.toMatch(/готово|сделано|заверш/i);
+      expect(told).toContain('Не закрыты задачи, от которых она зависит: T-002 «Кэш ответов API» (в работе) — спроси пользователя, начинать ли без них; согласие — заметкой в карточку (qed note).');
+      expect(`${ctx}\n${told}`).not.toMatch(/готово|сделано|заверш/i);
     } finally {
       await b.close();
     }
@@ -340,7 +345,7 @@ describe('T-107: the parts', () => {
     expect(holdsForLinks(port, { ...s, task: 'T-002' }, 'T-003', t, now)).toBe(false);
   });
 
-  it('openDependencyRefs: what `qed start` stops at — not closed, a branch not merged, a missing card; an analysis never', () => {
+  it('openDependencyRefs: what `qed start` stops at — not closed, a branch not merged, a missing card; an analysis and a --base branch never', () => {
     const root = fixtureRepo();
     const live = [
       { ...readTask(root, 'T-001') },
@@ -350,6 +355,8 @@ describe('T-107: the parts', () => {
     ];
     const t = { ...readTask(root, 'T-003'), depends_on: ['T-001', 'T-002', 'T-004', 'T-005', 'T-009'] };
     expect(openDependencyRefs(t, live)).toEqual(['T-002 «Кэш ответов API» (в работе)', 'T-005 «Влить потом» (ветка не влита)', 'T-009 (не найдена)']);
+    const onBase = { ...t, body: appendNote(t.body, '07.11.2026 16:10 — начата с правок T-002 «Кэш ответов API»') };
+    expect(openDependencyRefs(onBase, live)).toEqual(['T-005 «Влить потом» (ветка не влита)', 'T-009 (не найдена)']);
   });
 });
 

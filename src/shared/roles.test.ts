@@ -116,11 +116,15 @@ describe('a role on the session’s own model is left out (T-293)', () => {
     expect(roleSameAsSession(cxRole, { agent: 'codex', model: 'gpt-5.6-sol' }, profiles, defaults)).toBe(true);
     const agyRole = on(presetRole('researcher'), { agent: 'antigravity', model: null, profile: null });
     expect(roleSameAsSession(agyRole, { agent: 'antigravity', model: 'gemini-4-neon' }, profiles, defaults)).toBe(true);
-    // Designer preset handoff asks for a visual check and ROLES_RULES affirms priority over --now without Stop-triggering words
+    // Designer preset handoff asks for a visual check and ROLES_RULES affirms unified priority over autostart without Stop-triggering words
     expect(presetRole('designer').handoff).toContain('проверь экран');
     const ctx = rolesContext([on(designer)], { agent: 'antigravity', model: 'gemini-4-neon' }, profiles, undefined, defaults);
     expect(ctx.text).toContain('--now');
+    expect(ctx.text).toContain('по времени');
     expect(ctx.text).toContain('«тихого старта»');
+    expect(ctx.text).toContain('по умолчанию без обычных субагентов');
+    expect(ctx.text).toContain('едины для всех задач');
+    expect(ctx.text).not.toContain('запрета субагентов');
     expect(claimsDone(ctx.text)).toBe(false);
   });
 });

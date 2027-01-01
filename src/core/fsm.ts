@@ -36,14 +36,14 @@ export interface StartOptions {
   force?: boolean;
   /**
    * the person said in a chat to start it at once (T-207, `qed open --now`): as `force`, and «Заметки» get
-   * `START_NOW_NOTE` — its session asks nothing at the start, the dependencies the link search finds later do not hold it
+   * `START_NOW_NOTE` (autostart behavior: same as an ordinary task, except no ordinary subagents by default unless ordered — T-436)
    */
   now?: boolean;
   /** the task whose branch its worktree began on (T-207, `qed open --base`): «зависит от» gets it, «Заметки» the fact */
   base?: string;
   /**
-   * the board's server starts a deferred task at its time (T-202): as `now`, and «Заметки» get `START_TIMER_NOTE` —
-   * nobody sits at its session. Only a task that waits for its time (`start_at`, in the queue) whose time has come
+   * the board's server starts a deferred task at its time (T-202): as `now`, and «Заметки» get `START_TIMER_NOTE`.
+   * Only a task that waits for its time (`start_at`, in the queue) whose time has come
    */
   timer?: boolean;
   /** the moment of the start, ms (tests); absent — now */
@@ -190,8 +190,8 @@ export function start(root: string, id: string, opts: StartOptions = {}): StartR
   const forced: OpenDependency[] = open;
   // one line of what the start went past, written once — at the move into work
   const facts = [
-    ...(fresh && opts.now ? [`${START_NOW_NOTE}: на старте без вопросов`] : []),
-    ...(waits !== null ? [opts.timer ? `${timerFact(waits, nowMs)}: на старте без вопросов` : `начата вручную — запуск по времени (${startAtFull(waits)}) снят`] : []),
+    ...(fresh && opts.now ? [START_NOW_NOTE] : []),
+    ...(waits !== null ? [opts.timer ? timerFact(waits, nowMs) : `начата вручную — запуск по времени (${startAtFull(waits)}) снят`] : []),
     ...(others.length ? [forcedText(others)] : []),
     ...(base ? [`начата с правок ${taskRef(base.id, base.title)}${baseStamp(where, id, base.id)}`] : []),
   ];

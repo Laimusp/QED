@@ -3,8 +3,8 @@ import type { Task } from '@shared/api';
 import { startAtFull, startAtMs, startAtShort } from '@shared/startat';
 
 /**
- * A deferred task on the board (T-202, ui/design/task-later.md): a task in the queue whose card keeps a start time —
- * the board's server starts it by itself then, and its session asks nothing. What its mark and its menu item say.
+ * A deferred task on the board (T-202, T-436, ui/design/task-later.md): a task in the queue whose card keeps a start
+ * time — the board's server starts it by itself then. What its mark and its menu item say.
  */
 
 /** «Не запускать по времени» — the item of the card's «…», of the menu of its actions and of ⋮ of the panel. */
@@ -23,5 +23,5 @@ export function laterText(at: number, now: number): string {
 
 /** What the mark means — its tooltip, with the whole time. */
 export function laterHint(at: number): string {
-  return `Отложенная задача: доска сама запустит её ${startAtFull(at, boardTimeZone())}, пока QED включён; агент ничего не спросит`;
+  return `Отложенная задача: доска сама запустит её ${startAtFull(at, boardTimeZone())}, пока QED включён`;
 }

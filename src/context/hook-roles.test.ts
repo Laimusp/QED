@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { LIMITS, START_NOW_NOTE, appendNote } from '../shared/schema.js';
+import { LIMITS, START_NOW_NOTE, START_TIMER_NOTE, appendNote } from '../shared/schema.js';
 import { readTask, writeTask } from '../shared/store.js';
 import { ROLES_HEADER, presetRole, roleEntry } from '../shared/roles.js';
 import { SID, fixtureRepo, hookPayload, tmpDir } from './helpers-testkit.js';
@@ -78,17 +78,30 @@ describe('the agent roles in the start context (T-293)', () => {
     ).toBe('');
     // Explicit claude-opus-5-5 session: also matches chat_profile's opus → skipped
     expect(rolesBlock({ QED_HOME: home, QED_SESSION: SID, QED_SESSION_AGENT: 'claude', QED_SESSION_MODEL: 'claude-opus-5-5' }, out)).toBe('');
-    // DeepSeek provider session: different provider/model → gets Designer
+    // DeepSeek provider session: different provider/model → gets Designer with unified rules for autostart (--now and timer)
     const ds = rolesBlock({ QED_HOME: home, QED_SESSION: SID, QED_SESSION_AGENT: 'claude', QED_SESSION_PROFILE: '00000002', QED_SESSION_MODEL: 'deepseek/v4' }, out);
     expect(ds).toContain('«Дизайнер (UI/UX)»');
+    expect(ds).toContain('едины для всех задач, включая автостарт (--now и по времени)');
+    expect(ds).not.toContain('запрета субагентов');
     expect(out.stderr).toBe('');
 
-    // --now start rule explicitly exempts active roles from the no-subagents restriction
+    // T-436: both --now and --timer align with an ordinary task (including active roles), only differing on default subagents
     const root = fixtureRepo();
-    const t = readTask(root, 'T-002');
-    writeTask(root, { ...t, body: appendNote(t.body, `02.12.2026 03:00 — ${START_NOW_NOTE}: на старте без вопросов`) });
-    const rule = startNowRule(readTask(root, 'T-002'));
-    expect(rule).toContain('активные роли агентов');
-    expect(rule).toContain('автовызов');
+    const tNow = readTask(root, 'T-002');
+    writeTask(root, { ...tNow, body: appendNote(tNow.body, `02.12.2026 03:00 — ${START_NOW_NOTE}`) });
+    const nowRule = startNowRule(readTask(root, 'T-002'));
+    expect(nowRule).toContain('Правила поведения те же, что у обычной задачи');
+    expect(nowRule).toContain('активные роли агентов из настроек');
+    expect(nowRule).toContain('прямой приказ использовать субагентов — обязательно используй их');
+    expect(nowRule).not.toContain('обычных субагентов не зови');
+
+    const tTimer = readTask(root, 'T-003');
+    writeTask(root, { ...tTimer, body: appendNote(tTimer.body, `02.12.2026 03:00 — ${START_TIMER_NOTE} 02.12.2026 в 03:00 UTC`) });
+    const timerRule = startNowRule(readTask(root, 'T-003'));
+    expect(timerRule).toContain('Правила поведения те же, что у обычной задачи');
+    expect(timerRule).toContain('активные роли агентов из настроек');
+    expect(timerRule).toContain('прямой приказ использовать субагентов — обязательно используй их');
+    expect(timerRule).not.toContain('обычных субагентов не зови');
+    expect(timerRule).not.toContain('активные роли агентов с автовызовом можно звать');
   });
 });

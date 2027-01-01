@@ -60,7 +60,7 @@ describe('a deferred task (T-202)', () => {
     expect(newOutput(r).lines.slice(0, 3)).toEqual([
       'создана T-001 «Проверить обновления»',
       'запуск по времени: 10.11.2026 в 10:00 Asia/Riyadh — доска запустит её сама, пока QED включён',
-      'её сессия ничего не спросит: всё нужное для работы — в тексте задачи и критериях',
+      'всё нужное для работы — в тексте задачи и критериях',
     ]);
     const plain = await createTask(root, 'Обычная', { ai: false });
     expect(plain.task.start_at).toBeUndefined();
@@ -105,7 +105,7 @@ describe('a deferred task (T-202)', () => {
     expect(set.task.start_at).toBe(AT);
     expect(deferLines(set)).toEqual([
       'T-001 «Проверить»: запуск по времени: 10.11.2026 в 10:00 Asia/Riyadh — доска запустит её сама, пока QED включён',
-      'её сессия ничего не спросит: всё нужное для работы — в тексте задачи и критериях',
+      'всё нужное для работы — в тексте задачи и критериях',
     ]);
     // the same time again writes nothing
     const before = fs.readFileSync(taskPath(root, 'T-001'), 'utf8');
@@ -149,7 +149,7 @@ describe('a deferred task (T-202)', () => {
     const card = readTask(root, 'T-002');
     expect(fs.readFileSync(taskPath(root, 'T-002'), 'utf8')).not.toContain('start_at');
     expect(card.body).toMatch(
-      /## Заметки\n\d\d\.\d\d\.\d{4} \d\d:\d\d — отложенная задача запущена по времени 10\.11\.2026 в 10:00 Asia\/Riyadh: на старте без вопросов; начата, хотя не закрыта: T-001 «База»\n$/,
+      /## Заметки\n\d\d\.\d\d\.\d{4} \d\d:\d\d — отложенная задача запущена по времени 10\.11\.2026 в 10:00 Asia\/Riyadh; начата, хотя не закрыта: T-001 «База»\n$/,
     );
     expect(startedByTimer(card)).toBe(true);
     expect(startedNow(card)).toBe(false);
@@ -168,7 +168,7 @@ describe('a deferred task (T-202)', () => {
     addTask(root, 'Поздно');
     defer(root, 'T-001', { at: 'завтра 10:00', nowMs: NOW });
     const r = start(root, 'T-001', { timer: true, nowMs: DUE + 26 * 3_600_000 });
-    expect(r.task.body).toContain('отложенная задача запущена по времени 10.11.2026 в 10:00 Asia/Riyadh (с опозданием на 1 д 2 ч): на старте без вопросов');
+    expect(r.task.body).toContain('отложенная задача запущена по времени 10.11.2026 в 10:00 Asia/Riyadh (с опозданием на 1 д 2 ч)\n');
   });
 
   it('a start by hand and a drop take the time off the card: it never starts by a time long past', () => {
