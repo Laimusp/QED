@@ -192,26 +192,32 @@ export function Board() {
       const rule = dropRule(task, from, to, all);
       if (!rule?.ok) return;
       switch (rule.kind) {
-        case 'start':
-          if (!beginBusy(id)) return;
+        case 'start': {
+          const token = beginBusy(id);
+          if (!token) return;
           settle(id, { from, to: 'doing' });
           return () =>
             void startTask(id).finally(() => {
-              endBusy(id);
+              endBusy(id, token);
               settle(id, null);
             });
-        case 'pause':
-          if (!beginBusy(id)) return;
+        }
+        case 'pause': {
+          const token = beginBusy(id);
+          if (!token) return;
           settle(id, { from, to: 'backlog' });
           return () =>
             void patchTask(id, 'pause').finally(() => {
-              endBusy(id);
+              endBusy(id, token);
               settle(id, null);
             });
-        case 'finish':
+        }
+        case 'finish': {
           // the card flies home: it moves to «Готово» only when `qed done` accepts the record
-          if (!beginBusy(id)) return;
-          return () => void finishTask(id).finally(() => endBusy(id));
+          const token = beginBusy(id);
+          if (!token) return;
+          return () => void finishTask(id).finally(() => endBusy(id, token));
+        }
         case 'drop': {
           // after the card is home — opening the panel reflows the board under the flight; skipped if the user
           // navigated meanwhile, the board unmounted or the task left backlog/doing

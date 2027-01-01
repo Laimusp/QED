@@ -336,7 +336,7 @@ describe('T-030: one server, several projects', () => {
     // newer than memory, so stamped ahead (writeSession would stamp now)
     const file = sessionPath(b, s.session_id);
     writeFileAtomic(file, JSON.stringify({ session_id: s.session_id, task: 'T-002', state: 'waiting', started: s.started, updated: nowIso(new Date(Date.now() + 2000)), cwd: a }));
-    (srv.app as unknown as { onWatch(e: { kind: string; event: string; path: string; checkout: string }): void }).onWatch({ kind: 'session', event: 'change', path: file, checkout: b });
+    (srv.app as unknown as { repoState: { onWatch(e: { kind: string; event: string; path: string; checkout: string }): void } }).repoState.onWatch({ kind: 'session', event: 'change', path: file, checkout: b });
     await c.waitFor((x): x is Extract<ServerMessage, { type: 'away' }> => x.type === 'away' && x.session.session_id === s.session_id && x.session.state === 'waiting');
     expect(c.all.some((x) => x.type === 'session' && x.session.session_id === s.session_id)).toBe(false);
   });
@@ -503,7 +503,7 @@ describe('T-030: one server, several projects', () => {
     // `merging.json` appears → AppState.merging includes T-002 and WS `merging` fires on watcher event; cleared → empty
     const started = nowIso();
     const watch = (event: 'add' | 'unlink') =>
-      (srv.app as unknown as { onWatch(e: { kind: 'close'; event: 'add' | 'unlink'; path: string; checkout: string }): void }).onWatch({
+      (srv.app as unknown as { repoState: { onWatch(e: { kind: 'close'; event: 'add' | 'unlink'; path: string; checkout: string }): void } }).repoState.onWatch({
         kind: 'close',
         event,
         path: activeMergePath(a),

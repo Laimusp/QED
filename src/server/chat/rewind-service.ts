@@ -3,6 +3,7 @@
  * `--rewind-files`, relaunch) and driven agents (Codex & Antigravity item/turn rewind and file undo)
  * (T-078, T-210, T-212, T-229, T-233, T-254, T-326, T-406).
  */
+import fs from 'node:fs';
 import { agentOf, capsOf, isDrivenAgent, type ChatItem, type ChatRewindResponse, type DraftPaste } from '../../shared/api.js';
 import { AGENT_LABEL } from '../../shared/labels.js';
 import type { AgentRegistry } from '../agent/driver.js';
@@ -45,7 +46,7 @@ export interface ChatRewindServiceHost extends RewindDrivenHost {
   cancelChatClose: (id: string) => void;
   restarting: (id: string) => boolean;
   recoverRewindPastes: (owner: string, items: readonly ChatItem[], itemIds: readonly string[]) => DraftPaste[];
-  relaunch: (owner: string, prepare: (conv: string) => Promise<void>, what: string) => Promise<void>;
+  relaunch: (owner: string, prepare: (conv: string, signal: AbortSignal) => Promise<void>, what: string) => Promise<void>;
 }
 
 /**
@@ -185,30 +186,49 @@ export class ChatRewindService {
       }
       await this.host.relaunch(
         owner,
-        async (conv) => {
+        async (conv, signal) => {
+          const assertActive = () => {
+            if (signal.aborted) throw new HttpError(409, { error: 'сессия закрыта — откат отменён' });
+          };
           const person = files ? point.person : undefined;
           const backFiles = async () => {
             if (!person) return;
-            const r = await rewindFiles({ cwd: info.cwd, conv, message: person.line, env: scrubEnv(process.env) });
+            assertActive();
+            const r = await rewindFiles({ cwd: info.cwd, conv, message: person.line, env: scrubEnv(process.env), signal });
+            assertActive();
             if (!r.ok) throw new HttpError(409, { error: `файлы не вернулись: ${r.why} → откати без файлов; разговор не тронут` });
             filesBack = true;
           };
+          assertActive();
           // past a compaction the mark alone names a line `--resume` does not load: the journal is cut (chat/journalcut.ts)
           const cut = await planCut(file, { leaf: point.leaf, ...(person && { files: person.line }) }).catch((e: unknown) => {
             throw new HttpError(500, { error: `журнал разговора не прочитан: ${(e as Error)?.message ?? e} → разговор не тронут, попробуй ещё раз` });
           });
+          assertActive();
           if (!cut) {
             await backFiles();
+            assertActive();
+            const prevSize = await fs.promises.stat(file).then(
+              (s) => s.size,
+              () => -1,
+            );
             await writeRewindMark(file, mark).catch((e: unknown) => {
               throw new HttpError(500, { error: `журнал разговора не дописан: ${(e as Error)?.message ?? e} → разговор не тронут, попробуй ещё раз` });
             });
+            if (signal.aborted) {
+              if (prevSize >= 0) await fs.promises.truncate(file, prevSize).catch(() => undefined);
+              assertActive();
+            }
             return;
           }
           try {
+            assertActive();
             // `--rewind-files` takes only a message of the conversation Claude Code loads: the journal through it first
             if (person) await cut.write(person.line);
             await backFiles();
+            assertActive();
             await cut.write(point.leaf, mark);
+            assertActive();
           } catch (e) {
             await cut.restore().catch((r: unknown) => this.host.log(`чат: журнал ${file} не возвращён как был (прежний — ${cut.backup}): ${(r as Error)?.message ?? r}`));
             throw e instanceof HttpError ? e : new HttpError(500, { error: `журнал разговора не срезан: ${(e as Error)?.message ?? e} → разговор не тронут, попробуй ещё раз` });

@@ -7,14 +7,16 @@
  * skills and the owner's MCP servers) and any configured local proxy is checked (env.ts): one that does not
  * answer refuses the start with the reason and how to bring it up — not agy's own error minutes later.
  */
+import fs from 'node:fs';
 import { isAgyEffort, profileAgent, profileUsesBackgroundPrompt, type AnswerStyle, type CommandsResponse, type HookEvent, type ModelProfile, type OptionalSkillName, type SessionInfo, type SubagentAccessLevel } from '../../shared/api.js';
-import { agySubagentData } from '../../shared/agypaths.js';
+import { agySubagentData, agySubagentHome } from '../../shared/agypaths.js';
 import { ANSWER_STYLE_LABEL } from '../../shared/labels.js';
 import type { SessionFile } from '../../shared/schema.js';
 import { readProfiles } from '../../shared/settings.js';
 import type { AgentDriver, AgentHost, DrivenLaunch, DrivenRewind, DriverSendOptions, SystemWakeResult } from '../agent/driver.js';
 import { styleInstructions } from '../agent/launch.js';
-import { HttpError, type App } from '../app.js';
+import type { App } from '../app.js';
+import { HttpError } from '../http-error.js';
 import { ChatRefusal } from '../chat/asks.js';
 import { SEND_NOT_LIVE } from '../chat/input.js';
 import type { JournalChat, JournalChatOptions } from '../chat/types.js';
@@ -28,7 +30,7 @@ import { agyCommands } from './commands.js';
 import { cloudCodeUrl, geoProblem } from './env.js';
 import { agyMcpServersFor, dropHostFiles, hostEnv, hostLaunch, readHostPort, readHostSpec, readHostStatus, sessionParams, writeHostSpec } from './launch.js';
 import { readSpec } from './host.js';
-import { dropServerProfile, prepareMainProfileSerialized, prepareServerProfile, prepareSubagentProfile } from './profile.js';
+import { dropServerProfile, dropSubagentProfile, prepareMainProfileSerialized, prepareServerProfile, prepareSubagentProfile } from './profile.js';
 import { AgySessions, agyChatFile } from './registry.js';
 import { agyTurnOf, rewindAgy } from './rewind.js';
 import { AgyStartError, READY_WAIT_MS, type AgyApp, type AgyTurnOutcome } from './session.js';
@@ -170,7 +172,9 @@ export class AgyDriver implements AgentDriver {
     const netTask: Promise<AgentNetwork | Error> = info.agy_provider
       ? Promise.resolve().then(() => savedAgentNetwork(app.settingsFile, 'antigravity')).catch((e: unknown) => e as Error)
       : networkForLaunch(app.settingsFile, 'antigravity').catch((e: unknown) => e as Error);
+    const aborted = () => app.stopping || opts.gone?.() === true;
     const [geo, netRes] = await Promise.all([geoTask, netTask]);
+    if (aborted()) return false;
     if (geo) {
       if (!isSubagent) app.toast('error', `${who}: Antigravity не запущен — ${geo}`);
       throw new HttpError(409, { error: `${who}: Antigravity не запущен — ${geo}` });
@@ -185,11 +189,16 @@ export class AgyDriver implements AgentDriver {
     let token: string;
     let agyData: string | undefined;
     let serverHome: string | undefined;
+    let createdSubagentProfile = false;
+    const dropPreparedProfiles = () => {
+      if (serverHome) dropServerProfile(serverHome);
+      if (createdSubagentProfile) dropSubagentProfile(id);
+    };
     let env: NodeJS.ProcessEnv;
     try {
       if (netRes instanceof Error) throw netRes;
       const network: AgentNetwork = netRes;
-      if (opts.gone?.()) return false;
+      if (aborted()) return false;
       let accountEnv: Record<string, string> = {};
       if (!info.agy_provider && app.accounts) {
         const acct = await app.accounts.resolveForLaunch('antigravity', {
@@ -199,12 +208,20 @@ export class AgyDriver implements AgentDriver {
         if (acct.accountId) info.account_id = acct.accountId;
         accountEnv = acct.env;
       }
+      if (aborted()) return false;
       env = hostEnv(info, app.port, { ...process.env, ...accountEnv }, network);
       if (readOnly) {
         env.QED_READ_AUTO_EXEC = readAutoExec ? '1' : '0';
         env.QED_SUBAGENT_ACCESS = accessLevel;
       }
       if (isSubagent) {
+        let hadSubagentProfile = false;
+        try {
+          hadSubagentProfile = fs.existsSync(agySubagentHome(id));
+        } catch {
+          hadSubagentProfile = false;
+        }
+        createdSubagentProfile = !opts.conversation && !hadSubagentProfile;
         const prof = await prepareSubagentProfile(id, { ...policy, cwd: info.cwd, readOnly, accessLevel, log: (l) => app.log(`${who}: ${l}`) });
         agyData = prof.dataDir;
         spec = writeHostSpec(id, port, info.cwd, process.env, opts.conversation, {
@@ -225,13 +242,13 @@ export class AgyDriver implements AgentDriver {
       }
       token = readSpec(spec).token;
     } catch (e) {
-      if (serverHome) dropServerProfile(serverHome);
+      dropPreparedProfiles();
       throw new HttpError(500, { error: `${who}: Antigravity не запустился — ${(e as Error).message}` });
     }
     await this.waitStartSlot();
-    if (opts.gone?.()) {
+    if (aborted()) {
       dropHostFiles(id);
-      if (serverHome) dropServerProfile(serverHome);
+      dropPreparedProfiles();
       return false;
     }
     let out: { text: string; rollback: () => Promise<void> } | null = null;
@@ -240,9 +257,16 @@ export class AgyDriver implements AgentDriver {
         out = await app.prepareOutgoing(id, info, opts.prompt);
       } catch (e) {
         dropHostFiles(id);
-        if (serverHome) dropServerProfile(serverHome);
+        dropPreparedProfiles();
         throw new HttpError(500, { error: `${who}: Antigravity не запустился — ${(e as Error).message}` });
       }
+    }
+    // Check stopping/gone directly before registering and spawning the PTY (T-427).
+    if (aborted()) {
+      await out?.rollback().catch(() => undefined);
+      dropHostFiles(id);
+      dropPreparedProfiles();
+      return false;
     }
     app.sessions.register(info, root);
     const startDeadline = Date.now() + READY_WAIT_MS;
@@ -265,6 +289,7 @@ export class AgyDriver implements AgentDriver {
       await out?.rollback().catch(() => undefined);
       const reason = e instanceof PtySpawnError ? e.message : String((e as Error)?.message ?? e);
       this.sessions.close(id);
+      dropPreparedProfiles();
       app.sessions.markSpawnError(id, `Antigravity не запустился: ${reason}`);
       app.persistSession(info);
       app.publish(info);

@@ -75,7 +75,7 @@ import {
 import { SESSION_ID_RE, TASK_ID_RE, nowIso } from '../shared/schema.js';
 import { clearPeerCloseLock, writeFileAtomic, writePeerCloseLock } from '../shared/store.js';
 import type { SystemWakeResult } from './agent/driver.js';
-import { HttpError } from './app.js';
+import { HttpError } from './http-error.js';
 import { CHAT_MESSAGE_MAX, clip } from './chat/parse.js';
 import { isLiveState } from './graph.js';
 import { isReviewStale, type ReviewOutcomeSummary } from './review-brief.js';

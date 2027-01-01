@@ -54,7 +54,8 @@ import {
   type AgentChoice,
 } from './agentrun.js';
 import { agyModelOf, agySplitChoice, splitAgyLevel } from './agy/models.js';
-import { HttpError, type App } from './app.js';
+import type { App } from './app.js';
+import { HttpError } from './http-error.js';
 import { agyEffortsOf, agyTarget, providerAgyModels } from './providers/agy.js';
 import { codexEffortOf, codexTarget, providerCodexModels } from './providers/codex.js';
 import { serviceById } from './providers/services.js';

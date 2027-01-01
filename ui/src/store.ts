@@ -584,6 +584,7 @@ export function resetStore(): void {
   linkResults.clear();
   fresh.clear();
   closing.clear();
+  busyTokens.clear();
   pendingSwitch = null;
   opened = 0;
   stoppedAt = -1;
@@ -933,8 +934,8 @@ export function applyState(app: AppState): void {
       loaded: true,
       serverStopped: s.serverStopped && opened === stoppedAt,
       repo: share(s.repo, app.repo),
-      // another repo: its task ids are not ours — drop the in-flight marks
-      busy: sameRepo ? s.busy : new Set<string>(),
+      // another repo: its task ids are not ours — drop the in-flight marks and invalidate stale tokens (T-427)
+      busy: sameRepo ? s.busy : (busyTokens.clear(), new Set<string>()),
       editing: keep(s.editing) ? s.editing : null,
       cardMenu: s.cardMenu && keep(s.cardMenu.task) ? s.cardMenu : null,
       recent: share(s.recent, app.recent),
@@ -1557,13 +1558,19 @@ export function openCardMenu(at: CardMenuAt): void {
 export function closeCardMenu(): void {
   setState((s) => (s.cardMenu ? { cardMenu: null } : {}));
 }
-/** Marks task `id` busy; false = an action for it already runs and the caller must not start another. */
-export function beginBusy(id: string): boolean {
-  if (state.busy.has(id)) return false;
+/** Active lock token per task id so a stale `finally` from another project never unlocks a new operation (T-427). */
+const busyTokens = new Map<string, symbol>();
+/** Marks task `id` busy and returns its lock token; null = an action for it already runs and the caller must not start another. */
+export function beginBusy(id: string): symbol | null {
+  if (state.busy.has(id)) return null;
+  const token = Symbol(id);
+  busyTokens.set(id, token);
   setState((s) => ({ busy: new Set(s.busy).add(id) }));
-  return true;
+  return token;
 }
-export function endBusy(id: string): void {
+export function endBusy(id: string, token?: symbol): void {
+  if (token !== undefined && busyTokens.get(id) !== token) return;
+  busyTokens.delete(id);
   setState((s) => {
     if (!s.busy.has(id)) return {};
     const busy = new Set(s.busy);

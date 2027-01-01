@@ -75,7 +75,8 @@ export function EditTask({ id }: { id: string }) {
   // every way out closes the <dialog> itself: the browser returns the focus to «…» / ⋮, then `close` updates the store
   const close = () => ref.current?.close();
   const save = async () => {
-    if (!canSave || !beginBusy(id)) return;
+    const token = canSave ? beginBusy(id) : null;
+    if (!token) return;
     setSaving(true);
     // a refusal of the last attempt is not this one's: it goes, and the answer brings its own
     setRefused(null);
@@ -83,7 +84,7 @@ export function EditTask({ id }: { id: string }) {
     try {
       lines = await editTask(id, normalizeEdit(text), base);
     } finally {
-      endBusy(id);
+      endBusy(id, token);
     }
     if (!ref.current) {
       // the owner closed the window while the request ran: ⋮ of the panel was disabled then and could not take the focus

@@ -63,6 +63,7 @@ export interface RewindFilesOptions {
   /** the environment of the run (the session's); REWIND_FILES_ENV goes over it */
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 /**
@@ -70,6 +71,7 @@ export interface RewindFilesOptions {
  * restores them from its checkpoints and exits. Never rejects; a failure says why in plain words.
  */
 export function rewindFiles(o: RewindFilesOptions): Promise<FilesOutcome> {
+  if (o.signal?.aborted) return Promise.resolve({ ok: false, why: 'откат отменён' });
   const timeoutMs = o.timeoutMs ?? REWIND_FILES_MS;
   return new Promise((resolve) => {
     const env: NodeJS.ProcessEnv = { ...(o.env ?? process.env), ...REWIND_FILES_ENV, QED_HOOK_SKIP: '1' };
@@ -89,12 +91,22 @@ export function rewindFiles(o: RewindFilesOptions): Promise<FilesOutcome> {
     child.stdout?.on('data', take);
     child.stderr?.on('data', take);
     let done = false;
+    const onAbort = () => {
+      killChild(child);
+      finish({ ok: false, why: 'откат отменён' });
+    };
     const finish = (r: FilesOutcome) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      o.signal?.removeEventListener('abort', onAbort);
       resolve(r);
     };
+    o.signal?.addEventListener('abort', onAbort, { once: true });
+    if (o.signal?.aborted) {
+      onAbort();
+      return;
+    }
     const timer = setTimeout(() => {
       killChild(child);
       finish({ ok: false, why: `Claude Code не вернул файлы за ${Math.max(1, Math.round(timeoutMs / 1000))} с` });

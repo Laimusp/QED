@@ -159,7 +159,7 @@ function installFakeDrivenDriver(srv: RunningServer, agent: DrivenAgent): FakeDr
         delete info.background_kinds;
         srv.app.publish(info);
       }
-      srv.app.onSystemWakeStarted(id);
+      srv.app.agentHost(agent).onSystemWakeStarted?.(id);
       return { status: 'delivered', turnId: `wake-turn-${st.wakes.length}`, threadId: `thr-${id.slice(0, 8)}` };
     },
     async interrupt(id) {
@@ -457,7 +457,7 @@ describe('T-391: non-blocking event-driven subagents end-to-end', () => {
         return { status: 'failed', error: 'temporary rpc disconnect' };
       }
       codex.busy.add(id);
-      srv.app.onSystemWakeStarted(id);
+      srv.app.agentHost('codex').onSystemWakeStarted?.(id);
       return { status: 'delivered', turnId: `t-ok-${payload.length}`, threadId: 'thr-ok' };
     };
 
@@ -636,7 +636,8 @@ describe('T-391: non-blocking event-driven subagents end-to-end', () => {
     // 2) close_chat refuses while child is active; idleSleep protects parent
     const closeRefused = await mcpTool(srv.url, parentId, 'close_chat');
     expect(closeRefused.isError).toBe(true);
-    expect(srv.app.hasRunningSubagents(parentId)).toBe(true);
+    expect(srv.app.agentHost('codex').hasRunningSubagents?.(parentId)).toBe(true);
+    expect(srv.app.idleProtectReason(srv.app.sessions.get(parentId)!)).not.toBeNull();
 
     // 3) Child needs_input NEVER wakes parent LLM and NEVER blocks parent human input
     const cInfo = srv.app.sessions.get(c1)!;

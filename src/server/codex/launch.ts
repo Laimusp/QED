@@ -189,6 +189,18 @@ export function writeHostSpec(
   return files.spec;
 }
 
+/** Removes Codex host spec/state files when a launch aborts or fails before the host process starts (T-427). */
+export function dropHostFiles(id: string): void {
+  const files = hostFiles(id);
+  for (const f of [files.spec, files.thread, files.ack]) {
+    try {
+      fs.rmSync(f, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 /** The pty's command line: this CLI's `codex-host`. Env `QED_PTY_CMD` (+ JSON `QED_PTY_ARGS`) replaces it (tests). */
 export function hostLaunch(specFile: string, env: NodeJS.ProcessEnv = process.env): { file: string; args: string[] } {
   if (env.QED_PTY_CMD) {

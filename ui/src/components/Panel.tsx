@@ -454,13 +454,14 @@ function TaskDetail({ task: stored, fixed, full, onToggle, onTask, back }: TaskD
   // one action per task across the board and the panel (store.busy): a drop in flight disables these buttons too
   const inflight = useStore((s) => s.busy.has(task.id));
   const run = async (label: string, fn: () => Promise<unknown>) => {
-    if (!beginBusy(task.id)) return;
+    const token = beginBusy(task.id);
+    if (!token) return;
     setBusy(label);
     try {
       await fn();
     } finally {
       setBusy(null);
-      endBusy(task.id);
+      endBusy(task.id, token);
     }
   };
   // the queue and work can still change: kind, links built on, cancel

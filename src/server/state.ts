@@ -468,6 +468,21 @@ export class SessionRegistry {
     return info;
   }
 
+  /** Restores a previously registered session snapshot (e.g. when a background resume aborts before launch, T-427). */
+  restore(info: SessionInfo, root: string | undefined, owned: boolean): void {
+    this.tombstones.delete(info.session_id);
+    this.subagentTombstones.delete(info.session_id);
+    this.map.set(info.session_id, info);
+    if (owned) this.owned.add(info.session_id);
+    else this.owned.delete(info.session_id);
+    if (root !== undefined) {
+      const resolved = this.rootFor(root);
+      this.roots.set(info.session_id, resolved);
+      if (this.isLoose(resolved)) info.loose = true;
+      else delete info.loose;
+    }
+  }
+
   /** Applies a `POST /hook` body; `root` = repo of a session seen for the first time (default: the current root). */
   applyHook(ingest: HookIngest, root?: string | null): SessionInfo | null {
     const id = this.resolve(ingest.session_id);

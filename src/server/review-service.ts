@@ -25,7 +25,7 @@ import {
 import { asksPerson } from '../shared/asks.js';
 import { HELPER_LABEL, taskRef } from '../shared/labels.js';
 import { SESSION_ID_RE, TASK_ID_RE } from '../shared/schema.js';
-import { HttpError } from './app.js';
+import { HttpError } from './http-error.js';
 import type { HelperReviewCheck } from './helpers/registry.js';
 import type { PushNotice } from './remote/notifier.js';
 import {

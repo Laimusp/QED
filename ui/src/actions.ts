@@ -64,8 +64,8 @@ function ref(id: string): string {
 }
 
 /** A refused action on a task: «T-003 «…» · <action>: …», unless the server's text already starts with the task. */
-function failTask(e: unknown, taskId: string, action: TaskAction): void {
-  addToast('error', refusalText(errorText(e), taskId, `${ref(taskId)} · ${TASK_ACTION_LABEL[action]}`));
+function failTask(e: unknown, taskId: string, action: TaskAction, named = ref(taskId)): void {
+  addToast('error', refusalText(errorText(e), taskId, `${named} · ${TASK_ACTION_LABEL[action]}`));
 }
 
 /** The same for a decision record. */
@@ -80,11 +80,13 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
  * dropped. Entry points use it (double click, dock buttons, card menu, panel, drops) — never the actions inside each other.
  */
 export async function exclusive(taskId: string, fn: () => Promise<unknown>): Promise<void> {
-  if (!beginBusy(taskId)) return;
+  const originRepo = getState().repo?.root ?? null;
+  const token = beginBusy(taskId);
+  if (!token) return;
   try {
     await fn();
   } finally {
-    endBusy(taskId);
+    if (sameRoot(originRepo, getState().repo?.root ?? null)) endBusy(taskId, token);
   }
 }
 
@@ -94,12 +96,15 @@ export async function exclusive(taskId: string, fn: () => Promise<unknown>): Pro
  * lines too. The card made but its pictures not kept — the task stays, a notice says what became of them.
  */
 export async function createTask(text: string, refused?: (lines: string[]) => void, images?: string[]): Promise<string | null> {
+  const originRepo = getState().repo?.root ?? null;
   try {
     const r = await rest.createTask(text, undefined, images);
     const { task } = r;
+    if (r.images_error) addToast('warn', `${taskRef(task.id, task.title)}: ${r.images_error}`);
+    // Do not apply the response onto another project's board if the user switched repos mid-request (T-427).
+    if (!sameRoot(originRepo, getState().repo?.root ?? null)) return null;
     addTask(task, !task.linked);
     if (r.images) setTaskImages(task.id, r.images);
-    if (r.images_error) addToast('warn', `${taskRef(task.id, task.title)}: ${r.images_error}`);
     return task.id;
   } catch (e) {
     fail(e, 'задача не создана');
@@ -115,23 +120,31 @@ export async function createTask(text: string, refused?: (lines: string[]) => vo
  * leaves the card in the queue. The session opens while the links are searched: its first prompt waits for them (the hook,
  * SPEC §«Сессии, обработчики, живое состояние»). The start refused — the card stays in the queue, a notice says why.
  */
-export function startNewTask(id: string, agent?: AgentKind): Promise<void> {
-  return exclusive(id, () => (agent ? openSession(id, false, agent) : startTask(id)));
+export function startNewTask(id: string, agent?: AgentKind, expectedRepo?: string | null): Promise<void> {
+  if (expectedRepo !== undefined && !sameRoot(expectedRepo, getState().repo?.root ?? null)) return Promise.resolve();
+  return exclusive(id, () => {
+    if (expectedRepo !== undefined && !sameRoot(expectedRepo, getState().repo?.root ?? null)) return Promise.resolve();
+    return agent ? openSession(id, false, agent) : startTask(id, expectedRepo);
+  });
 }
 
 export async function retryLink(id: string): Promise<void> {
+  const originRepo = getState().repo?.root ?? null;
+  const named = ref(id);
   markLinking(id);
   try {
     await rest.link(id);
   } catch (e) {
-    setState((s) => {
-      const linking = new Set(s.linking);
-      linking.delete(id);
-      const linkErrors = new Map(s.linkErrors);
-      linkErrors.set(id, e instanceof ApiError ? e.message : 'связи не определены');
-      return { linking, linkErrors };
-    });
-    fail(e, ref(id));
+    if (sameRoot(originRepo, getState().repo?.root ?? null)) {
+      setState((s) => {
+        const linking = new Set(s.linking);
+        linking.delete(id);
+        const linkErrors = new Map(s.linkErrors);
+        linkErrors.set(id, e instanceof ApiError ? e.message : 'связи не определены');
+        return { linking, linkErrors };
+      });
+    }
+    fail(e, named);
   }
 }
 
@@ -346,18 +359,23 @@ export function restoreTabs(sessions: readonly SessionInfo[]): void {
  * session — `openSession` alone would only show that terminal) and its terminal opens — on the board: with the panel
  * «Только вкладка» the person stays there, the number on «Сессии» grows (T-108). false = the start was refused.
  */
-export async function startTask(taskId: string): Promise<boolean> {
+export async function startTask(taskId: string, expectedRepo?: string | null): Promise<boolean> {
+  const originRepo = expectedRepo !== undefined ? expectedRepo : (getState().repo?.root ?? null);
+  if (!sameRoot(originRepo, getState().repo?.root ?? null)) return false;
   const task = tasksById(getState().tasks).get(taskId);
   if (!task) return false;
+  const named = ref(taskId);
   if (task.status === 'backlog') {
     try {
       const r = await rest.patchTask(taskId, { action: 'start' });
+      if (!sameRoot(originRepo, getState().repo?.root ?? null)) return false;
       applyServer({ type: 'task', task: r.task });
     } catch (e) {
-      fail(e, `${ref(taskId)}: старт отклонён`);
+      fail(e, `${named}: старт отклонён`);
       return false;
     }
   }
+  if (!sameRoot(originRepo, getState().repo?.root ?? null)) return false;
   await openSession(taskId, false);
   return true;
 }
@@ -438,18 +456,26 @@ export async function stopReview(taskId: string): Promise<boolean> {
 }
 
 export async function patchTask(id: string, action: TaskAction, reason?: string, force?: boolean): Promise<boolean> {
+  const originRepo = getState().repo?.root ?? null;
+  const named = ref(id);
   try {
     const r = await rest.patchTask(id, { action, reason, force });
-    setDoneErrors(id, null);
-    applyServer({ type: 'task', task: r.task });
+    if (sameRoot(originRepo, getState().repo?.root ?? null)) {
+      setDoneErrors(id, null);
+      applyServer({ type: 'task', task: r.task });
+    }
     if (action === 'done' && r.messages?.length) addToast('info', r.messages[0]);
     return true;
   } catch (e) {
     if (e instanceof ApiError && e.status === 409 && action === 'done') {
-      setDoneErrors(id, e.lines.length ? e.lines : [e.message]);
+      if (sameRoot(originRepo, getState().repo?.root ?? null)) {
+        setDoneErrors(id, e.lines.length ? e.lines : [e.message]);
+      } else {
+        fail(e, `${named} · ${TASK_ACTION_LABEL[action]}`);
+      }
       return false;
     }
-    fail(e, `${ref(id)} · ${TASK_ACTION_LABEL[action]}`);
+    fail(e, `${named} · ${TASK_ACTION_LABEL[action]}`);
     return false;
   }
 }
@@ -459,13 +485,17 @@ export async function patchTask(id: string, action: TaskAction, reason?: string,
  * board at once, and a notice says it went. A refusal (a closed task, a folder a program holds) is a notice, the card stays.
  */
 export async function deleteTask(id: string): Promise<boolean> {
+  const originRepo = getState().repo?.root ?? null;
+  const named = ref(id);
   try {
     const r = await rest.deleteTask(id);
-    applyServer({ type: 'task-removed', id: r.id });
+    if (sameRoot(originRepo, getState().repo?.root ?? null)) {
+      applyServer({ type: 'task-removed', id: r.id });
+    }
     if (r.messages?.length) addToast('info', r.messages.join('\n'));
     return true;
   } catch (e) {
-    addToast('error', refusalText(errorText(e), id, `${ref(id)} · удаление`));
+    addToast('error', refusalText(errorText(e), id, `${named} · удаление`));
     return false;
   }
 }
@@ -478,13 +508,17 @@ export async function closeWithoutSession(id: string): Promise<boolean> {
 
 /** «Принять» in the record view: marks the record human_reviewed (`qed accept D-…`). */
 export async function acceptRecord(taskId: string, recordId: string): Promise<boolean> {
+  const originRepo = getState().repo?.root ?? null;
+  const namedRecord = recordRef(recordId);
   try {
     const r = await rest.patchTask(taskId, { action: 'accept', record: recordId });
-    applyServer({ type: 'task', task: r.task });
+    if (sameRoot(originRepo, getState().repo?.root ?? null)) {
+      applyServer({ type: 'task', task: r.task });
+    }
     addToast('info', r.messages?.[0] || 'Запись принята');
     return true;
   } catch (e) {
-    fail(e, `${recordRef(recordId)}: отметка «проверено» не поставлена`);
+    fail(e, `${namedRecord}: отметка «проверено» не поставлена`);
     return false;
   }
 }
@@ -494,14 +528,17 @@ export async function acceptRecord(taskId: string, recordId: string): Promise<bo
  * A live session learns the new kind with the next message the user sends (the server tells Claude then), so say so.
  */
 export async function setKind(taskId: string, kind: TaskKind): Promise<boolean> {
+  const originRepo = getState().repo?.root ?? null;
+  const named = ref(taskId);
   try {
     const r = await rest.patchTask(taskId, { action: 'kind', kind });
+    if (!sameRoot(originRepo, getState().repo?.root ?? null)) return true;
     applyServer({ type: 'task', task: r.task });
     const live = sessionsByTask(getState().sessions).get(taskId);
-    if (isLive(live)) addToast('info', `${ref(taskId)}: теперь ${TASK_KIND_LABEL[kind]} — ${agentWho(agentOf(live))} узнает об этом с твоим следующим сообщением`);
+    if (isLive(live)) addToast('info', `${named}: теперь ${TASK_KIND_LABEL[kind]} — ${agentWho(agentOf(live))} узнает об этом с твоим следующим сообщением`);
     return true;
   } catch (e) {
-    failTask(e, taskId, 'kind');
+    failTask(e, taskId, 'kind', named);
     return false;
   }
 }
@@ -511,13 +548,17 @@ export async function setKind(taskId: string, kind: TaskKind): Promise<boolean> 
  * as an ordinary one.
  */
 export async function undefer(taskId: string): Promise<boolean> {
+  const originRepo = getState().repo?.root ?? null;
+  const named = ref(taskId);
   try {
     const r = await rest.patchTask(taskId, { action: 'undefer' });
-    applyServer({ type: 'task', task: r.task });
-    addToast('info', `${ref(taskId)}: по времени не запустится — осталась в очереди`);
+    if (sameRoot(originRepo, getState().repo?.root ?? null)) {
+      applyServer({ type: 'task', task: r.task });
+    }
+    addToast('info', `${named}: по времени не запустится — осталась в очереди`);
     return true;
   } catch (e) {
-    failTask(e, taskId, 'undefer');
+    failTask(e, taskId, 'undefer', named);
     return false;
   }
 }
@@ -532,7 +573,7 @@ export async function undefer(taskId: string): Promise<boolean> {
  * then the outcome comes as a toast: a refusal must not vanish, and a save the owner walked away from is no surprise.
  */
 export async function editTask(taskId: string, text: string, base: string): Promise<string[] | null> {
-  const root = getState().repo?.root;
+  const root = getState().repo?.root ?? null;
   const results = linkResultCount(taskId);
   // the task as named now: another project opened meanwhile has its own task under this number
   const named = ref(taskId);
@@ -540,7 +581,7 @@ export async function editTask(taskId: string, text: string, base: string): Prom
     const r = await rest.patchTask(taskId, { action: 'edit', text, base });
     // another project is open now: this card is not on the board any more (its number may be another task there) —
     // only the word that the text was saved, under the name it had
-    if (getState().repo?.root !== root) {
+    if (!sameRoot(root, getState().repo?.root ?? null)) {
       addToast('info', `${named}: текст изменён`);
       return null;
     }
@@ -565,13 +606,18 @@ export async function editTask(taskId: string, text: string, base: string): Prom
  * the chat can), so the row does not just vanish — a toast names what was dropped.
  */
 export async function unuseRecord(taskId: string, recordId: string): Promise<boolean> {
+  const originRepo = getState().repo?.root ?? null;
+  const named = ref(taskId);
+  const namedRecord = recordRef(recordId);
   try {
     const r = await rest.patchTask(taskId, { action: 'unuse', record: recordId });
-    applyServer({ type: 'task', task: r.task });
-    addToast('info', `${ref(taskId)}: больше не ${RELATION_LABEL.builds_on} ${recordRef(recordId)}`);
+    if (sameRoot(originRepo, getState().repo?.root ?? null)) {
+      applyServer({ type: 'task', task: r.task });
+    }
+    addToast('info', `${named}: больше не ${RELATION_LABEL.builds_on} ${namedRecord}`);
     return true;
   } catch (e) {
-    failTask(e, taskId, 'unuse');
+    failTask(e, taskId, 'unuse', named);
     return false;
   }
 }

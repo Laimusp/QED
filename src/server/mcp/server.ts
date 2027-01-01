@@ -59,7 +59,9 @@ import {
   codexChoiceLine,
   tokensLine,
 } from '../agentrun.js';
-import { HttpError, packageVersion, type App } from '../app.js';
+import type { App } from '../app.js';
+import { packageVersion } from '../app-context.js';
+import { HttpError } from '../http-error.js';
 import { readHostSpec } from '../agy/launch.js';
 import {
   formatAttachmentMarker,

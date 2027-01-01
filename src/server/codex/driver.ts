@@ -10,7 +10,8 @@ import type { SessionFile } from '../../shared/schema.js';
 import { selfCommand } from '../../shared/self.js';
 import { readProfiles } from '../../shared/settings.js';
 import type { AgentDriver, DrivenLaunch, DrivenRewind, DriverSendOptions, SystemWakeResult } from '../agent/driver.js';
-import { HttpError, type App } from '../app.js';
+import type { App } from '../app.js';
+import { HttpError } from '../http-error.js';
 import { ChatRefusal } from '../chat/asks.js';
 import { SEND_NOT_LIVE } from '../chat/input.js';
 import type { JournalChat, JournalChatOptions } from '../chat/types.js';
@@ -22,7 +23,7 @@ import { readProviders } from '../providers/store.js';
 import { PtySpawnError } from '../pty.js';
 import { readSettings } from '../settings.js';
 import { codexCommands } from './commands.js';
-import { CODEX_DISABLE_SUBAGENTS_FLAGS, CODEX_PROFILE_SUBAGENT_RULE, disabledMcpArgs, readOnlyMcpArgs, freePort, hostEnv, hostLaunch, qedCodexMcpArgs, styleInstructions, threadParams, writeHostSpec } from './launch.js';
+import { CODEX_DISABLE_SUBAGENTS_FLAGS, CODEX_PROFILE_SUBAGENT_RULE, disabledMcpArgs, dropHostFiles, readOnlyMcpArgs, freePort, hostEnv, hostLaunch, qedCodexMcpArgs, styleInstructions, threadParams, writeHostSpec } from './launch.js';
 import { allowedCodexSandbox, type CodexSandbox } from './policy.js';
 import { CodexSessions, codexChatFile } from './registry.js';
 import { ensureWslChecked, isWindowsWithoutWsl } from './wsl.js';
@@ -146,6 +147,7 @@ export class CodexDriver implements AgentDriver {
     if (effort) info.codex_effort = effort;
     else delete info.codex_effort;
     if (thread) info.codex_thread = thread;
+    const aborted = () => app.stopping || opts.gone?.() === true;
     const pinnedAccountId = (was as Partial<SessionInfo> | null)?.account_id ?? info.account_id ?? null;
     let port: number;
     let spec: string;
@@ -158,7 +160,8 @@ export class CodexDriver implements AgentDriver {
         })) ?? { accountId: null, account: null, env: {} };
       if (acct.accountId) info.account_id = acct.accountId;
       const network = await networkForLaunch(app.settingsFile, 'codex');
-      if (opts.gone?.()) return false;
+      await ensureWslChecked();
+      if (aborted()) return false;
       env = hostEnv(info, app.port, { ...process.env, ...acct.env }, network);
       port = await freePort();
       const boardSubagents = chosen.board_subagents !== false;
@@ -176,18 +179,29 @@ export class CodexDriver implements AgentDriver {
         ...(boardSubagents ? CODEX_DISABLE_SUBAGENTS_FLAGS : []),
         ...(attachMcp ? qedCodexMcpArgs(app.port, id, full, readOnlyChildMcp) : []),
       ];
+      if (aborted()) return false;
       spec = writeHostSpec(id, port, serverArgs, { tuiArgs: [...storeArgs, ...providerArgs], headless: opts.headless });
     } catch (e) {
       throw new HttpError(500, { error: `${who}: Codex не запустился — ${(e as Error).message}` });
     }
-    if (opts.gone?.()) return false;
+    if (aborted()) {
+      dropHostFiles(id);
+      return false;
+    }
     let out: { text: string; rollback: () => Promise<void> } | null = null;
     if (opts.prompt) {
       try {
         out = await app.prepareOutgoing(id, info, opts.prompt);
       } catch (e) {
+        dropHostFiles(id);
         throw new HttpError(500, { error: `${who}: Codex не запустился — ${(e as Error).message}` });
       }
+    }
+    // Check stopping/gone directly before registering and spawning the PTY (T-427).
+    if (aborted()) {
+      await out?.rollback().catch(() => undefined);
+      dropHostFiles(id);
+      return false;
     }
     app.sessions.register(info, root);
     this.sessions.create(id, port, { sandbox, ...(info.parent_session ? { accessLevel } : {}) });
@@ -211,7 +225,6 @@ export class CodexDriver implements AgentDriver {
     const customDelivery = !!prof && (profileLayoutSwitch(prof) || profileSendMode(prof) === 'file');
     const boardSubagents = chosen.board_subagents !== false;
     const eventDriven = chosen.subagent_delivery !== 'wait';
-    await ensureWslChecked();
     const opening = this.sessions.start(
       id,
       threadParams(

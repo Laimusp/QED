@@ -4,8 +4,9 @@ import { createTask, startNewTask } from '../actions';
 import { IcPlus, IcTerminal } from '../icons2';
 import { launchAgentChoices } from '../lib/agent';
 import { TOUCH_QUERY } from '../lib/mobile';
+import { sameRoot } from '../lib/projects';
 import { plural } from '../lib/text';
-import { useStore } from '../store';
+import { getState, useStore } from '../store';
 import { joinWords } from '../voice/audio';
 import { loadVoice } from '../voice/settings';
 import { AgentLaunchMenu, openAgentMenuFromEvent, type AgentMenuAt } from './AgentLaunchMenu';
@@ -115,6 +116,7 @@ export function TaskInput() {
       return;
     }
     sending.current = true;
+    const originRepo = getState().repo?.root ?? null;
     const sent = shotsNow.current;
     let pictures: string[] = [];
     try {
@@ -124,6 +126,10 @@ export function TaskInput() {
       setWhy('Картинка не прочиталась — вставь её ещё раз');
       return;
     }
+    if (!sameRoot(originRepo, getState().repo?.root ?? null)) {
+      sending.current = false;
+      return;
+    }
     // the new card lands at the top of the backlog: make that spot visible before it arrives (it fades in there)
     if (go === 'queue') document.querySelector<HTMLElement>('.col[data-status="backlog"] .col-body')?.scrollTo({ top: 0 });
     setBusy(go);
@@ -131,16 +137,17 @@ export function TaskInput() {
     const id = await createTask(t, undefined, pictures);
     sending.current = false;
     setBusy(null);
-    if (id) {
+    const sameProject = sameRoot(originRepo, getState().repo?.root ?? null);
+    if (id && sameProject) {
       setText('');
       // only the ones sent: a picture pasted while the card was being made stays for the next one
       for (const s of sent) URL.revokeObjectURL(s.url);
       editShots(shotsNow.current.filter((s) => !sent.includes(s)));
     }
     // into work: the field is free once the card is made; the start and the terminal follow as a drag does them, and
-    // the terminal takes the focus
-    if (id && go === 'work') void startNewTask(id, agent);
-    else ref.current?.focus();
+    // the terminal takes the focus — never launch if the board switched projects meanwhile (T-427)
+    if (id && go === 'work' && sameProject) void startNewTask(id, agent, originRepo);
+    else if (sameProject) ref.current?.focus();
   };
 
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {

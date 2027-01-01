@@ -105,7 +105,8 @@ import {
 import { agyProfileText, type AgyDriver } from './agy/driver.js';
 import { agyModelOf, agySplitChoice, splitAgyLevel } from './agy/models.js';
 import type { AgyTurnOutcome } from './agy/session.js';
-import { HttpError, type App } from './app.js';
+import type { App } from './app.js';
+import { HttpError } from './http-error.js';
 import { promptShown } from './chat/window.js';
 import { codexProfileText } from './codex/driver.js';
 import type { CodexTurnOutcome } from './codex/session.js';
@@ -3236,7 +3237,14 @@ export class SubagentManager {
     run.pendingPrompt = req.prompt;
     run.startedSeen = false;
     try {
-      await spawnPty(this.app, root, info, args, who, target.prof, true, { extraEnv, silent: true, skipDefaultModel: !!target.modelArg, readOnly, accessLevel });
+      await spawnPty(this.app, root, info, args, who, target.prof, true, {
+        extraEnv,
+        silent: true,
+        skipDefaultModel: !!target.modelArg,
+        readOnly,
+        accessLevel,
+        gone: () => this.shuttingDown || this.isParentGone(parentInfo.session_id),
+      });
     } catch (e) {
       this.finishRun(run, 'failed', '', (e as Error).message);
       throw e;

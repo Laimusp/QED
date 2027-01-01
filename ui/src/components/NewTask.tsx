@@ -17,6 +17,7 @@ import { createTask, startNewTask } from '../actions';
 import { IcClose, IcPlus, IcTerminal } from '../icons2';
 import { launchAgentChoices } from '../lib/agent';
 import { TOUCH_QUERY } from '../lib/mobile';
+import { sameRoot } from '../lib/projects';
 import { plural } from '../lib/text';
 import { getState, setBoardTab, setNewTaskOpen, setView, useStore } from '../store';
 import { joinWords } from '../voice/audio';
@@ -136,6 +137,7 @@ export function NewTaskSheet() {
       return;
     }
     sending.current = true;
+    const originRepo = getState().repo?.root ?? null;
     let pictures: string[] = [];
     try {
       pictures = await Promise.all(shotsNow.current.map((s) => toBase64(s.file)));
@@ -144,19 +146,23 @@ export function NewTaskSheet() {
       setShotWhy('Картинка не прочиталась — вставь её ещё раз');
       return;
     }
+    if (!sameRoot(originRepo, getState().repo?.root ?? null)) {
+      sending.current = false;
+      return;
+    }
     setBusy(go);
     setRefused(null);
     const id = await createTask(t, setRefused, pictures);
     sending.current = false;
     setBusy(null);
-    // refused: the lines say why, the text stays for another try
-    if (!id || !ref.current) return;
+    // refused or switched projects while creating: do not start a card in another project (T-427)
+    if (!id || !ref.current || !sameRoot(originRepo, getState().repo?.root ?? null)) return;
     if (getState().view === 'graph') setView('board');
     if (go === 'work') {
       // the terminal comes over the board once the session opens; back from it, the board shows the card in work
       setBoardTab('doing');
       close();
-      void startNewTask(id, agent);
+      void startNewTask(id, agent, originRepo);
       return;
     }
     setBoardTab('backlog');

@@ -16,7 +16,8 @@ import { sessionChoiceEnv } from '../shared/roles.js';
 import { selfCommand, selfCommandLine } from '../shared/self.js';
 import { profileFile, profilesDir, settingsPath } from '../shared/settings.js';
 import { loadConfig, readSession, sessionPath } from '../shared/store.js';
-import { HttpError, type App } from './app.js';
+import type { App } from './app.js';
+import { HttpError } from './http-error.js';
 import { SEND_NOT_LIVE } from './chat/input.js';
 import { journalFile, samePath } from './chat/paths.js';
 import { keepRewindMark } from './chat/rewindmark.js';
@@ -30,7 +31,7 @@ import { networkForLaunch } from './providers/agent-network.js';
 import { argsWithKeyHelper, fullscreenEnv, scrubEnv, sessionEnv, type ProfileEnv } from './sessionenv.js';
 import { parseMovePosition } from './sessionorder.js';
 import type { AgentDriver } from './agent/driver.js';
-import { loadTask, mainRootOf, sameRoot } from './state.js';
+import { END_REASON_SHUTDOWN, loadTask, mainRootOf, sameRoot } from './state.js';
 import { inferAgentFromModel, parseSessionLaunchInput, resolveSessionLaunchOverride, type ResolvedSessionLaunch } from './model-selection.js';
 import { ensureClaudeTrust } from './subagent.js';
 import { QED_NOT_IN_GIT, chooseCwd, commitQedConfig, discardWorktree, ensureWorktree, hasBranch, worktreeBlocker, worktreeExists } from './worktree.js';
@@ -396,7 +397,15 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
   /** the person closed the session while it was being made: it goes no further */
   const gone = (): boolean => background && app.sessions.get(id) !== info;
   /** Claude Code is being started: a failure from here on has made the session crashed and said so (`spawnPty`) */
+  const prevKnown =
+    past && known?.session_id === id && known !== info
+      ? { info: known, owned: app.sessions.isOwned(id), root: app.sessions.rootOf(id) }
+      : null;
+  // Capture any in-flight restart/rewind wait BEFORE `beginStarting(id, ready)` installs `ready` into `restartWaits`
+  // (otherwise `background: true` with `past === id` deadlocks awaiting itself, T-427).
+  const prevRestartWait = past ? app.restartWaitOf(past) : undefined;
   let spawning = false;
+  let startedOnDisk = false;
   /** the worktree made for this attempt goes when the attempt ends before Claude Code (T-150: the watcher lets go first) */
   const dropMade = async (): Promise<void> => {
     if (!choice.create) return;
@@ -409,8 +418,24 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
     app.endStarting(id);
     if (!past && task.status !== 'done') app.persistSession(info);
   };
+  /** aborted by server shutdown: finish new disk record with `END_REASON_SHUTDOWN` (never `killed`), or preserve resumed state */
+  const abortTaskShutdown = (): void => {
+    const persist = !past && task.status !== 'done' && startedOnDisk;
+    if (app.sessions.get(id) === info) {
+      app.abortStarting(id, { reason: END_REASON_SHUTDOWN, persist });
+      if (prevKnown) app.sessions.restore(prevKnown.info, prevKnown.root, prevKnown.owned);
+    } else if (!past) {
+      const stoppedAt = nowIso();
+      info.state = 'ended';
+      info.ended = stoppedAt;
+      info.end_reason = END_REASON_SHUTDOWN;
+      info.updated = stoppedAt;
+      if (persist) app.persistSession(info);
+    }
+  };
 
   const launch = async (): Promise<void> => {
+    if (prevRestartWait) await prevRestartWait;
     if (choice.create) {
       try {
         await ensureWorktree(root, task.id, stack ?? undefined);
@@ -428,6 +453,11 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
     } else {
       // closed before its start: the task stays where it was, the worktree made for it goes
       if (gone()) return dropMade();
+      if (app.stopping) {
+        await dropMade();
+        abortTaskShutdown();
+        throw new HttpError(409, { error: `${who}: запуск сессии отменён — сервер QED останавливается` });
+      }
       // a conversation gone on with is on the card already, and its session file keeps what its hooks wrote
       const attach = past ? [] : ['--session', id];
       // the person's word in a chat (T-207): the start goes past open dependencies and tells the session to ask nothing
@@ -448,15 +478,23 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
         // the CLI lines name the task themselves (core prints «T-002 «…» …»); a bare line gets the reference
         const msg = lines.join(' · ');
         if (msg) app.toast('warn', app.projectRef(root, msg.startsWith(task.id) ? msg : `${ref}: ${msg}`));
+        startedOnDisk = !past;
       } else if (r.code !== 0) {
         await dropMade();
         throw new HttpError(500, { error: `${who}: задачу не удалось начать (код выхода ${r.code})`, details: lines });
-      } else if (lines.length) {
-        // started, with a warning (T-225: work of the task left uncommitted in the main checkout) — the person sees it too
-        app.toast('warn', app.projectRef(root, `${ref}: ${lines[0]}`));
+      } else {
+        startedOnDisk = !past;
+        if (lines.length) {
+          // started, with a warning (T-225: work of the task left uncommitted in the main checkout) — the person sees it too
+          app.toast('warn', app.projectRef(root, `${ref}: ${lines[0]}`));
+        }
       }
     }
     if (gone()) return endGone();
+    if (app.stopping) {
+      abortTaskShutdown();
+      throw new HttpError(409, { error: `${who}: запуск сессии отменён — сервер QED останавливается` });
+    }
     // the session file may be written from now: its folder is there
     app.endStarting(id);
     if (driver) {
@@ -470,7 +508,13 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
         { conversation, prompt: past ? prompt : (prompt ?? `/${SKILL_TASK} ${task.id}`), was, gone, ...(override ? { override } : {}) },
         who,
       );
-      if (!made) return endGone();
+      if (!made) {
+        if (gone()) return endGone();
+        // Aborted due to server shutdown (not user dismissal): finish the disk record, clear registration
+        // without stamping `killed`, and reject with 409 instead of leaving `starting` or returning 201 (T-427).
+        abortTaskShutdown();
+        throw new HttpError(409, { error: `${who}: запуск сессии отменён — сервер QED останавливается` });
+      }
       if (past) app.log(`сессия ${task.id}: продолжен прошлый разговор ${AGENT_LABEL[driver.agent]} ${conversation ?? id}`);
     } else {
       const firstPrompt = past ? prompt : (prompt ?? `/${SKILL_TASK} ${task.id}`);
@@ -480,7 +524,11 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
         : [...fresh.slice(0, -1), ...look.args, out ? out.text : fresh[fresh.length - 1]];
       spawning = true;
       try {
-        await spawnPty(app, root, info, spawnArgs, who, look.env, !background, claudeSpawnOpts);
+        await spawnPty(app, root, info, spawnArgs, who, look.env, !background, {
+          ...claudeSpawnOpts,
+          persistOnCancel: !past && task.status !== 'done' && startedOnDisk,
+          preserveOnCancel: Boolean(past),
+        });
       } catch (e) {
         await out?.rollback().catch(() => undefined);
         throw e;
@@ -513,8 +561,12 @@ export async function openSession(app: App, req: CreateSessionRequest, root: str
   const ready = Promise.resolve()
     .then(launch)
     .catch((e: unknown) => {
-      if (spawning || info.state === 'crashed') return;
-      if (app.sessions.get(id) === info) app.dropStarting(id);
+      if (info.state === 'crashed') return;
+      if (app.sessions.get(id) === info) {
+        if (app.stopping) abortTaskShutdown();
+        else if (!spawning) app.dropStarting(id);
+      }
+      if (spawning || app.stopping) return;
       const why = e instanceof Error ? e.message : String(e);
       app.toast('error', why.startsWith(who) ? why : why.startsWith(task.id) ? app.projectRef(root, why) : `${who}: сессия не открылась — ${why}`);
     })
@@ -666,7 +718,8 @@ async function openChat(
   if (driver) {
     info.answer_style = newStyle(app);
     const override = resolved && resolved.agent === driver.agent ? resolved.override : undefined;
-    await driver.spawn(app, root, info, { prompt, ...(override ? { override } : {}) }, who);
+    const spawned = await driver.spawn(app, root, info, { prompt, ...(override ? { override } : {}) }, who);
+    if (!spawned) throw new HttpError(409, { error: `${who}: запуск сессии отменён — сервер QED останавливается` });
     app.publish(info);
     return { status: 201, session: info };
   }
@@ -716,6 +769,12 @@ async function resumeChat(app: App, root: string, req: CreateSessionRequest): Pr
   const id = typeof req.resume === 'string' ? req.resume.trim().toLowerCase() : '';
   if (!SESSION_ID_RE.test(id)) throw new HttpError(400, { error: 'чат не продолжить: нужен идентификатор сессии (resume)' });
   const who = app.projectRef(root, CHAT_REF);
+  // Wait for any cancelled rewind/restart `prepare()` still settling on this session id before touching its journal (T-427).
+  const waitRestart = app.restartWaitOf(id);
+  if (waitRestart) {
+    await waitRestart;
+    if (app.stopping) throw new HttpError(409, { error: `${who}: запуск сессии отменён — сервер QED останавливается` });
+  }
   const owner = app.sessions.get(id);
   // the id of a conversation a live terminal went on from by /clear: that terminal is the chat now
   if (owner && app.pty.isLive(owner.session_id)) return { status: 200, session: owner };
@@ -741,7 +800,8 @@ async function resumeChat(app: App, root: string, req: CreateSessionRequest): Pr
     if (drivenWas.last_ask) info.last_ask = drivenWas.last_ask;
     const style = keptStyle(drivenWas);
     if (style) info.answer_style = style;
-    await driver.spawn(app, root, info, { conversation, was: drivenWas }, who);
+    const spawned = await driver.spawn(app, root, info, { conversation, was: drivenWas }, who);
+    if (!spawned) throw new HttpError(409, { error: `${who}: запуск сессии отменён — сервер QED останавливается` });
     app.publish(info);
     app.log(`${CHAT_REF} ${id}: продолжен (${AGENT_LABEL[driver.agent]})`);
     return { status: 201, session: info };
@@ -758,7 +818,16 @@ async function resumeChat(app: App, root: string, req: CreateSessionRequest): Pr
   const look = profileLaunch(app, info, was, who);
   const style = keptStyle(was);
   if (style) info.answer_style = style;
-  await spawnPty(app, root, info, [...claudeResumeArgs(id, boardSessionSettings(app.port, style, process.env, app.settingsFile)), ...look.args], who, look.env);
+  await spawnPty(
+    app,
+    root,
+    info,
+    [...claudeResumeArgs(id, boardSessionSettings(app.port, style, process.env, app.settingsFile)), ...look.args],
+    who,
+    look.env,
+    true,
+    { preserveOnCancel: true },
+  );
   // Claude Code shows the conversation and waits at its prompt: its SessionStart is no work begun
   app.markIdleChat(id);
   app.publish(info);
@@ -927,7 +996,7 @@ export async function switchProfile(app: App, id: string, body: Record<string, u
     info.state = 'starting';
     info.updated = nowIso();
     delete info.pid;
-    await spawnPty(app, root, info, args, who, env);
+    await spawnPty(app, root, info, args, who, env, true, { existing: true });
     // an exit before its SessionStart: Claude Code could not go on with it — the tab says so, «Продолжить» tries again
     app.noteResuming(sid);
     app.markIdleChat(sid);
@@ -990,7 +1059,7 @@ export async function switchStyle(app: App, id: string, body: Record<string, unk
     info.state = 'starting';
     info.updated = nowIso();
     delete info.pid;
-    await spawnPty(app, root, info, args, who, env);
+    await spawnPty(app, root, info, args, who, env, true, { existing: true });
     // an exit before its SessionStart: Claude Code could not go on with it — the tab says so, «Продолжить» tries again
     app.noteResuming(sid);
     app.markIdleChat(sid);
@@ -1007,7 +1076,12 @@ export async function switchStyle(app: App, id: string, body: Record<string, unk
  * no «закончилась». A failed `prepare` still starts Claude Code with the conversation as it was, and then rejects.
  * The caller makes sure Claude waits for the person: a restart cuts a turn and background work short.
  */
-export async function relaunchSession(app: App, id: string, prepare: (conv: string) => Promise<void>, what: string): Promise<void> {
+export async function relaunchSession(
+  app: App,
+  id: string,
+  prepare: (conv: string, signal: AbortSignal) => Promise<void>,
+  what: string,
+): Promise<void> {
   const info = app.sessions.get(id);
   if (!info) throw new HttpError(404, { error: 'сессия не найдена — возможно, уже закрыта' });
   const sid = info.session_id;
@@ -1024,13 +1098,13 @@ export async function relaunchSession(app: App, id: string, prepare: (conv: stri
       info.state = 'starting';
       info.updated = nowIso();
       delete info.pid;
-      await spawnPty(app, root, info, args, who, look.env);
+      await spawnPty(app, root, info, args, who, look.env, true, { existing: true });
       app.noteResuming(sid);
       app.markIdleChat(sid);
       app.publish(info);
     },
     what,
-    () => prepare(conv),
+    (signal) => prepare(conv, signal),
   );
 }
 
@@ -1271,7 +1345,7 @@ function moveLive(app: App, info: SessionInfo, to: string, orderPlan?: MoveOrder
         info.state = 'starting';
         info.updated = nowIso();
         delete info.pid;
-        await spawnPty(app, failed ? from : to, info, args, failed ? who : there, look.env);
+        await spawnPty(app, failed ? from : to, info, args, failed ? who : there, look.env, true, { existing: true });
         app.chatMoved(sid, info.cwd, file, true);
         // an exit before its SessionStart: Claude Code could not go on with it — the tab says so, «Продолжить» tries again
         if (begun) app.noteResuming(sid);
@@ -1287,14 +1361,14 @@ function moveLive(app: App, info: SessionInfo, to: string, orderPlan?: MoveOrder
     .catch((e: Error) => {
       const why = e.message;
       // the old Claude Code did not close: nothing moved on the disk, the chat is where it was
-      if (!ran && sameRoot(app.sessions.rootOf(sid), to)) {
+      if (!ran && app.sessions.get(sid) === info && sameRoot(app.sessions.rootOf(sid), to)) {
         app.sessions.moveTo(sid, from);
         dropSessionFile(app, to, sid);
         app.persistSession(info);
         app.moveSessionOrder(sid, app.sessionOrderGroupKey(to), app.sessionOrderGroupKey(from), { existingTo: app.sessionOrderExisting(from) });
         app.broadcastState();
       }
-      app.toast('error', `${who}: чат не перенесён — ${why}`);
+      if (!app.stopping && app.sessions.get(sid) === info) app.toast('error', `${who}: чат не перенесён — ${why}`);
     });
 }
 
@@ -1314,40 +1388,49 @@ function moveLiveDriven(app: App, driver: AgentDriver, info: SessionInfo, from: 
   if (orderPlan) app.moveSessionOrder(sid, orderPlan.fromKey, orderPlan.toKey, { alsoFromKey: orderPlan.alsoFromKey, index: orderPlan.index, order: orderPlan.order, existingTo: app.sessionOrderExisting(to) });
   app.broadcastState();
   const there = app.projectRef(to, CHAT_REF);
+  let ran = false;
   void app
     .restartPty(
       sid,
-      () => {
+      async () => {
+        if (app.stopping) return;
+        ran = true;
         dropSessionFile(app, from, sid);
         info.state = 'starting';
         info.updated = nowIso();
         delete info.pid;
-        void driver
-          .spawn(app, to, info, { conversation: driver.conversation(info), was: info }, there)
-          .then(() => {
-            app.chatMoved(sid, info.cwd, driver.chatFile(sid), true);
-            app.publish(info);
-            logMoved(app, who, to);
-          })
-          .catch((e: unknown) => {
-            const why = (e as Error).message;
-            app.sessions.markSpawnError(sid, `${name} не запустился: ${why}`);
-            app.persistSession(info);
-            app.publish(info);
-            app.toast('error', `${who}: чат перенесён, но ${name} не запустился — ${why}; «Продолжить» откроет его снова`);
-          });
+        try {
+          const spawned = await driver.spawn(
+            app,
+            to,
+            info,
+            { conversation: driver.conversation(info), was: info, gone: () => app.stopping || app.sessions.get(sid) !== info },
+            there,
+          );
+          if (!spawned || app.stopping || app.sessions.get(sid) !== info) return;
+          app.chatMoved(sid, info.cwd, driver.chatFile(sid), true);
+          app.publish(info);
+          logMoved(app, who, to);
+        } catch (e: unknown) {
+          if (app.stopping || app.sessions.get(sid) !== info) return;
+          const why = (e as Error).message;
+          app.sessions.markSpawnError(sid, `${name} не запустился: ${why}`);
+          app.persistSession(info);
+          app.publish(info);
+          app.toast('error', `${who}: чат перенесён, но ${name} не запустился — ${why}; «Продолжить» откроет его снова`);
+        }
       },
       'чат не перенесён',
     )
     .catch((e: Error) => {
-      if (sameRoot(app.sessions.rootOf(sid), to)) {
+      if (!ran && app.sessions.get(sid) === info && sameRoot(app.sessions.rootOf(sid), to)) {
         app.sessions.moveTo(sid, from);
         dropSessionFile(app, to, sid);
         app.persistSession(info);
         app.moveSessionOrder(sid, app.sessionOrderGroupKey(to), app.sessionOrderGroupKey(from), { existingTo: app.sessionOrderExisting(from) });
         app.broadcastState();
       }
-      app.toast('error', `${who}: чат не перенесён — ${e.message}`);
+      if (!app.stopping && app.sessions.get(sid) === info) app.toast('error', `${who}: чат не перенесён — ${e.message}`);
     });
 }
 
@@ -1418,9 +1501,46 @@ export async function spawnPty(
   who: string,
   prof: ProfileEnv | null = null,
   chat = true,
-  opts: { extraEnv?: Record<string, string>; silent?: boolean; skipDefaultModel?: boolean; skipDefaultEffort?: boolean; readOnly?: boolean; accessLevel?: SubagentAccessLevel } = {},
+  opts: {
+    extraEnv?: Record<string, string>;
+    silent?: boolean;
+    skipDefaultModel?: boolean;
+    skipDefaultEffort?: boolean;
+    readOnly?: boolean;
+    accessLevel?: SubagentAccessLevel;
+    existing?: boolean;
+    persistOnCancel?: boolean;
+    preserveOnCancel?: boolean;
+    gone?: () => boolean;
+  } = {},
 ): Promise<void> {
   const id = info.session_id;
+  const wasRegistered = app.sessions.get(id) === info;
+  const parentGone = (): boolean => {
+    if (!info.parent_session) return false;
+    const pOwner = app.sessions.resolve(info.parent_session);
+    const p = app.sessions.get(pOwner);
+    return !p || !isLiveState(p.state) || p.exit_code !== undefined;
+  };
+  const finishShutdownAbort = (): HttpError => {
+    if (!opts.existing && !opts.preserveOnCancel) {
+      const persist = opts.persistOnCancel === true;
+      if (app.sessions.get(id) === info) {
+        app.abortStarting(id, { reason: END_REASON_SHUTDOWN, persist });
+      } else {
+        const stoppedAt = nowIso();
+        info.state = 'ended';
+        info.ended = stoppedAt;
+        info.end_reason = END_REASON_SHUTDOWN;
+        info.updated = stoppedAt;
+        if (persist) app.persistSession(info);
+      }
+    }
+    return new HttpError(409, { error: `${who}: запуск сессии отменён — сервер QED останавливается` });
+  };
+  if (app.stopping) throw finishShutdownAbort();
+  if (opts.existing && !wasRegistered) throw new HttpError(409, { error: `${who}: сессия закрыта во время перезапуска` });
+  if (opts.gone?.() === true || parentGone()) throw new HttpError(409, { error: `${who}: родительская сессия уже закрыта` });
   // the effort chosen in the board's settings (a task session and a chat alike); read here, so a change applies to
   // the next session without a restart; the model chosen there — to a launch without a profile (T-211)
   const chosen = readSettings(app.settingsFile);
@@ -1437,7 +1557,6 @@ export async function spawnPty(
     const file = resumedJournal(app, info, claudeArgs[resumed + 1]);
     if (keepRewindMark(file, (l) => app.log(l))) app.log(`сессия ${id}: откат из чата снова последний в журнале — Claude Code продолжит без стёртого`);
   }
-  app.sessions.register(info, root);
   // Style/profile changes, wake-up and retries also come here. A restart cannot discard the child's launch policy.
   const storedAccess: SubagentAccessLevel = info.parent_session ? app.subagents.accessLevelOf(id) : 'full';
   const reqAccess: SubagentAccessLevel = opts.accessLevel ?? (opts.readOnly === true ? 'sandbox' : 'full');
@@ -1472,7 +1591,12 @@ export async function spawnPty(
     ((!readOnly && (info.subagent_depth ?? 0) < SUBAGENT_DEPTH_MAX) || !!info.parent_session);
   const effectiveArgs = attachMcp ? ['--mcp-config', qedClaudeMcpConfig(app.port, id), ...claudeArgs] : claudeArgs;
   let launch: { file: string; args: string[] } | null = null;
-  const cancelled = () => (!!info.parent_session && app.subagents.shuttingDown) || app.sessions.get(id) !== info || !isLiveState(info.state);
+  const cancelled = () =>
+    app.stopping ||
+    (!!info.parent_session && (app.subagents.shuttingDown || parentGone())) ||
+    opts.gone?.() === true ||
+    (wasRegistered && app.sessions.get(id) !== info) ||
+    !isLiveState(info.state);
   try {
     let accountEnv: Record<string, string> = {};
     let accountKeyHelper: string | undefined;
@@ -1511,11 +1635,18 @@ export async function spawnPty(
     // throws for a `claude.cmd` of an unknown kind and a text cmd.exe would run as a command (T-185)
     const activeKeyHelper = prof?.keyHelper ?? accountKeyHelper;
     launch = launcherFor(activeKeyHelper ? argsWithKeyHelper(effectiveArgs, activeKeyHelper) : effectiveArgs);
+    if (cancelled()) throw new HttpError(409, { error: 'Сессия закрыта во время запуска' });
+    // Register directly before spawning PTY so an abort during account/network checks leaves no orphan entry (T-427).
+    app.sessions.register(info, root);
     // the terminal holder keeps what a server after a restart needs to take the session back (T-173)
     const { pid } = app.pty.spawn({ id, file: launch.file, args: launch.args, cwd: info.cwd, env, cols: info.cols, rows: info.rows, meta: app.ptyMeta(id) });
     if (pid > 0) info.pid = pid; // otherwise arrives via the pty `pid` event (ConPTY connects asynchronously)
   } catch (e) {
-    if (cancelled()) throw e;
+    if (cancelled()) {
+      if (app.stopping) throw finishShutdownAbort();
+      throw e;
+    }
+    if (app.sessions.get(id) !== info) app.sessions.register(info, root);
     // PtySpawnError already says it plainly («файл не найден: <path>»)
     const text = String((e as Error)?.message ?? e);
     const reason = e instanceof PtySpawnError ? e.message : launch ? spawnErrorText(text, launch.file) : text;
@@ -1554,6 +1685,7 @@ export async function wakeIdleSession(app: App, id: string, opts: { waitReady?: 
     throw new HttpError(409, { error: `${who}: папка сессии больше не существует` });
   }
   const was = { ...info };
+  const wasOwned = app.sessions.isOwned(owner);
   const agent = agentOf(was);
   const driver = driverFor(app, agent, who);
   delete info.ended;
@@ -1564,15 +1696,32 @@ export async function wakeIdleSession(app: App, id: string, opts: { waitReady?: 
   info.updated = nowIso();
   if (!info.cols) info.cols = DEFAULT_COLS;
   if (!info.rows) info.rows = DEFAULT_ROWS;
+  // Temporarily pin ownership while waking an unowned disk-loaded session so switching projects (`dropUnowned`)
+  // does not evict `info` mid-launch and look like a user tab dismissal (T-427).
+  if (!wasOwned) app.sessions.register(info, root);
+  const restoreOnFailure = () => {
+    if (app.sessions.get(owner) === info && !app.pty.isLive(owner) && info.state === 'starting') {
+      Object.assign(info, was);
+      if (!wasOwned) {
+        app.sessions.restore(info, root, false);
+        if (!sameRoot(root, app.root) && !app.sessions.isLoose(root)) app.sessions.dropUnowned();
+      }
+      if (!app.stopping) app.publish(info);
+    }
+  };
+  const gone = () => app.stopping || app.sessions.get(owner) !== info || !isLiveState(info.state);
   if (driver) {
     const conversation = driver.conversation(was);
     try {
-      await driver.spawn(app, root, info, { conversation, was }, who);
-    } catch (e) {
-      if (!app.pty.isLive(owner) && info.state === 'starting') {
-        Object.assign(info, was);
-        app.publish(info);
+      const spawned = await driver.spawn(app, root, info, { conversation, was, gone }, who);
+      if (!spawned) {
+        const why = app.stopping
+          ? `${who}: пробуждение сессии отменено — сервер QED останавливается`
+          : `${who}: сессия закрыта во время пробуждения`;
+        throw new HttpError(409, { error: why });
       }
+    } catch (e) {
+      restoreOnFailure();
       throw e;
     }
     app.noteActivity(owner);
@@ -1591,7 +1740,7 @@ export async function wakeIdleSession(app: App, id: string, opts: { waitReady?: 
   try {
     look = profileLaunch(app, info, was, who);
   } catch (e) {
-    Object.assign(info, was);
+    restoreOnFailure();
     throw e;
   }
   const style = keptStyle(was);
@@ -1599,7 +1748,12 @@ export async function wakeIdleSession(app: App, id: string, opts: { waitReady?: 
   const settings = boardSessionSettings(app.port, style, process.env, app.settingsFile);
   const args = [...(begun ? claudeResumeArgs(conv, settings) : ['--session-id', conv, '--settings', settings]), ...look.args];
   app.resetClaudeReady(owner);
-  await spawnPty(app, root, info, args, who, look.env);
+  try {
+    await spawnPty(app, root, info, args, who, look.env, true, { existing: true });
+  } catch (e) {
+    restoreOnFailure();
+    throw e;
+  }
   if (begun) app.noteResuming(owner);
   app.markIdleChat(owner);
   app.publish(info);

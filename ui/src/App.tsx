@@ -254,7 +254,8 @@ export function App() {
     <div className={app} style={style}>
       <Header />
       {statsOpen && <StatsView />}
-      {!phone && <TaskInput />}
+      {/* keyed by repo: draft text and pasted images from one project never leak into another (T-427) */}
+      {!phone && <TaskInput key={repo.root} />}
       <main className="workspace">
         {/* keyed by repo: optimistic columns and timers of one repo never leak into another with the same task ids */}
         {view === 'board' ? <Board key={repo.root} /> : <Graph key={repo.root} />}
