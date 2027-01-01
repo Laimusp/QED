@@ -4,6 +4,8 @@
  * `TypeError` of `fetch`. No DOM here.
  */
 
+import { isChunkLoadError } from './lazyStage';
+
 interface FailLike {
   name?: unknown;
   message?: unknown;
@@ -28,7 +30,7 @@ export function pdfFailWords(e: unknown): string | null {
     return 'нет связи с доской';
   }
   // a chunk of pdf.js that did not come (an update of the board renamed it, or the network): before the network's words
-  if (/dynamically imported module|Importing a module script failed|Loading chunk/i.test(msg)) return 'просмотр PDF не загрузился — обнови доску';
+  if (isChunkLoadError(e)) return 'просмотр PDF не загрузился — обнови доску';
   if (/Failed to fetch|Load failed|NetworkError|network error|ERR_NETWORK|ERR_INTERNET/i.test(msg)) return 'нет связи с доской';
   if (/fake worker|GlobalWorkerOptions|Worker/.test(msg)) return 'просмотр PDF не запустился в этом браузере — скачай файл';
   const short = msg.replace(/\s+/g, ' ').trim().slice(0, 120);

@@ -55,6 +55,7 @@ it('shows host policies on the PC and points paired devices to their location un
       agy_bridge_family: null,
       updates_enabled: true,
       update_source: 'sample/board',
+      auto_restart: true,
       git_skip_hooks: false,
       git_trust_directories: false,
     },
@@ -66,6 +67,7 @@ it('shows host policies on the PC and points paired devices to their location un
   const pcNet = html({ themes: networkOnly, current: 'network' });
   expect(pcNet).toContain('Проверять обновления на GitHub');
   expect(pcNet).toContain('sample/board');
+  expect(pcNet).toContain('Автоперезапуск сервера после выкладки');
   expect(pcNet).toContain('Сервер QED');
   expect(pcNet).toContain('Выключить');
   const pcSys = html({ themes: systemOnly, current: 'system' });

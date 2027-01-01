@@ -354,6 +354,7 @@ export type SwitchPreference =
   | 'git_skip_hooks'
   | 'git_trust_directories'
   | 'updates_enabled'
+  | 'auto_restart'
   | 'agent_permissions'
   | 'board_subagents'
   | 'subagent_delivery'

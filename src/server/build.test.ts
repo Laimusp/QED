@@ -78,6 +78,30 @@ describe('the server older than its build (T-193)', () => {
       later(path.join(b.root, 'dist/server/chat/hub.js'));
       h.w.check();
       expect(h.w.state()).toEqual({ stale: false, since: null });
+      expect(h.w.staleHash()).toBeNull();
+      expect(h.changed()).toBe(2);
+    } finally {
+      h.w.stop();
+    }
+  });
+
+  it('tracks distinct stale build hashes and notifies when another newer build replaces a stale one (T-437)', () => {
+    const b = build();
+    const h = watch(b);
+    h.w.start();
+    try {
+      expect(h.w.staleHash()).toBeNull();
+      b.put('dist/server/app.js', 'export const a = 2;');
+      h.w.check();
+      const first = h.w.staleHash();
+      expect(first).toBeTruthy();
+      expect(h.changed()).toBe(1);
+      b.put('dist/server/app.js', 'export const a = 3;');
+      later(path.join(b.root, 'dist/server/app.js'));
+      h.w.check();
+      const second = h.w.staleHash();
+      expect(second).toBeTruthy();
+      expect(second).not.toBe(first);
       expect(h.changed()).toBe(2);
     } finally {
       h.w.stop();

@@ -6,7 +6,17 @@
 import { Component, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { ChatFile } from '@shared/api';
+import { isChunkLoadError, isNetworkLoadError } from './lazyStage';
 import { useViewer } from './useZoom';
+
+export interface StageFailOptions {
+  /** The failure came from a missing/failed lazy JS or CSS chunk (eligible for guarded board reload). */
+  chunk?: boolean;
+  /** Offering a «Повторить» button can recover without reloading the page. */
+  retryable?: boolean;
+  /** Raw error for chunk/network classification. */
+  error?: unknown;
+}
 
 export interface StageProps {
   file: ChatFile;
@@ -16,8 +26,10 @@ export interface StageProps {
   itemId?: string;
   /** Preview-only mode for unsent local composer attachments (T-405): disables in-place saving/drafts. */
   readOnly?: boolean;
+  /** Optional inner entry path to reopen automatically (e.g. inside a ZIP archive after a chunk reload, T-437). */
+  initialEntry?: string;
   /** it cannot be shown: the card «Не открылось» with `why` (for a person) and «Скачать» */
-  onFail(why?: string): void;
+  onFail(why?: string, opts?: StageFailOptions): void;
 }
 
 export class LoadHttpError extends Error {
@@ -113,14 +125,18 @@ export function StageTools({ children }: { children: ReactNode }) {
 }
 
 /** A stage that threw while it drew (a library failed on this file, its chunk did not load) → «Не открылось». */
-export class StageGuard extends Component<{ children: ReactNode; onFail(why?: string): void }, { failed: boolean }> {
+export class StageGuard extends Component<{ children: ReactNode; onFail(why?: string, opts?: StageFailOptions): void }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError(): { failed: boolean } {
     return { failed: true };
   }
   componentDidCatch(e: unknown): void {
     const msg = e instanceof Error ? e.message : String(e);
-    this.props.onFail(/dynamically imported module|Importing a module script failed|Loading chunk/i.test(msg) ? 'просмотр этого вида не загрузился — обнови доску' : `просмотр не справился с файлом: ${msg.slice(0, 160)}`);
+    if (isChunkLoadError(e)) {
+      this.props.onFail('просмотр этого вида не загрузился — обнови доску', { chunk: true, retryable: true, error: e });
+      return;
+    }
+    this.props.onFail(`просмотр не справился с файлом: ${msg.slice(0, 160)}`, { retryable: isNetworkLoadError(e), error: e });
   }
   render(): ReactNode {
     return this.state.failed ? null : this.props.children;

@@ -22,6 +22,7 @@ describe('проверка файла Word и PowerPoint до разбора', (
     expect(readFailure(new Error('Encrypted zip are not supported'), 'slides')).toMatch(/паролем/);
     expect(readFailure('boom', 'slides')).toMatch(/презентация не разобралась/);
     expect(readFailure(new TypeError('Failed to fetch dynamically imported module: x.js'), 'word')).toMatch(/обнови доску/);
+    expect(readFailure(new Error('Unable to preload CSS for /assets/officeDocx-12345678.css'), 'word')).toMatch(/обнови доску/);
   });
 
   it('файл не скачался: причина сервера как есть, обрыв связи — словами', () => {

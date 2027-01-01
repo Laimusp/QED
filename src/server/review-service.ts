@@ -152,6 +152,11 @@ export class ReviewService {
     return this.running.has(key) || this.queued.has(key) || this.launching.has(key);
   }
 
+  /** True while any review across any project is queued, launching or running (holds server restart). */
+  hasAnyActive(): boolean {
+    return this.running.size > 0 || this.queued.size > 0 || this.launching.size > 0;
+  }
+
   /** T-429: true while `watcherSessionId` is waiting on any queued or running watched review (protects dispatcher from idle sleep). */
   hasWatchedReview(watcherSessionId: string): boolean {
     const want = watcherSessionId.trim().toLowerCase();

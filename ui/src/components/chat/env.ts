@@ -14,6 +14,8 @@ import type { QuickQuestionState } from './quick';
 export interface ChatEnv {
   actions: ChatActions;
   refs: RefResolver;
+  /** session owning this chat feed (used to reopen a file viewer across a chunk-miss board reload, T-437) */
+  sessionId?: string;
   /** the phone layout: the chat takes the screen */
   phone: boolean;
   /** a finger: no hover, Enter makes a new line, targets of 40–44 */

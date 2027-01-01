@@ -553,6 +553,7 @@ function whatFailed(u: SettingsUpdate): string {
   if ('disabled_skills' in u) return 'Настройки встроенных навыков не сохранены';
   if ('git_skip_hooks' in u || 'git_trust_directories' in u) return 'Настройки git не сохранены';
   if ('updates_enabled' in u || 'update_source' in u) return 'Настройки обновлений не сохранены';
+  if ('auto_restart' in u) return 'Настройка автоперезапуска сервера не сохранена';
   if ('time_zone' in u) return 'Часовой пояс не сохранён';
   if ('agy_bridge_family' in u) return 'Семейство моделей Antigravity не сохранено';
   if ('link_effort' in u) return 'Глубина размышлений для названий и связей не сохранена';

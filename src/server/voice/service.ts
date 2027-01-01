@@ -362,6 +362,12 @@ export class VoiceService {
 
   readonly local: LocalVoice;
   private runningLocal = new Map<string, AbortController>();
+  private activeTranscriptions = 0;
+
+  /** True while any local or remote speech transcription is in flight (holds server restart). */
+  busy(): boolean {
+    return this.activeTranscriptions > 0 || this.runningLocal.size > 0;
+  }
 
   constructor(o: VoiceOptions) {
     this.o = o;
@@ -1119,6 +1125,15 @@ export class VoiceService {
   }
 
   private async recognizeLocal(audio: Buffer, type: string | undefined, key: string, client: string, mode?: ChunkDispatchMode): Promise<TranscribeResponse> {
+    this.activeTranscriptions++;
+    try {
+      return await this.runRecognizeLocal(audio, type, key, client, mode);
+    } finally {
+      this.activeTranscriptions--;
+    }
+  }
+
+  private async runRecognizeLocal(audio: Buffer, type: string | undefined, key: string, client: string, mode?: ChunkDispatchMode): Promise<TranscribeResponse> {
     if (audioFormat(type) !== 'wav' || audio.length <= 44 || audio.toString('ascii', 0, 4) !== 'RIFF' ||
         audio.toString('ascii', 8, 12) !== 'WAVE' || audio.readUInt32LE(4) !== audio.length - 8 ||
         audio.readUInt16LE(20) !== 1 || audio.readUInt16LE(22) !== 1 || audio.readUInt32LE(24) !== 16000 ||
@@ -1170,6 +1185,15 @@ export class VoiceService {
   }
 
   private async recognize(saved: Saved, audio: Buffer, type: string | undefined, mode?: ChunkDispatchMode, client?: string): Promise<TranscribeResponse> {
+    this.activeTranscriptions++;
+    try {
+      return await this.runRecognize(saved, audio, type, mode, client);
+    } finally {
+      this.activeTranscriptions--;
+    }
+  }
+
+  private async runRecognize(saved: Saved, audio: Buffer, type: string | undefined, mode?: ChunkDispatchMode, client?: string): Promise<TranscribeResponse> {
     if (saved.engine === 'local') {
       if (mode) throw new VoiceRefusal(409, 'служба распознавания изменилась → ранняя отправка остановлена', { code: 'chunk_engine_changed' });
       throw new VoiceRefusal(409, 'Для локальной диктовки обнови страницу');

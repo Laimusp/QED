@@ -9,6 +9,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { IcClose, IcList, IcSpinner } from '../../../icons2';
 import '../../../styles/viewer-office.css';
+import { importWithRetry, isChunkLoadError, isRetryableImportError } from './lazyStage';
 import { blobUrlsIn, headingLevel, wordFeatures, loadFailure, officeCheck, readFailure, stripBoardFonts, wordLineHeight, wordLineHeights } from './officeDocx';
 import { UNSAFE_ELEMENTS, eachLimited, imagePlan, linkAction, svgDataUrl } from './officeMedia';
 import { PAGE_GAP_PC, PAGE_GAP_TOUCH, fitPage } from './officeFit';
@@ -84,7 +85,7 @@ export default function DocxStage({ url, onFail }: StageProps) {
         // the kind by the first bytes and the unpacked size by the table of contents — before anything is unpacked
         const why = officeCheck(new Uint8Array(data), 'word');
         if (why) return fail.current(why);
-        const { parseAsync, renderDocument } = await import('docx-preview');
+        const { parseAsync, renderDocument } = await importWithRetry(() => import('docx-preview'), { signal: ctl.signal });
         if (ctl.signal.aborted || !body || !styles) return;
         const doc = await parseAsync(data, { renderAltChunks: false });
         if (ctl.signal.aborted) return;
@@ -156,7 +157,10 @@ export default function DocxStage({ url, onFail }: StageProps) {
         setLeaves(pages);
         setPageW(Math.max(...pages.map((p) => p.offsetWidth)));
       } catch (e) {
-        if (!ctl.signal.aborted) fail.current(readFailure(e, 'word'));
+        if (!ctl.signal.aborted) {
+          const chunk = isChunkLoadError(e);
+          fail.current(readFailure(e, 'word'), isRetryableImportError(e) ? { chunk, retryable: true, error: e } : undefined);
+        }
       }
     })();
     // a jump to a bookmark of the document: inside the stage, the board's address untouched

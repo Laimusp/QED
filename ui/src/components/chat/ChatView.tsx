@@ -228,8 +228,8 @@ export function ChatView({ model, actions, phone, touch, visible = true, inLayer
     [refs],
   );
   const env = useMemo<ChatEnv>(
-    () => ({ actions: stable, refs, phone, touch, openAgent, openModelPicker, openSession, agent }),
-    [stable, refs, phone, touch, openAgent, openModelPicker, openSession, agent],
+    () => ({ actions: stable, refs, sessionId: sid, phone, touch, openAgent, openModelPicker, openSession, agent }),
+    [stable, refs, sid, phone, touch, openAgent, openModelPicker, openSession, agent],
   );
 
   const entries = useMemo(() => buildFeed(model.items, model.local), [model.items, model.local]);

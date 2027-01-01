@@ -92,7 +92,7 @@ import {
 } from './server-testkit.js';
 
 describe('qed serve (HTTP + WS)', () => {
-  const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [], board_subagents: true, subagent_delivery: 'events' as const, subagent_max_per_parent: 6, protect_home_root: true, projects_dir: null, artifacts_dir: null, git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, long_paste_file: true, long_paste_threshold: 1024, long_paste_mode: 'file' as const, answer_style: 'default', chat_agent: 'claude', task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [], discord_games_extra: [], discord_games_ignore: [] };
+  const NONE = { agent_permissions: 'safe' as const, blocked_mcps: [], disabled_skills: [], board_subagents: true, subagent_delivery: 'events' as const, subagent_max_per_parent: 6, protect_home_root: true, projects_dir: null, artifacts_dir: null, git_skip_hooks: false, git_trust_directories: false, updates_enabled: true, update_source: null, auto_restart: true, time_zone: null, agy_bridge_family: null, chat_effort: null, link_model: null, link_effort: null, link_profile: null, chat_model: null, chat_profile: null, limit_sleep: false, idle_sleep: true, idle_sleep_minutes: 240, draft_sync: false, chat_loose: false, claude_notify: true, long_paste_file: true, long_paste_threshold: 1024, long_paste_mode: 'file' as const, answer_style: 'default', chat_agent: 'claude', task_agent: null, analysis_agent: null, project_chat_agent: null, loose_chat_agent: null, codex_model: null, codex_profile: null, codex_effort: null, codex_provider: null, link_agent: null, link_codex_model: null, link_codex_profile: null, link_codex_effort: null, agy_model: null, agy_profile: null, agy_effort: null, agy_provider: null, link_agy_model: null, link_agy_profile: null, link_agy_effort: null, limits_dynamic: true, limits_agent: null, limits_hidden_agents: [], limits_hidden_windows: {}, limits_header_windows: {}, discord_presence: false, discord_app_id: null, discord_project_whitelist: [], discord_games_extra: [], discord_games_ignore: [] };
   let root: string;
   let srv: RunningServer;
   let base: string;
@@ -1391,5 +1391,84 @@ describe('qed serve (HTTP + WS): real ConPTY lifecycle and env', () => {
     await c.waitFor((m): m is Extract<ServerMessage, { type: 'session' }> => m.type === 'session' && m.session.session_id === id && m.session.state === 'ended');
     expect(strip(srv.app.pty.scrollback(id).toString('utf8'))).toContain('ENV CC=none SID=none SKIP=none EFFORT=high WT=none/none TASK=T-002 END');
     await api(base, 'DELETE', `/api/sessions/${id}`);
+  });
+});
+
+describe('previous hashed UI chunks fallback (T-437)', () => {
+  const dirs: string[] = [];
+  const servers: RunningServer[] = [];
+  afterEach(async () => {
+    for (const s of servers.splice(0)) await s.close();
+    for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  it('serves replaced hashed assets from .prev-assets, release backups and memory, without mixing index.html or exposing .prev-assets', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-ui-fallback-'));
+    dirs.push(tmp);
+    const uiDir = path.join(tmp, 'dist', 'ui');
+    fs.mkdirSync(path.join(uiDir, 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(uiDir, '.prev-assets'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'dist.tmp-ui-old-T437-abcdef', 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'dist.tmp-old-T436-123456', 'ui', 'assets'), { recursive: true });
+
+    fs.writeFileSync(path.join(uiDir, 'index.html'), '<html>current-v2</html>');
+    fs.writeFileSync(path.join(uiDir, 'assets', 'TextStage-22222222.js'), 'export default "current";');
+    fs.writeFileSync(path.join(uiDir, 'assets', 'MemChunk-MMMMMMMM.js'), 'export default "in-memory";');
+    fs.writeFileSync(path.join(uiDir, '.prev-assets', 'TextStage-11111111.js'), 'export default "from-prev";');
+    fs.writeFileSync(path.join(uiDir, '.prev-assets', 'manifest.json'), '{"generations":[]}');
+    fs.writeFileSync(path.join(tmp, 'dist.tmp-ui-old-T437-abcdef', 'index.html'), '<html>old-ui-index</html>');
+    fs.writeFileSync(path.join(tmp, 'dist.tmp-ui-old-T437-abcdef', 'assets', 'PdfStage-33333333.js'), 'export default "from-ui-backup";');
+    fs.writeFileSync(path.join(tmp, 'dist.tmp-ui-old-T437-abcdef', 'assets', 'plain.js'), 'unhashed-backup');
+    fs.writeFileSync(path.join(tmp, 'dist.tmp-old-T436-123456', 'ui', 'assets', 'ZipStage-44444444.js'), 'export default "from-full-backup";');
+
+    const s = await startServer({
+      root: null,
+      port: 0,
+      staticDir: uiDir,
+      recentFile: path.join(tmp, 'recent.json'),
+      settingsFile: path.join(tmp, 'settings.json'),
+      watch: false,
+      log: () => {},
+    });
+    servers.push(s);
+
+    // 1. Current index.html is never mixed with old backups
+    const idx = await fetch(`${s.url}/`);
+    expect(idx.status).toBe(200);
+    expect(await idx.text()).toBe('<html>current-v2</html>');
+
+    // 2. Old hashed chunk from .prev-assets is served with immutable cache + ETag + 304
+    const fromPrev = await fetch(`${s.url}/assets/TextStage-11111111.js`);
+    expect(fromPrev.status).toBe(200);
+    expect(fromPrev.headers.get('cache-control')).toContain('immutable');
+    expect(await fromPrev.text()).toBe('export default "from-prev";');
+    const etag = fromPrev.headers.get('etag');
+    expect(etag).toBeTruthy();
+    const notMod = await fetch(`${s.url}/assets/TextStage-11111111.js`, { headers: { 'if-none-match': etag! } });
+    expect(notMod.status).toBe(304);
+
+    // 3. Old hashed chunks from dist.tmp-ui-old-* and dist.tmp-old-*/ui backups are served
+    const fromUiBackup = await fetch(`${s.url}/assets/PdfStage-33333333.js`);
+    expect(fromUiBackup.status).toBe(200);
+    expect(await fromUiBackup.text()).toBe('export default "from-ui-backup";');
+
+    const fromFullBackup = await fetch(`${s.url}/assets/ZipStage-44444444.js`);
+    expect(fromFullBackup.status).toBe(200);
+    expect(await fromFullBackup.text()).toBe('export default "from-full-backup";');
+
+    // 4. Previously served hashed chunk stays available from memory even if removed without a backup
+    const warmMem = await fetch(`${s.url}/assets/MemChunk-MMMMMMMM.js`);
+    expect(warmMem.status).toBe(200);
+    expect(await warmMem.text()).toBe('export default "in-memory";');
+    fs.unlinkSync(path.join(uiDir, 'assets', 'MemChunk-MMMMMMMM.js'));
+    const fromMem = await fetch(`${s.url}/assets/MemChunk-MMMMMMMM.js`);
+    expect(fromMem.status).toBe(200);
+    expect(fromMem.headers.get('cache-control')).toContain('immutable');
+    expect(await fromMem.text()).toBe('export default "in-memory";');
+
+    // 5. Unhashed assets never fall back, and internal .prev-assets is never directly exposed
+    expect((await fetch(`${s.url}/assets/plain.js`)).status).toBe(404);
+    expect((await fetch(`${s.url}/.prev-assets/manifest.json`)).status).toBe(404);
+    expect((await fetch(`${s.url}/.prev-assets/TextStage-11111111.js`)).status).toBe(404);
   });
 });

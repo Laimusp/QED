@@ -1284,6 +1284,8 @@ export interface BoardSettings extends Record<LaunchAgentSetting, AgentKind | nu
   git_trust_directories?: boolean;
   updates_enabled?: boolean;
   update_source?: string | null;
+  /** T-437: automatically restart the QED server in a safe idle window after a server build swap; on by default */
+  auto_restart?: boolean;
   time_zone?: string | null;
   agy_bridge_family?: string | null;
   chat_effort: EffortLevel | null;

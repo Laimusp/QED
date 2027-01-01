@@ -1147,7 +1147,11 @@ export class App extends EventEmitter {
 
   // ---------- server lifecycle -------------------------------------------------------------------
 
-  startServerRestart(logFile?: string, start?: (args: RestartArgs, failed: (e: Error) => void) => void): void {
+  startServerRestart(
+    logFile?: string,
+    start?: (args: RestartArgs, failed: (e: Error) => void) => void,
+    opts?: { autoIdleMs?: number },
+  ): void {
     this.serverRestart = new ServerRestart({
       settingsFile: this.settingsFile,
       port: this.ctx.port,
@@ -1174,9 +1178,42 @@ export class App extends EventEmitter {
         this.log(text);
         this.ctx.toast(level, text);
       },
+      log: (line) => this.log(line),
+      canAutoRestart: () => this.canAutoRestart(),
+      autoIdleMs: opts?.autoIdleMs,
       start,
     });
     this.serverRestart.start();
+    this.syncAutoRestart();
+  }
+
+  autoRestartEnabled(): boolean {
+    if (process.env.QED_AUTO_RESTART === 'off') return false;
+    return readSettings(this.settingsFile).auto_restart !== false;
+  }
+
+  private canAutoRestart(): boolean {
+    return !this.dev && this.autoRestartEnabled() && this.pty.keepsSessions === true && this.build.staleHash() !== null;
+  }
+
+  onBuildChanged(): void {
+    this.syncAutoRestart();
+  }
+
+  syncAutoRestart(resetAttempted = false): void {
+    const restart = this.serverRestart;
+    if (!restart) return;
+    if (this.dev || !this.autoRestartEnabled() || this.pty.keepsSessions !== true) {
+      restart.cancelAuto(resetAttempted);
+      return;
+    }
+    const hash = this.build.staleHash();
+    if (!hash) {
+      restart.cancelAuto(resetAttempted);
+      return;
+    }
+    if (resetAttempted) restart.cancelAuto(true);
+    restart.scheduleAuto(hash);
   }
 
   trackRequest(): () => void {
@@ -1193,6 +1230,9 @@ export class App extends EventEmitter {
       this.sessionLifecycle.hasOpeningOrRestartWaits() ||
       this.sessionHooks.pendingClosedExitCount() ||
       this.chatInteractions.pendingChatCloseCount() ||
+      this.tasksService.hasActiveWork() ||
+      this.reviews.hasAnyActive() ||
+      this.voice.busy() ||
       this.merges.inProgress() ||
       this.update.inProgress()
     )

@@ -40,3 +40,8 @@ export function peekDraft<T>(key: string): Draft<T> | null {
 export function hasDraft(key: string): boolean {
   return drafts.has(key);
 }
+
+/** Whether any file in the viewer currently holds unsaved edits (protects against chunk-triggered reloads). */
+export function hasAnyDraft(): boolean {
+  return drafts.size > 0;
+}

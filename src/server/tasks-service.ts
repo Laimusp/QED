@@ -624,6 +624,11 @@ export class TasksService {
     return out;
   }
 
+  /** True while a server-tracked release or manual merge is running (protects against mid-work server restart). */
+  hasActiveWork(): boolean {
+    return this.pendingReleases.size > 0 || this.manualMerges.size > 0;
+  }
+
   /** Reconciles a watched `.qed/release/<id>.json` add/change/unlink event against `pendingReleases` (T-378). */
   onReleaseWatched(root: string, id: string, unlinked: boolean): ReleaseRun | null {
     const disk = unlinked ? null : readRelease(root, id);
@@ -632,6 +637,7 @@ export class TasksService {
     if (disk && pending && (disk.status === 'running' || (disk.started && disk.started >= pending.started))) {
       if (disk.status !== 'running') this.pendingReleases.delete(key);
     }
+    if (disk && disk.status !== 'running') this.host.build().check();
     return unlinked ? (this.pendingReleases.get(key) ?? null) : this.effectiveRelease(root, id);
   }
 

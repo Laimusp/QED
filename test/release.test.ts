@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { activate, dropSources, installLocked, lockDependenciesChanged, sourceCopy, swap } from '../scripts/release.mjs';
+import { activate, dropSources, installLocked, lockDependenciesChanged, preservePrevUiAssets, sourceCopy, swap } from '../scripts/release.mjs';
 import { initCachedTestRepo } from './helpers/repo.js';
 
 const dirs: string[] = [];
@@ -351,4 +351,48 @@ describe('T-383: release.mjs skips npm ci when node_modules matches package-lock
     expect(fs.existsSync(npmLog)).toBe(true);
     expect(fs.readFileSync(npmLog, 'utf8')).toContain('ci --include=dev');
   }, 60_000);
+});
+
+describe('previous hashed UI assets preservation (T-437)', () => {
+  it('carries replaced hashed chunks forward across swaps, skips unhashed/unchanged files, and prunes old generations', () => {
+    const root = tmp();
+    const live = path.join(root, 'live');
+    const next1 = path.join(root, 'next1');
+    const next2 = path.join(root, 'next2');
+    const next3 = path.join(root, 'next3');
+
+    write(live, 'index.html', '<html>v1</html>');
+    write(live, 'sw.js', 'sw-v1');
+    write(live, 'assets/plain.js', 'unhashed');
+    write(live, 'assets/TextStage-11111111.js', 'text-v1');
+    write(live, 'assets/Shared-AAAAAAAA.js', 'shared-same');
+
+    write(next1, 'index.html', '<html>v2</html>');
+    write(next1, 'assets/TextStage-22222222.js', 'text-v2');
+    write(next1, 'assets/Shared-AAAAAAAA.js', 'shared-same');
+
+    expect(preservePrevUiAssets(live, next1, { keep: 2 })).toBe(1);
+    expect(fs.readFileSync(path.join(next1, '.prev-assets', 'TextStage-11111111.js'), 'utf8')).toBe('text-v1');
+    expect(fs.existsSync(path.join(next1, '.prev-assets', 'Shared-AAAAAAAA.js'))).toBe(false);
+    expect(fs.existsSync(path.join(next1, '.prev-assets', 'index.html'))).toBe(false);
+    expect(fs.existsSync(path.join(next1, '.prev-assets', 'sw.js'))).toBe(false);
+    expect(fs.existsSync(path.join(next1, '.prev-assets', 'plain.js'))).toBe(false);
+
+    // Swap 2: both gen1 (v2) and gen2 (v1) fit within keep=2
+    write(next2, 'index.html', '<html>v3</html>');
+    write(next2, 'assets/TextStage-33333333.js', 'text-v3');
+    write(next2, 'assets/Shared-AAAAAAAA.js', 'shared-same');
+    expect(preservePrevUiAssets(next1, next2, { keep: 2 })).toBe(2);
+    expect(fs.readFileSync(path.join(next2, '.prev-assets', 'TextStage-22222222.js'), 'utf8')).toBe('text-v2');
+    expect(fs.readFileSync(path.join(next2, '.prev-assets', 'TextStage-11111111.js'), 'utf8')).toBe('text-v1');
+
+    // Swap 3: keep=2 prunes v1 and retains v3 + v2
+    write(next3, 'index.html', '<html>v4</html>');
+    write(next3, 'assets/TextStage-44444444.js', 'text-v4');
+    write(next3, 'assets/Shared-AAAAAAAA.js', 'shared-same');
+    expect(preservePrevUiAssets(next2, next3, { keep: 2 })).toBe(2);
+    expect(fs.readFileSync(path.join(next3, '.prev-assets', 'TextStage-33333333.js'), 'utf8')).toBe('text-v3');
+    expect(fs.readFileSync(path.join(next3, '.prev-assets', 'TextStage-22222222.js'), 'utf8')).toBe('text-v2');
+    expect(fs.existsSync(path.join(next3, '.prev-assets', 'TextStage-11111111.js'))).toBe(false);
+  });
 });

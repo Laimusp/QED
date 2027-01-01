@@ -35,6 +35,7 @@ describe('почему PDF не открылся', () => {
     expect(pdfFailWords(new Error('Setting up fake worker failed: "x".'))).toBe('просмотр PDF не запустился в этом браузере — скачай файл');
     expect(pdfFailWords(new TypeError('Failed to fetch dynamically imported module: /assets/pdf-1.js'))).toBe('просмотр PDF не загрузился — обнови доску');
     expect(pdfFailWords(new TypeError('Importing a module script failed.'))).toBe('просмотр PDF не загрузился — обнови доску');
+    expect(pdfFailWords(new Error('Unable to preload CSS for /assets/PdfStage-12345678.css'))).toBe('просмотр PDF не загрузился — обнови доску');
   });
 
   it('прочее — коротко, одной строкой; не ошибка вовсе — тоже слова', () => {

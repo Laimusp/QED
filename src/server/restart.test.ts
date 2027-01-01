@@ -219,3 +219,167 @@ it('takes requests from both kinds of chat on the normal HTTP path and stops onl
   expect(pty.liveIds()).toEqual(['claude', 'codex']);
   expect(restartProject(restartFiles(settingsFile, s.port).project)).toEqual({ root });
 });
+
+describe('automatic stale-build server restart (T-437)', () => {
+  it('waits for continuous idle window, retries after deferred busy, and never loops on a failed build hash', () => {
+    const f = orderFixture();
+    let now = 10_000;
+    let allowed = true;
+    const logs: string[] = [];
+    const r = new ServerRestart({
+      settingsFile: path.join(f.root, 'settings.json'),
+      port: 2,
+      running: () => ({ root: f.root, port: 2, serverPid: process.pid, launcherPid: 0 }),
+      busy: () => busy,
+      live: () => true,
+      takeLocks: () => () => undefined,
+      beforeStop: () => undefined,
+      tell: (_, line) => f.notices.push(line),
+      log: (line) => logs.push(line),
+      canAutoRestart: () => allowed,
+      autoIdleMs: 3_000,
+      now: () => now,
+      start: (args) => f.starts.push(args),
+    });
+    let busy = true;
+
+    r.scheduleAuto('hash-1');
+    expect(logs.at(-1)).toContain('автоперезапуск');
+    r.poll();
+    expect(f.starts).toHaveLength(0);
+
+    // Idle starts at t=10_000, busy spike resets settle timer
+    busy = false;
+    r.poll();
+    expect(f.starts).toHaveLength(0);
+    now += 2_000;
+    r.poll();
+    expect(f.starts).toHaveLength(0);
+    busy = true;
+    r.poll();
+    busy = false;
+    now += 2_000;
+    r.poll();
+    expect(f.starts).toHaveLength(0);
+    now += 3_000;
+    r.poll();
+    expect(f.starts).toHaveLength(1);
+
+    // Worker deferred (409 busy during handoff) → autoHash stays pending and retries on next idle window
+    const resFile = restartFiles(path.join(f.root, 'settings.json'), 2).result;
+    fs.writeFileSync(resFile, JSON.stringify({ id: f.starts[0].id, at: now, status: 'deferred' }));
+    r.poll();
+    expect(f.starts).toHaveLength(1);
+    now += 3_000;
+    r.poll();
+    expect(f.starts).toHaveLength(2);
+
+    // Worker failed for hash-1 → never retries hash-1 again
+    fs.writeFileSync(resFile, JSON.stringify({ id: f.starts[1].id, at: now, status: 'failed', message: 'ошибка' }));
+    r.poll();
+    r.scheduleAuto('hash-1');
+    now += 10_000;
+    r.poll();
+    expect(f.starts).toHaveLength(2);
+
+    // Newer build hash-2 IS scheduled once; disabling auto-restart blocks it until re-enabled
+    allowed = false;
+    r.scheduleAuto('hash-2');
+    now += 10_000;
+    r.poll();
+    expect(f.starts).toHaveLength(2);
+
+    allowed = true;
+    r.poll();
+    now += 3_000;
+    r.poll();
+    expect(f.starts).toHaveLength(3);
+    expect(r.accept(f.starts[2].id)).toBe('accepted');
+    r.stop();
+  });
+
+  it('auto-restarts on build.stale only in safe idle windows with terminal holder kept, and respects auto_restart setting', async () => {
+    const root = temp();
+    const buildDir = temp();
+    ensureLayout(root);
+    fs.mkdirSync(path.join(buildDir, 'dist', 'server'), { recursive: true });
+    fs.mkdirSync(path.join(buildDir, 'dist', 'shared'), { recursive: true });
+    fs.writeFileSync(path.join(buildDir, 'dist', 'server', 'app.js'), 'export const v = 1;');
+    fs.writeFileSync(path.join(buildDir, 'dist', 'shared', 'api.js'), 'export const r = 1;');
+    fs.writeFileSync(path.join(buildDir, 'dist', 'cli.js'), 'cli');
+    const pkgLock = path.join(buildDir, '.package-lock.json');
+    fs.writeFileSync(pkgLock, '{}');
+
+    const settingsFile = path.join(root, 'settings.json');
+    const pty = new KeptPty();
+    const starts: RestartArgs[] = [];
+    const s = await startServer({
+      root,
+      port: 0,
+      settingsFile,
+      recentFile: path.join(root, 'recent.json'),
+      pty,
+      watch: false,
+      log: () => {},
+      buildCheck: true,
+      buildCodeRoot: path.join(buildDir, 'dist'),
+      buildPackages: pkgLock,
+      buildEveryMs: 3_600_000,
+      restart: { start: (a) => starts.push(a), autoIdleMs: 0 },
+    });
+    servers.push(s);
+
+    // One running session + one limit-sleeping session: running must block auto-restart
+    s.app.sessions.register({
+      session_id: 'claude', task: null, agent: 'claude', cwd: root, cols: 80, rows: 24, worktree: false,
+      state: 'running', started: nowIso(), updated: nowIso(),
+    });
+    s.app.sessions.register({
+      session_id: 'codex', task: null, agent: 'codex', cwd: root, cols: 80, rows: 24, worktree: false,
+      state: 'limit', started: nowIso(), updated: nowIso(),
+    });
+
+    // Simulate QED server release updating dist/server/app.js
+    const appFile = path.join(buildDir, 'dist', 'server', 'app.js');
+    fs.writeFileSync(appFile, 'export const v = 2;');
+    const future = new Date(Date.now() + 5_000);
+    fs.utimesSync(appFile, future, future);
+    s.app.build.check();
+    expect(s.app.build.state().stale).toBe(true);
+    expect(s.app.serverRestart!.autoScheduled()).toBeTruthy();
+
+    // Still busy while claude is running
+    s.app.serverRestart!.poll();
+    expect(starts).toHaveLength(0);
+
+    // Turning auto_restart off cancels pending auto-restart even when idle
+    const off = await fetch(`${s.url}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_restart: false }),
+    });
+    expect(off.status).toBe(200);
+    s.app.sessions.register({
+      session_id: 'claude', task: null, agent: 'claude', cwd: root, cols: 80, rows: 24, worktree: false,
+      state: 'waiting', started: nowIso(), updated: nowIso(),
+    });
+    s.app.serverRestart!.poll();
+    expect(starts).toHaveLength(0);
+
+    // Re-enabling auto_restart while stale immediately schedules and runs in idle window (waiting + limit)
+    const on = await fetch(`${s.url}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_restart: true }),
+    });
+    expect(on.status).toBe(200);
+    s.app.serverRestart!.poll();
+    expect(starts).toHaveLength(1);
+
+    const r = await fetch(`${s.url}/api/shutdown?keep=1&restart=${starts[0].id}`, { method: 'POST' });
+    expect(r.status).toBe(202);
+    expect(await r.json()).toMatchObject({ live: 2, kept: true });
+    await vi.waitFor(() => expect(pty.detach).toHaveBeenCalledOnce());
+    expect(pty.liveIds()).toEqual(['claude', 'codex']);
+  });
+});

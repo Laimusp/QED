@@ -8,10 +8,11 @@
  * big for the page) — its program on the PC, a cookie-safe download on a device. The bytes come from the server
  * (`ChatActions.fileUrl`), the PC and the devices alike.
  */
-import { Suspense, lazy, memo, useCallback, useEffect, useState, type ComponentType, type LazyExoticComponent, type ReactElement } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import type { ChatFile, ChatFileKind } from '@shared/api';
 import { CHAT_FILE_FORMAT_LABEL, CHAT_FILE_KIND_LABEL } from '@shared/labels';
+import { clearViewerReopen, consumeViewerReopen, type ViewerReopenSnapshot } from '../../boardreload';
 import type { ChatActions } from '../../chat/types';
 import {
   IcArchive,
@@ -22,6 +23,7 @@ import {
   IcGlobe,
   IcImage,
   IcMusic,
+  IcRetry,
   IcSlides,
   IcSpinner,
   IcTable,
@@ -43,7 +45,8 @@ import {
 } from './fileview';
 import { ViewerDialog } from './viewer/ViewerDialog';
 import ImageStage from './viewer/ImageStage';
-import { StageGuard, type StageProps } from './viewer/stage';
+import { recoverChunkFailure, useLazyStage, type StageImporter } from './viewer/lazyStage';
+import { StageGuard, type StageFailOptions } from './viewer/stage';
 import { downloadUrl } from './viewer/viewerFiles';
 
 /** Refresh the pre-fetched external-tab ticket before the 5-minute server TTL expires while viewing an HTML page. */
@@ -127,14 +130,43 @@ function kindWords(file: ChatFile): string {
 }
 
 export const ChatFiles = memo(function ChatFiles({ files, itemId, className = '' }: { files: readonly ChatFile[]; itemId?: string; className?: string }) {
+  const { sessionId } = useChatEnv();
   const device = useAccess(isDevice);
   const [shown, setShown] = useState<number | null>(null);
-  const viewable = files.filter((f) => !!f.path && fileAction(f, device) === 'view');
+  const [initialZipEntry, setInitialZipEntry] = useState<string | undefined>(undefined);
+  const viewable = useMemo(() => files.filter((f) => !!f.path && fileAction(f, device) === 'view'), [files, device]);
+
+  useEffect(() => {
+    if (!sessionId || !viewable.length) return;
+    const hit = consumeViewerReopen(
+      (s) =>
+        s.sessionId === sessionId &&
+        (s.itemId === undefined ? itemId === undefined : s.itemId === itemId) &&
+        viewable.some((f) => f.path === s.filePath),
+    );
+    if (!hit) return;
+    const idx = viewable.findIndex((f) => f.path === hit.filePath);
+    if (idx >= 0) {
+      setInitialZipEntry(hit.zipEntry);
+      setShown(idx);
+    }
+  }, [sessionId, itemId, viewable]);
+
   return (
     <div className={className ? `cf-row ${className}` : 'cf-row'}>
       {files.map((f, i) =>
         f.path ? (
-          <FileButton key={f.path} file={f} itemId={itemId} action={fileAction(f, device)} onView={() => setShown(viewable.indexOf(f))} />
+          <FileButton
+            key={f.path}
+            file={f}
+            itemId={itemId}
+            action={fileAction(f, device)}
+            onView={() => {
+              clearViewerReopen();
+              setInitialZipEntry(undefined);
+              setShown(viewable.indexOf(f));
+            }}
+          />
         ) : (
           <PendingFileCard key={`${f.name}:${i}`} file={f} />
         ),
@@ -143,7 +175,21 @@ export const ChatFiles = memo(function ChatFiles({ files, itemId, className = ''
       {shown !== null &&
         viewable.length > 0 &&
         createPortal(
-          <FileViewer files={viewable} itemId={itemId} index={Math.min(shown, viewable.length - 1)} onIndex={setShown} onClose={() => setShown(null)} />,
+          <FileViewer
+            files={viewable}
+            itemId={itemId}
+            index={Math.min(shown, viewable.length - 1)}
+            initialZipEntry={initialZipEntry}
+            onIndex={(next) => {
+              setInitialZipEntry(undefined);
+              setShown(next);
+            }}
+            onClose={() => {
+              clearViewerReopen();
+              setInitialZipEntry(undefined);
+              setShown(null);
+            }}
+          />,
           document.body,
         )}
     </div>
@@ -254,6 +300,7 @@ export function FileViewer({
   files,
   itemId,
   index,
+  initialZipEntry,
   onIndex,
   onClose,
   local = false,
@@ -261,6 +308,7 @@ export function FileViewer({
   files: readonly ChatFile[];
   itemId?: string;
   index: number;
+  initialZipEntry?: string;
   onIndex: (i: number) => void;
   onClose: () => void;
   /** Preview-only mode for unsent local composer files whose `file.path` is a `blob:` URL (T-405). */
@@ -358,56 +406,130 @@ export function FileViewer({
         </>
       }
     >
-      <FileStage key={f.path} file={f} itemId={itemId} format={format} local={local} />
+      <FileStage key={f.path} file={f} itemId={itemId} format={format} local={local} initialEntry={format === 'zip' ? initialZipEntry : undefined} />
     </ViewerDialog>
   );
 }
 
-/** The stages of the formats, each loaded when a file of it is opened first (pdf.js, SheetJS, docx-preview stay out of the board's bundle). */
-const STAGES: Partial<Record<FileFormat, LazyExoticComponent<ComponentType<StageProps>>>> = {
-  video: lazy(() => import('./viewer/VideoStage')),
-  audio: lazy(() => import('./viewer/AudioStage')),
-  html: lazy(() => import('./viewer/PageStage')),
-  pdf: lazy(() => import('./viewer/PdfStage')),
-  docx: lazy(() => import('./viewer/DocxStage')),
-  pptx: lazy(() => import('./viewer/PptxStage')),
-  sheet: lazy(() => import('./viewer/SheetStage')),
-  text: lazy(() => import('./viewer/TextStage')),
-  markdown: lazy(() => import('./viewer/TextStage')),
-  unknown: lazy(() => import('./viewer/TextStage')),
-  sqlite: lazy(() => import('./viewer/DbStage')),
-  zip: lazy(() => import('./viewer/ZipStage')),
+/** The stages of the formats, loaded dynamically on first open without `React.lazy` so transient failures never stick (T-437). */
+const STAGE_IMPORTERS: Partial<Record<FileFormat, StageImporter>> = {
+  video: () => import('./viewer/VideoStage'),
+  audio: () => import('./viewer/AudioStage'),
+  html: () => import('./viewer/PageStage'),
+  pdf: () => import('./viewer/PdfStage'),
+  docx: () => import('./viewer/DocxStage'),
+  pptx: () => import('./viewer/PptxStage'),
+  sheet: () => import('./viewer/SheetStage'),
+  text: () => import('./viewer/TextStage'),
+  markdown: () => import('./viewer/TextStage'),
+  unknown: () => import('./viewer/TextStage'),
+  sqlite: () => import('./viewer/DbStage'),
+  zip: () => import('./viewer/ZipStage'),
 };
 
 /** The file itself on the stage; one that does not open (gone from the disk, a kind the browser does not play) — why, and «Скачать». */
-function FileStage({ file, itemId, format, local = false }: { file: ChatFile; itemId?: string; format: FileFormat; local?: boolean }) {
-  const { actions } = useChatEnv();
-  const [failed, setFailed] = useState<string | null>(null);
-  const onFail = useCallback((why?: string) => setFailed(why ?? ''), []);
+function FileStage({
+  file,
+  itemId,
+  format,
+  local = false,
+  initialEntry,
+}: {
+  file: ChatFile;
+  itemId?: string;
+  format: FileFormat;
+  local?: boolean;
+  initialEntry?: string;
+}) {
+  const { actions, sessionId } = useChatEnv();
+  const [attempt, setAttempt] = useState(0);
+  const [failed, setFailed] = useState<{ why: string; retryable: boolean } | null>(null);
+  const [reloading, setReloading] = useState(false);
+  const recoverCtl = useRef<AbortController | null>(null);
+  useEffect(() => () => recoverCtl.current?.abort(), []);
+
+  const reopen = useMemo<ViewerReopenSnapshot | undefined>(
+    () => (!local && sessionId && file.path ? { sessionId, filePath: file.path, itemId } : undefined),
+    [local, sessionId, file.path, itemId],
+  );
+  const importer = format === 'image' || (local && format === 'sqlite') ? undefined : STAGE_IMPORTERS[format];
+  const loaded = useLazyStage(importer, { attempt, reopen, local });
+
+  const onFail = useCallback(
+    (why?: string, opts?: StageFailOptions) => {
+      if (opts?.chunk) {
+        recoverCtl.current?.abort();
+        const ctl = (recoverCtl.current = new AbortController());
+        void recoverChunkFailure(opts.error ?? new Error('Loading chunk failed'), {
+          reopen,
+          local,
+          signal: ctl.signal,
+          fallbackMessage: why || undefined,
+        }).then((outcome) => {
+          if (ctl.signal.aborted) return;
+          if (outcome.kind === 'reloading') setReloading(true);
+          else setFailed({ why: outcome.why, retryable: outcome.retryable });
+        });
+        return;
+      }
+      setFailed({ why: why ?? '', retryable: opts?.retryable === true });
+    },
+    [reopen, local],
+  );
+
+  const onRetry = useCallback(() => {
+    recoverCtl.current?.abort();
+    setReloading(false);
+    setFailed(null);
+    setAttempt((n) => n + 1);
+  }, []);
+
   const url = local ? file.path : actions.fileUrl(file.path, false, undefined, itemId);
-  if (failed !== null) return <StageFail file={file} itemId={itemId} why={failed} local={local} />;
+  if (reloading || loaded.status === 'reloading') {
+    return (
+      <div className="fv-wait">
+        <IcSpinner size={16} className="spin" />
+        Обновляю доску…
+      </div>
+    );
+  }
+  if (failed !== null) return <StageFail file={file} itemId={itemId} why={failed.why} local={local} onRetry={failed.retryable ? onRetry : undefined} />;
   if (local && format === 'sqlite') return <StageFail file={file} itemId={itemId} why="базу SQLite можно открыть после отправки в чат" local />;
   if (format === 'image') return <ImageStage file={file} url={url} itemId={itemId} readOnly={local} onFail={onFail} />;
-  const Stage = STAGES[format];
-  if (!Stage) return <StageFail file={file} itemId={itemId} why="" local={local} />;
+  if (!importer) return <StageFail file={file} itemId={itemId} why="" local={local} />;
+  if (loaded.status === 'loading') {
+    return (
+      <div className="fv-wait">
+        <IcSpinner size={16} className="spin" />
+        Открываю…
+      </div>
+    );
+  }
+  if (loaded.status === 'failed') {
+    return <StageFail file={file} itemId={itemId} why={loaded.why} local={local} onRetry={loaded.retryable ? onRetry : undefined} />;
+  }
+  const Stage = loaded.Component;
   return (
-    <StageGuard onFail={onFail}>
-      <Suspense
-        fallback={
-          <div className="fv-wait">
-            <IcSpinner size={16} className="spin" />
-            Открываю…
-          </div>
-        }
-      >
-        <Stage file={file} url={url} itemId={itemId} readOnly={local} onFail={onFail} />
-      </Suspense>
+    <StageGuard key={attempt} onFail={onFail}>
+      <Stage file={file} url={url} itemId={itemId} readOnly={local} initialEntry={initialEntry} onFail={onFail} />
     </StageGuard>
   );
 }
 
-/** «Не открылось» with why (the stage's words; none — the file is gone or the browser does not show its kind), «В программе» on the PC, «Скачать». */
-function StageFail({ file, itemId, why, local = false }: { file: ChatFile; itemId?: string; why: string; local?: boolean }) {
+/** «Не открылось» with why (the stage's words; none — the file is gone or the browser does not show its kind), «Повторить», «В программе» on the PC, «Скачать». */
+function StageFail({
+  file,
+  itemId,
+  why,
+  local = false,
+  onRetry,
+}: {
+  file: ChatFile;
+  itemId?: string;
+  why: string;
+  local?: boolean;
+  onRetry?: () => void;
+}) {
   const { actions } = useChatEnv();
   const device = useAccess(isDevice);
   const [saving, setSaving] = useState(false);
@@ -420,6 +542,12 @@ function StageFail({ file, itemId, why, local = false }: { file: ChatFile; itemI
             ? 'браузер не показывает этот вид файла, но агент сможет прочитать его после отправки'
             : 'файла уже нет на диске или браузер не показывает такой вид')}
       </span>
+      {onRetry && (
+        <button type="button" className="btn sm" onClick={onRetry}>
+          <IcRetry size={16} />
+          Повторить
+        </button>
+      )}
       {!local && opensInProgram(file, device) && (
         <button type="button" className="btn sm" onClick={() => void actions.openFile(file.path, itemId)}>
           <IcExpand size={16} />

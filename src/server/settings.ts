@@ -99,7 +99,7 @@ export function parseSettingsUpdate(
       } else {
         return `${k === 'projects_dir' ? 'папка проектов' : 'папка отчётов и черновиков'} — нужна строка с путём или null`;
       }
-    } else if (k === 'git_skip_hooks' || k === 'git_trust_directories' || k === 'updates_enabled') {
+    } else if (k === 'git_skip_hooks' || k === 'git_trust_directories' || k === 'updates_enabled' || k === 'auto_restart') {
       if (typeof v !== 'boolean') return 'выбери, включить настройку или выключить';
       out[k] = v;
     } else if (k === 'update_source') {
@@ -365,6 +365,7 @@ export function settingsLog(update: SettingsUpdate, s: BoardSettings, nameOf: (i
   if ('git_trust_directories' in update) out.push(s.git_trust_directories ? 'включено автоматическое доверие папкам git' : 'автоматическое доверие папкам git отключено');
   if ('updates_enabled' in update) out.push(s.updates_enabled ? 'проверка обновлений включена' : 'проверка обновлений отключена');
   if ('update_source' in update) out.push('изменён источник обновлений');
+  if ('auto_restart' in update) out.push(s.auto_restart !== false ? 'автоперезапуск сервера после выкладки включён' : 'автоперезапуск сервера после выкладки выключен');
   if ('time_zone' in update) out.push(`часовой пояс задач — ${s.time_zone ?? 'как на компьютере'}`);
   if ('agy_bridge_family' in update) out.push('изменено семейство моделей Antigravity');
   if ('chat_effort' in update) out.push(`глубина размышлений новых сессий: ${s.chat_effort ? EFFORT_LABEL[s.chat_effort] : 'не выбрана, как в окружении'}`);

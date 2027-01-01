@@ -141,6 +141,10 @@ export interface AppOptions {
   /** usage statistics service / path overrides (T-401) */
   stats?: StatsService;
   statsPaths?: StatsPaths;
+  /** build watch overrides for tests (T-437) */
+  buildCodeRoot?: string;
+  buildPackages?: string;
+  buildEveryMs?: number;
 }
 
 /** `qed notify` while «Сообщения агента на телефон» is off (T-201, T-300, T-385): what to do, for Claude to tell the person. */

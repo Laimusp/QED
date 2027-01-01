@@ -39,6 +39,7 @@ import type { Cell } from './sheetref';
 import { copyText } from '../../../remote/browser';
 import { areaOf, bounds, cellsOf, clipTable, formulaRanges, mapRows, movedCell, selectionStats, type ColumnView } from './sheetselection';
 import { BookView, baseText, editsProblem, inputProblem, type Shown } from './sheetview';
+import { importWithRetry, isChunkLoadError, isRetryableImportError } from './lazyStage';
 import { StageTools, decodeText, loadBytes, type DecodedText, type StageProps } from './stage';
 import { useDocZoom, useViewer } from './useZoom';
 import '../../../styles/viewer-sheet.css';
@@ -238,7 +239,12 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
       setNotice(note);
       setLoaded({ book, bytes: data, etag, text });
     })().catch((e: unknown) => {
-      if (alive && !ctl.signal.aborted) fail.current(e instanceof Error && e.message ? e.message : 'таблица не прочиталась');
+      if (!alive || ctl.signal.aborted) return;
+      if (isChunkLoadError(e)) {
+        fail.current('просмотр этого вида не загрузился — обнови доску', { chunk: true, retryable: true, error: e });
+        return;
+      }
+      fail.current(e instanceof Error && e.message ? e.message : 'таблица не прочиталась', isRetryableImportError(e) ? { retryable: true, error: e } : undefined);
     });
     return () => {
       alive = false;
@@ -706,7 +712,7 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
         bytes = encodeCsv(out, l.text);
         text = { ...l.text, text: out };
       } else {
-        const { patchXlsx } = await import('./xlsxpatch');
+        const { patchXlsx } = await importWithRetry(() => import('./xlsxpatch'));
         const list = [...all].flatMap(([name, cells]) => {
           const sh = l.book.sheets.find((s) => s.name === name);
           return [...cells].map(([key, raw]) => {

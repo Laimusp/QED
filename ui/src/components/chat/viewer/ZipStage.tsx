@@ -2,20 +2,17 @@
  * ZIP entries stay in memory. All previews and downloads pass through the same bounded stream.
  */
 import {
-  Suspense,
-  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
-  type ComponentType,
-  type LazyExoticComponent,
   type ReactNode,
 } from 'react';
 import JSZip from 'jszip';
 import type { ChatFile } from '@shared/api';
+import type { ViewerReopenSnapshot } from '../../../boardreload';
 import {
   IcMusic,
   IcVideo,
@@ -30,17 +27,20 @@ import {
   IcFolder,
   IcFolderOpen,
   IcImage,
+  IcRetry,
   IcSlides,
   IcSpinner,
   IcTable,
 } from '../../../icons2';
 import '../../../styles/viewer-office.css';
+import { useChatEnv } from '../env';
+import { recoverChunkFailure, useLazyStage, type StageImporter } from './lazyStage';
 import { loadFailure } from './officeDocx';
 import '../../../styles/viewer-zip.css';
 import { preparePageHtml } from './pagezoom';
 import { base64, imagePlan, svgDataUrl } from './officeMedia';
 import { VIEW_BYTES } from '../fileview';
-import { StageGuard, decodeText, loadBytes, type StageProps } from './stage';
+import { StageGuard, decodeText, loadBytes, type StageFailOptions, type StageProps } from './stage';
 import { typingTarget, ViewerContext, useViewer } from './useZoom';
 import { ZipError, decodeName, readZipIndex, type ZipEntryInfo, type ZipIndex } from './zipIndex';
 import {
@@ -62,15 +62,24 @@ import {
   type ZipNode,
 } from './zipTree';
 
-/** The stages a file inside opens with (each loaded on first use). */
-const INNER: Partial<Record<ZipInnerView, LazyExoticComponent<ComponentType<StageProps>>>> = {
-  image: lazy(() => import('./ImageStage')),
-  text: lazy(() => import('./TextStage')),
-  sheet: lazy(() => import('./SheetStage')),
-  pdf: lazy(() => import('./PdfStage')),
-  docx: lazy(() => import('./DocxStage')),
-  pptx: lazy(() => import('./PptxStage')),
+/** The stages a file inside opens with, loaded dynamically without `React.lazy` so failures never stick (T-437). */
+const INNER_IMPORTERS: Partial<Record<ZipInnerView, StageImporter>> = {
+  image: () => import('./ImageStage'),
+  text: () => import('./TextStage'),
+  sheet: () => import('./SheetStage'),
+  pdf: () => import('./PdfStage'),
+  docx: () => import('./DocxStage'),
+  pptx: () => import('./PptxStage'),
 };
+
+function findZipFile(node: ZipNode, targetPath: string): ZipFileNode | null {
+  if (node.kind === 'file') return node.path === targetPath ? node : null;
+  for (const child of node.children) {
+    const hit = findZipFile(child, targetPath);
+    if (hit) return hit;
+  }
+  return null;
+}
 
 /** JSZip's stream of a file (not in its typings): its chunks as they are unpacked. */
 interface ZipStream {
@@ -140,11 +149,12 @@ function rowIcon(n: ZipNode, open: boolean) {
   return <IcFile size={16} />;
 }
 
-export default function ZipStage({ url, onFail }: StageProps) {
+export default function ZipStage({ file, url, itemId, readOnly, initialEntry, onFail }: StageProps) {
   const { touch } = useViewer();
   const [arch, setArch] = useState<{ index: ZipIndex; data: Uint8Array } | null>(null);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [shown, setShown] = useState<ZipFileNode | null>(null);
+  const restoredEntry = useRef(false);
   const fail = useRef(onFail);
   fail.current = onFail;
   const zipRef = useRef<Promise<JSZip> | null>(null);
@@ -174,6 +184,12 @@ export default function ZipStage({ url, onFail }: StageProps) {
   }, [url]);
 
   const tree = useMemo(() => (arch ? buildZipTree(arch.index.entries) : null), [arch]);
+  useEffect(() => {
+    if (!tree || !initialEntry || restoredEntry.current) return;
+    restoredEntry.current = true;
+    const hit = findZipFile(tree, initialEntry);
+    if (hit && !cannotOpen(hit.entry) && innerView(hit.entry) !== 'none') setShown(hit);
+  }, [tree, initialEntry]);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<ZipSort>('name');
   const [desc, setDesc] = useState(false);
@@ -298,6 +314,9 @@ export default function ZipStage({ url, onFail }: StageProps) {
       <div ref={scope} className="zip-scope">
         <ZipInner
           key={shown.path}
+          archiveFile={file}
+          itemId={itemId}
+          readOnly={readOnly}
           node={shown}
           getZip={getZip}
           onBack={() => setShown(null)}
@@ -492,6 +511,9 @@ function ZipRow({
 
 /** A file inside, shown: a bar «К списку · name · Скачать этот файл» over its view. */
 function ZipInner({
+  archiveFile,
+  itemId,
+  readOnly,
   node,
   getZip,
   onBack,
@@ -502,6 +524,9 @@ function ZipInner({
   saving,
   error,
 }: {
+  archiveFile: ChatFile;
+  itemId?: string;
+  readOnly?: boolean;
   node: ZipFileNode;
   getZip(): Promise<JSZip>;
   onBack(): void;
@@ -512,6 +537,7 @@ function ZipInner({
   saving: boolean;
   error: string;
 }) {
+  const { sessionId } = useChatEnv();
   const viewer = useViewer();
   const { touch } = viewer;
   const start = useRef<{ x: number; y: number } | null>(null);
@@ -519,7 +545,48 @@ function ZipInner({
   const view = innerView(e);
   const [got, setGot] = useState<{ url: string; html?: string }>();
   const [err, setErr] = useState('');
-  const [innerFail, setInnerFail] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [innerFail, setInnerFail] = useState<{ why: string; retryable: boolean } | null>(null);
+  const [reloading, setReloading] = useState(false);
+  const recoverCtl = useRef<AbortController | null>(null);
+  useEffect(() => () => recoverCtl.current?.abort(), []);
+
+  const reopen = useMemo<ViewerReopenSnapshot | undefined>(
+    () => (!readOnly && sessionId && archiveFile.path ? { sessionId, filePath: archiveFile.path, itemId, zipEntry: node.path } : undefined),
+    [readOnly, sessionId, archiveFile.path, itemId, node.path],
+  );
+  const importer = INNER_IMPORTERS[view];
+  const loaded = useLazyStage(got ? importer : undefined, { attempt, reopen, local: readOnly });
+
+  const onInnerFail = useCallback(
+    (why?: string, opts?: StageFailOptions) => {
+      if (opts?.chunk) {
+        recoverCtl.current?.abort();
+        const ctl = (recoverCtl.current = new AbortController());
+        void recoverChunkFailure(opts.error ?? new Error('Loading chunk failed'), {
+          reopen,
+          local: readOnly,
+          signal: ctl.signal,
+          fallbackMessage: why || undefined,
+        }).then((outcome) => {
+          if (ctl.signal.aborted) return;
+          if (outcome.kind === 'reloading') setReloading(true);
+          else setInnerFail({ why: outcome.why, retryable: outcome.retryable });
+        });
+        return;
+      }
+      setInnerFail({ why: why ?? '', retryable: opts?.retryable === true });
+    },
+    [reopen, readOnly],
+  );
+
+  const onRetry = useCallback(() => {
+    recoverCtl.current?.abort();
+    setReloading(false);
+    setInnerFail(null);
+    setAttempt((n) => n + 1);
+  }, []);
+
   useEffect(() => {
     const ctl = new AbortController();
     let url = '';
@@ -564,11 +631,28 @@ function ZipInner({
     };
   }, [e, getZip, node.name, view]);
 
-  const Inner = INNER[view];
   const innerFile: ChatFile = { path: '', name: node.name, size: e.size, kind: view === 'pdf' ? 'pdf' : 'doc' };
   let body: ReactNode;
-  if (err || innerFail !== null) body = <div className="fv-zip-msg fv-note">{err || innerFail || 'этот файл здесь не показывается'} </div>;
-  else if (view === 'none') body = <div className="fv-zip-msg fv-note">Такой файл здесь не показывается — его можно скачать</div>;
+  if (reloading || (got && importer && loaded.status === 'reloading')) {
+    body = (
+      <div className="fv-wait fv-office-wait">
+        <IcSpinner size={16} className="spin" />
+        Обновляю доску…
+      </div>
+    );
+  } else if (err || innerFail !== null) {
+    body = (
+      <div className="fv-zip-msg fv-note">
+        <span>{err || innerFail?.why || 'этот файл здесь не показывается'}</span>
+        {!err && innerFail?.retryable && (
+          <button type="button" className="btn sm" onClick={onRetry}>
+            <IcRetry size={16} />
+            Повторить
+          </button>
+        )}
+      </div>
+    );
+  } else if (view === 'none') body = <div className="fv-zip-msg fv-note">Такой файл здесь не показывается — его можно скачать</div>;
   else if (!got)
     body = (
       <div className="fv-wait fv-office-wait">
@@ -587,23 +671,37 @@ function ZipInner({
     );
   else if (view === 'audio') body = <audio controls src={got.url} />;
   else if (view === 'video') body = <video controls playsInline src={got.url} />;
-  else if (Inner)
-    body = (
-      <div className="fv-zip-stage">
-        <StageGuard onFail={(why) => setInnerFail(why ?? '')}>
-          <Suspense
-            fallback={
-              <div className="fv-wait fv-office-wait">
-                <IcSpinner size={16} className="spin" />
-                Открываю…
-              </div>
-            }
-          >
-            <Inner readOnly file={innerFile} url={got.url} onFail={(why) => setInnerFail(why ?? '')} />
-          </Suspense>
-        </StageGuard>
-      </div>
-    );
+  else if (importer) {
+    if (loaded.status === 'loading') {
+      body = (
+        <div className="fv-wait fv-office-wait">
+          <IcSpinner size={16} className="spin" />
+          Открываю…
+        </div>
+      );
+    } else if (loaded.status === 'failed') {
+      body = (
+        <div className="fv-zip-msg fv-note">
+          <span>{loaded.why || 'этот файл здесь не показывается'}</span>
+          {loaded.retryable && (
+            <button type="button" className="btn sm" onClick={onRetry}>
+              <IcRetry size={16} />
+              Повторить
+            </button>
+          )}
+        </div>
+      );
+    } else if (loaded.status === 'ready') {
+      const Inner = loaded.Component;
+      body = (
+        <div className="fv-zip-stage">
+          <StageGuard key={attempt} onFail={onInnerFail}>
+            <Inner readOnly file={innerFile} url={got.url} onFail={onInnerFail} />
+          </StageGuard>
+        </div>
+      );
+    }
+  }
 
   return (
     <div className={`fv-fill fv-office fv-zip fv-zip-open${touch ? ' touch' : ''}`}>

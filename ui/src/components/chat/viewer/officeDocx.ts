@@ -3,6 +3,7 @@
  * styles: no DOM here.
  */
 
+import { isChunkLoadError } from './lazyStage';
 import { unpackRefusal } from './officeMedia';
 import { ZipError, readZipIndex } from './zipIndex';
 
@@ -52,7 +53,7 @@ export function officeCheck(b: Uint8Array, kind: 'word' | 'slides'): string | nu
 /** An error of a library while it read the file → words for a person (its own text is English and technical). */
 export function readFailure(e: unknown, kind: 'word' | 'slides'): string {
   const msg = e instanceof Error ? e.message : String(e);
-  if (/dynamically imported module|Importing a module script failed|Loading chunk/i.test(msg)) return 'просмотр этого вида не загрузился — обнови доску';
+  if (isChunkLoadError(e)) return 'просмотр этого вида не загрузился — обнови доску';
   if (/end of central directory|corrupted zip|Can't find|is this a zip|invalid|Corrupted/i.test(msg))
     return kind === 'word' ? 'файл повреждён: документ не читается' : 'файл повреждён: презентация не читается';
   if (/Encrypted/i.test(msg)) return 'файл под паролем — его откроет программа на компьютере';

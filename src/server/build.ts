@@ -49,6 +49,8 @@ export class BuildWatch {
   private readonly now: () => number;
   /** the hash of the build this server started with; null — not started, or its files could not be read */
   private own: string | null = null;
+  /** the hash of the build last observed on disk; equals `own` while not stale */
+  private disk: string | null = null;
   private sig = '';
   private stale = false;
   private since: string | null = null;
@@ -70,6 +72,7 @@ export class BuildWatch {
       return;
     }
     this.own = hash;
+    this.disk = hash;
     this.sig = s.sig;
     this.timer = setInterval(() => this.check(), this.o.everyMs ?? BUILD_CHECK_MS);
     this.timer.unref?.();
@@ -90,9 +93,14 @@ export class BuildWatch {
     if (!s || s.sig === this.sig) return;
     const hash = this.hash(s.files);
     if (!hash || this.scan()?.sig !== s.sig) return;
+    const prevDisk = this.disk;
     this.sig = s.sig;
+    this.disk = hash;
     const stale = hash !== this.own;
-    if (stale === this.stale) return;
+    if (stale === this.stale) {
+      if (stale && hash !== prevDisk) this.o.changed();
+      return;
+    }
     this.stale = stale;
     this.since = stale ? new Date(this.now()).toISOString() : null;
     this.o.log(
@@ -105,6 +113,11 @@ export class BuildWatch {
 
   state(): ServerBuild {
     return { stale: this.stale, since: this.since };
+  }
+
+  /** The content hash of the newer build on disk while stale; null while running the current build. */
+  staleHash(): string | null {
+    return this.stale ? this.disk : null;
   }
 
   /** The server's code files and the packages' record, with a signature of their sizes and times; null — unreadable now. */

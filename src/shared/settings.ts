@@ -155,6 +155,7 @@ export function settingsFromRaw(raw: Record<string, unknown>): BoardSettings {
     git_trust_directories: raw.git_trust_directories === true,
     updates_enabled: raw.updates_enabled !== false,
     update_source: validUpdateSource(raw.update_source) ? raw.update_source : null,
+    auto_restart: raw.auto_restart !== false,
     time_zone: validTimeZone(raw.time_zone) ? raw.time_zone : null,
     agy_bridge_family: validBridgeFamily(raw.agy_bridge_family) ? raw.agy_bridge_family : null,
     chat_effort: isEffortLevel(raw.chat_effort) ? raw.chat_effort : null,

@@ -310,7 +310,12 @@ export function StorageAndTimeRows() {
 
 export function useUpdatesShown(): boolean {
   const can = useCanSettings();
-  const has = useStore((s) => s.settings?.settings.updates_enabled !== undefined || s.settings?.settings.update_source !== undefined);
+  const has = useStore(
+    (s) =>
+      s.settings?.settings.updates_enabled !== undefined ||
+      s.settings?.settings.update_source !== undefined ||
+      s.settings?.settings.auto_restart !== undefined,
+  );
   return can && has;
 }
 
@@ -324,6 +329,13 @@ export function UpdatesRows() {
         label="Источник обновлений"
         hint="Оставьте пустым для источника установленной версии"
         placeholder="владелец/проект"
+      />
+      <PreferenceSwitch
+        field="auto_restart"
+        rowKey="autoRestart"
+        label="Автоперезапуск сервера после выкладки"
+        hint="В окно простоя, когда нет идущих ходов, слияний и диктовки; сессии сохраняются"
+        rowToggle
       />
     </>
   );

@@ -127,6 +127,7 @@ const MIME: Record<string, string> = {
   '.ico': 'image/x-icon',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm',
   '.txt': 'text/plain; charset=utf-8',
   '.webmanifest': 'application/manifest+json',
 };
@@ -1195,6 +1196,7 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
     // the drafts too (T-148): every board learns it at once; off — the server forgets the drafts it holds
     if ('draft_sync' in update) app.setDraftSync(settings.draft_sync);
     if ('updates_enabled' in update || 'update_source' in update) app.update.settingsChanged();
+    if ('auto_restart' in update) app.syncAutoRestart(true);
     // the main agent, launch rules or header limits (T-241, T-261): the board's main gauge and «Лимиты других моделей» follow at once
     if ('chat_agent' in update || 'limits_dynamic' in update || 'limits_agent' in update || LAUNCH_AGENT_SETTINGS.some((k) => k in update)) app.helpers.mainAgentChanged();
     // Discord Rich Presence & work tracker settings apply live without restart (T-316)
@@ -2196,10 +2198,22 @@ function fileStat(file: string): fs.Stats | null {
   }
 }
 
+/** Strict regular file check (never follows symlinks): used for fallback hashed asset lookups. */
+function regularFileStat(file: string): fs.Stats | null {
+  try {
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    return st?.isFile() && !st.isSymbolicLink() ? st : null;
+  } catch {
+    return null;
+  }
+}
+
 // ---------- the static UI ----------------------------------------------------------------------
 
 /** `assets/<name>-<hash>.<ext>` under the UI folder: vite names these by content, a name never gets other bytes. */
 const HASHED_ASSET_RE = /^assets\/[^/]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$/;
+/** Internal directory where `scripts/release.mjs` keeps replaced content-hashed chunks across UI swaps. */
+export const PREV_ASSETS_DIR = '.prev-assets';
 /** A hashed asset: the browser keeps it a year and does not even ask. */
 export const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable';
 /** Text worth compressing (pictures and fonts are compressed already; a .ico is mostly bitmaps). */
@@ -2233,9 +2247,78 @@ interface StaticFile {
 const memory = new Map<string, { stamp: string; size: number; file: Promise<StaticFile> }>();
 let memoryBytes = 0;
 
+/** Release backup `assets/` folders next to `dist/ui` (UI and full backups), newest first. */
+function backupAssetDirs(rootAbs: string): string[] {
+  const uiName = path.basename(rootAbs).toLowerCase();
+  const distDir = path.dirname(rootAbs);
+  const distName = path.basename(distDir).toLowerCase();
+  if (uiName !== 'ui' || distName !== 'dist') return [];
+  const pkgRoot = path.dirname(distDir);
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(pkgRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const dirs: Array<{ dir: string; mtimeMs: number }> = [];
+  for (const e of entries) {
+    if (!e.isDirectory() || e.isSymbolicLink()) continue;
+    let assetsDir: string | null = null;
+    if (e.name.startsWith('dist.tmp-ui-old-')) assetsDir = path.join(pkgRoot, e.name, 'assets');
+    else if (e.name.startsWith('dist.tmp-old-')) assetsDir = path.join(pkgRoot, e.name, 'ui', 'assets');
+    if (!assetsDir) continue;
+    try {
+      const st = fs.lstatSync(path.join(pkgRoot, e.name));
+      if (!st.isDirectory() || st.isSymbolicLink()) continue;
+      dirs.push({ dir: assetsDir, mtimeMs: st.mtimeMs });
+    } catch {
+      /* backup pruned concurrently */
+    }
+  }
+  dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return dirs.map((d) => d.dir);
+}
+
+type HashedFallback = { kind: 'disk'; file: string; st: fs.Stats } | { kind: 'memory'; file: StaticFile };
+
+/**
+ * Resolves a missing content-hashed `assets/<name>-<hash>.<ext>` from (1) `<ui>/.prev-assets/`,
+ * (2) recent release backups (`dist.tmp-ui-old-…` and `dist.tmp-old-…/ui`), or (3) this process's in-memory cache.
+ * Never resolves non-hashed files such as `index.html`.
+ */
+async function resolveHashedFallback(rootAbs: string, primaryFile: string, relPosix: string): Promise<HashedFallback | null> {
+  if (!HASHED_ASSET_RE.test(relPosix)) return null;
+  const name = relPosix.slice('assets/'.length);
+  if (!name || name.includes('/') || name.includes('\\') || name === '.' || name === '..') return null;
+
+  const prevDir = path.join(rootAbs, PREV_ASSETS_DIR);
+  const prevFile = path.resolve(prevDir, name);
+  if (prevFile.startsWith(prevDir + path.sep)) {
+    const st = regularFileStat(prevFile);
+    if (st) return { kind: 'disk', file: prevFile, st };
+  }
+
+  for (const assetsDir of backupAssetDirs(rootAbs)) {
+    const candidate = path.resolve(assetsDir, name);
+    if (!candidate.startsWith(assetsDir + path.sep)) continue;
+    const st = regularFileStat(candidate);
+    if (st) return { kind: 'disk', file: candidate, st };
+  }
+
+  const held = memory.get(primaryFile);
+  if (held) {
+    try {
+      const f = await held.file;
+      if (f.whole) return { kind: 'memory', file: f };
+    } catch {
+      /* failed read is never served */
+    }
+  }
+  return null;
+}
+
 async function serveStatic(dir: string | null, req: http.IncomingMessage, pathname: string, res: http.ServerResponse, log: (line: string) => void, compress: boolean): Promise<void> {
-  const index = dir ? path.join(dir, 'index.html') : null;
-  if (!dir || !index || !fs.existsSync(index)) {
+  if (!dir) {
     if (pathname === '/' || pathname === '/index.html') sendText(res, 200, NO_UI_HINT);
     else sendText(res, 404, 'не найдено\n');
     return;
@@ -2251,11 +2334,36 @@ async function serveStatic(dir: string | null, req: http.IncomingMessage, pathna
   if (rel === '/' || rel === '') rel = '/index.html';
   const file = path.resolve(rootAbs, `.${rel}`);
   const inside = file === rootAbs || file.startsWith(rootAbs + path.sep);
+  const relPosix = inside ? path.relative(rootAbs, file).split(path.sep).join('/') : '';
+  // Never expose the internal `.prev-assets` store directly over HTTP (its manifest is internal).
+  if (inside && relPosix.split('/').includes(PREV_ASSETS_DIR)) {
+    sendText(res, 404, 'не найдено\n');
+    return;
+  }
+  const hashed = inside && HASHED_ASSET_RE.test(relPosix);
+  const index = path.join(rootAbs, 'index.html');
   const st = inside ? fileStat(file) : null;
   if (st) {
-    // where the file really is, not how the address spells it (`assets\..\x` on Windows)
-    const hashed = HASHED_ASSET_RE.test(path.relative(rootAbs, file).split(path.sep).join('/'));
-    await sendFile(req, res, file, st, hashed, log, compress);
+    const fallback = hashed ? () => resolveHashedFallback(rootAbs, file, relPosix) : undefined;
+    await sendFile(req, res, file, st, hashed, log, compress, fallback);
+    return;
+  }
+  if (hashed) {
+    const fb = await resolveHashedFallback(rootAbs, file, relPosix);
+    if (fb?.kind === 'disk') {
+      await sendFile(req, res, fb.file, fb.st, true, log, compress);
+      return;
+    }
+    if (fb?.kind === 'memory') {
+      await sendStaticFile(req, res, fb.file, path.extname(file).toLowerCase(), true, compress);
+      return;
+    }
+    sendText(res, 404, 'не найдено\n');
+    return;
+  }
+  if (!fs.existsSync(index)) {
+    if (pathname === '/' || pathname === '/index.html') sendText(res, 200, NO_UI_HINT);
+    else sendText(res, 404, 'не найдено\n');
     return;
   }
   // SPA fallback for navigations; assets that are missing stay 404
@@ -2269,7 +2377,16 @@ async function serveStatic(dir: string | null, req: http.IncomingMessage, pathna
  * listener compresses and the browser takes it. A read error (`npm run build` rewriting dist/ui under us →
  * EBUSY/ENOENT) answers 404/500 — never an uncaught error.
  */
-async function sendFile(req: http.IncomingMessage, res: http.ServerResponse, file: string, st: fs.Stats, hashed: boolean, log: (line: string) => void, compress: boolean): Promise<void> {
+async function sendFile(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  file: string,
+  st: fs.Stats,
+  hashed: boolean,
+  log: (line: string) => void,
+  compress: boolean,
+  onMissing?: () => Promise<HashedFallback | null>,
+): Promise<void> {
   const ext = path.extname(file).toLowerCase();
   if (st.size > MEMORY_FILE_MAX_BYTES) {
     streamFile(res, file, ext, log);
@@ -2280,10 +2397,32 @@ async function sendFile(req: http.IncomingMessage, res: http.ServerResponse, fil
     f = await readStatic(file, st);
   } catch (e) {
     const err = e as NodeJS.ErrnoException;
+    if (err.code === 'ENOENT' && onMissing) {
+      const fb = await onMissing();
+      if (fb?.kind === 'disk') {
+        await sendFile(req, res, fb.file, fb.st, true, log, compress);
+        return;
+      }
+      if (fb?.kind === 'memory') {
+        await sendStaticFile(req, res, fb.file, ext, true, compress);
+        return;
+      }
+    }
     log(`файл интерфейса ${file}: ${err.message}`);
     sendText(res, err.code === 'ENOENT' ? 404 : 500, `ошибка чтения файла: ${err.message}\n`);
     return;
   }
+  await sendStaticFile(req, res, f, ext, hashed, compress);
+}
+
+async function sendStaticFile(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  f: StaticFile,
+  ext: string,
+  hashed: boolean,
+  compress: boolean,
+): Promise<void> {
   res.setHeader('Content-Type', MIME[ext] ?? 'application/octet-stream');
   if (!f.whole) {
     res.setHeader('Cache-Control', 'no-store');

@@ -86,6 +86,7 @@ const BASE_SETTINGS: BoardSettings = {
   git_skip_hooks: false,
   updates_enabled: true,
   update_source: null,
+  auto_restart: true,
 };
 
 function makeCtx(over: Partial<SettingsSearchContext> = {}): SettingsSearchContext {

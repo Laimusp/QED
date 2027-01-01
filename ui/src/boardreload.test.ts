@@ -8,6 +8,7 @@ const fake = vi.hoisted(() => ({
     busy: new Set(),
     sessions: [{ session_id: 'chat' }] as Array<{ session_id: string; state?: string }>,
     settingsOpen: false,
+    build: undefined as { stale: boolean; since: string | null } | undefined,
   },
   drafts: { forReload: () => ({ chat: 'Черновик' }), restore: vi.fn(), hasLargePastes: () => false },
   setState: vi.fn(),
@@ -66,6 +67,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   fake.state.dock = { active: 'chat', open: true, tabs: ['chat'], views: { chat: 'chat' } };
   fake.state.sessions = [{ session_id: 'chat' }];
+  fake.state.build = undefined;
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -173,6 +175,45 @@ describe('a board left open across a server restart', () => {
     requestBoardReload();
     expect(intervals).toEqual([30_000, 1000]);
     await vi.advanceTimersByTimeAsync(1200);
+    expect(b.reload).toHaveBeenCalledOnce();
+  });
+
+  it('T-437: reloadForChunk saves viewer reopen snapshot, guards against reload loops, and refuses stale server or unsaved edits', async () => {
+    const b = browser();
+    const { reloadForChunk, restoreBoardReload, consumeViewerReopen, peekViewerReopen } = await import('./boardreload');
+    const { keepDraft } = await import('./components/chat/viewer/drafts');
+
+    // Refuses when server build is stale (never load new UI over incompatible old server)
+    fake.state.build = { stale: true, since: '2027-01-01T00:00:00Z' };
+    expect(reloadForChunk({ sessionId: 'chat', filePath: 'C:/demo/readme.md', itemId: 'item-1' })).toBe(false);
+    expect(b.reload).not.toHaveBeenCalled();
+    fake.state.build = { stale: false, since: null };
+
+    // Refuses while voice recording or viewer unsaved draft is active
+    b.voice(true);
+    expect(reloadForChunk({ sessionId: 'chat', filePath: 'C:/demo/readme.md' })).toBe(false);
+    b.voice(false);
+    keepDraft('text:C:/demo/edit.md', { etag: '1', data: 'draft' });
+    expect(reloadForChunk({ sessionId: 'chat', filePath: 'C:/demo/readme.md' })).toBe(false);
+    keepDraft('text:C:/demo/edit.md', null);
+
+    // Reloads once and persists viewer reopen target alongside drafts and dock
+    expect(reloadForChunk({ sessionId: 'chat', filePath: 'C:/demo/arch.zip', itemId: 'item-1', zipEntry: 'docs/a.txt' })).toBe(true);
+    expect(b.reload).toHaveBeenCalledOnce();
+
+    // Simulated new page with the SAME assets: restores snapshot, reopens viewer once, blocks second chunk reload within cooldown
+    vi.resetModules();
+    const next = await import('./boardreload');
+    next.restoreBoardReload()();
+    expect(next.peekViewerReopen()).toEqual({ sessionId: 'chat', filePath: 'C:/demo/arch.zip', itemId: 'item-1', zipEntry: 'docs/a.txt' });
+    expect(next.consumeViewerReopen((v) => v.sessionId === 'chat' && v.filePath === 'C:/demo/arch.zip')).toEqual({
+      sessionId: 'chat',
+      filePath: 'C:/demo/arch.zip',
+      itemId: 'item-1',
+      zipEntry: 'docs/a.txt',
+    });
+    expect(next.peekViewerReopen()).toBeNull();
+    expect(next.reloadForChunk({ sessionId: 'chat', filePath: 'C:/demo/arch.zip' })).toBe(false);
     expect(b.reload).toHaveBeenCalledOnce();
   });
 });

@@ -110,10 +110,13 @@ export interface StartOptions {
   overlaps?: boolean;
   /** asks GitHub for a newer release of QED and follows an update going (T-184; `qed serve` — on, tests — off) */
   updates?: boolean;
-  /** restarts after a chat request; tests may substitute the detached process */
-  restart?: { logFile?: string; start?: (args: RestartArgs, failed: (e: Error) => void) => void };
+  /** restarts after a chat request or stale build; tests may substitute the detached process */
+  restart?: { logFile?: string; start?: (args: RestartArgs, failed: (e: Error) => void) => void; autoIdleMs?: number };
   /** compares the build of QED on disk with the code this server runs (T-193; `qed serve` — on, tests — off) */
   buildCheck?: boolean;
+  buildCodeRoot?: string;
+  buildPackages?: string;
+  buildEveryMs?: number;
   /** cleans orphaned QED test temp folders/files older than 24h on startup and daily (T-392; `qed serve` — on, tests — off) */
   tempClean?: boolean;
   tempCleanDir?: string;
@@ -204,6 +207,9 @@ export async function startServer(o: StartOptions): Promise<RunningServer> {
     tempCleanNow: o.tempCleanNow,
     stats: o.statsService,
     statsPaths: o.statsPaths,
+    buildCodeRoot: o.buildCodeRoot,
+    buildPackages: o.buildPackages,
+    buildEveryMs: o.buildEveryMs,
   });
   const staticDir = o.staticDir === undefined ? defaultStaticDir() : o.staticDir;
   const server = http.createServer(createRequestHandler(app, { staticDir, log }));
@@ -314,7 +320,7 @@ export async function startServer(o: StartOptions): Promise<RunningServer> {
     // a broken setup costs the access from other devices, never the board
     await remote.start(app, { staticDir }).catch((e: Error) => log(`вход с других устройств не запущен: ${e.message}`));
   }
-  if (o.restart && !closed) app.startServerRestart(o.restart.logFile, o.restart.start);
+  if (o.restart && !closed) app.startServerRestart(o.restart.logFile, o.restart.start, { autoIdleMs: o.restart.autoIdleMs });
   return { app, server, port, url, close };
 }
 

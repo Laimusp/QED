@@ -1126,6 +1126,15 @@ export function buildSettingsSearchIndex(ctx: SettingsSearchContext): SettingsSe
         syn: `github гитхаб обновления репозиторий ${s.update_source ?? ''}`,
       });
     }
+    if (s?.auto_restart !== undefined) {
+      push({
+        key: 'autoRestart',
+        themeId: 'network',
+        label: 'Автоперезапуск сервера после выкладки',
+        hint: 'В окно простоя, когда нет идущих ходов, слияний и диктовки; сессии сохраняются',
+        syn: 'автоперезапуск перезапуск перезагрузка сервер сборка выкладка простой',
+      });
+    }
     if (ctx.pc) {
       push({
         key: 'shutdown',

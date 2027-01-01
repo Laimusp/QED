@@ -12,6 +12,8 @@ import { loadTask, rootKey } from './state.js';
 
 const POLL_MS = 600;
 const START_MS = 45_000;
+/** Brief continuous idle window before an automatic stale-build restart launches (T-437). */
+export const AUTO_RESTART_IDLE_MS = 3_000;
 const RESTART_WORDS = /^(?:перезапусти|перезапустите|перезагрузи|перезагрузите) сервер(?: qed)?[.!]*$/iu;
 const QED_NAMED = / qed[.!]*$/iu;
 const CLOSE_WORDS = /^((?:закрой|закройте) задачу(?: (?:без выкладки|t-\d{3,}))?)[, ]+и (.+)$/iu;
@@ -45,6 +47,13 @@ interface RestartOptions {
   takeLocks(): (() => void) | null;
   beforeStop(): void;
   tell(level: 'info' | 'warn', text: string): void;
+  /** Quiet server log for background scheduling messages (optional). */
+  log?: (line: string) => void;
+  /** Returns false when automatic stale-build restart is disabled or unsafe (e.g. no ptyhost). */
+  canAutoRestart?: () => boolean;
+  /** Continuous idle settle window before auto-restart launches; tests may pass 0. */
+  autoIdleMs?: number;
+  now?: () => number;
   start?: (args: RestartArgs, failed: (e: Error) => void) => void;
 }
 
@@ -87,15 +96,20 @@ function orderState(o: CloseOrder, live: boolean, idle: boolean): OrderState {
 
 export class ServerRestart {
   private readonly files: ReturnType<typeof restartFiles>;
+  private readonly now: () => number;
   private orders: CloseOrder[];
   private immediate = false;
-  private worker: { id: string; at: number; orders: CloseOrder[] } | null = null;
+  private autoHash: string | null = null;
+  private attemptedAutoHash: string | null = null;
+  private autoIdleSince: number | null = null;
+  private worker: { id: string; at: number; orders: CloseOrder[]; kind: 'manual' | 'auto'; autoHash?: string } | null = null;
   private unlock: (() => void) | null = null;
   private timer: NodeJS.Timeout | null = null;
   private seenResult = '';
 
   constructor(private readonly o: RestartOptions) {
     this.files = restartFiles(o.settingsFile, o.port);
+    this.now = o.now ?? (() => Date.now());
     const saved = readRestartFile<CloseOrder[]>(this.files.orders);
     this.orders = Array.isArray(saved)
       ? saved.filter((item) => item && typeof item.root === 'string' && path.isAbsolute(item.root) && TASK_ID_RE.test(item.task))
@@ -128,6 +142,25 @@ export class ServerRestart {
     }
     this.immediate = true;
     this.o.tell('info', 'Перезапущу сервер QED, когда закончится текущая работа');
+  }
+
+  /** Schedules one automatic restart for the newer server build `hash` on disk, waiting for a safe idle window (T-437). */
+  scheduleAuto(hash: string): void {
+    if (!hash || this.stopping() || hash === this.attemptedAutoHash || hash === this.autoHash) return;
+    this.autoHash = hash;
+    this.autoIdleSince = null;
+    this.o.log?.('новая сборка сервера QED на диске → запланирован автоперезапуск в окно простоя');
+  }
+
+  /** Cancels a pending automatic restart (e.g. build reverted or auto-restart turned off in settings). */
+  cancelAuto(resetAttempted = false): void {
+    this.autoHash = null;
+    this.autoIdleSince = null;
+    if (resetAttempted) this.attemptedAutoHash = null;
+  }
+
+  autoScheduled(): string | null {
+    return this.autoHash;
   }
 
   /** The original closing goes to the session once. The order belongs to the project and the card. */
@@ -193,11 +226,20 @@ export class ServerRestart {
     if (!unlock) return 'busy';
     try {
       const ready = this.ready(true);
-      if (!this.immediate && !ready.length) return 'busy';
+      const auto =
+        this.worker.kind === 'auto' &&
+        this.autoHash !== null &&
+        this.autoHash === this.worker.autoHash &&
+        this.orders.length === 0 &&
+        (this.o.canAutoRestart?.() ?? true);
+      if (!this.immediate && !ready.length && !auto) return 'busy';
       this.o.beforeStop();
       if (ready.length) this.save(this.orders.filter((order) => !ready.includes(order)));
-      writeFileAtomic(this.files.result, JSON.stringify({ id, at: Date.now(), status: 'stopping' } satisfies RestartResult));
+      writeFileAtomic(this.files.result, JSON.stringify({ id, at: this.now(), status: 'stopping' } satisfies RestartResult));
       this.immediate = false;
+      if (this.autoHash) this.attemptedAutoHash = this.autoHash;
+      this.autoHash = null;
+      this.autoIdleSince = null;
       this.unlock = unlock;
       return 'accepted';
     } finally {
@@ -208,12 +250,34 @@ export class ServerRestart {
   poll(): void {
     try {
       this.pollResult();
-      if (this.stopping() || this.worker || (!this.immediate && !this.orders.length) || this.awaitingConfirmation()) return;
+      if (this.stopping() || this.worker || this.awaitingConfirmation()) return;
+      const autoAllowed = this.o.canAutoRestart ? this.o.canAutoRestart() : true;
+      const autoWanted = this.autoHash !== null && this.orders.length === 0 && autoAllowed;
+      if (!autoWanted) this.autoIdleSince = null;
+      if (!this.immediate && !this.orders.length && !autoWanted) return;
       const idle = !this.o.busy();
       const ready = this.ready(idle);
-      if (!idle || (!this.immediate && !ready.length)) return;
+      if (!idle) {
+        this.autoIdleSince = null;
+        return;
+      }
+      const manual = this.immediate || ready.length > 0;
+      if (!manual) {
+        if (!autoWanted) return;
+        const now = this.now();
+        if (this.autoIdleSince === null) this.autoIdleSince = now;
+        const settleMs = this.o.autoIdleMs ?? AUTO_RESTART_IDLE_MS;
+        if (now - this.autoIdleSince < settleMs) return;
+      }
       const id = randomUUID();
-      this.worker = { id, at: Date.now(), orders: ready };
+      const kind: 'manual' | 'auto' = manual ? 'manual' : 'auto';
+      this.worker = {
+        id,
+        at: this.now(),
+        orders: ready,
+        kind,
+        ...(kind === 'auto' && this.autoHash ? { autoHash: this.autoHash } : {}),
+      };
       const start = this.o.start ?? startRestart;
       try {
         start({ ...this.o.running(), id, resultFile: this.files.result }, (e) => this.fail(id, e.message));
@@ -227,7 +291,7 @@ export class ServerRestart {
 
   private pollResult(): void {
     const result = readRestartFile<RestartResult>(this.files.result);
-    if (result && result.status !== 'stopping' && result.id !== this.seenResult && Date.now() - result.at < RESTART_RESULT_MS) {
+    if (result && result.status !== 'stopping' && result.id !== this.seenResult && this.now() - result.at < RESTART_RESULT_MS) {
       this.seenResult = result.id;
       try {
         fs.rmSync(this.files.result, { force: true });
@@ -236,16 +300,17 @@ export class ServerRestart {
       }
       if (result.id === this.worker?.id) {
         if (result.status === 'failed') this.discard();
+        else if (result.status === 'deferred') this.autoIdleSince = null;
         this.worker = null;
       }
       if (result.message) this.o.tell(result.status === 'restarted' ? 'info' : 'warn', result.message);
     }
-    if (this.worker && !this.stopping() && Date.now() - this.worker.at > START_MS) this.fail(this.worker.id, 'подготовка перезапуска не ответила');
+    if (this.worker && !this.stopping() && this.now() - this.worker.at > START_MS) this.fail(this.worker.id, 'подготовка перезапуска не ответила');
   }
 
   private awaitingConfirmation(): boolean {
     const result = readRestartFile<RestartResult>(this.files.result);
-    return result?.status === 'stopping' && Date.now() - result.at < RESTART_RESULT_MS;
+    return result?.status === 'stopping' && this.now() - result.at < RESTART_RESULT_MS;
   }
 
   private fail(id: string, reason: string): void {
@@ -257,6 +322,12 @@ export class ServerRestart {
 
   private discard(): void {
     const orders = this.worker?.orders ?? [];
+    if (this.worker?.kind === 'auto') {
+      const hash = this.worker.autoHash ?? this.autoHash;
+      if (hash) this.attemptedAutoHash = hash;
+      this.autoHash = null;
+      this.autoIdleSince = null;
+    }
     this.immediate = false;
     if (orders.length) this.save(this.orders.filter((order) => !orders.includes(order)));
   }

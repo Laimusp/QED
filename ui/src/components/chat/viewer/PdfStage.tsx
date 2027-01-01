@@ -12,6 +12,7 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { IcSpinner, IcClose, IcList, IcMore, IcRetry } from '../../../icons2';
+import { isChunkLoadError, isNetworkLoadError } from './lazyStage';
 import { openPdf } from './pdfdoc';
 import { pdfFailWords } from './pdffail';
 import {
@@ -125,7 +126,10 @@ export default function PdfStage({ url, onFail }: StageProps) {
       .catch((e: unknown) => {
         if (!alive) return;
         const why = pdfFailWords(e);
-        if (why !== null) failRef.current(why);
+        if (why !== null) {
+          const chunk = isChunkLoadError(e);
+          failRef.current(why, chunk || isNetworkLoadError(e) ? { chunk, retryable: true, error: e } : undefined);
+        }
       });
     return () => {
       alive = false;

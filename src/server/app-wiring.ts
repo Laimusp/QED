@@ -805,7 +805,16 @@ export function wireDomainServices(
     relaunch: (owner, prepare, what) => relaunchSession(app, owner, prepare, what),
   });
 
-  const build = new BuildWatch({ log: ctx.log, changed: () => app.scheduleState() });
+  const build = new BuildWatch({
+    codeRoot: opts.buildCodeRoot,
+    packages: opts.buildPackages,
+    everyMs: opts.buildEveryMs,
+    log: ctx.log,
+    changed: () => {
+      app.scheduleState();
+      app.onBuildChanged();
+    },
+  });
   const tempClean = new TempCleanService({
     settingsFile: ctx.settingsFile,
     tmpDir: opts.tempCleanDir,

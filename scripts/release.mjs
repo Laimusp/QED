@@ -41,6 +41,10 @@ const TAG = (process.env.QED_TASK || 'manual').replace(/[^\w]/g, '');
 const DIST = path.join(ROOT, 'dist');
 const MARK = path.join(DIST, '.release-commit');
 const KEEP_BACKUPS = 5;
+const PREV_ASSETS_DIR = '.prev-assets';
+const PREV_ASSETS_MANIFEST = 'manifest.json';
+/** Content-hashed files Vite emits in `dist/ui/assets`: safe to keep across swaps without mixing `index.html`. */
+const HASHED_ASSET_FILE_RE = /^[^/\\]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$/;
 /** `qed install` whatever changed: the update of QED to a release (T-184) — QED.exe is built with its version */
 const FORCE_INSTALL = process.env.QED_RELEASE_INSTALL === '1';
 
@@ -332,6 +336,8 @@ async function smoke(buildDir, src) {
   env.QED_PTY_HOST = 'off';
   // no asking GitHub for a newer release (T-184) from a server that lives seconds
   env.QED_UPDATE_CHECK = 'off';
+  // no automatic stale-build restart from a disposable smoke-test server (T-437)
+  env.QED_AUTO_RESTART = 'off';
   const port = await freePort();
   const child = spawn(process.execPath, [path.join(buildDir, 'cli.js'), 'serve', repo, '--port', String(port)], {
     cwd: tmp,
@@ -455,6 +461,106 @@ function prune(prefix, keep) {
   for (const d of dirs.slice(KEEP_BACKUPS - 1)) rmrf(d.p);
 }
 
+function isRegularFile(file) {
+  return fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() === true;
+}
+
+function listHashedAssets(dir) {
+  try {
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isFile() && !e.isSymbolicLink() && HASHED_ASSET_FILE_RE.test(e.name))
+      .map((e) => e.name)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+function readPrevGenerations(prevDir) {
+  const manifestPath = path.join(prevDir, PREV_ASSETS_MANIFEST);
+  if (isRegularFile(manifestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (Array.isArray(parsed?.generations)) {
+        return parsed.generations
+          .map((g) => (Array.isArray(g?.files) ? g.files.filter((f) => typeof f === 'string' && HASHED_ASSET_FILE_RE.test(f)) : []))
+          .filter((files) => files.length > 0);
+      }
+    } catch {
+      /* fall back to scanning files on disk */
+    }
+  }
+  const loose = listHashedAssets(prevDir);
+  return loose.length ? [loose] : [];
+}
+
+/**
+ * Copies replaced content-hashed files from the outgoing `dist/ui/assets` (and up to `keep` prior builds from
+ * `.prev-assets`) into `outUiDir/.prev-assets`. Unhashed files such as `index.html` are never copied.
+ */
+export function preservePrevUiAssets(liveUiDir, outUiDir, { keep = KEEP_BACKUPS } = {}) {
+  if (!liveUiDir || !outUiDir || keep < 1) return 0;
+  const liveAssetsDir = path.join(liveUiDir, 'assets');
+  const livePrevDir = path.join(liveUiDir, PREV_ASSETS_DIR);
+  const newNames = new Set(listHashedAssets(path.join(outUiDir, 'assets')));
+  const sourceOf = new Map();
+  const seen = new Set();
+  const generations = [];
+
+  const outgoing = [];
+  for (const name of listHashedAssets(liveAssetsDir)) {
+    if (newNames.has(name) || seen.has(name)) continue;
+    const src = path.join(liveAssetsDir, name);
+    if (!isRegularFile(src)) continue;
+    seen.add(name);
+    sourceOf.set(name, src);
+    outgoing.push(name);
+  }
+  if (outgoing.length) generations.push({ files: outgoing });
+
+  for (const prevFiles of readPrevGenerations(livePrevDir)) {
+    if (generations.length >= keep) break;
+    const kept = [];
+    for (const name of prevFiles) {
+      if (newNames.has(name) || seen.has(name)) continue;
+      const src = path.join(livePrevDir, name);
+      if (!isRegularFile(src)) continue;
+      seen.add(name);
+      sourceOf.set(name, src);
+      kept.push(name);
+    }
+    if (kept.length) generations.push({ files: kept });
+  }
+
+  const outPrevDir = path.join(outUiDir, PREV_ASSETS_DIR);
+  if (!generations.length) return 0;
+  fs.mkdirSync(outPrevDir, { recursive: true });
+  let copied = 0;
+  const writtenGenerations = [];
+  for (const gen of generations) {
+    const written = [];
+    for (const name of gen.files) {
+      const src = sourceOf.get(name);
+      if (!src) continue;
+      try {
+        fs.copyFileSync(src, path.join(outPrevDir, name));
+        written.push(name);
+        copied++;
+      } catch {
+        /* outgoing file vanished concurrently: skip it without failing the release */
+      }
+    }
+    if (written.length) writtenGenerations.push({ files: written });
+  }
+  if (writtenGenerations.length) {
+    fs.writeFileSync(path.join(outPrevDir, PREV_ASSETS_MANIFEST), JSON.stringify({ generations: writtenGenerations }));
+  } else {
+    rmrf(outPrevDir);
+  }
+  return copied;
+}
+
 /** An updater owns its unique backup until the new server answers. Manual builds keep it in staging. */
 export function activate(root, stage, live, backup, freshDeps, packagesBackup) {
   const modules = path.join(root, 'node_modules');
@@ -540,6 +646,12 @@ async function main() {
     }
 
     step('Подмена сборки');
+    // Carry replaced content-hashed UI chunks forward so already-open tabs keep loading lazy stages after swap.
+    try {
+      preservePrevUiAssets(path.join(DIST, 'ui'), full ? path.join(out, 'ui') : out);
+    } catch (e) {
+      say(`прежние чанки интерфейса не сохранены: ${e.message}`);
+    }
     // update/run.ts looks up the two fixed names for its rollback. All other builds
     // carry the unique suffix of this attempt, even for repeated manual invocations.
     const prefix = full ? 'dist.tmp-old-' : 'dist.tmp-ui-old-';

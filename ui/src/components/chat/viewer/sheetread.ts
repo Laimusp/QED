@@ -5,6 +5,7 @@
  * (xlsxpatch.ts reads those parts, sheet by sheet when one is first shown). A csv or tsv — its records as text cells.
  * SheetJS and JSZip are loaded here when a workbook is opened, so a csv never loads them.
  */
+import { importWithRetry } from './lazyStage';
 import type { CsvDoc } from './sheetcsv';
 import type { Ssf } from './sheetfmt';
 import { MAX_COLS, MAX_ROWS, parseRange, type Range } from './sheetref';
@@ -162,7 +163,7 @@ const counts = (c: SheetCell | undefined): boolean => !!c && (c.t !== 'z' || !!c
  * styles; its sheets' panes are read by `scanSheet` as each is shown). Throws an Error with words for the person.
  */
 export async function workbookBook(bytes: ArrayBuffer, ext: string): Promise<Book> {
-  const XLSX = await import('xlsx');
+  const XLSX = await importWithRetry(() => import('xlsx'));
   let wb: import('xlsx').WorkBook;
   try {
     wb = XLSX.read(new Uint8Array(bytes), { type: 'array', dense: true, cellStyles: true, cellNF: true, cellHTML: false, cellDates: false, sheetStubs: true });
@@ -173,7 +174,7 @@ export async function workbookBook(bytes: ArrayBuffer, ext: string): Promise<Boo
   let extras: XlsxExtras | null = null;
   if (zipped) {
     try {
-      extras = await (await import('./xlsxpatch')).readXlsxExtras(bytes);
+      extras = await (await importWithRetry(() => import('./xlsxpatch'))).readXlsxExtras(bytes);
     } catch {
       // the looks are a nicety: SheetJS read the cells, the sheet is shown without them (and not saved: patchXlsx would fail the same)
       extras = null;
