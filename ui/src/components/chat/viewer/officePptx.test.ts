@@ -342,3 +342,15 @@ describe('геометрия фигур и арифметика диаграмм
     expect(pie[2].end).toBeCloseTo(2 * Math.PI);
   });
 });
+
+it('читает заголовок и текст заметок по собственной связи, без номера и даты', async () => {
+  const shape = (type: string, value: string) => `<p:sp><p:nvSpPr><p:nvPr><p:ph type="${type}"/></p:nvPr></p:nvSpPr>
+    <p:txBody><a:p><a:r><a:t>${value}</a:t></a:r></a:p></p:txBody></p:sp>`;
+  const deck = await hand(shape('ctrTitle', 'Обзор'), {
+    slideRels: [REL('rIdNotes', 'notesSlide', '../notesSlides/notesSlide7.xml')],
+    extra: { 'ppt/notesSlides/notesSlide7.xml': `<p:notes ${NS}><p:cSld><p:spTree>
+      ${shape('dt', 'Вчера')}${shape('body', 'Первый пункт')}${shape('sldNum', '1')}
+    </p:spTree></p:cSld></p:notes>` },
+  });
+  expect(deck.slides[0]).toMatchObject({ title: 'Обзор', notes: 'Первый пункт' });
+});

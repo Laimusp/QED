@@ -78,6 +78,78 @@
   background: var(--accent-dim-hover);
 }
 
+.fv-docx .fv-office-scroll:focus { outline: none; }
+.fv-docx [data-pan=true] { cursor: grab; }
+.fv-docx [data-pan=true] p span { cursor: text; }
+.fv-docx .fv-dx-wrapper :is(.fv-dx-comment-popover, del)[hidden] { display: none !important; }
+.fv-docx .fv-dx-wrapper ins { text-decoration: none; }
+.fv-docx.reviewing .fv-dx-wrapper ins { color: #14532d; background: #d3f4db; text-decoration: underline; }
+.fv-docx.reviewing .fv-dx-wrapper del { color: #902323; background: #ffe2e2; }
+.fv-docx.reviewing .fv-dx-wrapper .fv-dx-comment-popover {
+  display: block;
+  position: static;
+  background: #fff3d4;
+  color: #352407;
+  padding: 12px;
+  margin-block: 4px;
+  box-shadow: none;
+  width: auto;
+  font-size: 15px;
+}
+.fv-docx.reviewing .fv-dx-highlight { background: #ffebaf; }
+.fv-docx.reviewing ::highlight(fv-dx-comments) { background: #ffebaf; }
+.fv-docx .fv-dx-wrapper mark[data-fv-hit] { color: inherit; background: #ffe27a; }
+.fv-docx .fv-dx-wrapper mark.fv-current { background: #ffa65a; color: #131313; }
+@media screen {
+  .fv-docx.reading :is(.fv-office-center, .fv-office-content, .fv-office-zoom) { width: 100%; }
+  .fv-docx.reading .fv-dx-wrapper { row-gap: 8px; }
+  .fv-docx.reading .fv-dx-wrapper > section.fv-dx {
+    width: min(100%, 740px) !important;
+    min-height: 0 !important;
+    height: auto !important;
+    padding: 20px 16px !important;
+    overflow-wrap: anywhere;
+  }
+  .fv-docx.reading .fv-dx-wrapper section > :is(article, header, footer) {
+    columns: 1 !important;
+    width: 100% !important;
+    min-width: 0;
+    height: auto !important;
+    margin: 0 !important;
+  }
+  .fv-docx.reading .fv-dx-wrapper :is(p, li, span, td, a) {
+    font-size: 16px !important;
+    line-height: 1.5 !important;
+    white-space: pre-wrap !important;
+    overflow-wrap: anywhere;
+  }
+  .fv-docx.reading .fv-dx-wrapper p { margin: 0 0 0.65em !important; text-indent: 0 !important; }
+  .fv-docx.reading .fv-dx-wrapper [data-depth] { margin-top: 1em !important; font-weight: 600; }
+  .fv-docx.reading .fv-dx-wrapper [data-depth] span { font-size: 18px !important; }
+  .fv-docx.reading .fv-dx-wrapper [data-depth='1'] span { font-size: 22px !important; }
+  .fv-docx.reading .fv-dx-wrapper :is(img, svg) { max-width: 100% !important; height: auto !important; }
+  .fv-docx.reading .fv-dx-wrapper table {
+    display: block;
+    box-sizing: border-box;
+    overflow-x: auto;
+    max-width: 100% !important;
+    margin-inline: 0 !important;
+  }
+}
+@media print {
+  .fv-docx .fv-office-zoom { zoom: 1 !important; padding: 0 !important; }
+  .fv-docx :is(.fv-office-center, .fv-office-content, .fv-office-zoom, .fv-dx-wrapper) { display: block; width: auto; }
+  .fv-docx .fv-dx-wrapper > section.fv-dx {
+    box-shadow: none;
+    width: 100% !important;
+    min-height: 0 !important;
+    padding: 0 !important;
+    break-after: page;
+  }
+  .fv-docx .fv-dx-wrapper > section.fv-dx:last-of-type { break-after: auto; }
+  .fv-docx .fv-dx-wrapper mark[data-fv-hit] { background: transparent; color: inherit; }
+}
+
 /* ---------- slides: a ribbon of the slides at their own size in px, zoomed together ------------------------------ */
 .fv-slides {
   display: flex;
@@ -153,11 +225,67 @@
   display: block;
   overflow: visible;
 }
-/* «2 / 10» in the head: as wide for 9 as for 10 */
-.fv-slide-count {
-  flex: none;
-  min-width: 56px;
-  text-align: center;
+.fv-pptx .fv-pptx-show {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  border: 0;
+  background: #000;
+  color: var(--fg-0);
+  overflow: hidden;
+}
+.fv-pptx .fv-pptx-show[open] { display: flex; flex-direction: column; }
+.fv-pptx .fv-pptx-show > :is(.fv-reader-bar, .fv-reader-row) {
+  position: absolute;
+  z-index: 2;
+  left: env(safe-area-inset-left);
+  right: env(safe-area-inset-right);
+  background: var(--bg-0);
+}
+.fv-pptx .fv-pptx-show > .fv-reader-bar { top: env(safe-area-inset-top); width: max-content; border-radius: var(--r-md); }
+.fv-pptx .fv-pptx-show > .fv-reader-row { bottom: env(safe-area-inset-bottom); }
+.fv-pptx .fv-pptx-show.idle:not(:has(input:focus, :focus-visible:is(button, a), dialog[open])) > .fv-reader-bar,
+.fv-pptx .fv-pptx-show.idle > .fv-reader-row button:not(:focus-visible) {
+  opacity: 0;
+  pointer-events: none;
+}
+.fv-pptx .fv-pptx-show.idle > .fv-reader-row { background: transparent; pointer-events: none; }
+.fv-pptx .fv-pptx-show.idle progress { position: absolute; bottom: 0; width: 100%; }
+.fv-pptx .fv-pptx-screen { flex: 1; min-height: 0; touch-action: pan-y; }
+.fv-pptx .fv-pptx-drawing {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  overflow: hidden;
+}
+.fv-pptx .fv-pptx-drawing .fv-slide { flex: none; }
+.fv-pptx .fv-pptx-screen .fv-pptx-drawing { height: 100%; }
+.fv-pptx .fv-pptx-show progress { flex: 1; height: 4px; accent-color: var(--accent); }
+.fv-pptx .fv-pptx-show > .fv-reader-row .btn { width: 44px; height: 44px; }
+.fv-pptx .fv-pptx-grid { inset: 4px; width: auto; }
+.fv-pptx .fv-pptx-entries { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.fv-pptx .fv-pptx-grid .fv-pptx-entries { grid-template-columns: repeat(auto-fit, minmax(max(18%, min(45%, 240px)), 1fr)); }
+.fv-pptx .fv-pptx-entries .btn {
+  flex-direction: column;
+  align-items: stretch;
+  height: auto;
+  padding: 8px;
+  min-width: 0;
+  text-align: left;
+}
+.fv-pptx .fv-pptx-entries .btn[aria-current=true] { box-shadow: inset 0 0 0 2px var(--accent); }
+.fv-pptx .fv-pptx-entries .fv-pptx-drawing { pointer-events: none; white-space: normal; font-weight: normal; }
+.fv-pptx .fv-pptx-entries .btn > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fv-pptx .fv-pptx-notes { inset: 48px 4px 48px auto; }
+.fv-pptx .fv-pptx-notes p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px; }
+@media (max-width: 720px), (pointer: coarse) {
+  .fv-pptx .fv-pptx-notes { inset: auto 0 0; width: 100%; max-height: 40dvh; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
 }
 
 /* ---------- an archive: a card of the chat with its list ------------------------------------------------------- */

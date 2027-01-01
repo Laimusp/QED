@@ -1,24 +1,20 @@
-/**
- * A PowerPoint presentation in the viewer (T-309, ui/design/chat-files.md §«Просмотрщик»): its slides in a ribbon, one
- * under another — at «100 %» each slide whole on the stage (by the width on a phone held upright, by the height on a wide
- * screen); «слайд 2 / 10» in the head (as «стр. 2 / 10» of a PDF: not the viewer's own «2 / 4» of the files) counts the slide in view; ← → go to the previous and the next slide; a pinch, Ctrl + the
- * wheel and «− +» zoom (CSS `zoom`: the text of a slide is real text, sharp at any zoom, found by Ctrl+F).
- *
- * The slides are read by officePptx.ts (placeholders through their layout and master, the theme's colours and fonts,
- * tables, charts from their saved numbers, SmartArt's saved drawing) and drawn by officeSlides.ts with DOM calls only.
- */
+/** Native text in the ribbon, separate fitted views for presenting and browsing. */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import JSZip from 'jszip';
-import { IcSpinner } from '../../../icons2';
+import { IcSpinner, IcClose, IcList, IcPlay, IcBoard, IcChevronLeft, IcChevronRight } from '../../../icons2';
 import '../../../styles/viewer-office.css';
 import { loadFailure, officeCheck, readFailure } from './officeDocx';
 import { eachLimited, imagePlan, svgDataUrl } from './officeMedia';
-import { PAGE_GAP_PC, PAGE_GAP_TOUCH, currentSlide, fitSlide } from './officeFit';
+import { PAGE_GAP_PC, PAGE_GAP_TOUCH, currentSlide, fitSlide, showIndex, slideStep, slideSwipe } from './officeFit';
 import { readDeck, type Deck, type Fill, type Item } from './officePptx';
-import { drawSlide } from './officeSlides';
-import { loadBytes, StageTools, type StageProps } from './stage';
+import { drawSlide, fitDrawing } from './officeSlides';
+import { loadBytes, type StageProps } from './stage';
 import { VIEW_BYTES } from '../fileview';
-import { typingTarget, useDocZoom, useViewer } from './useZoom';
+import { useDocZoom, useViewer } from './useZoom';
+import { CopyButton, Counter, DocumentBar, useDocumentKeys } from './documentTools';
+
+type LoadedDeck = Deck & { media(src: string): string | null };
+type Panel = 'grid' | 'list' | 'notes' | null;
 
 /** Pictures a browser never draws: not unpacked at all (their place stays a grey box). */
 const NEVER_DRAWN = new Set(['emf', 'wmf', 'emz', 'wmz', 'pict', 'eps']);
@@ -46,14 +42,18 @@ export default function PptxStage({ url, onFail }: StageProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const slidesRef = useRef<HTMLDivElement>(null);
-  const [deck, setDeck] = useState<{ w: number; h: number; n: number } | null>(null);
+  const [deck, setDeck] = useState<LoadedDeck | null>(null);
+  const [panel, setPanel] = useState<Panel>(null);
+  const [show, setShow] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const swipe = useRef<Pick<Touch, 'clientX' | 'clientY'> | null>(null);
   const [stage, setStage] = useState({ w: 0, h: 0 });
   const [cur, setCur] = useState(0);
   const curRef = useRef(0);
   curRef.current = cur;
   const fail = useRef(onFail);
   fail.current = onFail;
-  const { zoom } = useDocZoom(scrollRef, contentRef, { disabled: !deck });
+  const { zoom } = useDocZoom(scrollRef, contentRef, { disabled: !deck || show });
 
   useEffect(() => {
     const ctl = new AbortController();
@@ -125,7 +125,7 @@ export default function PptxStage({ url, onFail }: StageProps) {
           }
           host.appendChild(frame);
         }
-        setDeck({ w: parsed.w, h: parsed.h, n: parsed.slides.length });
+        setDeck({ ...parsed, media: (src) => media.get(src) ?? null });
       } catch (e) {
         if (!ctl.signal.aborted) fail.current(readFailure(e, 'slides'));
       }
@@ -159,12 +159,14 @@ export default function PptxStage({ url, onFail }: StageProps) {
     const top = sc.getBoundingClientRect().top;
     const tops = Array.from(host.children).map((c) => c.getBoundingClientRect().top - top);
     // at the very end the last slide counts even if it never reaches the line
-    const end = sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 2;
-    setCur(end && tops.length ? tops.length - 1 : currentSlide(tops, sc.clientHeight));
+    const end = sc.scrollTop > 0 && sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 2;
+    // Even when several slides fit in portrait, jumping to the first must keep it current.
+    const interval = tops.length > 1 ? tops[1] - tops[0] : sc.clientHeight;
+    setCur(end && tops.length ? tops.length - 1 : currentSlide(tops, Math.min(sc.clientHeight, interval * 1.5)));
   }, []);
   useEffect(() => {
     const sc = scrollRef.current;
-    if (!sc || !deck) return;
+    if (!sc || !deck || show) return;
     let raf = 0;
     const onScroll = () => {
       if (raf) return;
@@ -179,61 +181,171 @@ export default function PptxStage({ url, onFail }: StageProps) {
       sc.removeEventListener('scroll', onScroll);
       if (raf) cancelAnimationFrame(raf);
     };
-  }, [deck, track, scale]);
+  }, [deck, track, scale, show]);
 
-  /** Scrolls slide `i` to the top of the stage (its gap above it). */
-  const go = useCallback(
-    (i: number) => {
-      const sc = scrollRef.current;
-      const host = slidesRef.current;
-      const n = deck?.n ?? 0;
-      if (!sc || !host || n === 0) return;
-      const k = Math.min(n - 1, Math.max(0, i));
-      const frame = host.children[k] as HTMLElement | undefined;
-      if (!frame) return;
-      const top = sc.scrollTop + frame.getBoundingClientRect().top - sc.getBoundingClientRect().top - gap;
-      const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      sc.scrollTo({
-        top: Math.max(0, top),
-        behavior: smooth ? 'smooth' : 'auto',
-      });
-      setCur(k);
-    },
-    [deck, gap],
-  );
+  const slides = deck?.slides ?? [];
+  const hasNotes = slides.some((s) => s.notes);
+  const toggle = (kind: Panel) => setPanel(panel === kind ? null : kind);
 
-  // ← → : the previous and the next slide (the viewer leaves these keys to a document's stage)
+  function go(index: number) {
+    const i = show ? showIndex(slides, index) : index;
+    if (!slides[i]) return;
+    curRef.current = i;
+    setCur(i);
+    if (panel !== 'notes') setPanel(null);
+    if (show) {
+      dialog.current?.focus({ preventScroll: true });
+      return;
+    }
+    const sc = scrollRef.current;
+    const frame = slidesRef.current?.children[i];
+    if (!sc || !frame) return;
+    sc.scrollTop += frame.getBoundingClientRect().top - sc.getBoundingClientRect().top - gap;
+    sc.focus({ preventScroll: true });
+  }
+  const step = (d: -1 | 1) => go(slideStep(slides, curRef.current, d, show));
+  function present(from: number) {
+    const i = showIndex(slides, from);
+    if (i < 0) return;
+    setPanel(null);
+    curRef.current = i;
+    setCur(i);
+    setShow(true);
+    if (!dialog.current?.open) dialog.current?.showModal();
+  }
+  function leave() {
+    dialog.current?.close();
+    setPanel(null);
+    setShow(false);
+  }
+
+  useLayoutEffect(() => {
+    if (deck && !show) go(curRef.current);
+  }, [deck, show]);
+
+  // Controls overlay a full-size slide. Moving the pointer, tapping, or using the keyboard reveals them.
   useEffect(() => {
-    if (!deck) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || typingTarget(e.target)) return;
-      // zoomed in wider than the stage: the arrows scroll the slide sideways, as in any page
-      const sc = scrollRef.current;
-      if (sc && sc.scrollWidth > sc.clientWidth + 1) return;
-      e.preventDefault();
-      go(curRef.current + (e.key === 'ArrowRight' ? 1 : -1));
+    const host = dialog.current;
+    if (!show || !host) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const reveal = () => {
+      clearTimeout(timer);
+      host.classList.remove('idle');
+      if (!panel) timer = setTimeout(() => host.classList.add('idle'), 3000);
     };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [deck, go]);
+    const events = ['pointermove', 'pointerdown', 'keydown', 'focusin'];
+    events.forEach((event) => host.addEventListener(event, reveal, true));
+    reveal();
+    return () => {
+      clearTimeout(timer);
+      events.forEach((event) => host.removeEventListener(event, reveal, true));
+      host.classList.remove('idle');
+    };
+  }, [show, panel]);
+
+  function key(e: KeyboardEvent) {
+    if (!deck || e.ctrlKey || e.metaKey) return false;
+    if (e.code === 'Escape') {
+      if (panel) setPanel(null);
+      else if (show) leave();
+      else return false;
+      return true;
+    }
+    if (e.shiftKey && e.code !== 'Space' && e.code !== 'F5') return false;
+    if (e.code === 'KeyF' || e.code === 'F5') {
+      if (!e.repeat) {
+        if (show && e.code === 'KeyF') leave();
+        else present(e.code === 'F5' && !e.shiftKey ? 0 : curRef.current);
+      }
+    } else if (e.code === 'KeyG') toggle('grid');
+    else if (e.code === 'KeyN' && hasNotes) toggle('notes');
+    else if (e.code === 'Home') go(0);
+    else if (e.code === 'End') go(slides.length - 1);
+    else if (e.code === 'Space') step(e.shiftKey ? -1 : 1);
+    else if (['ArrowDown', 'ArrowRight', 'PageDown'].includes(e.code)) step(1);
+    else if (['ArrowUp', 'ArrowLeft', 'PageUp'].includes(e.code)) step(-1);
+    else return false;
+    return true;
+  }
+  useDocumentKeys(scrollRef, key);
+  useDocumentKeys(dialog, key);
+
+  const controls = deck && <DocumentBar inline={show}>
+    <Counter unit="слайд" current={cur} total={slides.length} onGo={go} />
+    <button className="btn ghost" onClick={() => show ? leave() : present(cur)} disabled={showIndex(slides, 0) < 0}
+      title={show ? 'Вернуться в ленту (Esc)' : 'С текущего слайда (F или Shift+F5), с начала (F5)'}>
+      {show ? 'Лента' : <><IcPlay size={16} />Показ</>}
+    </button>
+    <button className="btn ghost" aria-pressed={panel === 'grid'} title="Обзор слайдов (G)" aria-label="Обзор слайдов"
+      onClick={() => toggle('grid')}><IcBoard /></button>
+    {hasNotes && <button className="btn ghost" aria-pressed={panel === 'notes'} title="Заметки докладчика (N)"
+      onClick={() => toggle('notes')}>Заметки</button>}
+    <button className="btn ghost" aria-pressed={panel === 'list'} title="Содержание" aria-label="Содержание"
+      onClick={() => toggle('list')}><IcList /></button>
+    <CopyButton label="Копировать текст слайда" text={() =>
+      (show ? dialog.current?.querySelector<HTMLElement>('.fv-pptx-screen .fv-slide') :
+        slidesRef.current?.children[cur]?.querySelector<HTMLElement>('.fv-slide'))?.innerText ?? ''} />
+  </DocumentBar>;
+  const popup = deck && panel && <aside className={`fv-reader-panel fv-pptx-${panel}`}>
+    <div className="fv-reader-row">
+      {panel === 'notes' ? 'Заметки докладчика' : panel === 'list' ? 'Содержание' : 'Обзор слайдов'}
+      <button className="btn ghost" aria-label="Закрыть панель" onClick={() => setPanel(null)}><IcClose /></button>
+    </div>
+    {panel === 'notes' ? <p key={cur}>{slides[cur].notes || 'У этого слайда нет заметок'}</p> :
+      <div className="fv-pptx-entries">
+        {slides.map((slide, i) => <button key={i} className="btn ghost" aria-current={i === cur}
+          disabled={show && slide.hidden} onClick={() => go(i)}>
+          {panel === 'grid' && <Drawing deck={deck} index={i} thumbnail />}
+          <span>{i + 1}. {slide.title || 'Слайд'} {slide.hidden && <strong>Скрыт</strong>}</span>
+        </button>)}
+      </div>}
+  </aside>;
 
   return (
     <div className="fv-fill fv-office fv-pptx">
-      {deck && (
-        <StageTools>
-          <span className="pv-count fv-slide-count" aria-live="polite" title="Соседний слайд: ← →">
-            слайд {cur + 1} / {deck.n}
-          </span>
-        </StageTools>
-      )}
+      {!show && controls}
+      <dialog tabIndex={-1} className="fv-pptx-show" aria-label="Показ слайдов" ref={dialog} onClose={(e) => e.stopPropagation()} onCancel={(e) => {
+        e.preventDefault();
+        if (panel) setPanel(null);
+        else leave();
+      }}>
+        {show && deck && <>
+          {controls}
+          <div className="fv-pptx-screen"
+            onTouchStart={(e) => { swipe.current = e.touches.length === 1 ? e.touches[0] : null; }}
+            onTouchCancel={() => { swipe.current = null; }}
+            onTouchEnd={(e) => {
+              const start = swipe.current;
+              swipe.current = null;
+              const end = e.changedTouches[0];
+              if (!start || !end) return;
+              const d = slideSwipe(start.clientX, end.clientX - start.clientX, end.clientY - start.clientY);
+              if (d) step(d);
+            }}>
+            <Drawing deck={deck} index={cur} />
+          </div>
+          <div className="fv-reader-row">
+            <button className="btn ghost icon" aria-label="Предыдущий слайд" onClick={() => step(-1)}><IcChevronLeft /></button>
+            <progress aria-label="Ход показа" value={slides.slice(0, cur + 1).filter((s) => !s.hidden).length}
+              max={slides.filter((s) => !s.hidden).length} />
+            <button className="btn ghost icon" aria-label="Следующий слайд" onClick={() => step(1)}><IcChevronRight /></button>
+          </div>
+          {popup}
+        </>}
+      </dialog>
+      {!show && popup}
       {!deck && (
         <div className="fv-wait fv-office-wait">
           <IcSpinner size={16} className="spin" />
           Открываю презентацию…
         </div>
       )}
-      <div ref={scrollRef} className="fv-scroll fv-office-scroll" aria-busy={!deck || undefined}>
+      <div ref={scrollRef} tabIndex={0} className="fv-scroll fv-office-scroll" onDoubleClick={(e) => {
+        const frame = (e.target as Element).closest('.fv-slide-frame');
+        if (frame && slidesRef.current && !(e.target as Element).closest('a')) {
+          present(Array.from(slidesRef.current.children).indexOf(frame));
+        }
+      }} aria-busy={!deck || undefined}>
         <div className="fv-office-center">
           <div ref={contentRef} className="fv-office-content">
             {/* the slides at the zoom; the gaps — the screen's gap at «100 %», growing with the zoom */}
@@ -246,6 +358,7 @@ export default function PptxStage({ url, onFail }: StageProps) {
                       zoom: scale,
                       padding: `${gap / fit}px`,
                       rowGap: `${(gap * 2) / fit}px`,
+                      paddingBottom: Math.max(gap / fit, stage.h / scale - deck.h - gap / scale),
                       // the board's own marks on a slide (the hidden slide's tag) keep their size under the zoom
                       '--fv-unzoom': 1 / scale,
                     } as CSSProperties)
@@ -257,4 +370,28 @@ export default function PptxStage({ url, onFail }: StageProps) {
       </div>
     </div>
   );
+}
+
+function Drawing({ deck, index, thumbnail = false }: { deck: LoadedDeck; index: number; thumbnail?: boolean }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const host = ref.current;
+    if (!host) return;
+    if (!thumbnail) return fitDrawing(host, deck, index, deck.media);
+    let release: (() => void) | undefined;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) release ??= fitDrawing(host, deck, index, deck.media);
+      else {
+        release?.();
+        release = undefined;
+      }
+    }, { root: host.closest('.fv-reader-panel'), rootMargin: '120px' });
+    observer.observe(host);
+    return () => {
+      observer.disconnect();
+      release?.();
+    };
+  }, [deck, index, thumbnail]);
+  return <div ref={ref} className="fv-pptx-drawing" aria-hidden={thumbnail || undefined}
+    style={thumbnail ? { aspectRatio: `${deck.w} / ${deck.h}` } : undefined} />;
 }

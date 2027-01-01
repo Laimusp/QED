@@ -44,3 +44,22 @@ export function currentSlide(tops: readonly number[], stageH: number): number {
   }
   return cur;
 }
+
+/** A jump to a hidden slide in the show lands on the next visible slide or the last one before it. */
+export function showIndex(slides: readonly { hidden: boolean }[], wanted: number): number {
+  const i = slides.findIndex((s, j) => j >= wanted && !s.hidden);
+  if (i >= 0) return i;
+  for (let j = slides.length - 1; j >= 0; j--) if (!slides[j].hidden) return j;
+  return -1;
+}
+
+export function slideStep(slides: readonly { hidden: boolean }[], current: number, step: -1 | 1, show: boolean) {
+  for (let i = current + step; i >= 0 && i < slides.length; i += step) {
+    if (!show || !slides[i].hidden) return i;
+  }
+  return current;
+}
+
+export function slideSwipe(startX: number, dx: number, dy: number): -1 | 0 | 1 {
+  return startX > 24 && Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.5 ? (dx < 0 ? 1 : -1) : 0;
+}

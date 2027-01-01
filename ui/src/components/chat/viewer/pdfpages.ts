@@ -15,6 +15,8 @@
  *   They are laid out in % of the sheet and in its `--total-scale-factor`: a new zoom moves them with no new work.
  * - The real size of each page: from the page itself once pdf.js has it (the first page's size stands in until then).
  */
+import { markText, selectMatch } from './documentText';
+import type { Hit } from './pdfsearch';
 import { TextLayer, type PDFDocumentProxy, type PDFPageProxy, type RenderTask } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
   CANVAS_BUDGET,
@@ -36,13 +38,14 @@ export interface PagesView {
   first: number;
   last: number;
   dpr: number;
+  rotation: number;
 }
 
 export interface PagesHooks {
   /** the sizes of the pages changed (a page is not as the first one): the whole new list */
   onSizes(sizes: PageSize[]): void;
   /** a link inside the document: to page `i` */
-  onGoTo(i: number): void;
+  onGoTo(i: number, xy?: { x: number; y: number }): void;
 }
 
 /** The text layer of a sheet: none yet, being built, there, failed (not tried again on this sheet). */
@@ -84,7 +87,11 @@ function isCancel(e: unknown): boolean {
 const SAFE_URL_RE = /^(?:https?:|mailto:|tel:)/i;
 
 export class PdfPages {
-  private readonly pdf: PDFDocumentProxy;
+  readonly pdf: PDFDocumentProxy;
+  private search = '';
+  private hit: Hit | null = null;
+  private pending = false;
+  private marked = new Map<number, HTMLElement[][]>();
   private readonly limits: CanvasLimits;
   private readonly hooks: PagesHooks;
   private readonly slots: Slot[];
@@ -137,6 +144,42 @@ export class PdfPages {
     return r;
   }
 
+  /** The page stream uses exactly the normalization of TextLayer below. */
+  async textAt(i: number, signal: AbortSignal) {
+    const page = await this.page(i);
+    if (this.dead || signal.aborted) return '';
+    const content = await page.getTextContent({ disableNormalization: true });
+    if (this.dead || signal.aborted) return '';
+    return content.items.map((item) => 'str' in item ? item.str + (item.hasEOL ? '\n' : '') : '').join('');
+  }
+
+  find(query: string, hit: Hit | null) {
+    const changed = query !== this.search;
+    this.search = query;
+    this.hit = hit;
+    this.pending = !!hit;
+    if (changed) {
+      this.slots.forEach((s, i) => { if (s.textState === 'done') this.highlight(i); });
+    } else {
+      for (const [i, groups] of this.marked) this.select(i, groups);
+    }
+    if (this.pending && hit) this.hooks.onGoTo(hit.page);
+  }
+
+  private highlight(i: number) {
+    const layer = this.slots[i].textDiv;
+    if (!layer) return;
+    const groups = markText(layer, this.search);
+    this.marked.set(i, groups);
+    this.select(i, groups);
+  }
+
+  private select(i: number, groups: HTMLElement[][]) {
+    const current = this.hit?.page === i;
+    selectMatch(groups, current ? this.hit!.index : -1, this.pending && current);
+    if (current && groups[this.hit!.index]) this.pending = false;
+  }
+
   setView(v: PagesView): void {
     this.view = v;
     this.schedule();
@@ -159,6 +202,7 @@ export class PdfPages {
     const s = this.slots[i];
     if (!s || s.el === el) return;
     this.release(s);
+    this.marked.delete(i);
     if (this.drawing?.i === i) this.drawing.task?.cancel();
     s.el = el;
     this.schedule();
@@ -194,7 +238,7 @@ export class PdfPages {
     const b = v.layout.pages[i];
     if (!b) return '';
     const { cw, ch } = canvasSize(b.w, b.h, canvasDensity(b.w, b.h, v.dpr, this.limits));
-    return `${cw}x${ch}`;
+    return `${cw}x${ch}x${v.rotation}`;
   }
 
   private wanted(i: number, v: PagesView): boolean {
@@ -320,7 +364,7 @@ export class PdfPages {
       const v = this.view;
       if (this.dead || !el || s.el !== el || !v || !this.wanted(i, v) || this.keyFor(i, v) !== key) return;
       const [cw, ch] = key.split('x').map(Number);
-      const vp = page.getViewport({ scale: v.layout.pages[i].scale });
+      const vp = page.getViewport({ scale: v.layout.pages[i].scale, rotation: page.rotate + v.rotation });
       canvas = document.createElement('canvas');
       canvas.className = 'pdf-canvas';
       canvas.setAttribute('aria-hidden', 'true');
@@ -375,7 +419,7 @@ export class PdfPages {
       const layer = new TextLayer({
         textContentSource: page.streamTextContent({ includeMarkedContent: true, disableNormalization: true }),
         container: div,
-        viewport: page.getViewport({ scale: v.layout.pages[i].scale }),
+        viewport: page.getViewport({ scale: v.layout.pages[i].scale, rotation: page.rotate + v.rotation }),
       });
       s.text = layer;
       s.textDiv = div;
@@ -389,6 +433,7 @@ export class PdfPages {
       div.append(end);
       s.text = null;
       s.textState = 'done';
+      if (this.search) this.highlight(i);
       await this.addLinks(s, el, page);
     } catch (e) {
       if (!this.dead && s.el === el) s.textState = isCancel(e) ? 'none' : 'failed';
@@ -399,7 +444,7 @@ export class PdfPages {
   private async addLinks(s: Slot, el: HTMLElement, page: PDFPageProxy): Promise<void> {
     const annots = await page.getAnnotations({ intent: 'display' });
     if (this.dead || s.el !== el) return;
-    const vp = page.getViewport({ scale: 1 });
+    const vp = page.getViewport({ scale: 1, rotation: page.rotate + (this.view?.rotation ?? 0) });
     let box: HTMLElement | null = null;
     for (const a of annots as Array<{ subtype?: unknown; rect?: unknown; url?: unknown; dest?: unknown }>) {
       if (a.subtype !== 'Link' || !Array.isArray(a.rect) || a.rect.length !== 4) continue;
@@ -439,7 +484,7 @@ export class PdfPages {
     }
   }
 
-  private async goTo(dest: unknown): Promise<void> {
+  async goTo(dest: unknown): Promise<void> {
     try {
       const explicit: unknown = typeof dest === 'string' ? await this.pdf.getDestination(dest) : dest;
       if (!Array.isArray(explicit)) return;
@@ -447,7 +492,15 @@ export class PdfPages {
       let index = -1;
       if (typeof ref === 'number' && Number.isInteger(ref)) index = ref;
       else if (typeof ref === 'object' && ref !== null) index = await this.pdf.getPageIndex(ref as Parameters<PDFDocumentProxy['getPageIndex']>[0]);
-      if (!this.dead && index >= 0 && index < this.slots.length) this.hooks.onGoTo(index);
+      if (this.dead || index < 0 || index >= this.count) return;
+      if (explicit[1]?.name === 'XYZ') {
+        const pg = await this.page(index);
+        if (this.dead) return;
+        const vp = pg.getViewport({ scale: 1, rotation: pg.rotate + (this.view?.rotation ?? 0) });
+        const [x, y] = vp.convertToViewportPoint(explicit[2] ?? pg.view[0], explicit[3] ?? pg.view[3]);
+        if (Number.isFinite(x) && Number.isFinite(y)) return this.hooks.onGoTo(index, { x: x / vp.width, y: y / vp.height });
+      }
+      this.hooks.onGoTo(index);
     } catch {
       /* a broken link leads nowhere */
     }

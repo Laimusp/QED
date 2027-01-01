@@ -581,3 +581,22 @@ function clip(s: string, band: number, fs: number): string {
   const max = Math.max(3, Math.floor(band / (fs * 0.55)));
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 }
+
+/** A single slide in the show or the overview. Recreate SVG IDs, never clone the ribbon's IDs. */
+export function fitDrawing(host: HTMLElement, deck: Deck, index: number, media: MediaUrl) {
+  const page = drawSlide(deck.slides[index], deck, media);
+  if (host.hasAttribute('aria-hidden')) {
+    for (const link of page.querySelectorAll('a')) link.removeAttribute('href');
+  }
+  host.replaceChildren(page);
+  const fit = () => {
+    page.style.zoom = String(Math.min(host.clientWidth / deck.w, host.clientHeight / deck.h));
+  };
+  const observer = new ResizeObserver(fit);
+  observer.observe(host);
+  fit();
+  return () => {
+    observer.disconnect();
+    page.remove();
+  };
+}

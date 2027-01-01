@@ -157,7 +157,8 @@ export function currentPage(pages: readonly Band[], top: number, height: number,
   for (let i = r.first; i <= r.last; i++) {
     const p = pages[i];
     const seen = Math.min(p.top + p.h, top + height) - Math.max(p.top, top);
-    if (seen > most + 0.5) {
+    // Identical landscape sheets can differ by one rounded pixel. Keep the upper page on a tie.
+    if (seen > most + 1) {
       most = seen;
       best = i;
     }
@@ -275,4 +276,20 @@ export function parsePageInput(text: string, count: number): number | null {
   if (!/^\d{1,7}$/.test(t)) return null;
   const n = Number(t);
   return n >= 1 && n <= count ? n : null;
+}
+
+/** Sizes already include the rotation in the file, only the user's quarter-turns remain. */
+export function rotateSizes(sizes: PageSize[], degrees: number): PageSize[] {
+  return degrees % 180 ? sizes.map(({ w, h }) => ({ w: h, h: w })) : sizes;
+}
+
+export function savedAnchor(raw: string | null, count: number): ScrollAnchor | null {
+  if (!raw) return null;
+  try {
+    const { page, frac } = JSON.parse(raw);
+    return Number.isInteger(page) && page >= 0 && page < count && Number.isFinite(frac) && Math.abs(frac) <= 1
+      ? { page, frac } : null;
+  } catch {
+    return null;
+  }
 }

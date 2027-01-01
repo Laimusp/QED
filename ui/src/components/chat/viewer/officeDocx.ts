@@ -103,3 +103,36 @@ export function wordLineHeight(value: string): string | null {
 export function wordLineHeights(cssText: string): string {
   return cssText.replace(/line-height\s*:\s*(\d+(?:\.\d+)?)\s*(?=[;}!])/g, (_m, v: string) => `line-height: ${wordLineHeight(v) ?? v}`);
 }
+
+/** docx-preview has already decoded comments.xml and w:ins / w:del. No second ZIP or XML tree. */
+interface WordNode {
+  type: string;
+  children?: WordNode[];
+}
+interface ParsedWord {
+  documentPart: { body: WordNode };
+  commentsPart?: { comments?: unknown[] };
+  stylesPart?: { styles: { id?: string; name?: string; paragraphProps?: { outlineLevel?: number } }[] };
+}
+export function wordFeatures(doc: ParsedWord) {
+  const comments = doc.commentsPart?.comments?.length ?? 0;
+  let changes = 0;
+  const stack = [doc.documentPart.body];
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (node.type === 'inserted' || node.type === 'deleted') changes++;
+    for (const child of node.children ?? []) stack.push(child);
+  }
+  const headings = new Map<string, number>();
+  for (const style of doc.stylesPart?.styles ?? []) {
+    if (!style.id) continue;
+    const level = style.paragraphProps?.outlineLevel;
+    const depth = level === undefined ? headingLevel(style.name ?? style.id) : level + 1;
+    if (depth && depth <= 3) headings.set(style.id.replace(/[ .]+/g, '-').replace(/&+/g, 'and').toLowerCase(), depth);
+  }
+  return { comments, changes, headings };
+}
+
+export function headingLevel(name: string) {
+  return Number(/^(?:heading|заголовок|h)[\s_-]*([1-3])$/i.exec(name)?.[1] ?? 0);
+}

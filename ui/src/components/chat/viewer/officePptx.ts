@@ -203,6 +203,8 @@ export interface SlideModel {
   /** 1-based */
   number: number;
   hidden: boolean;
+  title: string;
+  notes: string;
   bg: Fill | null;
   items: Item[];
 }
@@ -744,13 +746,43 @@ interface ShapeCtx {
   number: number;
 }
 
+function paragraphs(shape: XNode) {
+  return kids(child(shape, 'txBody'), 'p').map((p) =>
+    p.children.map((r) => r.name === 'br' ? '\n' : kidsText(r)).join(''),
+  ).join('\n').trim();
+}
+
+/** Notes use their own relationship, independent of slide order or the slide part's number. */
+async function slideNotes(reader: Reader, slide: Part): Promise<string> {
+  const rel = relOfType(slide, '/notesSlide');
+  if (rel?.external) return '';
+  const fallback = /^ppt\/slides\/slide(\d+)\.xml$/.exec(slide.path);
+  const target = rel?.target ?? (fallback && `ppt/notesSlides/notesSlide${fallback[1]}.xml`);
+  if (!target) return '';
+  try {
+    const notes = await reader.part(target);
+    const tree = path(notes?.xml, 'cSld', 'spTree');
+    return kids(tree, 'sp').filter((s) => {
+      const ph = phOf(s);
+      return !ph || ph.type === 'body';
+    }).map(paragraphs).filter(Boolean).join('\n\n');
+  } catch {
+    return ''; // a damaged optional part must not cost the slide itself
+  }
+}
+
 async function readSlide(deck: DeckCtx, p: string, number: number): Promise<SlideModel | null> {
   const part = await deck.reader.part(p);
   if (!part || part.xml.name !== 'sld') return null;
   const lRel = relOfType(part, '/slideLayout');
   const lay = lRel ? await layout(deck, lRel.target) : null;
   const m = lay?.master ?? null;
-  if (!m) return { number, hidden: part.xml.attrs.show === '0', bg: null, items: [] };
+  const tree = path(part.xml, 'cSld', 'spTree');
+  const title = collectPhs(tree)
+    .filter((ph) => TITLE_TYPES.has(ph.type) || (lay && TITLE_TYPES.has(matchLayoutPh(lay.phs, ph)?.type ?? '')))
+    .map((ph) => paragraphs(ph.node)).find(Boolean) ?? '';
+  const meta = { number, title, notes: await slideNotes(deck.reader, part), hidden: bool(part.xml, 'show') === false };
+  if (!m) return { ...meta, bg: null, items: [] };
   const map = readClrMap(path(part.xml, 'clrMapOvr', 'overrideClrMapping')) ?? lay?.map ?? m.map;
   const color: ColorCtx = { theme: m.theme, map };
   const base = { deck, color, layout: lay, master: m, number };
@@ -774,7 +806,7 @@ async function readSlide(deck: DeckCtx, p: string, number: number): Promise<Slid
     items.push(...(await readTree(path(lay.part.xml, 'cSld', 'spTree'), { ...base, part: lay.part, onSlide: false }, null)));
   }
   items.push(...(await readTree(path(part.xml, 'cSld', 'spTree'), { ...base, part, onSlide: true }, null)));
-  return { number, hidden: part.xml.attrs.show === '0', bg, items };
+  return { ...meta, bg, items };
 }
 
 /** A tree of shapes (`spTree`, a group's content) → items; a group maps its children's coordinates to the slide's. */
