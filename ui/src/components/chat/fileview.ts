@@ -16,7 +16,7 @@ export type FileAction = 'view' | 'tab' | 'program' | 'download';
 
 /**
  * How the viewer shows a file (T-309): `image` — zoomed and moved by the fingers, the wheel, a double tap; `video`,
- * `audio` — the browser's player; `pdf` — its pages (pdf.js); `docx` — a Word document laid out as pages; `pptx` — the
+ * `audio` — the QED player; `pdf` — its pages (pdf.js); `docx` — a Word document laid out as pages; `pptx` — the
  * slides; `sheet` — a workbook or a csv/tsv as a sheet of cells (edited); `html` — the page in a sandbox; `text` — a text
  * or code (edited), `markdown` — a note drawn or as text; `sqlite` — the tables of a base and a query; `zip` — what an
  * archive holds; `unknown` — a file of no known kind: shown as text when it is one, else «Скачать».
@@ -115,9 +115,9 @@ export function fileAction(f: ChatFile, device: boolean): FileAction {
   }
 }
 
-/** The PC opens the file in its own program too (a button «В программе» of the viewer): a workbook, a document. */
+/** The PC can also open documents and playable media in their associated program. */
 export function opensInProgram(f: Pick<ChatFile, 'kind'>, device: boolean): boolean {
-  return !device && (f.kind === 'table' || f.kind === 'doc');
+  return !device && (f.kind === 'table' || f.kind === 'doc' || f.kind === 'video' || f.kind === 'audio');
 }
 
 /** On a paired device, save small-to-medium files via same-origin fetch → Blob so isolated PWAs keep their cookie (T-299). */

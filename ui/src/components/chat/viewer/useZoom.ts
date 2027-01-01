@@ -18,6 +18,9 @@ export interface ZoomControls {
   zoomOut(): void;
   /** back to the stage's own size (fitted picture, a page by the width of the screen) */
   reset(): void;
+  /** Pictures only. The percentage toggles actual pixels / fit, Ctrl+0 always fits. */
+  actual?(): void;
+  dimensions?: string;
 }
 
 export interface ViewerApi {
@@ -31,10 +34,27 @@ export interface ViewerApi {
   touch: boolean;
   /** closes the viewer (a tap beside a picture) */
   close(): void;
+  many?: boolean;
+  stageKey?: RefObject<((e: KeyboardEvent) => boolean) | null>;
+  status?: HTMLElement | null;
+  notify?(text: string): void;
+  help?(): void;
 }
 
 export const ViewerContext = createContext<ViewerApi>({ tools: null, setZoom: () => {}, swipe: () => {}, touch: false, close: () => {} });
 export const useViewer = (): ViewerApi => useContext(ViewerContext);
+
+/** One active stage, even when focus is on the dialog or a button in its header. */
+export function useStageKey(handle: (e: KeyboardEvent) => boolean): void {
+  const { stageKey } = useViewer();
+  useLayoutEffect(() => {
+    if (!stageKey) return;
+    stageKey.current = handle;
+    return () => {
+      if (stageKey.current === handle) stageKey.current = null;
+    };
+  }, [stageKey, handle]);
+}
 
 /**
  * Registers the stage's zoom with the viewer while it is mounted. The handlers are read through a ref: a new closure on
@@ -44,20 +64,33 @@ export function useZoomControls(percent: number | null, handlers: Omit<ZoomContr
   const { setZoom } = useViewer();
   const ref = useRef(handlers);
   ref.current = handlers;
+  const { dimensions } = handlers;
   useEffect(() => {
     if (percent === null) {
       setZoom(null);
       return;
     }
-    setZoom({ percent, zoomIn: () => ref.current.zoomIn(), zoomOut: () => ref.current.zoomOut(), reset: () => ref.current.reset() });
-  }, [percent, setZoom]);
+    setZoom({
+      percent,
+      dimensions,
+      actual: dimensions ? () => ref.current.actual?.() : undefined,
+      zoomIn: () => ref.current.zoomIn(),
+      zoomOut: () => ref.current.zoomOut(),
+      reset: () => ref.current.reset(),
+    });
+  }, [percent, dimensions, setZoom]);
   useEffect(() => () => setZoom(null), [setZoom]);
 }
 
 /** Whether a key went to a field the person types in (there + and − are letters). */
 export function typingTarget(t: EventTarget | null): boolean {
   if (!(t instanceof HTMLElement)) return false;
-  return t.isContentEditable || t instanceof HTMLTextAreaElement || (t instanceof HTMLInputElement && !['button', 'checkbox', 'radio', 'range', 'submit'].includes(t.type)) || t instanceof HTMLSelectElement;
+  return (
+    t.isContentEditable ||
+    t instanceof HTMLTextAreaElement ||
+    (t instanceof HTMLInputElement && !['button', 'checkbox', 'radio', 'range', 'submit'].includes(t.type)) ||
+    t instanceof HTMLSelectElement
+  );
 }
 
 /**
@@ -73,7 +106,7 @@ export function useNoPageZoom(zoom: RefObject<ZoomControls | null>): void {
     };
     const onKey = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
-      if (e.altKey || (!mod && typingTarget(e.target))) return;
+      if (e.defaultPrevented || e.isComposing || e.altKey || (!mod && typingTarget(e.target))) return;
       const z = zoom.current;
       const k = e.key;
       const plus = k === '+' || k === '=' || e.code === 'NumpadAdd';

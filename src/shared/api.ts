@@ -3810,8 +3810,8 @@ export function chatImageUrl(session: string, item: string, index: number): stri
 }
 
 /**
- * POST /api/sessions/:id/file/open (T-206) → 204: the PC opens a table or a document of the chat in its own program
- * (Excel, Word…). Only the PC board (a device → 403), only a file the chat names (else 404), only `table` and `doc`.
+ * POST /api/sessions/:id/file/open → 204: open a named file in its associated program on the PC.
+ * Only the PC board (a device → 403), only a file the chat names (else 404), only table, doc, video and audio.
  */
 export interface ChatFileOpenRequest {
   path: string;

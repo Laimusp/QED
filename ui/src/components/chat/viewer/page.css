@@ -1,0 +1,63 @@
+.page-canvas {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.page-canvas .fv-page {
+  margin-inline: auto;
+  max-width: none;
+}
+.page-width,
+.page-search input {
+  height: var(--ctl);
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--r-md);
+  box-shadow: var(--raise);
+  background: var(--bg-ctl);
+  color: var(--fg-0);
+  font: inherit;
+  font-size: var(--fs-13);
+}
+.file-view .page-errors {
+  color: var(--err);
+  font-size: var(--fs-13);
+  flex: none;
+  padding-inline: 6px;
+}
+.page-source.cmd-code {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  margin: 0;
+}
+.page-source.cmd-code pre {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  white-space: pre;
+  overflow: auto;
+  user-select: text;
+}
+.page-search {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+  color: var(--fg-1);
+  font-size: var(--fs-13);
+}
+.page-search input {
+  width: min(320px, 100%);
+  min-width: 0;
+}
+.file-view.touch .page-width,
+.file-view.touch .page-search :is(input, button) {
+  height: 44px;
+}
+.file-view.touch .page-search button {
+  width: 44px;
+  flex: none;
+}

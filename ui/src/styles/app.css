@@ -2385,7 +2385,7 @@ body.card-drag.card-drag-no * {
   max-width: none;
   max-height: none;
   margin: 0;
-  padding: 0;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
   border: 0;
   background: transparent;
   color: var(--fg-0);

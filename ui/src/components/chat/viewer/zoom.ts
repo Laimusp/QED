@@ -12,6 +12,16 @@ export interface Size {
   h: number;
 }
 
+/** Pan and fit use the rotated box, the image and clipboard keep the original pixels. */
+export function rotatedSize(original: Size, turns: number): Size {
+  return turns % 2 ? { w: original.h, h: original.w } : original;
+}
+
+export function swipeAction(dx: number, dy: number): 'close' | -1 | 1 | null {
+  if (dy > 80 && dy > Math.abs(dx) * 1.5) return 'close';
+  return Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.5 ? (dx < 0 ? 1 : -1) : null;
+}
+
 /** A picture on the stage: its top-left corner (px of the stage) and its scale (1 — a pixel of the picture per px). */
 export interface View {
   x: number;

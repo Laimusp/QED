@@ -24,7 +24,49 @@ export const PAGE_REFERRER_META = '<meta name="referrer" content="no-referrer">'
 export const PAGE_ZOOM_SNIPPET =
   '<style>html{touch-action:pan-x pan-y}</style>' +
   '<script>(function(){var z=1,d0=0,z0=1,el=document.documentElement;' +
-  'function set(n){z=Math.min(5,Math.max(0.25,n));el.style.zoom=Math.abs(z-1)<0.01?"":String(z);}' +
+  `
+  function send(type,value){parent.postMessage({qedViewer:type,value:value},"*");}
+  function set(n){
+    z=Math.min(5,Math.max(0.25,n));
+    if(Math.abs(z-1)<0.01)z=1;
+    el.style.zoom=z===1?"":String(z);
+    send("zoom",z);
+  }
+  addEventListener("message",function(e){
+    if(e.source!==parent||!e.data||e.data.qedViewer!=="scale")return;
+    if(e.data.value===1)set(z*1.1);
+    else if(e.data.value===-1)set(z/1.1);
+    else if(e.data.value===0)set(1);
+  });
+  addEventListener("keydown",function(e){
+    if(e.isComposing||e.keyCode===229||e.defaultPrevented||e.altKey)return;
+    if(e.ctrlKey||e.metaKey){
+      if(e.code==="KeyR"&&!e.shiftKey){e.preventDefault();if(!e.repeat)send("reload");}
+      return;
+    }
+    if(e.repeat)return;
+    var code=e.code, key=code==="Escape"&&!e.shiftKey?"escape":
+      e.shiftKey&&code==="ArrowLeft"?"prev":e.shiftKey&&code==="ArrowRight"?"next":
+      (e.shiftKey&&code==="Slash"||e.key==="?")?"help":null;
+    if(!key)return;
+    if(key==="escape"&&document.querySelector("dialog[open]"))return;
+    if(key==="help"&&e.target&&(e.target.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)))return;
+    // Handlers registered by the page on window itself may still veto this event.
+    setTimeout(function(){if(!e.defaultPrevented)send(key);},0);
+  });
+  var reports=0;
+  function report(value){
+    if(reports++>=100)return;
+    try{send("error",String(value||"Ошибка страницы").slice(0,512));}catch(_){}
+  }
+  addEventListener("error",function(e){if(e.message)report(e.message);});
+  addEventListener("unhandledrejection",function(e){report(e.reason);});
+  var log=console.error;
+  console.error=function(){
+    try{report(Array.prototype.slice.call(arguments,0,4).join(" "));}catch(_){}
+    return log.apply(console,arguments);
+  };
+  ` +
   'function dist(t){return Math.hypot(t[0].clientX-t[1].clientX,t[0].clientY-t[1].clientY);}' +
   'addEventListener("wheel",function(e){if(!e.ctrlKey&&!e.metaKey)return;e.preventDefault();var d=Math.max(-250,Math.min(250,e.deltaMode===1?e.deltaY*16:e.deltaY));set(z*Math.exp(-d*(Math.abs(d)<40?0.01:0.002)));},{passive:false});' +
   'addEventListener("keydown",function(e){if(!(e.ctrlKey||e.metaKey)||e.altKey)return;var k=e.key;if(k==="+"||k==="="){e.preventDefault();set(z*1.1);}else if(k==="-"||k==="_"){e.preventDefault();set(z/1.1);}else if(k==="0"){e.preventDefault();set(1);}});' +

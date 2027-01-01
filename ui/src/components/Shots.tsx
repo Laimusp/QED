@@ -687,7 +687,7 @@ export function Shots({
   const imageShots = useMemo(() => shots.filter((s) => !isFileShot(s)), [shots]);
   const fileShots = useMemo(() => shots.filter(isFileShot), [shots]);
   const photos = useMemo<PhotoItem[]>(
-    () => imageShots.map((s, i) => ({ key: s.id, url: s.url, label: `Картинка ${i + 1}`, meta: sizeWords(s.file.size) })),
+    () => imageShots.map((s, i) => ({ key: s.id, url: s.url, label: s.file.name || `Картинка ${i + 1}`, meta: sizeWords(s.file.size) })),
     [imageShots],
   );
   useEffect(() => {

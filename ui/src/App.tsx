@@ -73,6 +73,7 @@ function useShortcuts() {
   useEffect(() => {
     // Choose the owner before anything closes. Act on the way back up only if no inner control took Esc.
     const pendingEsc = new WeakMap<KeyboardEvent, HTMLDialogElement | 'stop'>();
+    const dialogShortcuts = new WeakSet<KeyboardEvent>();
     const onKey = (e: KeyboardEvent) => {
       guardAppWindow(e);
       // While capturing a custom voice shortcut in Settings, let the capture box receive every key (including Ctrl+Q/W and Esc)
@@ -82,6 +83,11 @@ function useShortcuts() {
       // anywhere, the terminal too (T-108, lib/dockplace.ts); Ctrl+Q — a new chat (T-152), Ctrl+W — one of the other kind:
       // in the project or without one (T-214). The phone has its own panel and no «Сессии»
       const key = matches(PHONE_QUERY) ? null : shortcutOf(e, inTerminal(e.target));
+      if (key && document.querySelector('dialog[open]')) {
+        // Let the dialog use the shortcut first (e.g. Ctrl+PgUp in a workbook).
+        dialogShortcuts.add(e);
+        return;
+      }
       if (key) {
         e.preventDefault();
         e.stopPropagation();
@@ -146,7 +152,8 @@ function useShortcuts() {
         else if (s.selected) selectTask(null);
       }
     };
-    const onEsc = (e: KeyboardEvent) => {
+    const onBubble = (e: KeyboardEvent) => {
+      if (dialogShortcuts.has(e)) return e.preventDefault();
       const owner = pendingEsc.get(e);
       if (!owner || e.defaultPrevented) return;
       if (owner !== 'stop') return dismissDialog(e, owner);
@@ -157,12 +164,12 @@ function useShortcuts() {
       void stopClaude(id);
     };
     window.addEventListener('keydown', onKey, true);
-    window.addEventListener('keydown', onEsc);
+    window.addEventListener('keydown', onBubble);
     // a lone Alt moves the focus out of the page on its release
     window.addEventListener('keyup', guardAppWindow, true);
     return () => {
       window.removeEventListener('keydown', onKey, true);
-      window.removeEventListener('keydown', onEsc);
+      window.removeEventListener('keydown', onBubble);
       window.removeEventListener('keyup', guardAppWindow, true);
     };
   }, []);

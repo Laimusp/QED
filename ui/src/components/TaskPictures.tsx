@@ -19,7 +19,7 @@ export function TaskPictures({ task }: { task: string }) {
   const touch = useMedia(TOUCH_QUERY);
   const [shown, setShown] = useState<number | null>(null);
   const photos = useMemo<PhotoItem[]>(
-    () => files.map((f, i) => ({ key: f, url: taskImageUrl(task, f), label: `Картинка ${i + 1}` })),
+    () => files.map(f => ({ key: f, url: taskImageUrl(task, f), label: f })),
     [task, files],
   );
   if (!files.length) return null;

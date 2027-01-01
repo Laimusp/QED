@@ -38,7 +38,11 @@ describe('fileAction: what a press on a file does (T-206, T-299, T-309)', () => 
     expect([fmt('a.doc', 'doc'), fmt('a.ppt', 'doc')]).toEqual([null, null]);
   });
 
-  it('opensInProgram: «В программе» — a workbook or a document, on the PC only', () => {
+  it('opensInProgram: documents and media on the PC only', () => {
+    for (const media of [file('film.mov', 'video'), file('sound.wav', 'audio')]) {
+      expect(opensInProgram(media, false)).toBe(true);
+      expect(opensInProgram(media, true)).toBe(false);
+    }
     expect([opensInProgram(file('a.xlsx', 'table'), false), opensInProgram(file('a.docx', 'doc'), false), opensInProgram(file('a.pdf', 'pdf'), false), opensInProgram(file('a.xlsx', 'table'), true)]).toEqual([true, true, false, false]);
   });
 

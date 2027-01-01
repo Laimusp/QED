@@ -34,7 +34,7 @@ import {
   type AttachmentStore,
 } from './attachments.js';
 import { messageFilesRoot, type MessageOriginals } from './delivery.js';
-import { namedFileEntries, openInProgram, saveFileBytes } from './files.js';
+import { fileType, namedFileEntries, openInProgram, saveFileBytes } from './files.js';
 import type { ChatHub } from './hub.js';
 import type { ChatImages } from './images.js';
 import { PASTES_SUBDIR, pasteFilesRoot, pasteFilesSessionDir, safePasteSessionName } from './pastes.js';
@@ -248,14 +248,16 @@ export class ChatFilesService {
   }
 
   /**
-   * `POST /api/sessions/:id/file/open` (ChatFileOpenRequest, T-206): a table or a document of the chat opens in its
+   * `POST /api/sessions/:id/file/open` (ChatFileOpenRequest, T-206): a document or media file of the chat opens in its
    * program on this PC (the device's refusal is the HTTP layer's). 400 — another kind; 404 — as `chatFile`, or the file
    * is gone from the disk; 409 — it cannot be started (why).
    */
   async openChatFile(id: string, body: Record<string, unknown>): Promise<void> {
     const item = typeof body.item === 'string' && body.item ? body.item : undefined;
     const f = await this.chatFile(id, typeof body.path === 'string' ? body.path : '', item);
-    if (f.kind !== 'table' && f.kind !== 'doc') throw new HttpError(400, { error: 'в программе ПК открываются только таблицы и документы — остальное открывается в чате' });
+    if (!['table', 'doc', 'video', 'audio'].includes(f.kind) || fileType(f.path)?.kind !== f.kind) {
+      throw new HttpError(400, { error: 'в программе ПК открываются только таблицы, документы, видео и звук' });
+    }
     if (!fs.existsSync(f.path)) throw new HttpError(404, { error: 'файла уже нет на диске' });
     const why = openInProgram(f.path);
     if (why) throw new HttpError(409, { error: why });

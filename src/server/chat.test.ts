@@ -253,6 +253,8 @@ describe('the chat of a session over HTTP and WebSocket', () => {
     const { id, journal } = await openChat();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qed-файлы-чата-'));
     const clip = path.join(dir, 'клип.mp4');
+    const sound = path.join(dir, 'звук.wav');
+    fs.writeFileSync(sound, 'audio');
     const page = path.join(dir, 'page.html');
     const book = path.join(dir, 'итоги.xlsx');
     const secret = path.join(dir, 'secret.png');
@@ -260,8 +262,8 @@ describe('the chat of a session over HTTP and WebSocket', () => {
     fs.writeFileSync(page, '<script>fetch("/api/state")</script>');
     fs.writeFileSync(book, 'xlsx');
     fs.writeFileSync(secret, 'png');
-    const file = (p: string, kind: 'video' | 'page' | 'table') => ({ path: p, name: path.basename(p), size: fs.statSync(p).size, kind });
-    journal.push([{ op: 'put', item: { kind: 'text', id: 'files-1', at: new Date().toISOString(), text: 'Видео, страница и таблица', files: [file(clip, 'video'), file(page, 'page'), file(book, 'table')] } }]);
+    const file = (p: string, kind: 'video' | 'audio' | 'page' | 'table') => ({ path: p, name: path.basename(p), size: fs.statSync(p).size, kind });
+    journal.push([{ op: 'put', item: { kind: 'text', id: 'files-1', at: new Date().toISOString(), text: 'Видео, звук, страница и таблица', files: [file(clip, 'video'), file(sound, 'audio'), file(page, 'page'), file(book, 'table')] } }]);
     const url = (p: string, extra = '') => `${base}/api/sessions/${id}/file?path=${encodeURIComponent(p)}${extra}`;
 
     const whole = await fetch(url(clip));
@@ -304,13 +306,16 @@ describe('the chat of a session over HTTP and WebSocket', () => {
     fs.rmSync(page);
     expect((await api<ErrorResponse>(base, 'GET', `/api/sessions/${id}/file?path=${encodeURIComponent(page)}`)).body).toEqual({ error: 'файла уже нет на диске' });
 
-    // open in the PC's program: a table or a document only; QED_OPEN_DRY — nothing starts
+    // Associated programs are available only for named documents and media. Nothing starts in this test.
     process.env.QED_OPEN_DRY = '1';
     try {
       expect((await api(base, 'POST', `/api/sessions/${id}/file/open`, { path: book })).status).toBe(204);
       expect(logs.some((l) => l.includes(`открыл файл чата программой ПК: ${book}`))).toBe(true);
-      const video = await api<ErrorResponse>(base, 'POST', `/api/sessions/${id}/file/open`, { path: clip });
-      expect(video.status).toBe(400);
+      for (const path of [clip, sound]) {
+        expect((await api(base, 'POST', `/api/sessions/${id}/file/open`, { path, item: 'files-1' })).status).toBe(204);
+        expect((await api(base, 'POST', `/api/sessions/${id}/file/open`, { path, item: 'other' })).status).toBe(404);
+      }
+      expect((await api(base, 'POST', `/api/sessions/${id}/file/open`, { path: page })).status).toBe(400);
       expect((await api(base, 'POST', `/api/sessions/${id}/file/open`, { path: secret })).status).toBe(404);
       expect((await api(base, 'POST', `/api/sessions/${id}/file/open`, { path: book }, { Origin: 'https://evil.example' })).status).toBe(403);
     } finally {
