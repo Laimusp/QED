@@ -146,15 +146,15 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  return (await send<T>(method, path, body)).data;
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return (await send<T>(method, path, body, signal)).data;
 }
 
-async function send<T>(method: string, path: string, body?: unknown): Promise<{ status: number; data: T }> {
+async function send<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<{ status: number; data: T }> {
   let res: Response;
   try {
     res = await fetch(path, {
-      method,
+      method, signal,
       headers: body === undefined ? {} : { 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -234,7 +234,7 @@ export const rest = {
   /** A SQLite base of the chat (T-309): its tables and a page of rows of one. */
   fileDb: (id: string, file: string, table: string | undefined, offset: number | undefined, limit: number | undefined, item?: string) => request<ChatFileDbResponse>('GET', chatFileDbUrl(id, file, table, offset, limit, item)),
   /** The rows of a read-only query of a SQLite base of the chat (T-309). */
-  fileDbQuery: (id: string, body: ChatFileDbQueryRequest) => request<ChatFileDbResponse>('POST', `${ROUTES.sessions}/${encodeURIComponent(id)}/file/db`, body),
+  fileDbQuery: (id: string, body: ChatFileDbQueryRequest, signal?: AbortSignal) => request<ChatFileDbResponse>('POST', `${ROUTES.sessions}/${encodeURIComponent(id)}/file/db`, body, signal),
   /** The answer to a question or the plan the hook holds; 409 — answered already (another board) or gone. */
   answer: (id: string, body: ChatAnswerRequest) => request<unknown>('POST', `${ROUTES.sessions}/${encodeURIComponent(id)}/answer`, body),
   record: (id: string) => request<{ record: DecisionRecord }>('GET', `${ROUTES.records}/${encodeURIComponent(id)}`),

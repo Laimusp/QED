@@ -1109,7 +1109,7 @@ export class App extends EventEmitter {
     return this.chatFiles.saveChatFile(id, file, bytes, ifMatch, itemId);
   }
 
-  chatFileDb(id: string, file: string, ask: { table?: string; offset?: number; limit?: number; sql?: string }, signal?: AbortSignal, itemId?: string): Promise<ChatFileDbResponse> {
+  chatFileDb(id: string, file: string, ask: import('../shared/api.js').ChatDbOptions, signal?: AbortSignal, itemId?: string): Promise<ChatFileDbResponse> {
     return this.chatFiles.chatFileDb(id, file, ask, signal, itemId);
   }
 

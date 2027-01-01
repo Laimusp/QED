@@ -286,15 +286,14 @@ export class ChatFilesService {
   async chatFileDb(
     id: string,
     file: string,
-    ask: { table?: string; offset?: number; limit?: number; sql?: string },
+    ask: import('../../shared/api.js').ChatDbOptions,
     signal?: AbortSignal,
     itemId?: string,
   ): Promise<ChatFileDbResponse> {
     const f = await this.chatFile(id, file, itemId);
     const r = await readDb(
-      ask.sql !== undefined
-        ? { mode: 'query', file: f.path, sql: ask.sql }
-        : { mode: 'table', file: f.path, table: ask.table, offset: ask.offset ?? 0, limit: ask.limit ?? CHAT_DB_ROWS_MAX },
+      { ...ask, mode: ask.mode === 'cell' ? 'cell' : ask.sql !== undefined ? 'query' : 'table',
+        file: f.path, offset: ask.offset ?? 0, limit: ask.limit ?? CHAT_DB_ROWS_MAX },
       undefined,
       signal,
     );

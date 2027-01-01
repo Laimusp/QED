@@ -3,7 +3,7 @@
  * above the text, code in mono on --bg-1 with a copy button, tables in their own sideways scroll (nothing widens the
  * screen). The parse is cached by the text: a feed of 1500 items parses each text once, not on every render.
  */
-import { createElement, Fragment, memo, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useContext, createElement, Fragment, memo, useMemo, useState, type ReactNode } from 'react';
 import { IcCheck, IcCopy } from '../../icons2';
 import { parseMarkdown, type Block, type Inline, type Line } from '../../lib/markdown';
 import { copyText } from '../../remote/browser';
@@ -27,7 +27,31 @@ export function parseCached(text: string): Block[] {
   return blocks;
 }
 
+export interface NoteControls {
+  blocks: Block[];
+  anchors: Map<Block, string>;
+  jump(id: string): void;
+  picture(url: string): void;
+  toggle?(line: number): void;
+}
+const Note = createContext<NoteControls | null>(null);
+
+function Picture({ url, alt, zoom }: { url: string; alt: string; zoom(url: string): void }) {
+  const [allowed, allow] = useState(false);
+  // Loading a remote image contacts another host. Consent is local to this picture.
+  return allowed ? (
+    <button className="note-picture" onClick={() => zoom(url)}>
+      <img src={url} alt={alt} loading="lazy" referrerPolicy="no-referrer" />
+    </button>
+  ) : (
+    <button className="btn ghost" title={url} onClick={() => allow(true)}>
+      Загрузить картинку · {alt} · {new URL(url).host}
+    </button>
+  );
+}
+
 function Inl({ inline, refs }: { inline: Inline[]; refs?: RefResolver }) {
+  const note = useContext(Note);
   return (
     <>
       {inline.map((x, i) => {
@@ -42,6 +66,14 @@ function Inl({ inline, refs }: { inline: Inline[]; refs?: RefResolver }) {
           case 'del':
             return <s key={i}>{x.s}</s>;
           case 'link':
+            if (note && x.image && /^https?:\/\/[^/]/i.test(x.href)) {
+              try {
+                const url = new URL(x.href);
+                if (!url.username && !url.password) return <Picture key={url.href + i} url={url.href} alt={x.s} zoom={note.picture} />;
+              } catch {
+                /* malformed URL stays a link */
+              }
+            }
             return (
               <a key={i} href={x.href} target="_blank" rel="noopener noreferrer">
                 {x.s}
@@ -52,6 +84,19 @@ function Inl({ inline, refs }: { inline: Inline[]; refs?: RefResolver }) {
           case 'br':
             return <br key={i} />;
           case 'path':
+            if (note && x.title.startsWith('#'))
+              return (
+                <a
+                  key={i}
+                  href={x.title}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    note.jump(x.title.slice(1));
+                  }}
+                >
+                  {x.s}
+                </a>
+              );
             return (
               <span key={i} className="cmd-path" title={x.title}>
                 {x.s}
@@ -128,6 +173,7 @@ function Blocks({ blocks, refs }: { blocks: Block[]; refs?: RefResolver }) {
 }
 
 function ListItems({ b, refs }: { b: Extract<Block, { t: 'list' }>; refs?: RefResolver }) {
+  const note = useContext(Note);
   const items = b.items.map((it, i) => {
     const sub = it.sub ? (
       <div className="cmd-sub">
@@ -143,9 +189,13 @@ function ListItems({ b, refs }: { b: Extract<Block, { t: 'list' }>; refs?: RefRe
       );
     return (
       <li key={i} className={`check${it.check ? ' done' : ''}`}>
-        <span className="box" aria-label={it.check ? 'отмечено' : 'не отмечено'}>
-          {it.check && <IcCheck size={12} strokeWidth={2.5} />}
-        </span>
+        {note?.toggle && it.srcLine !== undefined ? (
+          <input type="checkbox" checked={it.check} aria-label="Отметить пункт" onChange={() => note.toggle?.(it.srcLine!)} />
+        ) : (
+          <span className="box" aria-label={it.check ? 'отмечено' : 'не отмечено'}>
+            {it.check && <IcCheck size={12} strokeWidth={2.5} />}
+          </span>
+        )}
         <span>
           <Lines lines={it.lines} refs={refs} />
           {sub}
@@ -158,9 +208,10 @@ function ListItems({ b, refs }: { b: Extract<Block, { t: 'list' }>; refs?: RefRe
 }
 
 function BlockView({ b, refs }: { b: Block; refs?: RefResolver }): ReactNode {
+  const note = useContext(Note);
   switch (b.t) {
     case 'h':
-      return createElement(`h${b.level}`, null, <Inl inline={b.inline} refs={refs} />);
+      return createElement(`h${b.level}`, note ? { id: note.anchors.get(b), 'data-source': b.srcLine } : null, <Inl inline={b.inline} refs={refs} />);
     case 'p':
       return (
         <p>
@@ -210,12 +261,24 @@ function BlockView({ b, refs }: { b: Block; refs?: RefResolver }): ReactNode {
 }
 
 /** Claude's markdown; `small` — inside a card or an agent's result (14 px). */
-export const ChatMarkdown = memo(function ChatMarkdown({ text, refs, small = false }: { text: string; refs?: RefResolver; small?: boolean }) {
-  const blocks = parseCached(text);
+export const ChatMarkdown = memo(function ChatMarkdown({
+  text,
+  refs,
+  small = false,
+  note,
+}: {
+  note?: NoteControls;
+  text: string;
+  refs?: RefResolver;
+  small?: boolean;
+}) {
+  const blocks = note?.blocks ?? parseCached(text);
   if (!blocks.length) return null;
   return (
     <div className={`cmd${small ? ' small' : ''}`}>
-      <Blocks blocks={blocks} refs={refs} />
+      <Note.Provider value={note ?? null}>
+        <Blocks blocks={blocks} refs={refs} />
+      </Note.Provider>
     </div>
   );
 });

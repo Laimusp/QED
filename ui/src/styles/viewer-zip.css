@@ -1,0 +1,98 @@
+.zip-actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  padding: 6px 12px;
+  overflow-x: auto;
+}
+.zip-actions > * {
+  flex: none;
+}
+.zip-actions :is(input, select) {
+  background: var(--bg-field);
+  color: var(--fg-0);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  padding: 6px 10px;
+}
+.fv-zip-list li {
+  display: flex;
+  padding-right: 44px;
+  position: relative;
+}
+.fv-zip .fv-zip-cols {
+  padding-right: 60px;
+}
+.fv-zip-cols button {
+  color: inherit;
+  font: inherit;
+  text-align: right;
+  min-height: 32px;
+}
+.fv-zip-cols button:first-child {
+  text-align: left;
+}
+.fv-zip-list .zip-download {
+  position: absolute;
+  right: 0;
+  width: 44px;
+  height: 100%;
+}
+.fv-zip-body :is(video, iframe) {
+  border: none;
+  width: 100%;
+  height: 100%;
+}
+.fv-zip-body audio {
+  margin: auto;
+  max-width: 100%;
+}
+.zip-format {
+  font-size: var(--fs-13);
+  color: var(--fg-2);
+}
+.fv-zip.touch .fv-zip-bar {
+  gap: 3px;
+}
+.fv-zip.touch .fv-zip-bar-size {
+  display: none;
+}
+.fv-zip.touch :is(button, input, select) {
+  min-height: 40px;
+}
+.fv-zip.touch :is(input, select) {
+  font-size: 16px;
+}
+.fv-zip.touch .fv-zip-bar .fv-note {
+  white-space: nowrap;
+}
+.fv-zip .fv-zip-label mark {
+  background: var(--accent);
+  color: var(--bg-chat);
+}
+
+.fv-zip.touch .zip-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 4px;
+}
+.fv-zip.touch .zip-actions input {
+  grid-column: 1 / 3;
+  min-width: 0;
+  width: 100%;
+}
+.fv-zip.touch .zip-actions select {
+  grid-column: 3;
+  grid-row: 1;
+  max-width: 32vw;
+}
+.fv-zip.touch .zip-actions button {
+  padding-inline: 5px;
+}
+.fv-zip.touch .fv-zip-label {
+  overflow-wrap: anywhere;
+}
+
+.zip-scope {
+  display: contents;
+}

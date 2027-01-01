@@ -15,6 +15,7 @@ import type { CellLook } from './xlsxpatch';
 export type Edits = ReadonlyMap<string, ReadonlyMap<number, string>>;
 
 export interface Shown {
+  number?: number;
   text: string;
   align: 'left' | 'center' | 'right';
   look?: CellLook;
@@ -227,7 +228,8 @@ export class BookView implements CalcSource {
     if (this.book.kind === 'csv') {
       const text = edited ? this.edits.get(sheet.name)!.get(cellKey(r, c))! : typeof cell?.v === 'string' ? cell.v : '';
       const num = edited ? /^[-+]?[\d\s\u00a0]*[.,]?\d+%?$/.test(text.trim()) : !!cell?.num;
-      return { text, align: num ? 'right' : 'left', edited, error: false };
+      const number = num ? Number(text.replace(/\s/g, '').replace(',', '.').replace(/%$/, '')) / (text.endsWith('%') ? 100 : 1) : undefined;
+      return { text, number, align: num ? 'right' : 'left', edited, error: false };
     }
     let v: Scalar;
     let text: string;
@@ -248,7 +250,7 @@ export class BookView implements CalcSource {
     const kind = typeof v === 'number' ? 'right' : typeof v === 'boolean' || isError(v) ? 'center' : 'left';
     const h = look?.h;
     const align = h === 'center' || h === 'centerContinuous' ? 'center' : h === 'right' ? 'right' : h ? 'left' : kind;
-    return { text, align, look, fill, edited, error: isError(v) };
+    return { text, number: typeof v === 'number' ? v : undefined, align, look, fill, edited, error: isError(v) };
   }
 
   /** The text of a cell for the formula bar and the editor: a formula with «=», a number the Russian way, a date. */

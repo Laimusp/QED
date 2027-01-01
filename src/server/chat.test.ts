@@ -438,6 +438,15 @@ describe('the chat of a session over HTTP and WebSocket', () => {
     expect((await api<ChatFileDbResponse>(base, 'GET', dbUrl(shop, `&table=${encodeURIComponent('two words')}`))).body.columns).toEqual(['a']);
     expect((await api<ErrorResponse>(base, 'GET', dbUrl(shop, '&table=nope'))).body).toEqual({ error: 'таблицы «nope» в базе нет' });
 
+    const dbPost = (params: object) => api<ChatFileDbResponse>(base, 'POST', `/api/sessions/${id}/file/db`, { path: shop, ...params });
+    const filtered = await dbPost({ mode:'table', table:'orders', search:'КЛИЕНТ 69', sort:2, desc:true, meta:true });
+    expect(filtered.body.rows[0][1]).toBe('клиент 699');
+    expect(filtered.body.schema?.create).toContain('CREATE TABLE orders');
+    const one = await dbPost({ mode:'cell', table:'orders', search:'КЛИЕНТ 69', sort:2, desc:true, row:1, column:1 });
+    expect(one.body.rows).toEqual([['клиент 698']]);
+    expect((await dbPost({ mode:'table', sort:-1 })).status).toBe(400);
+    expect((await dbPost({ mode:'cell', row:0, path:note })).status).toBe(400);
+
     const q = await api<ChatFileDbResponse>(base, 'POST', `/api/sessions/${id}/file/db`, { path: shop, sql: 'SELECT client, total FROM big ORDER BY total DESC LIMIT 2' });
     expect(q.status, q.text).toBe(200);
     expect([q.body.table, q.body.columns, q.body.rows, q.body.total]).toEqual([null, ['client', 'total'], [['клиент 699', 699], ['клиент 698', 698]], 2]);

@@ -9,7 +9,7 @@ import type { AnswerStyle, ChatAgent, ChatFile, ChatFileDbResponse, ChatItem, Ch
 export type ChatSaveOutcome = { ok: true; etag: string; size: number } | { ok: false; error: string; code?: 'changed' | 'busy' | 'gone' };
 
 /** What the base viewer asks of a SQLite file of the chat (T-309): a page of a table, or the rows of a query. */
-export type ChatDbAsk = { table?: string; offset?: number; limit?: number } | { sql: string };
+export type ChatDbAsk = import('@shared/api').ChatDbOptions & { signal?: AbortSignal };
 
 /** A message this board sent that the journal has not shown yet (it is shown at once, then replaced by the real one). */
 export interface LocalMessage {

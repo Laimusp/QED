@@ -39,6 +39,8 @@ export interface Sheet {
   chart: boolean;
   /** the cell at row `r`, column `c` (0-based) */
   get(r: number, c: number): SheetCell | undefined;
+  /** Iterate stored cells without visiting the rectangular extent of a sparse sheet. */
+  visit?(fn: (r: number, c: number) => void): void;
   /** rows and columns the cells take */
   rows: number;
   cols: number;
@@ -86,6 +88,12 @@ export const charsPx = (w: number): number => Math.round(w * 7 + 5);
 
 const NUMERIC_RE = /^[-+]?(\d{1,3}([ \u00a0]\d{3})+|\d+)?([.,]\d+)?([eE][-+]?\d+)?%?$/;
 
+export function columnWidth(text: string) {
+  let width = 0;
+  for (const ch of text.slice(0, 100)) width += /[А-ЯЁW]/.test(ch) ? 10 : /[а-яё]/.test(ch) ? 8.5 : /[^\u0000-\u04ff]/.test(ch) ? 14 : 7.5;
+  return Math.max(COL_PX, Math.min(420, Math.ceil(width) + 18));
+}
+
 export function csvBook(doc: CsvDoc): Book {
   let cols = 0;
   for (const r of doc.rows) if (r.length > cols) cols = r.length;
@@ -98,13 +106,34 @@ export function csvBook(doc: CsvDoc): Book {
   const colPx: number[] = [];
   const sample = doc.rows.slice(0, 200);
   for (let c = 0; c < Math.min(cols, 200); c++) {
-    let longest = 0;
-    for (const row of sample) longest = Math.max(longest, Math.min((row[c] ?? '').split('\n')[0].length, 40));
-    colPx[c] = Math.max(COL_PX, Math.round(longest * 7.5 + 16));
+    colPx[c] = sample.reduce((width, row) => Math.max(width, columnWidth(row[c] ?? '')), COL_PX);
   }
   return {
     kind: 'csv',
-    sheets: [{ name: 'csv', hidden: false, chart: false, get, rows: doc.rows.length, cols, colPx, rowPx: [], defaultColPx: COL_PX, defaultRowPx: ROW_PX, merges: [], frozen: { rows: 0, cols: 0 }, protected: false, scanned: true }],
+    sheets: [
+      {
+        name: 'csv',
+        hidden: false,
+        chart: false,
+        get,
+        visit: (fn) =>
+          doc.rows.forEach((row, r) =>
+            row.forEach((s, c) => {
+              if (s) fn(r, c);
+            }),
+          ),
+        rows: doc.rows.length,
+        cols,
+        colPx,
+        rowPx: [],
+        defaultColPx: COL_PX,
+        defaultRowPx: ROW_PX,
+        merges: [],
+        frozen: { rows: doc.rows.length ? 1 : 0, cols: 0 },
+        protected: false,
+        scanned: true,
+      },
+    ],
     first: 0,
     recalc: false,
     date1904: false,
@@ -192,6 +221,12 @@ export async function workbookBook(bytes: ArrayBuffer, ext: string): Promise<Boo
       hidden: (meta[i]?.Hidden ?? 0) !== 0,
       chart: ws['!type'] === 'chart',
       get: (r, c) => data[r]?.[c],
+      visit: (fn) =>
+        data.forEach((row, r) =>
+          row?.forEach((cell, c) => {
+            if (counts(cell as SheetCell)) fn(r, c);
+          }),
+        ),
       rows: Math.min(rows, MAX_ROWS),
       cols: Math.min(cols, MAX_COLS),
       colPx,
@@ -209,7 +244,12 @@ export async function workbookBook(bytes: ArrayBuffer, ext: string): Promise<Boo
   const views = (wb.Workbook as { WBView?: { activeTab?: number }[] } | undefined)?.WBView;
   const active = Number(views?.[0]?.activeTab ?? 0);
   const visible = (i: number) => sheets[i] && !sheets[i].hidden;
-  const first = visible(active) ? active : Math.max(0, sheets.findIndex((s) => !s.hidden));
+  const first = visible(active)
+    ? active
+    : Math.max(
+        0,
+        sheets.findIndex((s) => !s.hidden),
+      );
   return {
     // an xlsm is patched as an xlsx: xlsxpatch keeps its vbaProject.bin and content type (a book with macros stays one)
     kind: zipped && extras ? 'xlsx' : 'book',

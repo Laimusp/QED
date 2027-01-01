@@ -18,6 +18,51 @@ export function pageWords(d: Pick<ChatFileDbResponse, 'offset' | 'total' | 'rows
   return d.total === null ? `Строки ${range}` : `Строки ${range} из ${groupNumber(d.total)}`;
 }
 
+export function dbPreview(value: string) {
+  if (/^\s*[[{]/.test(value)) {
+    try {
+      const obj = JSON.parse(value);
+      const n = Object.keys(obj).length;
+      return Array.isArray(obj) ? `[ ${n} ${plural(n, 'элемент', 'элемента', 'элементов')} ]` : `{ ${n} ${plural(n, 'поле', 'поля', 'полей')} }`;
+    } catch {
+      /* truncated or ordinary text */
+    }
+  }
+  return null;
+}
+
+type Row = ChatFileDbResponse['rows'][number];
+
+export function dbLine(row: Row, sep = '\t') {
+  return row
+    .map((v) => {
+      const s = String(v ?? '');
+      return s.includes(sep) || /["\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    })
+    .join(sep);
+}
+
+export function dbRecord(columns: string[], row: Row) {
+  const keys = new Set<string>();
+  return Object.fromEntries(
+    columns.map((name, i) => {
+      let key = name;
+      for (let j = 2; keys.has(key); j++) key = name + '_' + j;
+      keys.add(key);
+      return [key, row[i]];
+    }),
+  );
+}
+
+export function dbMatches(row: Row, text: string) {
+  const q = text.toLowerCase();
+  return row.some((v) =>
+    String(v ?? 'NULL')
+      .toLowerCase()
+      .includes(q),
+  );
+}
+
 function plural(n: number, one: string, few: string, many: string): string {
   const m10 = n % 10;
   const m100 = n % 100;

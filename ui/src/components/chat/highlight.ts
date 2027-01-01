@@ -541,6 +541,18 @@ function scanMarkup(text: string): Run[] {
 
 /** The runs of a code block in `lang` (the fence's word, any case). Unknown, missing or too long — one plain run. */
 export function highlight(text: string, lang: string | undefined): Run[] {
+  if (lang === 'log' && text.length <= HL_MAX) {
+    const out: Run[] = [];
+    let last = 0;
+    for (const match of text.matchAll(/\b(?:ERROR|WARN(?:ING)?|INFO|DEBUG|FATAL|(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:[.,]\d+)?)\b/gi)) {
+      if (match.index > last) out.push({ s:text.slice(last,match.index) });
+      const s = match[0];
+      out.push({ s, t:/^(ERROR|FATAL)/i.test(s) ? 'kw' : /^WARN/i.test(s) ? 'num' : /^INFO/i.test(s) ? 'str' : 'com' });
+      last = match.index + s.length;
+    }
+    if (last < text.length) out.push({ s:text.slice(last) });
+    return out;
+  }
   const L = lang ? LANGS[lang.toLowerCase()] : undefined;
   if (!L || !text || text.length > HL_MAX) return text ? [{ s: text }] : [];
   return L === MARKUP ? scanMarkup(text) : scan(text, L);

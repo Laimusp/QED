@@ -1,6 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import type { ZipEntryInfo } from './zipIndex';
-import { buildZipTree, bytesWord, cannotOpen, filesWord, initialOpen, innerView, visibleRows, zipDate, zipSummary, ZIP_OPEN_BYTES } from './zipTree';
+import {
+  buildZipTree,
+  bytesWord,
+  cannotOpen,
+  filesWord,
+  initialOpen,
+  innerView,
+  visibleRows,
+  zipDate,
+  zipSummary,
+  zipListing,
+  ZIP_OPEN_BYTES,
+} from './zipTree';
 
 const entry = (path: string, size = 10, more: Partial<ZipEntryInfo> = {}): ZipEntryInfo => ({
   path,
@@ -15,6 +27,14 @@ const entry = (path: string, size = 10, more: Partial<ZipEntryInfo> = {}): ZipEn
   rawName: new Uint8Array(0),
   utf8: true,
   ...more,
+});
+
+it('searches closed folders beyond the display cap and pages only through previews', () => {
+  const tree = buildZipTree([...Array.from({ length: 2050 }, (_, i) => entry(i + '.txt')), entry('Б/Я.md'), entry('Б/x.bin')]);
+  const result = zipListing(tree, new Set(), 'б/', 'name', false);
+  expect(result.rows.map((n) => n.path)).toEqual(['Б/x.bin', 'Б/Я.md']);
+  expect(result.files.map((n) => n.path)).toEqual(['Б/Я.md']);
+  expect(zipListing(tree, new Set(), '2049', 'name', true).rows[0].name).toBe('2049.txt');
 });
 
 describe('дерево архива', () => {
@@ -119,6 +139,11 @@ describe('файл внутри архива', () => {
     expect(innerView(entry('отчёт.pdf'))).toBe('pdf');
     expect(innerView(entry('итоги.docx'))).toBe('docx');
     expect(innerView(entry('слайды.pptx'))).toBe('pptx');
+    expect(innerView(entry('заметка.MD'))).toBe('text');
+    expect(innerView(entry('отчёт.HTM'))).toBe('html');
+    expect(innerView(entry('a.tsv'))).toBe('sheet');
+    expect(innerView(entry('v.webm'))).toBe('video');
+    expect(innerView(entry('a.ogg'))).toBe('audio');
     expect(innerView(entry('программа.exe'))).toBe('none');
     expect(innerView(entry('вложенный.zip'))).toBe('none');
   });

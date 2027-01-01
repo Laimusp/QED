@@ -10,14 +10,14 @@
  * would spin on after the answer; a process dies at once.
  */
 import { spawn } from 'node:child_process';
-import { CHAT_DB_QUERY_ROWS_MAX, CHAT_DB_ROWS_MAX, type ChatFileDbResponse } from '../../shared/api.js';
+import { CHAT_DB_QUERY_ROWS_MAX, CHAT_DB_ROWS_MAX, type ChatDbOptions, type ChatFileDbResponse } from '../../shared/api.js';
 
 /** The longest read of a base: past it the worker is stopped and the person told why. */
 export const DB_TIME_MS = 10_000;
 /** A text cell longer than this is cut (a page of 500 rows of a column of documents would be megabytes). */
 export const DB_TEXT_MAX = 2000;
 
-export type DbJob = { mode: 'table'; file: string; table?: string; offset: number; limit: number } | { mode: 'query'; file: string; sql: string };
+export type DbJob = ChatDbOptions & { mode: 'table' | 'query' | 'cell'; file: string };
 
 export type DbResult = { ok: true; data: ChatFileDbResponse } | { ok: false; error: string };
 
@@ -53,24 +53,30 @@ const cell = (v) => {
   if (typeof v === 'number') return Number.isFinite(v) ? v : String(v);
   if (v instanceof Uint8Array) return '[двоичные данные, ' + v.length + ' Б]';
   const s = String(v);
-  return s.length > TEXT_MAX ? s.slice(0, TEXT_MAX) + '…' : s;
+  return !job.full && job.mode !== 'cell' && s.length > TEXT_MAX ? s.slice(0, TEXT_MAX) + '…' : s;
 };
 // rows of an answer, their bytes counted as they come: past ROWS_BYTES_MAX — stopped
 const collect = (iter, max) => {
+  const clipped = [];
   const rows = [];
   let n = 0;
   let bytes = 0;
   for (const r of iter) {
     if (n < max) {
-      const row = r.map(cell);
-      bytes += JSON.stringify(row).length;
+      if (job.mode === 'cell' && job.sql !== undefined && n !== job.row) { n++; continue; }
+      const row = (job.mode === 'cell' && job.column !== undefined ? [r[job.column]] : r).map(cell);
+      if (!job.full && job.mode !== 'cell') r.forEach((v, col) => {
+        if (typeof v === 'string' && v.length > TEXT_MAX) clipped.push([n, col]);
+      });
+      bytes += Buffer.byteLength(JSON.stringify(row));
       if (bytes > ROWS_BYTES_MAX) return null;
       rows.push(row);
+      if (job.mode === 'cell') break;
     }
     n++;
     if (n > max) break;
   }
-  return { rows, n };
+  return { rows, n, ...(clipped.length ? { clipped } : {}) };
 };
 const run = () => {
   // StatementSync.columns() and rows as arrays came in Node 22.16 / 24: an older Node reads no base here
@@ -96,21 +102,59 @@ const run = () => {
         /* a virtual table of a missing module: no count */
       }
     };
-    if (job.mode === 'table') {
+    const single = job.mode === 'cell';
+    if (single && (!Number.isSafeInteger(job.row) || job.row < 0 || job.row >= job.max)) return { ok: false, error: 'Нет такой строки' };
+    if (job.sql === undefined) {
       const name = job.table && tables.some((t) => t.name === job.table) ? job.table : tables[0] ? tables[0].name : null;
       if (job.table && name !== job.table) return { ok: false, error: 'таблицы «' + job.table + '» в базе нет' };
       if (!name) return { ok: true, data: { tables, table: null, columns: [], rows: [], offset: 0, total: 0 } };
-      const stmt = db.prepare('SELECT * FROM ' + q(name) + ' LIMIT ? OFFSET ?');
+      const source = ' FROM ' + q(name);
+      const info = db.prepare('SELECT *' + source + ' LIMIT 0').columns();
+      const columns = info.map(c => c.name ?? '');
+      const t = tables.find(x => x.name === name);
+      if ((job.sort !== undefined && !columns[job.sort]) || (single && job.column !== undefined && !columns[job.column]))
+        return { ok: false, error: 'Нет такого столбца' };
+      let where = '';
+      if (job.search) {
+        const needle = job.search.toLowerCase();
+        db.function('qed_contains', { useBigIntArguments: true }, v =>
+          Number(v !== null && !(v instanceof Uint8Array) && String(v).toLowerCase().includes(needle)));
+        where = ' WHERE ' + columns.map(c => 'qed_contains(' + q(c) + ')').join(' OR ');
+      }
+      let order = '';
+      if (job.sort !== undefined) {
+        order = ' ORDER BY ' + q(columns[job.sort]) + (job.desc ? ' DESC' : ' ASC') + ' NULLS LAST';
+        if (t.kind === 'table') {
+          const alias = ['_rowid_', 'rowid', 'oid'].find(a => !columns.some(c => c.toLowerCase() === a));
+          if (alias) {
+            try { db.prepare('SELECT ' + alias + source + ' LIMIT 0'); order += ', ' + alias; }
+            catch { /* WITHOUT ROWID tables already scan in primary key order */ }
+          }
+        }
+      }
+      const stmt = db.prepare('SELECT *' + source + where + order + ' LIMIT ? OFFSET ?');
       stmt.setReadBigInts(true);
-      const columns = stmt.columns().map((c) => c.name ?? '');
-      const r = collect(stmt.iterate(job.limit, job.offset), job.limit);
+      const offset = job.offset + (single ? job.row : 0);
+      const r = collect(stmt.iterate(single ? 1 : job.limit, offset), job.limit);
       if (!r) return { ok: false, error: TOO_BIG };
-      // the shown table's count first (its pages need it), the others while COUNT_MS lasts — a query counts none
-      const t = tables.find((x) => x.name === name);
+      const data = { tables, table: name, columns, rows: r.rows, offset, total: null };
+      if (r.clipped) data.clipped = r.clipped;
+      if (single) return { ok: true, data };
+      if (job.meta) {
+        data.types = info.map(c => c.type || '');
+        const pragma = p => db.prepare('PRAGMA ' + p + '(' + q(name) + ')').all();
+        data.schema = {
+          create: db.prepare('SELECT sql FROM sqlite_schema WHERE name=? AND type=?').get(name,t.kind)?.[0] || '',
+          columns: pragma('table_info').map(x => [x[1],x[2],x[3]?'NOT NULL':'',x[4]===null?'':'DEFAULT '+x[4],x[5]?'PRIMARY KEY':''].filter(Boolean).join(' ')),
+          keys: pragma('foreign_key_list').map(x => x[3] + ' → ' + x[2] + '.' + (x[4] || 'PRIMARY KEY')),
+          indexes: pragma('index_list').map(x => (x[2]?'UNIQUE ':'') + x[1]),
+        };
+      }
       if (t.kind === 'table') count(t);
+      data.total = where ? Number(db.prepare('SELECT count(*)' + source + where).get()[0]) : t.rows;
       const started = Date.now();
-      for (const o of tables) if (o !== t && o.kind === 'table' && Date.now() - started <= COUNT_MS) count(o);
-      return { ok: true, data: { tables, table: name, columns, rows: r.rows, offset: job.offset, total: t.rows } };
+      if (!job.full) for (const o of tables) if (o !== t && o.kind === 'table' && Date.now() - started <= COUNT_MS) count(o);
+      return { ok: true, data };
     }
     const sql = String(job.sql).trim();
     if (!sql) return { ok: false, error: 'запрос пустой' };
@@ -124,12 +168,15 @@ const run = () => {
     try {
       stmt.setReadBigInts(true);
       const columns = stmt.columns().map((c) => c.name ?? '');
+      if (single && job.column !== undefined && job.column >= columns.length) return { ok: false, error: 'Нет такого столбца' };
       const r = collect(stmt.iterate(), job.max);
       if (!r) return { ok: false, error: TOO_BIG };
-      return { ok: true, data: { tables, table: null, columns, rows: r.rows, offset: 0, total: r.n } };
+      return { ok: true, data: { tables, table: null, columns, rows: r.rows, offset: 0, total: r.n, clipped: r.clipped, types: job.meta ? stmt.columns().map(c => c.type || '') : undefined } };
     } catch (e) {
       return { ok: false, error: /readonly/i.test(e.message) ? 'база открыта только для чтения: изменения здесь не делаются' : 'запрос не выполнен: ' + e.message };
     }
+  } catch (e) {
+    return { ok: false, error: 'база не читается: ' + e.message };
   } finally {
     try { db.close(); } catch {}
   }
@@ -181,7 +228,8 @@ export async function readDb(job: DbJob, timeMs = DB_TIME_MS, signal?: AbortSign
 }
 
 function runReader(job: DbJob, timeMs: number, signal?: AbortSignal): Promise<DbResult> {
-  const data = job.mode === 'table' ? { ...job, offset: clampInt(job.offset, 0, Number.MAX_SAFE_INTEGER), limit: clampInt(job.limit, 1, CHAT_DB_ROWS_MAX) } : { ...job, max: CHAT_DB_QUERY_ROWS_MAX };
+  const data = { ...job, max: CHAT_DB_QUERY_ROWS_MAX, offset: clampInt(job.offset ?? 0, 0, Number.MAX_SAFE_INTEGER),
+    limit: clampInt(job.limit ?? CHAT_DB_ROWS_MAX, 1, CHAT_DB_ROWS_MAX) };
   return new Promise((resolve) => {
     let done = false;
     const child = spawn(process.execPath, ['--no-warnings', '--max-old-space-size=512', '-e', READER], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });

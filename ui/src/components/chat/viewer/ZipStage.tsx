@@ -1,24 +1,50 @@
 /**
- * What a ZIP archive holds, in the viewer (T-309, ui/design/chat-files.md §«Просмотрщик»): a tree of its folders and
- * files with sizes and dates, «12 файлов · 3,4 МБ» on top. A press on a file inside: a picture, a text (its first
- * 200 КБ), a PDF, a Word document, slides — shown right here, with «К списку» back; anything else — «Скачать этот
- * файл». Guards: the list comes from the archive's own table of contents (zipIndex.ts) — names in cp866 of an old
- * Windows read as Russian, a file under a password is listed and not opened; nothing over 20 МБ unpacked is unpacked,
- * and an unpacking that outgrows its stated size is stopped (a «ZIP bomb»).
+ * ZIP entries stay in memory. All previews and downloads pass through the same bounded stream.
  */
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type LazyExoticComponent, type ReactNode } from 'react';
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type LazyExoticComponent,
+  type ReactNode,
+} from 'react';
 import JSZip from 'jszip';
 import type { ChatFile } from '@shared/api';
-import { IcArrowLeft, IcChevronDown, IcChevronRight, IcDownload, IcFile, IcFolder, IcFolderOpen, IcImage, IcSlides, IcSpinner, IcTable } from '../../../icons2';
+import {
+  IcMusic,
+  IcVideo,
+  IcTerminal,
+  IcGlobe,
+  IcChevronLeft,
+  IcArrowLeft,
+  IcChevronDown,
+  IcChevronRight,
+  IcDownload,
+  IcFile,
+  IcFolder,
+  IcFolderOpen,
+  IcImage,
+  IcSlides,
+  IcSpinner,
+  IcTable,
+} from '../../../icons2';
 import '../../../styles/viewer-office.css';
 import { loadFailure } from './officeDocx';
-import { imagePlan, svgDataUrl } from './officeMedia';
+import '../../../styles/viewer-zip.css';
+import { preparePageHtml } from './pagezoom';
+import { base64, imagePlan, svgDataUrl } from './officeMedia';
 import { VIEW_BYTES } from '../fileview';
 import { StageGuard, decodeText, loadBytes, type StageProps } from './stage';
-import { useViewer } from './useZoom';
+import { typingTarget, ViewerContext, useViewer } from './useZoom';
 import { ZipError, decodeName, readZipIndex, type ZipEntryInfo, type ZipIndex } from './zipIndex';
 import {
-  ZIP_TEXT_BYTES,
+  ZIP_ROWS_MAX,
   baseName,
   buildZipTree,
   bytesWord,
@@ -27,7 +53,8 @@ import {
   extOf,
   initialOpen,
   innerView,
-  visibleRows,
+  zipListing,
+  type ZipSort,
   zipDate,
   zipSummary,
   type ZipFileNode,
@@ -37,16 +64,13 @@ import {
 
 /** The stages a file inside opens with (each loaded on first use). */
 const INNER: Partial<Record<ZipInnerView, LazyExoticComponent<ComponentType<StageProps>>>> = {
+  image: lazy(() => import('./ImageStage')),
+  text: lazy(() => import('./TextStage')),
+  sheet: lazy(() => import('./SheetStage')),
   pdf: lazy(() => import('./PdfStage')),
   docx: lazy(() => import('./DocxStage')),
   pptx: lazy(() => import('./PptxStage')),
 };
-
-interface Unpacked {
-  data: Uint8Array;
-  /** only the first bytes (a long text) */
-  cut: boolean;
-}
 
 /** JSZip's stream of a file (not in its typings): its chunks as they are unpacked. */
 interface ZipStream {
@@ -57,11 +81,12 @@ interface ZipStream {
   pause(): ZipStream;
 }
 
-/**
- * Unpacks a file inside, stopping at `cap` bytes — more than the archive says means a lie of its header (a bomb), an
- * error; `head` — only the first bytes are wanted (a text's start), the rest is never unpacked.
- */
-function unpack(zip: JSZip, name: string, cap: number, signal: AbortSignal, head?: number): Promise<Unpacked> {
+/** Reject both a declared oversize and a stream exceeding the declaration. */
+async function unpack(zip: JSZip, entry: ZipEntryInfo, signal: AbortSignal): Promise<Uint8Array> {
+  const refusal = cannotOpen(entry);
+  if (refusal) throw new Error(refusal);
+  signal.throwIfAborted();
+  const { name, size: cap } = entry;
   const f = zip.file(name) as (JSZip.JSZipObject & { internalStream(t: 'uint8array'): ZipStream }) | null;
   if (!f) return Promise.reject(new Error('файла нет в архиве'));
   return new Promise((resolve, reject) => {
@@ -69,18 +94,15 @@ function unpack(zip: JSZip, name: string, cap: number, signal: AbortSignal, head
     let total = 0;
     let done = false;
     const stream = f.internalStream('uint8array');
-    const finish = (cut: boolean) => {
+    const finish = () => {
       done = true;
-      const size = head && cut ? Math.min(head, total) : total;
-      const out = new Uint8Array(size);
-      let p = 0;
-      for (const c of chunks) {
-        if (p >= size) break;
-        const part = c.subarray(0, Math.min(c.length, size - p));
-        out.set(part, p);
-        p += part.length;
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.length;
       }
-      resolve({ data: out, cut });
+      resolve(out);
     };
     const stop = (e: unknown) => {
       if (done) return;
@@ -94,14 +116,11 @@ function unpack(zip: JSZip, name: string, cap: number, signal: AbortSignal, head
         if (done) return;
         chunks.push(chunk);
         total += chunk.length;
-        if (head && total >= head) {
-          stream.pause();
-          finish(true);
-        } else if (total > cap) stop(new Error('файл распаковывается больше, чем написано в архиве — не открываю его'));
+        if (total > cap) stop(new Error('файл распаковывается больше, чем написано в архиве — не открываю его'));
       })
       .on('error', (e) => stop(e))
       .on('end', () => {
-        if (!done) finish(false);
+        if (!done) finish();
       })
       .resume();
   });
@@ -112,7 +131,12 @@ function rowIcon(n: ZipNode, open: boolean) {
   const v = innerView(n.entry);
   if (v === 'image') return <IcImage size={16} />;
   if (v === 'pptx') return <IcSlides size={16} />;
-  if (['xlsx', 'xls', 'csv', 'tsv', 'ods'].includes(extOf(n.name))) return <IcTable size={16} />;
+  if (v === 'video') return <IcVideo size={16} />;
+  if (v === 'audio') return <IcMusic size={16} />;
+  if (v === 'html') return <IcGlobe size={16} />;
+  if (v === 'text') return <IcTerminal size={16} />;
+  if (v === 'pdf' || v === 'docx') return <span className="zip-format">{v === 'pdf' ? 'PDF' : 'W'}</span>;
+  if (v === 'sheet') return <IcTable size={16} />;
   return <IcFile size={16} />;
 }
 
@@ -150,7 +174,56 @@ export default function ZipStage({ url, onFail }: StageProps) {
   }, [url]);
 
   const tree = useMemo(() => (arch ? buildZipTree(arch.index.entries) : null), [arch]);
-  const rows = useMemo(() => (tree ? visibleRows(tree, open) : null), [tree, open]);
+  const [query, setQuery] = useState('');
+  const [sort, setSort] = useState<ZipSort>('name');
+  const [desc, setDesc] = useState(false);
+  const [limit, setLimit] = useState(ZIP_ROWS_MAX);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const list = useRef<HTMLDivElement>(null);
+  const scope = useRef<HTMLDivElement>(null);
+  const position = useRef({ top: 0, path: '' });
+  const reader = useRef<AbortController | null>(null);
+  useEffect(() => () => reader.current?.abort(), []);
+  const rows = useMemo(() => tree && zipListing(tree, open, query, sort, desc, limit), [tree, open, query, sort, desc, limit]);
+  const index = shown ? (rows?.files.indexOf(shown) ?? -1) : -1;
+  const step = (direction: 1 | -1) => {
+    if (!rows || index < 0 || !rows.files.length) return;
+    setShown(rows.files[(index + direction + rows.files.length) % rows.files.length]);
+    setError('');
+  };
+  useLayoutEffect(() => {
+    if (shown || !list.current || !position.current.path) return;
+    list.current.scrollTop = position.current.top;
+    Array.from(list.current.querySelectorAll<HTMLButtonElement>('.fv-zip-row'))
+      .find((el) => el.title === position.current.path)
+      ?.focus({ preventScroll: true });
+  }, [shown]);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      const dialog = scope.current?.closest('dialog');
+      if (!dialog?.open || !(e.target instanceof Node) || (e.target !== document.body && !dialog.contains(e.target))) return;
+      if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+      if (e.code === 'Escape' && !shown && query) {
+        e.preventDefault();
+        setQuery('');
+        return;
+      }
+      if (!shown || e.target instanceof HTMLMediaElement) return;
+      if (typingTarget(e.target) && !(e.code === 'Escape' && (e.target as Element).matches('.ss-grid-input'))) return;
+      if (e.code === 'Escape') {
+        e.preventDefault();
+        setShown(null);
+      }
+      if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
+        e.preventDefault();
+        step(e.code === 'ArrowLeft' ? -1 : 1);
+      }
+    };
+    // Bubble after the inner stage has handled search, grid movement or an editor.
+    document.addEventListener('keydown', key);
+    return () => document.removeEventListener('keydown', key);
+  });
 
   /** JSZip over the same bytes, its names decoded as the index decoded them (it is asked by name). */
   const getZip = useCallback((): Promise<JSZip> => {
@@ -188,30 +261,148 @@ export default function ZipStage({ url, onFail }: StageProps) {
     );
   }
 
-  if (shown) return <ZipInner node={shown} getZip={getZip} onBack={() => setShown(null)} touch={touch} />;
+  const save = async (n: ZipFileNode) => {
+    if (saving) return;
+    setSaving(true);
+    setError('');
+    const ctl = (reader.current = new AbortController());
+    try {
+      const data = await unpack(await getZip(), n.entry, ctl.signal);
+      const a = document.createElement('a');
+      a.download = baseName(n.path);
+      // A downloaded active document must never acquire the board's origin.
+      a.href = 'data:application/octet-stream;base64,' + base64(data);
+      a.click();
+    } catch (e) {
+      if (!ctl.signal.aborted) setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const show = (n: ZipFileNode) => {
+    setError('');
+    const reason = cannotOpen(n.entry);
+    if (reason) {
+      setError(reason);
+      return;
+    }
+    if (innerView(n.entry) === 'none') {
+      void save(n);
+      return;
+    }
+    position.current = { top: list.current?.scrollTop ?? 0, path: n.path };
+    setShown(n);
+  };
+  if (shown)
+    return (
+      <div ref={scope} className="zip-scope">
+        <ZipInner
+          key={shown.path}
+          node={shown}
+          getZip={getZip}
+          onBack={() => setShown(null)}
+          index={index}
+          count={rows.files.length}
+          step={step}
+          onSave={() => save(shown)}
+          saving={saving}
+          error={error}
+        />
+      </div>
+    );
 
+  const titles = { name: 'Имя', size: 'Размер', packed: 'Сжато', mtime: 'Изменён' };
+  const changeSort = (by: ZipSort) => {
+    setDesc(by === sort && !desc);
+    setSort(by);
+  };
   return (
-    <div className={`fv-fill fv-office fv-zip${touch ? ' touch' : ''}`}>
+    <div ref={scope} className={`fv-fill fv-office fv-zip${touch ? ' touch' : ''}`}>
       <div className="fv-zip-card">
         {tree.files > 0 && <div className="fv-zip-sum">{zipSummary(tree, arch.index.entries)}</div>}
+        <div className="zip-actions">
+          <input
+            type="search"
+            aria-label="Поиск по архиву"
+            placeholder="Найти в архиве"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setLimit(ZIP_ROWS_MAX);
+            }}
+          />
+          <button
+            className="btn ghost"
+            onClick={() => {
+              setQuery('');
+              setOpen(initialOpen(tree, Infinity));
+            }}
+          >
+            Развернуть всё
+          </button>
+          <button
+            className="btn ghost"
+            onClick={() => {
+              setQuery('');
+              setOpen(new Set());
+            }}
+          >
+            Свернуть всё
+          </button>
+          {touch && (
+            <select aria-label="Сортировка" value={sort} onChange={(e) => changeSort(e.target.value as ZipSort)}>
+              {Object.entries(titles).map(([k, v]) => (
+                <option value={k} key={k}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          )}
+          {touch && (
+            <button className="btn ghost" aria-label="Порядок" onClick={() => setDesc(!desc)}>
+              {desc ? '↓' : '↑'}
+            </button>
+          )}
+        </div>
+        {error && (
+          <div className="fv-bar err" role="alert">
+            {error}
+          </div>
+        )}
         {tree.files === 0 ? (
           <div className="fv-zip-empty fv-note">В архиве нет файлов</div>
         ) : (
-          <div className="fv-scroll fv-zip-scroll">
+          <div ref={list} className="fv-scroll fv-zip-scroll">
             {!touch && (
-              <div className="fv-zip-row fv-zip-cols" aria-hidden="true">
-                <span className="fv-zip-name">Имя</span>
-                <span className="fv-zip-size">Размер</span>
-                <span className="fv-zip-size">Сжато</span>
-                <span className="fv-zip-date">Изменён</span>
+              <div className="fv-zip-row fv-zip-cols">
+                {(Object.keys(titles) as ZipSort[]).map((k) => (
+                  <button key={k} onClick={() => changeSort(k)}>
+                    {titles[k]} {sort === k && (desc ? '▼' : '▲')}
+                  </button>
+                ))}
               </div>
             )}
+            {!rows.rows.length && <div className="fv-zip-empty fv-note">Ничего не найдено</div>}
             <ul className="fv-zip-list" role="list">
               {rows.rows.map((n) => (
-                <ZipRow key={`${n.kind}:${n.path}`} node={n} open={n.kind === 'dir' && open.has(n.path)} touch={touch} onToggle={toggle} onOpen={setShown} />
+                <ZipRow
+                  key={`${n.kind}:${n.path}`}
+                  node={n}
+                  open={n.kind === 'dir' && open.has(n.path)}
+                  touch={touch}
+                  onToggle={toggle}
+                  onOpen={show}
+                  query={query.trim()}
+                  onSave={save}
+                  saving={saving}
+                />
               ))}
             </ul>
-            {rows.more > 0 && <div className="fv-zip-more fv-note">Ещё {rows.more} — скачай архив целиком, чтобы увидеть всё</div>}
+            {rows.more > 0 && (
+              <button className="btn ghost" onClick={() => setLimit(limit + ZIP_ROWS_MAX)}>
+                Показать ещё {Math.min(rows.more, ZIP_ROWS_MAX)}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -225,15 +416,23 @@ function ZipRow({
   touch,
   onToggle,
   onOpen,
+  query,
+  onSave,
+  saving,
 }: {
+  query: string;
+  onSave(n: ZipFileNode): void;
+  saving: boolean;
   node: ZipNode;
   open: boolean;
   touch: boolean;
   onToggle(path: string): void;
   onOpen(n: ZipFileNode): void;
 }) {
+  const label = query ? node.path : node.name;
+  const hit = query ? label.toLowerCase().indexOf(query.toLowerCase()) : -1;
   const isDir = node.kind === 'dir';
-  const e = node.kind === 'file' ? node.entry : node.entry;
+  const e = node.entry;
   const size = node.kind === 'dir' ? node.size : node.entry.size;
   const packed = node.kind === 'file' ? node.entry.packed : null;
   const date = zipDate(e?.mtime ?? null);
@@ -246,7 +445,7 @@ function ZipRow({
       <button
         type="button"
         className={`fv-zip-row${isDir ? ' dir' : ''}${locked ? ' locked' : ''}`}
-        style={{ paddingLeft: `${12 + node.depth * (touch ? 16 : 20)}px` }}
+        style={{ paddingLeft: `${12 + (query ? 0 : Math.min(node.depth, 6)) * (touch ? 16 : 20)}px` }}
         aria-expanded={isDir ? open : undefined}
         title={node.path}
         onClick={() => (node.kind === 'dir' ? onToggle(node.path) : onOpen(node))}
@@ -254,7 +453,17 @@ function ZipRow({
         <span className="fv-zip-name">
           <span className="fv-zip-chev">{isDir ? open ? <IcChevronDown size={14} /> : <IcChevronRight size={14} /> : null}</span>
           <span className="fv-zip-ic">{rowIcon(node, open)}</span>
-          <span className="fv-zip-label">{node.name}</span>
+          <span className="fv-zip-label">
+            {hit < 0 ? (
+              label
+            ) : (
+              <>
+                {label.slice(0, hit)}
+                <mark>{label.slice(hit, hit + query.length)}</mark>
+                {label.slice(hit + query.length)}
+              </>
+            )}
+          </span>
           {isDir && !touch && <span className="fv-zip-count">{filesWord(node.files)}</span>}
           {touch && <span className="fv-zip-meta">{meta}</span>}
         </span>
@@ -266,106 +475,99 @@ function ZipRow({
           </>
         )}
       </button>
+      {node.kind === 'file' && (
+        <button
+          className="btn ghost zip-download"
+          aria-label={'Скачать ' + node.name}
+          disabled={saving || !!cannotOpen(node.entry)}
+          title={cannotOpen(node.entry) ?? 'Скачать'}
+          onClick={() => onSave(node)}
+        >
+          <IcDownload size={16} />
+        </button>
+      )}
     </li>
   );
 }
 
 /** A file inside, shown: a bar «К списку · name · Скачать этот файл» over its view. */
-function ZipInner({ node, getZip, onBack, touch }: { node: ZipFileNode; getZip(): Promise<JSZip>; onBack(): void; touch: boolean }) {
-  const e: ZipEntryInfo = node.entry;
+function ZipInner({
+  node,
+  getZip,
+  onBack,
+  index,
+  count,
+  step,
+  onSave,
+  saving,
+  error,
+}: {
+  node: ZipFileNode;
+  getZip(): Promise<JSZip>;
+  onBack(): void;
+  index: number;
+  count: number;
+  step(direction: 1 | -1): void;
+  onSave(): void;
+  saving: boolean;
+  error: string;
+}) {
+  const viewer = useViewer();
+  const { touch } = viewer;
+  const start = useRef<{ x: number; y: number } | null>(null);
+  const e = node.entry;
   const view = innerView(e);
-  const refusal = cannotOpen(e);
-  // a long text is read by its start even past the size limit; anything else needs the whole file under it
-  const textHead = view === 'text' && !e.encrypted && (e.method === 0 || e.method === 8);
-  const [got, setGot] = useState<{ url: string; text: string | null; cut: boolean } | null>(null);
-  const [err, setErr] = useState<string | null>(refusal && !textHead ? refusal : null);
+  const [got, setGot] = useState<{ url: string; html?: string }>();
+  const [err, setErr] = useState('');
   const [innerFail, setInnerFail] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const urlRef = useRef<string | null>(null);
-
   useEffect(() => {
-    const onKey = (k: KeyboardEvent) => {
-      if (k.key !== 'Escape') return;
-      // Esc goes back to the list first; the next Esc closes the viewer
-      k.preventDefault();
-      k.stopPropagation();
-      onBack();
-    };
-    document.addEventListener('keydown', onKey, { capture: true });
-    return () => document.removeEventListener('keydown', onKey, { capture: true });
-  }, [onBack]);
-
-  useEffect(() => {
-    if (view === 'none' || (refusal && !textHead)) return;
     const ctl = new AbortController();
+    let url = '';
     void (async () => {
       try {
-        const zip = await getZip();
-        const head = view === 'text' ? ZIP_TEXT_BYTES : undefined;
-        const { data, cut } = await unpack(zip, e.name, Math.max(e.size, 0) + 64 * 1024, ctl.signal, head);
-        if (ctl.signal.aborted) return;
-        if (view === 'text') {
-          const t = decodeText(data, { partial: cut });
-          if (!t) return setErr('это не текст — его можно скачать');
-          setGot({ url: '', text: t.text, cut });
+        const data = await unpack(await getZip(), e, ctl.signal);
+        ctl.signal.throwIfAborted();
+        if (view === 'html') {
+          const decoded = decodeText(data);
+          if (!decoded) throw new Error('Страница не читается');
+          setGot({ url: '', html: preparePageHtml(decoded.text) });
           return;
         }
         let type = view === 'pdf' ? 'application/pdf' : 'application/octet-stream';
         if (view === 'image') {
-          // a picture under the type its bytes show: an SVG as a data: URL (a Blob URL is the board's origin — opened by
-          // itself, an SVG's scripts would run with the board's rights), a raster as a Blob URL of its own type
           const plan = imagePlan(data.subarray(0, 2048));
-          if (plan.kind === 'data') return setGot({ url: svgDataUrl(data), text: null, cut: false });
-          if (plan.type === 'application/octet-stream') return setErr('это не картинка или браузер её не показывает — её можно скачать');
+          if (plan.kind === 'data') return setGot({ url: svgDataUrl(data) });
+          if (plan.type === 'application/octet-stream' || extOf(node.name) === 'svg') throw new Error('Картинка не читается');
           type = plan.type;
         }
-        if (ctl.signal.aborted) return;
-        const u = URL.createObjectURL(new Blob([data as BlobPart], { type }));
-        urlRef.current = u;
-        setGot({ url: u, text: null, cut: false });
+        if (view === 'video' || view === 'audio') {
+          const media: Record<string, string> = {
+            mp3: 'audio/mpeg',
+            m4a: 'audio/mp4',
+            mov: 'video/quicktime',
+            m4v: 'video/mp4',
+            ogv: 'video/ogg',
+            opus: 'audio/ogg',
+            mkv: 'video/x-matroska',
+          };
+          type = media[extOf(node.name)] ?? view + '/' + extOf(node.name);
+        }
+        url = URL.createObjectURL(new Blob([data as BlobPart], { type }));
+        setGot({ url });
       } catch (x) {
-        if (!ctl.signal.aborted) setErr(x instanceof Error && /[а-яё]/i.test(x.message) ? x.message : 'файл не распаковался — архив повреждён');
+        if (!ctl.signal.aborted) setErr(x instanceof Error && /[а-яё]/i.test(x.message) ? x.message : 'Файл не распаковался');
       }
     })();
     return () => {
       ctl.abort();
-      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
-      urlRef.current = null;
+      if (url) URL.revokeObjectURL(url);
     };
-  }, [e, getZip, node.name, refusal, textHead, view]);
-
-  const canSave = !cannotOpen(e);
-  const save = async () => {
-    if (saving || !canSave) return;
-    setSaving(true);
-    try {
-      let href = got?.url && !got.cut ? got.url : '';
-      let temp = '';
-      if (!href) {
-        const zip = await getZip();
-        const { data } = await unpack(zip, e.name, e.size + 64 * 1024, new AbortController().signal);
-        temp = URL.createObjectURL(new Blob([data as BlobPart], { type: 'application/octet-stream' }));
-        href = temp;
-      }
-      const a = document.createElement('a');
-      a.href = href;
-      a.download = baseName(e.path);
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      if (temp) setTimeout(() => URL.revokeObjectURL(temp), 60_000);
-    } catch (x) {
-      setErr(x instanceof Error && /[а-яё]/i.test(x.message) ? x.message : 'файл не распаковался — архив повреждён');
-    } finally {
-      setSaving(false);
-    }
-  };
+  }, [e, getZip, node.name, view]);
 
   const Inner = INNER[view];
   const innerFile: ChatFile = { path: '', name: node.name, size: e.size, kind: view === 'pdf' ? 'pdf' : 'doc' };
   let body: ReactNode;
-  if (err || innerFail !== null) body = <div className="fv-zip-msg fv-note">{err ?? (innerFail || 'этот файл здесь не показывается')} </div>;
+  if (err || innerFail !== null) body = <div className="fv-zip-msg fv-note">{err || innerFail || 'этот файл здесь не показывается'} </div>;
   else if (view === 'none') body = <div className="fv-zip-msg fv-note">Такой файл здесь не показывается — его можно скачать</div>;
   else if (!got)
     body = (
@@ -374,18 +576,17 @@ function ZipInner({ node, getZip, onBack, touch }: { node: ZipFileNode; getZip()
         Распаковываю…
       </div>
     );
-  else if (view === 'image') body = <div className="fv-zip-pic">{<img src={got.url} alt={node.name} draggable={false} />}</div>;
-  else if (view === 'text')
+  else if (view === 'html')
     body = (
-      <div className="fv-scroll fv-zip-text">
-        <pre>{got.text}</pre>
-        {got.cut && (
-          <div className="fv-note fv-zip-cut">
-            Показаны первые {bytesWord(ZIP_TEXT_BYTES)} из {bytesWord(e.size)}
-          </div>
-        )}
-      </div>
+      <iframe
+        title={node.name}
+        srcDoc={got.html}
+        referrerPolicy="no-referrer"
+        sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals"
+      />
     );
+  else if (view === 'audio') body = <audio controls src={got.url} />;
+  else if (view === 'video') body = <video controls playsInline src={got.url} />;
   else if (Inner)
     body = (
       <div className="fv-zip-stage">
@@ -398,7 +599,7 @@ function ZipInner({ node, getZip, onBack, touch }: { node: ZipFileNode; getZip()
               </div>
             }
           >
-            <Inner file={innerFile} url={got.url} onFail={(why) => setInnerFail(why ?? '')} />
+            <Inner readOnly file={innerFile} url={got.url} onFail={(why) => setInnerFail(why ?? '')} />
           </Suspense>
         </StageGuard>
       </div>
@@ -411,6 +612,19 @@ function ZipInner({ node, getZip, onBack, touch }: { node: ZipFileNode; getZip()
           <IcArrowLeft size={16} />
           <span>К списку</span>
         </button>
+        {count > 1 && (
+          <>
+            <button className="btn ghost icon" aria-label="Предыдущий в архиве" onClick={() => step(-1)}>
+              <IcChevronLeft size={16} />
+            </button>
+            <span className="fv-note">
+              {index + 1} / {count}
+            </span>
+            <button className="btn ghost icon" aria-label="Следующий в архиве" onClick={() => step(1)}>
+              <IcChevronRight size={16} />
+            </button>
+          </>
+        )}
         <span className="fv-zip-path" title={e.path}>
           {e.path}
         </span>
@@ -418,16 +632,46 @@ function ZipInner({ node, getZip, onBack, touch }: { node: ZipFileNode; getZip()
         <button
           type="button"
           className="btn ghost fv-zip-save"
-          onClick={() => void save()}
-          disabled={!canSave}
+          onClick={onSave}
+          disabled={saving}
+          aria-label="Скачать этот файл"
           aria-busy={saving || undefined}
-          title={canSave ? `Скачать ${baseName(e.path)}` : (cannotOpen(e) ?? '')}
+          title={`Скачать ${baseName(e.path)}`}
         >
           {saving ? <IcSpinner size={16} className="spin" /> : <IcDownload size={16} />}
           <span>Скачать этот файл</span>
         </button>
       </div>
-      <div className="fv-zip-body">{body}</div>
+      {error && (
+        <div role="alert" className="fv-bar err">
+          {error}
+        </div>
+      )}
+      <div
+        className="fv-zip-body"
+        onTouchStart={(ev) => {
+          const t = ev.touches[0];
+          const target = ev.target as HTMLElement;
+          const scroll = target.closest('.fv-scroll');
+          start.current =
+            ev.touches.length === 1 &&
+            view !== 'image' &&
+            !typingTarget(target) &&
+            !target.closest('video,audio,button,.fv-img') &&
+            (!scroll || scroll.scrollWidth <= scroll.clientWidth)
+              ? { x: t.clientX, y: t.clientY }
+              : null;
+        }}
+        onTouchEnd={(ev) => {
+          if (!start.current) return;
+          const t = ev.changedTouches[0],
+            dx = t.clientX - start.current.x;
+          if (Math.abs(dx) > 70 && Math.abs(dx) > 2 * Math.abs(t.clientY - start.current.y)) step(dx > 0 ? -1 : 1);
+          start.current = null;
+        }}
+      >
+        <ViewerContext.Provider value={{ ...viewer, swipe: step, close: onBack }}>{body}</ViewerContext.Provider>
+      </div>
     </div>
   );
 }

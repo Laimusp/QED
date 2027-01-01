@@ -6,8 +6,6 @@ import type { ZipEntryInfo } from './zipIndex';
 
 /** A file inside is unpacked into the page up to this size (a larger one — «скачай архив целиком»). */
 export const ZIP_OPEN_BYTES = 20 * 1024 * 1024;
-/** A text inside is shown by its first bytes. */
-export const ZIP_TEXT_BYTES = 200 * 1024;
 /** Rows drawn at most; the rest — one line with their number. */
 export const ZIP_ROWS_MAX = 2000;
 
@@ -113,18 +111,37 @@ export function initialOpen(root: ZipDirNode, smallFiles = 200): Set<string> {
   return open;
 }
 
-/** The rows of the list: each folder followed by its content when it is open. At most `max` rows. */
-export function visibleRows(root: ZipDirNode, open: ReadonlySet<string>, max = ZIP_ROWS_MAX): { rows: ZipNode[]; more: number } {
+export type ZipSort = 'name' | 'size' | 'packed' | 'mtime';
+
+export function zipListing(root: ZipDirNode, open: ReadonlySet<string>, query: string, sort: ZipSort, desc: boolean, max = ZIP_ROWS_MAX) {
   const rows: ZipNode[] = [];
+  const files: ZipFileNode[] = [];
+  const needle = query.trim().toLowerCase();
   let more = 0;
-  const walk = (d: ZipDirNode) => {
-    for (const c of d.children) {
-      if (rows.length < max) rows.push(c);
-      else more++;
-      if (c.kind === 'dir' && open.has(c.path)) walk(c);
+  const number = (n: ZipNode) => (sort === 'size' && n.kind === 'dir' ? n.size : Number(n.entry?.[sort] ?? 0));
+  const walk = (dir: ZipDirNode, expanded: boolean) => {
+    const children = [...dir.children].sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
+      const diff = sort === 'name' ? 0 : number(a) - number(b);
+      return (diff || collator.compare(a.name, b.name)) * (desc ? -1 : 1);
+    });
+    for (const n of children) {
+      const match = !needle || n.path.toLowerCase().includes(needle);
+      if (needle ? match && n.kind === 'file' : expanded) {
+        if (rows.length < max) rows.push(n);
+        else more++;
+      }
+      if (n.kind === 'dir') walk(n, expanded && open.has(n.path));
+      else if (match && !cannotOpen(n.entry) && innerView(n.entry) !== 'none') files.push(n);
     }
   };
-  walk(root);
+  walk(root, true);
+  return { rows, more, files };
+}
+
+/** The rows of the list: each folder followed by its content when it is open. At most `max` rows. */
+export function visibleRows(root: ZipDirNode, open: ReadonlySet<string>, max = ZIP_ROWS_MAX): { rows: ZipNode[]; more: number } {
+  const { rows, more } = zipListing(root, open, '', 'name', false, max);
   return { rows, more };
 }
 
@@ -165,7 +182,7 @@ export function zipDate(ms: number | null): string {
 }
 
 /** How a file inside opens on a press. */
-export type ZipInnerView = 'image' | 'text' | 'pdf' | 'docx' | 'pptx' | 'none';
+export type ZipInnerView = 'image' | 'text' | 'pdf' | 'docx' | 'pptx' | 'audio' | 'video' | 'html' | 'sheet' | 'none';
 
 const IMAGE_EXT: Readonly<Record<string, string>> = {
   png: 'image/png',
@@ -180,7 +197,7 @@ const IMAGE_EXT: Readonly<Record<string, string>> = {
 };
 
 const TEXT_EXT = new Set(
-  'txt md markdown csv tsv json jsonl xml yaml yml toml ini cfg conf log sql py js mjs cjs ts tsx jsx css scss less html htm sh bash zsh ps1 bat cmd c h cpp hpp cs java kt go rs rb php swift lua r pl gradle properties env gitignore editorconfig dockerfile makefile tex rst srt vtt'.split(
+  'txt md markdown mdx out err json jsonl geojson xml yaml yml toml ini cfg conf log sql py js mjs cjs ts tsx jsx css scss less sh bash zsh ps1 bat cmd c h cpp hpp cs java kt go rs rb php swift lua r pl gradle properties env gitignore editorconfig dockerfile makefile tex rst srt vtt'.split(
     ' ',
   ),
 );
@@ -196,7 +213,11 @@ export function extOf(name: string): string {
 export function innerView(e: Pick<ZipEntryInfo, 'path'>): ZipInnerView {
   const name = e.path.slice(e.path.lastIndexOf('/') + 1);
   const ext = extOf(name);
-  if (IMAGE_EXT[ext]) return 'image';
+  if (Object.hasOwn(IMAGE_EXT, ext)) return 'image';
+  if (['htm', 'html'].includes(ext)) return 'html';
+  if (['xlsx', 'xlsm', 'xlsb', 'xls', 'ods', 'csv', 'tsv'].includes(ext)) return 'sheet';
+  if (['mp4', 'm4v', 'mov', 'webm', 'ogv', 'mkv'].includes(ext)) return 'video';
+  if (['mp3', 'm4a', 'aac', 'ogg', 'wav', 'flac', 'opus'].includes(ext)) return 'audio';
   if (ext === 'pdf') return 'pdf';
   if (ext === 'docx' || ext === 'docm' || ext === 'dotx') return 'docx';
   if (ext === 'pptx' || ext === 'ppsx' || ext === 'potx') return 'pptx';

@@ -26,7 +26,7 @@ export type Inline =
   /** leading «отвергнута:» / «опровергло бы:» of a line (bold, quieter than a heading) */
   | { t: 'label'; s: string }
   /** `href` is always http(s); `s` is the visible text */
-  | { t: 'link'; s: string; href: string }
+  | { t: 'link'; s: string; href: string; image?: boolean }
   /** `rich`: `[text](a file, another scheme)` — never a link: the text, the address in `title` */
   | { t: 'path'; s: string; title: string }
   /** task or record number: T-NNN, D-YYYY-MM-DD-TNNN[-n] */
@@ -41,6 +41,7 @@ export interface Line {
 }
 
 export interface ListItem {
+  srcLine?: number;
   /** null = plain item; true/false = checkbox state */
   check: boolean | null;
   /** the item's own line, then its indented continuation lines */
@@ -52,7 +53,7 @@ export interface ListItem {
 export type TableAlign = 'left' | 'center' | 'right' | null;
 
 export type Block =
-  | { t: 'h'; level: 1 | 2 | 3 | 4; inline: Inline[] }
+  | { t: 'h'; level: 1 | 2 | 3 | 4; inline: Inline[]; srcLine?: number }
   | { t: 'p'; lines: Line[] }
   /** `start` (`rich`): the number of the first item when it is not 1 — a list broken by a code block goes on counting */
   | { t: 'list'; ordered: boolean; items: ListItem[]; start?: number }
@@ -206,7 +207,7 @@ function emphasisAt(s: string, i: number): { mark: Inline; end: number } | null 
  * (`src/**` is not bold, backticks are not code), only http(s) URLs become links. `rich` — Claude's text: italics,
  * strike-through, `***bold***`, `![picture](url)` as a link to it, `<br>` as a break (spaces around it dropped).
  */
-export function parseInline(s: string, urlsOnly = false, rich = false): Inline[] {
+export function parseInline(s: string, urlsOnly = false, rich = false, note = false): Inline[] {
   const out: Inline[] = [];
   let text = '';
   const flush = () => {
@@ -252,7 +253,7 @@ export function parseInline(s: string, urlsOnly = false, rich = false): Inline[]
         if (link) {
           flush();
           const text = link.text || link.href;
-          out.push(HTTP_RE.test(link.href) ? { t: 'link', s: text, href: link.href } : { t: 'path', s: text, title: link.href });
+          out.push(HTTP_RE.test(link.href) ? { t: 'link', s: text, href: link.href, ...(note && ch === '!' ? { image: true } : {}) } : { t: 'path', s: text, title: link.href });
           i = link.end;
           continue;
         }
@@ -385,7 +386,7 @@ function alignOf(cell: string): TableAlign {
   return l && r ? 'center' : r ? 'right' : l ? 'left' : null;
 }
 
-const richLine = (s: string): Line => ({ inline: parseInline(s, false, true) });
+
 
 const leading = (s: string) => s.length - s.trimStart().length;
 
@@ -401,7 +402,7 @@ interface OpenItem {
 function closeItem({ item, buf }: OpenItem): ListItem {
   while (buf.length && !buf[buf.length - 1].trim()) buf.pop();
   if (!buf.length) return item;
-  const sub = richBlocks(buf);
+  const sub = richBlocks(buf, item.srcLine === undefined ? undefined : item.srcLine + 1);
   if (sub.length === 1 && sub[0].t === 'p') {
     const more = sub[0].lines;
     return { ...item, lines: item.lines.length === 1 && lineEmpty(item.lines[0]) ? more : [...item.lines, ...more] };
@@ -409,7 +410,16 @@ function closeItem({ item, buf }: OpenItem): ListItem {
   return sub.length ? { ...item, sub } : item;
 }
 
-function richBlocks(lines: string[]): Block[] {
+/** Preserve line positions in a file without putting its contents in the chat cache. */
+export function parseNote(src: string) {
+  const clean = src.replace(/\r\n?/g, '\n').replace(/<!--[\s\S]*?-->/g, m => m.replace(/[^\n]/g, ''));
+  return richBlocks(clean.split('\n'), 0);
+}
+
+function richBlocks(lines: string[], base?: number): Block[] {
+  const source = (i: number) => base === undefined ? {} : { srcLine: base + i };
+  const inline = (s: string) => parseInline(s,false,true,base !== undefined);
+  const noteLine = (s: string) => ({ inline: inline(s) });
   const blocks: Block[] = [];
   let para: Line[] = [];
   let list: { ordered: boolean; start: number; items: OpenItem[] } | null = null;
@@ -472,7 +482,7 @@ function richBlocks(lines: string[]): Block[] {
     if (h) {
       flushPara();
       flushList();
-      blocks.push({ t: 'h', level: Math.min(4, h[1].length) as 1 | 2 | 3 | 4, inline: parseInline(h[2], false, true) });
+      blocks.push({ t: 'h', ...source(i), level: Math.min(4, h[1].length) as 1 | 2 | 3 | 4, inline: inline(h[2]) });
       continue;
     }
     if (line.includes('|') && i + 1 < lines.length && lines[i + 1].includes('|') && DELIM_RE.test(lines[i + 1])) {
@@ -485,9 +495,9 @@ function richBlocks(lines: string[]): Block[] {
         let j = i + 2;
         for (; j < lines.length && lines[j].trim() && lines[j].includes('|'); j++) {
           const cells = splitRow(lines[j]);
-          rows.push(head.map((_, k) => parseInline(cells[k] ?? '', false, true)));
+          rows.push(head.map((_, k) => inline(cells[k] ?? '')));
         }
-        blocks.push({ t: 'table', align: delim.map(alignOf), head: head.map((c) => parseInline(c, false, true)), rows });
+        blocks.push({ t: 'table', align: delim.map(alignOf), head: head.map(inline), rows });
         i = j - 1;
         continue;
       }
@@ -505,7 +515,7 @@ function richBlocks(lines: string[]): Block[] {
       const body: string[] = [];
       let j = i;
       for (let m = QUOTE_RE.exec(lines[j] ?? ''); m && j < lines.length; m = QUOTE_RE.exec(lines[++j] ?? '')) body.push(m[1]);
-      blocks.push({ t: 'quote', blocks: richBlocks(body) });
+      blocks.push({ t: 'quote', blocks: richBlocks(body, base === undefined ? undefined : base + i) });
       i = j - 1;
       continue;
     }
@@ -516,7 +526,7 @@ function richBlocks(lines: string[]): Block[] {
         flushList();
         list = { ordered: false, start: 1, items: [] };
       }
-      list.items.push({ item: { check: b[1] == null ? null : b[1] !== ' ', lines: [richLine(b[2])] }, indent: Math.max(2, Math.min(line.length - b[2].length, 6)), buf: [] });
+      list.items.push({ item: { ...source(i), check: b[1] == null ? null : b[1] !== ' ', lines: [noteLine(b[2])] }, indent: Math.max(2, Math.min(line.length - b[2].length, 6)), buf: [] });
       continue;
     }
     const n = RICH_NUMBER_RE.exec(line);
@@ -526,11 +536,11 @@ function richBlocks(lines: string[]): Block[] {
         flushList();
         list = { ordered: true, start: Number(n[1]), items: [] };
       }
-      list.items.push({ item: { check: null, lines: [richLine(n[2])] }, indent: Math.max(2, Math.min(line.length - n[2].length, 6)), buf: [] });
+      list.items.push({ item: { ...source(i), check: null, lines: [noteLine(n[2])] }, indent: Math.max(2, Math.min(line.length - n[2].length, 6)), buf: [] });
       continue;
     }
     flushList();
-    para.push(richLine(line.trim()));
+    para.push(noteLine(line.trim()));
   }
   flushPara();
   flushList();

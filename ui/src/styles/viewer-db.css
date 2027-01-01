@@ -1,0 +1,154 @@
+.fv-db .fv-db-head,
+.db-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  white-space: nowrap;
+  padding: 4px 0;
+  overflow-x: auto;
+}
+.db-tools > *,
+.fv-db-head > * {
+  flex: none;
+}
+.fv-db .fv-db-tables,
+.db-tools input,
+.db-tools select {
+  width: min(38vw, 16em);
+  padding: 6px 10px;
+  background: var(--bg-field);
+  color: var(--fg-0);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+}
+.db-list,
+.db-panel {
+  position: absolute;
+  z-index: 6;
+  background: var(--bg-float);
+  border: 1px solid var(--line-strong);
+  padding: 12px;
+  border-radius: var(--r-lg);
+  overflow: auto;
+  box-shadow: var(--shadow-float);
+}
+.db-list {
+  top: 44px;
+  left: 0;
+  max-width: 100%;
+  max-height: 50%;
+}
+.db-list button {
+  display: block;
+}
+.db-panel {
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: min(100%, 36rem);
+  overflow-wrap: anywhere;
+}
+.db-panel pre {
+  white-space: pre-wrap;
+  font: var(--fs-13) / 1.55 var(--mono);
+}
+.db-panel .db-tools {
+  position: sticky;
+  top: -12px;
+  background: var(--bg-float);
+  margin-bottom: 8px;
+}
+.db-tools [aria-pressed='true'],
+.db-badge {
+  color: var(--accent);
+  background: var(--bg-3);
+  border-radius: var(--r-md);
+}
+.fv-db .fv-db-grid {
+  font-size: inherit;
+}
+.fv-db .fv-db-grid :is(td, th) {
+  padding: 0;
+  max-width: min(28em, 60vw);
+}
+.fv-db-grid button {
+  display: block;
+  width: 100%;
+  font: inherit;
+  text-align: inherit;
+  color: inherit;
+  padding: 0.45em 0.8em;
+  background: none;
+  border: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fv-db-grid button:enabled {
+  cursor: pointer;
+}
+.fv-db-grid button:enabled:hover {
+  background: var(--bg-3);
+}
+.fv-db-grid.wrap td button {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.fv-db-grid small {
+  display: block;
+  font-size: inherit;
+  color: var(--fg-2);
+  font-weight: 400;
+}
+.fv-db .fv-db-grid .fv-db-n {
+  width: 6em;
+  min-width: 6em;
+  max-width: 6em;
+  z-index: 2;
+}
+.fv-db .fv-db-grid :is(td, th):nth-child(2) {
+  position: sticky;
+  left: 6em;
+  background: var(--bg-chat);
+  z-index: 1;
+  max-width: min(24em, 36vw);
+  border-right: 1px solid var(--line);
+}
+.fv-db .fv-db-grid th:nth-child(2),
+.fv-db .fv-db-grid th.fv-db-n {
+  background: var(--chat-th-bg);
+  z-index: 4;
+}
+.fv-db .fv-db-grid th {
+  z-index: 3;
+}
+.file-view.touch .fv-db :is(button, input, select) {
+  min-height: 40px;
+}
+.file-view.touch .fv-db :is(input, textarea, select) {
+  font-size: 16px;
+}
+.file-view.touch .db-panel {
+  top: 20%;
+  width: 100%;
+}
+.file-view.touch .db-tools {
+  padding-inline: 8px;
+}
+
+.file-view.touch .db-main-tools,
+.file-view.touch .fv-db .fv-db-head {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+.file-view.touch .db-main-tools .btn {
+  padding-inline: 6px;
+}
+.file-view.touch .db-main-tools input {
+  flex: 1 1 8em;
+  min-width: 7em;
+}
+.file-view.touch .db-stop {
+  order: -1;
+}

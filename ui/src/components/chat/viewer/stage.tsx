@@ -32,8 +32,8 @@ export interface Loaded<T> {
   etag: string | null;
 }
 
-async function load(url: string, signal?: AbortSignal, range?: number): Promise<Response> {
-  const res = await fetch(url, { signal, headers: range ? { range: `bytes=0-${range - 1}` } : undefined });
+async function load(url: string, signal?: AbortSignal, range?: number, tail = false): Promise<Response> {
+  const res = await fetch(url, { signal, headers: range ? { range: tail ? `bytes=-${range}` : `bytes=0-${range - 1}` } : undefined });
   if (!res.ok) {
     let why = `ответ ${res.status}`;
     try {
@@ -59,8 +59,12 @@ export class TooBigError extends Error {
  * file anyway is cut at them); `max` — the most the page takes (the size the chat gave may be old): past it TooBigError,
  * before its bytes are read. `total` — the file's whole size, by `Content-Range` (a range) or what came.
  */
-export async function loadBytes(url: string, signal?: AbortSignal, range?: number, max?: number): Promise<Loaded<ArrayBuffer> & { total: number }> {
-  const res = await load(url, signal, range);
+export async function loadBytes(url: string, signal?: AbortSignal, range?: number, max?: number, tail = false): Promise<Loaded<ArrayBuffer> & { total: number }> {
+  const res = await load(url, signal, range, tail);
+  if (tail && res.status !== 206) {
+    void res.body?.cancel().catch(() => undefined);
+    throw new Error('Сервер не поддерживает чтение конца файла');
+  }
   const etag = res.headers.get('etag');
   const whole = Number(/\/(\d+)\s*$/.exec(res.headers.get('content-range') ?? '')?.[1] ?? NaN);
   const length = Number(res.headers.get('content-length') ?? NaN);

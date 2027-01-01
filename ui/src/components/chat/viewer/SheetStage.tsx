@@ -26,15 +26,18 @@ import {
   type ReactNode,
 } from 'react';
 import { CHAT_FILE_SAVE_BYTES, chatFileEditable, chatFileExt } from '@shared/api';
-import { IcCheck, IcClose, IcRetry, IcSpinner } from '../../../icons2';
+import { IcCopy, IcSearch, IcCheck, IcClose, IcRetry, IcSpinner } from '../../../icons2';
 import { useChatEnv } from '../env';
 import { TABLE_VIEW_BYTES, fileSizeWords } from '../fileview';
 import { hasDraft, keepDraft, takeDraft } from './drafts';
 import { encodeCsv, parseCsv, writeCsv } from './sheetcsv';
 import { parseInput } from './sheetfmt';
 import { Axis, plural, scrollToShow, visibleSpan, type Span } from './sheetlayout';
-import { arrayRange, csvBook, scanBookSheet, workbookBook, type Book, type Sheet } from './sheetread';
+import { columnWidth, arrayRange, csvBook, scanBookSheet, workbookBook, type Book, type Sheet } from './sheetread';
 import { MAX_COLS, MAX_ROWS, cellKey, cellName, colName, inRange, keyCell, parseCell, type Range } from './sheetref';
+import type { Cell } from './sheetref';
+import { copyText } from '../../../remote/browser';
+import { areaOf, bounds, cellsOf, clipTable, formulaRanges, mapRows, movedCell, selectionStats, type ColumnView } from './sheetselection';
 import { BookView, baseText, editsProblem, inputProblem, type Shown } from './sheetview';
 import { StageTools, decodeText, loadBytes, type DecodedText, type StageProps } from './stage';
 import { useDocZoom, useViewer } from './useZoom';
@@ -67,6 +70,7 @@ interface Change {
 }
 
 interface Editing {
+  physical: number;
   sheet: number;
   r: number;
   c: number;
@@ -146,7 +150,29 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
   const [reload, setReload] = useState(0);
   const [si, setSi] = useState(0);
   const [edits, setEditsState] = useState<EditMap>(() => new Map());
-  const [sel, setSel] = useState({ r: 0, c: 0 });
+  const [sel, setFocus] = useState({ r: 0, c: 0 });
+  const [anchor, setAnchor] = useState<Cell | null>(null);
+  const [viewRule, setRule] = useState<ColumnView>();
+  const [column, setColumn] = useState<number>();
+  const [widths, setWidths] = useState<Record<string, number>>({});
+  const [finding, setFinding] = useState(false);
+  const [query, setQuery] = useState('');
+  const [needle, setNeedle] = useState('');
+  const [match, setMatch] = useState(0);
+  const [context, setContext] = useState<{ x: number; y: number }>();
+  const [extend, setExtend] = useState(false);
+  const [fill, setFill] = useState<Cell>();
+  const drag = useRef<{ start: Cell; filling: boolean } | null>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const clip = useRef<ReturnType<typeof clipTable> | null>(null);
+  const valuesOnly = useRef(false);
+  const marker = useRef('');
+  const setSel = (p: Cell, keep = false) => {
+    setAnchor((old) => (keep ? (old ?? sel) : null));
+    setFocus(p);
+    setContext(undefined);
+  };
+  const range = useMemo(() => bounds(anchor ?? sel, sel), [anchor, sel]);
   const [editor, setEditorState] = useState<Editing | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [saving, setSaving] = useState(false);
@@ -206,6 +232,7 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
       selBySheet.current.clear();
       setEdits(restored);
       setEditor(null);
+      setRule(undefined);
       setSi(book.first);
       setSel({ r: 0, c: 0 });
       setNotice(note);
@@ -230,8 +257,8 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
       const ed = editorRef.current;
       const sh = ed && l.book.sheets[ed.sheet];
       if (ed && sh) {
-        const base = baseText(l.book, ed.sheet, ed.r, ed.c);
-        e = withEdit(e, sh.name, cellKey(ed.r, ed.c), ed.text === base ? undefined : ed.text);
+        const base = baseText(l.book, ed.sheet, ed.physical, ed.c);
+        e = withEdit(e, sh.name, cellKey(ed.physical, ed.c), ed.text === base ? undefined : ed.text);
       }
       if (countEdits(e) > 0) keepDraft(draftKey, { etag: l.etag, data: toDraft(e) });
     },
@@ -267,20 +294,24 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
   const readOnlyBook: string | null = !book
     ? null
     : readOnly
-      ? 'предпросмотр до отправки — правка доступна после отправки'
+      ? file.path
+        ? 'предпросмотр до отправки — правка доступна после отправки'
+        : 'файл внутри архива'
       : !chatFileEditable(file.name)
-      ? `книгу .${ext} здесь не правят — правь её в Excel`
-      : tooBig
-        ? `файл больше ${fileSizeWords(CHAT_FILE_SAVE_BYTES)} — правь его в Excel`
-        : book.kind === 'book'
-          ? 'части книги не разобрались для правки — правь её в Excel'
-          : null;
+        ? `книгу .${ext} здесь не правят — правь её в Excel`
+        : tooBig
+          ? `файл больше ${fileSizeWords(CHAT_FILE_SAVE_BYTES)} — правь его в Excel`
+          : book.kind === 'book'
+            ? 'части книги не разобрались для правки — правь её в Excel'
+            : null;
   const whyReadOnly = (r: number, c: number): string | null => {
     if (readOnlyBook) return readOnlyBook;
     if (!sheet) return 'лист не открылся';
     if (sheet.chart) return 'на этом листе диаграмма';
     if (sheet.protected) return 'лист защищён — правят его в Excel';
-    if (arrayRange(sheet.get(r, c))) return `ячейка ${cellName(r, c)} — часть формулы массива, правят её в Excel`;
+    if (rowMap && r >= rowMap.length) return 'для добавления строк сбрось фильтр';
+    if (rowMap && sheet.merges.some((m) => inRange(m, physical(r), c) && (m.s.r !== physical(r) || m.s.c !== c))) return 'объединённая ячейка — сбрось фильтр';
+    if (arrayRange(sheet.get(physical(r), c))) return `ячейка ${cellName(r, c)} — часть формулы массива, правят её в Excel`;
     if (savingRef.current) return 'идёт сохранение — подожди секунду';
     return null;
   };
@@ -297,6 +328,78 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
       }
     return { r, c };
   }, [edits, sheet]);
+  const rowCount = Math.max(sheet?.rows ?? 0, editExtent.r, 1);
+  const colCount = Math.max(sheet?.cols ?? 0, editExtent.c, 1);
+  const fixed = Math.min(rowCount, Math.max(1, sheet?.frozen.rows ?? 0));
+  const rowMap = useMemo(
+    () => (view && viewRule ? mapRows(rowCount, fixed, viewRule, (r) => view.show(si, r, viewRule.column).text) : null),
+    [rowCount, fixed, viewRule, view, si],
+  );
+  const physical = useCallback((r: number) => (rowMap ? (rowMap[r] ?? rowCount + r - rowMap.length) : r), [rowMap, rowCount]);
+  const visibleCount = rowMap?.length ?? rowCount;
+  const last = { r: visibleCount - 1, c: colCount - 1 };
+  const values = useMemo(() => {
+    const unique = new Set<string>();
+    if (column !== undefined && view) for (let r = fixed; r < rowCount && unique.size < 100; r++) unique.add(view.show(si, r, column).text);
+    return [...unique];
+  }, [column, view, fixed, rowCount, si]);
+  const visit = useCallback(
+    (fn: (r: number, c: number) => void) => {
+      if (!sheet) return;
+      const changed = edits.get(sheet.name);
+      const reverse = rowMap && new Int32Array(rowCount).fill(-1);
+      if (reverse)
+        rowMap!.forEach((r, i) => {
+          reverse[r] = i;
+        });
+      const one = (r: number, c: number) => {
+        const row = reverse ? reverse[r] : r;
+        if (row >= 0) fn(row, c);
+      };
+      sheet.visit?.((r, c) => {
+        if (!changed?.has(cellKey(r, c))) one(r, c);
+      });
+      changed?.forEach((_, key) => {
+        const p = keyCell(key);
+        one(p.r, p.c);
+      });
+    },
+    [sheet, edits, rowMap, rowCount],
+  );
+  const stats = useMemo(() => {
+    if (!view || areaOf(range) < 2) return null;
+    const read = ({ r, c }: Cell) => view.show(si, physical(r), c);
+    return selectionStats((add) => {
+      if (areaOf(range) < 50000) {
+        for (const p of cellsOf(range)) add(read(p));
+      } else
+        visit((r, c) => {
+          if (inRange(range, r, c)) add(read({ r, c }));
+        });
+    });
+  }, [range, view, physical, si, visit]);
+  useEffect(() => {
+    const id = setTimeout(() => {
+      setMatch(0);
+      setNeedle(finding ? query.trim().toLowerCase() : '');
+    }, 150);
+    return () => clearTimeout(id);
+  }, [query, finding]);
+  const matches = useMemo(() => {
+    const list: Cell[] = [];
+    if (view && needle)
+      visit((r, c) => {
+        if (view.show(si, physical(r), c).text.toLowerCase().includes(needle)) list.push({ r, c });
+      });
+    return list.sort((a, b) => a.r - b.r || a.c - b.c);
+  }, [needle, view, visit, si, physical]);
+  useEffect(() => {
+    if (!editorRef.current && finding && matches.length) {
+      setAnchor(null);
+      setFocus(matches[match % matches.length]);
+    }
+  }, [finding, matches, match]);
+  const references = useMemo(() => formulaRanges(editor?.text ?? ''), [editor?.text]);
   const { zoom: z } = useDocZoom(scrollRef, canvasRef, { disabled: !loaded });
 
   // the size of the used cells, px at 100 %
@@ -311,14 +414,16 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
   // the grid goes past the used cells and fills the window, as Excel's: room to add a row or a column
   const fillCols = sheet ? Math.ceil(Math.max(0, room.w / z - 60 - used.w) / sheet.defaultColPx) : 0;
   const fillRows = sheet ? Math.ceil(Math.max(0, room.h / z - HEAD - used.h) / sheet.defaultRowPx) : 0;
-  const rowsN = sheet ? Math.min(MAX_ROWS, Math.max(50, sheet.rows + fillRows + 1, Math.ceil((Math.max(sheet.rows, editExtent.r, sel.r + 1) + 20) / 32) * 32)) : 0;
+  const rowsN = sheet ? Math.min(MAX_ROWS, Math.max(50, visibleCount + fillRows + 1, Math.ceil((Math.max(visibleCount, sel.r + 1) + 20) / 32) * 32)) : 0;
   const colsN = sheet ? Math.min(MAX_COLS, Math.max(12, sheet.cols + Math.max(3, fillCols + 1), editExtent.c + 1, sel.c + 2)) : 0;
-  const rowsAx = useMemo(() => new Axis(rowsN, (r) => sheet?.rowPx[r] ?? sheet?.defaultRowPx ?? 22), [rowsN, sheet, scanTick]); // eslint-disable-line react-hooks/exhaustive-deps
-  const colsAx = useMemo(() => new Axis(colsN, (c) => sheet?.colPx[c] ?? sheet?.defaultColPx ?? 64), [colsN, sheet, scanTick]); // eslint-disable-line react-hooks/exhaustive-deps
+  const rowsAx = useMemo(() => new Axis(rowsN, (r) => sheet?.rowPx[physical(r)] ?? sheet?.defaultRowPx ?? 22), [rowsN, sheet, scanTick, physical]); // eslint-disable-line react-hooks/exhaustive-deps
+  const colsAx = useMemo(
+    () => new Axis(colsN, (c) => widths[si + ':' + c] ?? sheet?.colPx[c] ?? sheet?.defaultColPx ?? 64),
+    [colsN, sheet, scanTick, widths, si],
+  ); // eslint-disable-line react-hooks/exhaustive-deps
   const side = Math.max(36, String(rowsN).length * 8 + 18);
   const fr = Math.min(sheet?.frozen.rows ?? 0, rowsN);
   const fc = Math.min(sheet?.frozen.cols ?? 0, colsN);
-
 
   const geo = useRef({ rowsAx, colsAx, fr, fc, z, side });
   geo.current = { rowsAx, colsAx, fr, fc, z, side };
@@ -345,7 +450,7 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
   }, [measure, loaded]);
 
   /** the merge a cell is part of */
-  const mergeAt = useCallback((r: number, c: number): Range | undefined => sheet?.merges.find((m) => inRange(m, r, c)), [sheet]);
+  const mergeAt = useCallback((r: number, c: number): Range | undefined => (rowMap ? undefined : sheet?.merges.find((m) => inRange(m, r, c))), [sheet, rowMap]);
 
   /** keeps the chosen cell in view past the heads and the frozen rows */
   const showCell = useCallback(
@@ -376,17 +481,27 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
   /** Writes texts into cells of the shown sheet (an edit equal to the file's text is no edit); one step of undo. */
   const applyTexts = (cells: { r: number; c: number; raw: string }[]): boolean => {
     if (!book || !sheet) return false;
-    let next = editsRef.current;
+    const next = new Map(editsRef.current);
+    const changes = new Map(next.get(sheet.name) ?? []);
     const group: Change[] = [];
-    for (const { r, c, raw } of cells) {
+    for (const { r: screen, c, raw } of cells) {
+      const why = whyReadOnly(screen, c);
+      if (why) {
+        setNotice({ text: why });
+        return false;
+      }
+      const r = physical(screen);
       const key = cellKey(r, c);
-      const before = next.get(sheet.name)?.get(key);
+      const before = changes.get(key);
       const text = book.kind === 'csv' ? raw : raw.replace(/\r\n?/g, '\n');
       const after = text === baseText(book, si, r, c) ? undefined : text;
       if (before === after) continue;
       group.push({ sheet: sheet.name, key, before, after });
-      next = withEdit(next, sheet.name, key, after);
+      if (after === undefined) changes.delete(key);
+      else changes.set(key, after);
     }
+    if (changes.size) next.set(sheet.name, changes);
+    else next.delete(sheet.name);
     if (!group.length) return false;
     undoStack.current.push(group);
     if (undoStack.current.length > 200) undoStack.current.shift();
@@ -401,8 +516,17 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
     if (!book || savingRef.current) return;
     const group = from.current.pop();
     if (!group) return;
-    let next = editsRef.current;
-    for (const ch of back ? [...group].reverse() : group) next = withEdit(next, ch.sheet, ch.key, back ? ch.before : ch.after);
+    const next = new Map(editsRef.current);
+    const name = group[0].sheet;
+    const changes = new Map(next.get(name) ?? []);
+    for (const ch of group) {
+      const value = back ? ch.before : ch.after;
+      if (value === undefined) changes.delete(ch.key);
+      else changes.set(ch.key, value);
+    }
+    if (changes.size) next.set(name, changes);
+    else next.delete(name);
+    setRule(undefined);
     to.current.push(group);
     setEdits(next);
     if (countEdits(next) === 0) keepDraft(draftKey, null);
@@ -422,7 +546,7 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
       setNotice({ text: `Только просмотр: ${why}` });
       return;
     }
-    setEditor({ sheet: si, r, c, text: text ?? view.text(si, r, c), where, mode });
+    setEditor({ sheet: si, r, c, physical: physical(r), text: text ?? view.text(si, physical(r), c), where, mode });
   };
 
   /**
@@ -433,7 +557,7 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
   const commit = (move?: { dr: number; dc: number }, refocus = true): boolean => {
     const ed = editorRef.current;
     if (!ed || !book) return true;
-    const problem = inputProblem(book, ed.sheet, ed.r, ed.c, ed.text);
+    const problem = inputProblem(book, ed.sheet, ed.physical, ed.c, ed.text);
     if (problem) {
       setNotice({ text: problem, error: true, cell: true });
       return false;
@@ -496,15 +620,15 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
   };
 
   /** Ctrl + an arrow: to the edge of the block of filled cells, or to the next filled one, as Excel. */
-  const jump = (dr: number, dc: number) => {
+  const jump = (dr: number, dc: number, keep: boolean) => {
     if (!view || !sheet) return;
-    const filled = (r: number, c: number) => view.show(si, r, c).text !== '';
-    const lastR = Math.max(sheet.rows, editExtent.r, 1) - 1;
+    const filled = (r: number, c: number) => view.show(si, physical(r), c).text !== '';
+    const lastR = visibleCount - 1;
     const lastC = Math.max(sheet.cols, editExtent.c, 1) - 1;
     const inside = (r: number, c: number) => r >= 0 && c >= 0 && r <= Math.max(lastR, sel.r) && c <= Math.max(lastC, sel.c);
     let { r, c } = sel;
     if (!inside(r + dr, c + dc)) {
-      setSel({ r: dr < 0 ? 0 : dr > 0 ? Math.max(lastR, r) : r, c: dc < 0 ? 0 : dc > 0 ? Math.max(lastC, c) : c });
+      setSel({ r: dr < 0 ? 0 : dr > 0 ? Math.max(lastR, r) : r, c: dc < 0 ? 0 : dc > 0 ? Math.max(lastC, c) : c }, keep);
       return;
     }
     if (filled(r, c) && filled(r + dr, c + dc)) {
@@ -520,13 +644,15 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
         c += dc;
       }
     }
-    setSel({ r, c });
+    setSel({ r, c }, keep);
   };
 
   const switchSheet = (i: number) => {
     if (i === si || !book) return;
     if (editorRef.current && !commit(undefined, false)) return;
     selBySheet.current.set(si, sel);
+    setRule(undefined);
+    setColumn(undefined);
     setSi(i);
     setSel(selBySheet.current.get(i) ?? { r: 0, c: 0 });
     const sc = scrollRef.current;
@@ -553,6 +679,7 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
         selBySheet.current.set(si, sel);
         setSi(bad.sheet);
       }
+      setRule(undefined);
       setSel({ r: bad.r, c: bad.c });
       setNotice({ text: bad.text, error: true, cell: true });
       focusSink();
@@ -630,14 +757,33 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
   // Ctrl+S anywhere in the viewer: the file, not the page
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 's' || e.key === 'S' || e.key === 'ы' || e.key === 'Ы' || e.code === 'KeyS')) {
+      if (e.defaultPrevented || e.isComposing) return;
+      if (e.code === 'Escape' && (finding || column !== undefined || context)) {
+        e.preventDefault();
+        setFinding(false);
+        setColumn(undefined);
+        setContext(undefined);
+        focusSink();
+        return;
+      }
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.code === 'KeyF') {
+        e.preventDefault();
+        setFinding(true);
+        requestAnimationFrame(() => {
+          search.current?.focus();
+          search.current?.select();
+        });
+      }
+      if (e.code === 'KeyS') {
         e.preventDefault();
         void saveRef.current();
       }
     };
-    document.addEventListener('keydown', onKey, { capture: true });
-    return () => document.removeEventListener('keydown', onKey, { capture: true });
-  }, []);
+    const dialog = rootRef.current?.closest('dialog');
+    dialog?.addEventListener('keydown', onKey);
+    return () => dialog?.removeEventListener('keydown', onKey);
+  }, [finding, context, column, focusSink, loaded]);
 
   const revert = () => {
     if (!dirty || savingRef.current) return;
@@ -660,20 +806,32 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
     setReload((n) => n + 1);
   };
 
-  // ---- keys of the grid (a hidden field holds the focus on a PC) ------------------------------------------------
+  // Keep grid focus in a regular text field. The viewer must leave Shift+arrows to range selection.
   const onSinkKey = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (!view || !sheet || e.nativeEvent.isComposing) return;
     const mod = e.ctrlKey || e.metaKey;
     const { r, c } = sel;
     const k = e.key;
     const code = e.code;
+    if (mod && code === 'KeyA') {
+      e.preventDefault();
+      selectBand(-1, -1);
+      return;
+    }
+    if (mod && code === 'KeyV') valuesOnly.current = e.shiftKey;
+    if (mod && (code === 'PageUp' || code === 'PageDown')) {
+      e.preventDefault();
+      const next = tabs[tabs.findIndex((t) => t.i === si) + (code === 'PageDown' ? 1 : -1)];
+      if (next) switchSheet(next.i);
+      return;
+    }
     const pageRows = Math.max(1, Math.floor((scrollRef.current?.clientHeight ?? 400) / (sheet.defaultRowPx * z)) - 2);
     const go = (dr: number, dc: number) => {
       e.preventDefault();
-      if (mod && k.startsWith('Arrow')) jump(dr, dc);
-      else setSel(stepFrom(r, c, dr, dc));
+      if (mod && code.startsWith('Arrow')) jump(dr, dc, e.shiftKey);
+      else setSel(stepFrom(r, c, dr, dc), e.shiftKey && code.startsWith('Arrow'));
     };
-    switch (k) {
+    switch (code || k) {
       case 'ArrowUp':
         return go(-1, 0);
       case 'ArrowDown':
@@ -699,18 +857,15 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
       case 'End':
         if (!mod) return;
         e.preventDefault();
-        return setSel({ r: Math.max(0, Math.max(sheet.rows, editExtent.r) - 1), c: Math.max(0, Math.max(sheet.cols, editExtent.c) - 1) });
+        return setSel(last, e.shiftKey);
       case 'F2':
         e.preventDefault();
         return startEdit(r, c, null, 'cell', 'edit');
       case 'Delete':
-        e.preventDefault();
-        if (whyReadOnly(r, c)) startEdit(r, c, null, 'cell', 'edit');
-        else applyTexts([{ r, c, raw: '' }]);
-        return;
       case 'Backspace':
         e.preventDefault();
-        return startEdit(r, c, '', 'cell', 'enter');
+        clearRange();
+        return;
     }
     if (mod && !e.altKey && (code === 'KeyZ' || k === 'z' || k === 'Z' || k === 'я' || k === 'Я')) {
       e.preventDefault();
@@ -729,42 +884,117 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
     }
   };
 
-  const onCopy = (e: ReactClipboardEvent, cut: boolean) => {
-    if (!view) return;
-    e.preventDefault();
-    e.clipboardData.setData('text/plain', view.show(si, sel.r, sel.c).text);
-    if (cut && !whyReadOnly(sel.r, sel.c)) applyTexts([{ r: sel.r, c: sel.c, raw: '' }]);
+  const selectBand = (r: number, c: number) => {
+    if (editorRef.current && !commit(undefined, false)) return;
+    setAnchor({ r: r < 0 ? last.r : r, c: c < 0 ? last.c : c });
+    setFocus({ r: Math.max(0, r), c: Math.max(0, c) });
+    setContext(undefined);
+    focusSink();
   };
-
-  /** A paste: one value into the cell; a block copied from Excel (tabs and lines) — over the cells from the chosen one. */
-  const onPaste = (e: ReactClipboardEvent) => {
-    const text = e.clipboardData.getData('text/plain');
+  const allowed = (n: number) => {
+    if (n <= 20000) return true;
+    setNotice({ text: 'Выдели не больше 20 000 ячеек', error: true });
+    return false;
+  };
+  const clearRange = () => {
+    if (allowed(areaOf(range))) applyTexts(Array.from(cellsOf(range), (p) => ({ ...p, raw: '' })));
+  };
+  const readClip = (r: number, c: number) => {
+    const row = physical(r);
+    const raw = view!.text(si, row, c);
+    return { r: row, c, text: view!.show(si, row, c).text, raw, formula: book?.kind !== 'csv' && raw.startsWith('=') };
+  };
+  const copyBlock = () => {
+    if (!view || !allowed(areaOf(range))) return;
+    const data = clipTable(range, readClip);
+    marker.current = Math.random().toString(36).slice(2);
+    data.html = data.html.replace('<table>', '<table data-qed-copy="' + marker.current + '">');
+    clip.current = data;
+    return data;
+  };
+  const copySelection = async () => {
+    const data = copyBlock();
+    if (!data) return;
+    setContext(undefined);
+    focusSink();
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          'text/plain': new Blob([data.tsv], { type: 'text/plain' }),
+          'text/html': new Blob([data.html], { type: 'text/html' }),
+        }),
+      ]);
+      setNotice({ text: 'Скопировано' });
+    } catch {
+      setNotice({ text: (await copyText(data.tsv)) ? 'Скопировано' : 'Не удалось скопировать' });
+    }
+  };
+  const onCopy = (e: ReactClipboardEvent, cut: boolean) => {
     e.preventDefault();
-    if (!text) return;
-    const why = whyReadOnly(sel.r, sel.c);
-    if (why) {
-      setNotice({ text: `Только просмотр: ${why}` });
-      return;
-    }
-    const body = text.replace(/\r?\n$/, '');
-    const block = /[\t\n\r]/.test(body) ? parseCsv(body, '\t').rows : [[text]];
+    const data = copyBlock();
+    if (!data) return;
+    e.clipboardData.setData('text/plain', data.tsv);
+    // Do not infer a formula from matching plain text copied elsewhere.
+    e.clipboardData.setData('text/html', data.html);
+    e.clipboardData.setData('application/x-qed-sheet', marker.current);
+    if (cut) clearRange();
+  };
+  const paste = (text: string, plain: boolean, own = false) => {
+    const inside = own && clip.current?.tsv.replace(/\r\n/g, '\n') === text.replace(/\r\n/g, '\n') ? clip.current : null;
+    if (!text && !inside) return;
+    const block = inside?.data ?? parseCsv(text, '\t').rows;
     const cells: { r: number; c: number; raw: string }[] = [];
-    block.forEach((row, i) => row.forEach((v, j) => cells.push({ r: sel.r + i, c: sel.c + j, raw: v })));
-    if (cells.length > 20_000) {
-      setNotice({ text: 'Слишком большой кусок для вставки: больше 20 000 ячеек', error: true });
-      return;
+    for (let i = 0; i < block.length; i++) {
+      const row = block[i];
+      if (!allowed(row.length + cells.length)) return;
+      for (let j = 0; j < row.length; j++) {
+        const r = range.s.r + i,
+          c = range.s.c + j,
+          value = row[j];
+        if (physical(r) >= MAX_ROWS || c >= MAX_COLS) {
+          setNotice({ text: 'Блок выходит за границы листа' });
+          return;
+        }
+        let raw = typeof value === 'string' ? value : movedCell(value, physical(r), c, plain);
+        if (plain && raw.startsWith('=') && book?.kind !== 'csv') raw = "'" + raw;
+        cells.push({ r, c, raw });
+      }
     }
-    const taken = cells.filter((x) => x.r < MAX_ROWS && x.c < MAX_COLS && !arrayRange(sheet?.get(x.r, x.c)));
-    applyTexts(taken);
+    if (!applyTexts(cells)) return;
     // a pasted formula Excel would refuse: named now — the save refuses it until it is put right
     if (book)
-      for (const x of taken) {
-        const problem = inputProblem(book, si, x.r, x.c, x.raw);
+      for (const x of cells) {
+        const problem = inputProblem(book, si, physical(x.r), x.c, x.raw);
         if (problem) {
           setNotice({ text: `${problem} — поправь её, иначе не сохранится`, error: true, cell: true });
           break;
         }
       }
+  };
+
+  const onPaste = (e: ReactClipboardEvent) => {
+    e.preventDefault();
+    const markerInClipboard = e.clipboardData.getData('application/x-qed-sheet');
+    const own =
+      !!marker.current && (markerInClipboard === marker.current || e.clipboardData.getData('text/html').includes('data-qed-copy="' + marker.current + '"'));
+    paste(e.clipboardData.getData('text/plain'), valuesOnly.current, own);
+    valuesOnly.current = false;
+  };
+
+  const fillTo = (end: Cell) => {
+    const target = bounds({ r: Math.min(end.r, range.s.r), c: Math.min(end.c, range.s.c) }, { r: Math.max(end.r, range.e.r), c: Math.max(end.c, range.e.c) });
+    const repeat = (at: number, a: number, b: number) => a + ((((at - a) % (b - a + 1)) + (b - a + 1)) % (b - a + 1));
+    if (!allowed(areaOf(target))) return;
+    const cells = [];
+    for (const { r, c } of cellsOf(target)) {
+      if (inRange(range, r, c)) continue;
+      const source = readClip(repeat(r, range.s.r, range.e.r), repeat(c, range.s.c, range.e.c));
+      cells.push({ r, c, raw: movedCell(source, physical(r), c) });
+    }
+    if (applyTexts(cells)) {
+      setAnchor(target.s);
+      setFocus(target.e);
+    }
   };
 
   // ---- pointer ------------------------------------------------------------------------------------------------
@@ -809,21 +1039,55 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
     setSel(m ? { r: m.s.r, c: m.s.c } : { r, c });
   };
 
+  const header = (target: EventTarget) => {
+    const h = (target as Element).closest<HTMLElement>('.ss-h');
+    if (!h) return false;
+    selectBand(Number(h.dataset.r ?? -1), Number(h.dataset.c ?? -1));
+    return true;
+  };
   const onPointerDown = (e: ReactPointerEvent) => {
-    if (e.pointerType === 'touch' || e.button !== 0) return;
-    if ((e.target as Element).closest('.ss-editor')) return;
-    const at = pointCell(e);
-    if (!at) return;
+    if (touch || e.pointerType === 'touch' || e.button !== 0) return;
+    if ((e.target as Element).closest('.ss-editor,button,.ss-resize')) return;
     e.preventDefault();
-    choose(at.r, at.c);
-    if (!editorRef.current) focusSink();
+    if (header(e.target)) return;
+    const filling = !!(e.target as Element).closest('.ss-handle');
+    const at = filling ? sel : pointCell(e);
+    if (!at) return;
+    if (!filling) {
+      if (e.shiftKey) setSel(at, true);
+      else choose(at.r, at.c);
+    }
+    if (editorRef.current) return;
+    drag.current = { start: e.shiftKey ? (anchor ?? sel) : at, filling };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    focusSink();
+  };
+  const onPointerMove = (e: ReactPointerEvent) => {
+    const d = drag.current;
+    if (!d || e.pointerType === 'touch') return;
+    const at = cellAt(e.clientX, e.clientY);
+    if (!at) return;
+    if (d.filling) setFill(at);
+    else if (at.r !== sel.r || at.c !== sel.c) {
+      setAnchor(d.start);
+      setFocus(at);
+    }
+  };
+  const finishDrag = (cancel = false) => {
+    if (!cancel && drag.current?.filling && fill) fillTo(fill);
+    drag.current = null;
+    setFill(undefined);
   };
 
   const onClick = (e: ReactMouseEvent) => {
-    if (!touch) return;
-    if ((e.target as Element).closest('.ss-editor')) return;
+    if (!touch || (e.target as Element).closest('.ss-editor,button,.ss-resize') || header(e.target)) return;
     const at = pointCell(e);
     if (!at) return;
+    if (extend) {
+      setSel(at, true);
+      setExtend(false);
+      return;
+    }
     const now = Date.now();
     const prev = lastTap.current;
     // a tap on the cell being edited in the bar: the tap's mousedown took the focus (and the keyboard) — give it back
@@ -865,12 +1129,16 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
     if (!view || !sheet) return empty;
     const frozenR: Span = { from: 0, to: fr };
     const frozenC: Span = { from: 0, to: fc };
-    const merges = sheet.merges.filter((m) => [frozenR, bodyR].some((g) => m.s.r < g.to && m.e.r >= g.from) && [frozenC, bodyC].some((g) => m.s.c < g.to && m.e.c >= g.from));
+    const merges = rowMap
+      ? []
+      : sheet.merges.filter(
+          (m) => [frozenR, bodyR].some((g) => m.s.r < g.to && m.e.r >= g.from) && [frozenC, bodyC].some((g) => m.s.c < g.to && m.e.c >= g.from),
+        );
     const shown = new Map<number, Shown>();
     const showOf = (r: number, c: number): Shown => {
       const k = cellKey(r, c);
       let s = shown.get(k);
-      if (!s) shown.set(k, (s = view.show(si, r, c)));
+      if (!s) shown.set(k, (s = view.show(si, physical(r), c)));
       return s;
     };
     const mergeOf = (r: number, c: number) => merges.find((g) => inRange(g, r, c));
@@ -883,8 +1151,10 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
       const top = yOf(rows.from, frozenRow);
       const height = yOf(rows.to, frozenRow) - top;
       // the grid: a line under each row and right of each column (cells are drawn only where something is)
-      for (let r = rows.from; r < rows.to; r++) if (rowsAx.size(r) > 0) out.push(<div key={`gr${r}`} className="ss-gl" style={{ left, top: yOf(r + 1, frozenRow) - 1, width, height: 1 }} />);
-      for (let c = cols.from; c < cols.to; c++) if (colsAx.size(c) > 0) out.push(<div key={`gc${c}`} className="ss-gl" style={{ left: xOf(c + 1) - 1, top, width: 1, height }} />);
+      for (let r = rows.from; r < rows.to; r++)
+        if (rowsAx.size(r) > 0) out.push(<div key={`gr${r}`} className="ss-gl" style={{ left, top: yOf(r + 1, frozenRow) - 1, width, height: 1 }} />);
+      for (let c = cols.from; c < cols.to; c++)
+        if (colsAx.size(c) > 0) out.push(<div key={`gc${c}`} className="ss-gl" style={{ left: xOf(c + 1) - 1, top, width: 1, height }} />);
 
       const cell = (r: number, c: number, w: number, h: number, s: Shown, key: string, extra: string, own?: number): ReactNode => {
         const st: CSSProperties = { left: xOf(c), top: yOf(r, frozenRow), width: w * z, height: h * z };
@@ -894,7 +1164,7 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
         if (own !== undefined) (st as Record<string, string | number>)['--own'] = `${own * z}px`;
         const cls = `ss-c a-${s.align}${l?.v === 'top' ? ' v-top' : l?.v === 'center' ? ' v-mid' : ''}${l?.b ? ' b' : ''}${l?.i ? ' i' : ''}${l?.u ? ' u' : ''}${l?.strike ? ' x' : ''}${l?.wrap ? ' wrap' : ''}${s.error ? ' err' : ''}${s.edited ? ' ed' : ''}${extra}`;
         return (
-          <div key={key} className={cls} style={st} data-r={r} data-c={c}>
+          <div key={key} className={cls + (needle && s.text.toLowerCase().includes(needle) ? ' ss-found' : '')} style={st} data-r={r} data-c={c}>
             {s.text.length > DRAW_CHARS ? s.text.slice(0, DRAW_CHARS) : s.text}
           </div>
         );
@@ -918,6 +1188,8 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
             continue;
           }
           const s = showOf(r, c);
+          if (references.some((ref) => inRange(ref, physical(r), c)))
+            out.push(<div className="ss-ref" key={'ref' + cellKey(r, c)} style={{ left: xOf(c), top: yOf(r, frozenRow), width: w * z, height: h * z }} />);
           if (!s.text && !s.fill && !s.edited) continue;
           let wide = w;
           // a text runs over the empty cells to its right, as in Excel (a number does not)
@@ -942,7 +1214,7 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
       body: region(bodyR, bodyC, false, false),
     };
     // xOf, yOf, bodyR, bodyC read only what is listed
-  }, [view, sheet, si, win, rowsN, colsN, rowsAx, colsAx, fr, fc, frH, z, side, card]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [view, sheet, si, win, rowsN, colsN, rowsAx, colsAx, fr, fc, frH, z, side, card, needle, references, rowMap, physical]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- the screen --------------------------------------------------------------------------------------------
   if (!loaded || !book || !sheet || !view) {
@@ -959,17 +1231,66 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
   const selM = mergeAt(sel.r, sel.c);
   const r0 = selM ? selM.s.r : sel.r;
   const c0 = selM ? selM.s.c : sel.c;
-  const selRows = selM ? [selM.s.r, selM.e.r] : [sel.r, sel.r];
-  const selCols = selM ? [selM.s.c, selM.e.c] : [sel.c, sel.c];
-
+  const selection = !anchor && selM ? selM : range;
+  const selRows = [selection.s.r, Math.max(selection.e.r, fill?.r ?? 0)];
+  const selCols = [selection.s.c, Math.max(selection.e.c, fill?.c ?? 0)];
+  const resize = (c: number, width: number) => setWidths((prev) => ({ ...prev, [si + ':' + c]: Math.max(42, Math.min(800, width)) }));
+  const fit = (c: number) => {
+    let width = 64;
+    for (let r = 0; r < visibleCount && width < 420; r++) width = Math.max(width, columnWidth(view.show(si, physical(r), c).text));
+    resize(c, width);
+  };
+  const filter: ColumnView = viewRule && viewRule.column === column ? viewRule : { column: column ?? 0, contains: '', excluded: new Set() };
+  const updateView = (rule?: ColumnView) => {
+    setRule(rule);
+    setSel({ r: 0, c: rule?.column ?? sel.c });
+  };
+  const moveMatch = (dir: number) => {
+    if (matches.length) setMatch((match + matches.length + dir) % matches.length);
+  };
   const colHeads = (from: number, to: number): ReactNode[] => {
     const out: ReactNode[] = [];
     for (let c = from; c < to; c++) {
       const w = colsAx.size(c);
       if (w === 0) continue;
       out.push(
-        <div key={`h${c}`} className={`ss-h ss-hc${c >= selCols[0] && c <= selCols[1] ? ' on' : ''}`} style={{ left: xOf(c), width: w * z, height: HEAD * z }} data-r={-1} data-c={c}>
+        <div
+          key={`h${c}`}
+          className={`ss-h ss-hc${c >= selCols[0] && c <= selCols[1] ? ' on' : ''}`}
+          style={{ left: xOf(c), width: w * z, height: HEAD * z }}
+          data-r={-1}
+          data-c={c}
+        >
           {colName(c)}
+          <button
+            className="ss-sort"
+            aria-label={'Сортировка и фильтр ' + colName(c)}
+            onClick={() => {
+              if (editorRef.current && !commit(undefined, false)) return;
+              setColumn(column === c ? undefined : c);
+            }}
+          >
+            {viewRule?.column === c && viewRule.order === 1 ? '▲' : '▾'}
+          </button>
+          {!touch && (
+            <span
+              className="ss-resize"
+              title="Потяни для изменения ширины или нажми дважды для подбора"
+              onPointerDown={(e) => {
+                if (e.pointerType === 'touch') return;
+                e.preventDefault();
+                e.stopPropagation();
+                const x = e.clientX;
+                const el = e.currentTarget;
+                el.setPointerCapture(e.pointerId);
+                el.onpointermove = (move) => resize(c, w + (move.clientX - x) / z);
+                el.onlostpointercapture = () => {
+                  el.onpointermove = null;
+                };
+              }}
+              onDoubleClick={() => fit(c)}
+            />
+          )}
         </div>,
       );
     }
@@ -981,8 +1302,14 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
       const h = rowsAx.size(r);
       if (h === 0) continue;
       out.push(
-        <div key={`h${r}`} className={`ss-h ss-hr${r >= selRows[0] && r <= selRows[1] ? ' on' : ''}`} style={{ top: yOf(r, frozenRow), width: side * z, height: h * z }} data-r={r} data-c={-1}>
-          {r + 1}
+        <div
+          key={`h${r}`}
+          className={`ss-h ss-hr${r >= selRows[0] && r <= selRows[1] ? ' on' : ''}`}
+          style={{ top: yOf(r, frozenRow), width: side * z, height: h * z }}
+          data-r={r}
+          data-c={-1}
+        >
+          {physical(r) + 1}
         </div>,
       );
     }
@@ -990,7 +1317,7 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
   };
 
   const onEditorKey = (e: ReactKeyboardEvent<HTMLTextAreaElement>, ed: Editing) => {
-    const k = e.key;
+    const k = e.code || e.key;
     if (e.nativeEvent.isComposing) return;
     if (k === 'Escape') {
       e.preventDefault();
@@ -1026,17 +1353,35 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
 
   /** The chosen cell's frame and the editor, in the band of the grid the cell is in. */
   const overlay = (frozenRow: boolean, frozenCol: boolean): ReactNode => {
-    if (r0 < fr !== frozenRow || c0 < fc !== frozenCol) return null;
-    const w = colsAx.start(selCols[1] + 1) - colsAx.start(c0);
-    const h = rowsAx.start(selRows[1] + 1) - rowsAx.start(r0);
-    const ed = editor && editor.where === 'cell' && editor.sheet === si && editor.r === r0 && editor.c === c0 ? editor : null;
+    // Clip the frame to each sticky band so scrolling never moves a frozen selection.
+    const firstR = Math.max(Math.min(selRows[0], fill?.r ?? Infinity), frozenRow ? 0 : fr);
+    const firstC = Math.max(Math.min(selCols[0], fill?.c ?? Infinity), frozenCol ? 0 : fc);
+    const lastR = Math.min(selRows[1], frozenRow ? fr - 1 : rowsN - 1);
+    const lastC = Math.min(selCols[1], frozenCol ? fc - 1 : colsN - 1);
+    if (lastR < firstR || lastC < firstC) return null;
+    const frame = {
+      left: xOf(firstC) - 1,
+      top: yOf(firstR, frozenRow) - 1,
+      width: (colsAx.start(lastC + 1) - colsAx.start(firstC)) * z + 1,
+      height: (rowsAx.start(lastR + 1) - rowsAx.start(firstR)) * z + 1,
+    };
+    const w = colsAx.size(c0);
+    const h = rowsAx.size(r0);
+    const ed =
+      r0 < fr === frozenRow && c0 < fc === frozenCol && editor && editor.where === 'cell' && editor.sheet === si && editor.r === r0 && editor.c === c0
+        ? editor
+        : null;
     const lines = ed ? ed.text.split('\n') : [];
     const longest = lines.reduce((m, l) => Math.max(m, l.length), 0);
     const left = xOf(c0) - 1;
     const top = yOf(r0, frozenRow) - 1;
     return (
       <>
-        <div className="ss-sel" style={{ left, top, width: w * z + 1, height: h * z + 1 }} />
+        <div className={'ss-sel' + (anchor || fill ? ' multiple' : '')} style={frame}>
+          {!touch && !editor && !readOnlyBook && !sheet.protected && lastR === selRows[1] && lastC === selCols[1] && (
+            <span className="ss-handle" title="Потяни для заполнения" />
+          )}
+        </div>
         {ed && (
           <textarea
             ref={cellEditorRef}
@@ -1059,15 +1404,28 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
   const tabs = book.sheets.map((s, i) => ({ s, i })).filter(({ s, i }) => !s.hidden || i === si);
   const barEditing = editor && editor.where === 'bar' && editor.sheet === si ? editor : null;
   const editable = !readOnlyBook;
-  const selAddr = cellName(r0, c0);
-  const standing = readOnlyBook ? `Только просмотр: ${readOnlyBook}` : sheet.protected ? 'Только просмотр: лист защищён — правят его в Excel' : sheet.chart ? 'На этом листе диаграмма — её показывает Excel' : null;
+  const selAddr = cellName(physical(r0), c0);
+  const standing = readOnlyBook
+    ? `Только просмотр: ${readOnlyBook}`
+    : sheet.protected
+      ? 'Только просмотр: лист защищён — правят его в Excel'
+      : sheet.chart
+        ? 'На этом листе диаграмма — её показывает Excel'
+        : null;
   const bar = notice ?? (standing ? { text: standing } : null);
 
   return (
     <div className={`fv-fill ss${touch ? ' touch' : ''}`} ref={rootRef}>
       <StageTools>
         {editable && dirty > 0 && (
-          <button type="button" className="btn ghost fv-save" onClick={revert} disabled={saving} title="Отменить все несохранённые правки — вернуть файл как был" aria-label="Отменить правки">
+          <button
+            type="button"
+            className="btn ghost fv-save"
+            onClick={revert}
+            disabled={saving}
+            title="Отменить все несохранённые правки — вернуть файл как был"
+            aria-label="Отменить правки"
+          >
             {/* not ×: on a phone it stands beside the × of the window */}
             <IcRetry size={16} />
             <span className="fv-save-word">Отменить правки</span>
@@ -1100,13 +1458,19 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
             autoCapitalize="characters"
             onFocus={(e) => e.currentTarget.select()}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.code === 'Enter') {
                 e.preventDefault();
                 const p = parseCell(e.currentTarget.value.trim().toUpperCase());
-                if (p) choose(p.r, p.c);
-                else e.currentTarget.value = selAddr;
+                if (p) {
+                  const row = rowMap ? rowMap.indexOf(p.r) : p.r;
+                  if (row >= 0) choose(row, p.c);
+                  else {
+                    setRule(undefined);
+                    setSel(p);
+                  }
+                } else e.currentTarget.value = selAddr;
                 focusSink();
-              } else if (e.key === 'Escape') {
+              } else if (e.code === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
                 escAt.current = Date.now();
@@ -1122,7 +1486,7 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
             aria-label="Содержимое ячейки"
             spellCheck={false}
             readOnly={!barEditing}
-            value={barEditing ? barEditing.text : view.text(si, r0, c0)}
+            value={barEditing ? barEditing.text : view.text(si, physical(r0), c0)}
             onChange={(e) => barEditing && setEditor({ ...barEditing, text: e.target.value })}
             onFocus={() => {
               if (!editorRef.current && editable) startEdit(r0, c0, null, 'bar', 'edit');
@@ -1133,18 +1497,198 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
               if (!touch && barEditing && editorRef.current === barEditing) commit(undefined, false);
             }}
           />
+          {!barEditing && (
+            <>
+              <button
+                className="btn ghost icon"
+                title="Поиск"
+                aria-label="Поиск"
+                onClick={() => {
+                  setFinding(!finding);
+                  if (!finding) requestAnimationFrame(() => search.current?.focus());
+                  else focusSink();
+                }}
+              >
+                <IcSearch size={16} />
+              </button>
+              {touch && (
+                <>
+                  <button
+                    className="btn ghost icon"
+                    title="Выбрать конец диапазона"
+                    aria-label="Выбрать конец диапазона"
+                    aria-pressed={extend}
+                    onClick={() => setExtend(!extend)}
+                  >
+                    ↔
+                  </button>
+                  <button className="btn ghost icon" title="Копировать" aria-label="Копировать" onClick={copySelection}>
+                    <IcCopy size={16} />
+                  </button>
+                </>
+              )}
+            </>
+          )}
           {barEditing && (
             <>
-              <button type="button" className="btn icon ghost ss-bar-btn" onMouseDown={(e) => e.preventDefault()} onClick={cancelEdit} title="Отменить правку ячейки (Esc)" aria-label="Отменить правку ячейки">
+              <button
+                type="button"
+                className="btn icon ghost ss-bar-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={cancelEdit}
+                title="Отменить правку ячейки (Esc)"
+                aria-label="Отменить правку ячейки"
+              >
                 <IcClose size={16} />
               </button>
-              <button type="button" className="btn icon ghost ss-bar-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => commit()} title="Принять (Enter)" aria-label="Принять правку ячейки">
+              <button
+                type="button"
+                className="btn icon ghost ss-bar-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => commit()}
+                title="Принять (Enter)"
+                aria-label="Принять правку ячейки"
+              >
                 <IcCheck size={16} />
               </button>
             </>
           )}
         </div>
 
+        {finding && (
+          <div className="ss-find">
+            <input
+              ref={search}
+              value={query}
+              aria-label="Поиск по листу"
+              placeholder="Поиск по листу"
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.code === 'Enter') {
+                  e.preventDefault();
+                  moveMatch(e.shiftKey ? -1 : 1);
+                }
+              }}
+            />
+            <span>
+              {matches.length ? (match % matches.length) + 1 : 0} из {matches.length}
+            </span>
+            <button className="btn ghost" onClick={() => moveMatch(-1)} aria-label="Предыдущее совпадение">
+              ↑
+            </button>
+            <button className="btn ghost" onClick={() => moveMatch(1)} aria-label="Следующее совпадение">
+              ↓
+            </button>
+            <button
+              className="btn ghost"
+              onClick={() => {
+                setFinding(false);
+                focusSink();
+              }}
+              aria-label="Закрыть поиск"
+            >
+              ×
+            </button>
+          </div>
+        )}
+        {viewRule && (
+          <div className="ss-find">
+            Фильтр: {visibleCount - fixed} из {rowCount - fixed} · {colName(viewRule.column)}
+            <button
+              className="btn ghost"
+              onClick={() => {
+                updateView();
+                setColumn(undefined);
+                focusSink();
+              }}
+            >
+              Сбросить
+            </button>
+          </div>
+        )}
+        {column !== undefined && (
+          <div className="ss-panel">
+            <div className="ss-find">
+              {colName(column)}
+              <button className="btn ghost" onClick={() => updateView({ ...filter, order: 1 })}>
+                А → Я
+              </button>
+              <button className="btn ghost" onClick={() => updateView({ ...filter, order: -1 })}>
+                Я → А
+              </button>
+              <button
+                className="btn ghost"
+                onClick={() => {
+                  setColumn(undefined);
+                  focusSink();
+                }}
+              >
+                Закрыть
+              </button>
+            </div>
+            <input value={filter.contains} placeholder="Содержит" aria-label="Содержит" onChange={(e) => updateView({ ...filter, contains: e.target.value })} />
+            {values.map((value) => (
+              <label key={value}>
+                <input
+                  type="checkbox"
+                  checked={!filter.excluded.has(value)}
+                  onChange={() => {
+                    const excluded = new Set(filter.excluded);
+                    if (excluded.has(value)) excluded.delete(value);
+                    else excluded.add(value);
+                    updateView({ ...filter, excluded });
+                  }}
+                />
+                {value || 'Пустые'}
+              </label>
+            ))}
+            {values.length === 100 && <div className="fv-note">Первые 100 значений</div>}
+          </div>
+        )}
+        {context && (
+          <div className="ss-panel ss-menu" style={{ left: context.x, top: context.y }}>
+            <button className="btn ghost" onClick={copySelection}>
+              Копировать
+            </button>
+            {editable && (
+              <>
+                <button
+                  className="btn ghost"
+                  onClick={async () => {
+                    setContext(undefined);
+                    try {
+                      if (!navigator.clipboard.read) paste(await navigator.clipboard.readText(), false);
+                      else {
+                        const [item] = await navigator.clipboard.read();
+                        const html = item.types.includes('text/html') ? await (await item.getType('text/html')).text() : '';
+                        paste(
+                          await (await item.getType('text/plain')).text(),
+                          false,
+                          !!marker.current && html.includes('data-qed-copy="' + marker.current + '"'),
+                        );
+                      }
+                    } catch {
+                      setNotice({ text: 'Для вставки нажми Ctrl+V' });
+                    }
+                    focusSink();
+                  }}
+                >
+                  Вставить
+                </button>
+                <button
+                  className="btn ghost"
+                  onClick={() => {
+                    clearRange();
+                    setContext(undefined);
+                    focusSink();
+                  }}
+                >
+                  Очистить
+                </button>
+              </>
+            )}
+          </div>
+        )}
         {bar && (
           <div className={`fv-bar fv-note ss-note${bar.error ? ' err' : ''}`} role={bar.error ? 'alert' : 'status'}>
             <span className="ss-note-text">{bar.text}</span>
@@ -1168,6 +1712,20 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
             ref={canvasRef}
             style={{ width: (side + colsAx.total) * z, height: (HEAD + rowsAx.total) * z, ['--z' as string]: z } as CSSProperties}
             onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={() => finishDrag()}
+            onPointerCancel={() => finishDrag(true)}
+            onContextMenu={(e) => {
+              if (touch || (e.target as Element).closest('.ss-editor')) return;
+              e.preventDefault();
+              const p = pointCell(e);
+              if (p && !inRange(range, p.r, p.c)) choose(p.r, p.c);
+              const rect = rootRef.current!.getBoundingClientRect();
+              setContext({
+                x: Math.max(0, Math.min(rect.width - 160, e.clientX - rect.left)),
+                y: Math.max(0, Math.min(rect.height - 155, e.clientY - rect.top)),
+              });
+            }}
             onClick={onClick}
             onDoubleClick={onDoubleClick}
           >
@@ -1195,11 +1753,34 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
           </div>
         </div>
 
+        {stats && (
+          <div className="ss-totals" role="status">
+            {[
+              ['Сумма', stats.sum],
+              ['Среднее', stats.mean],
+              ['Кол-во', stats.count],
+              ['Мин', stats.min],
+              ['Макс', stats.max],
+            ].map(([name, value]) => (
+              <span key={String(name)}>
+                {name} <b>{value?.toLocaleString('ru-RU') ?? '—'}</b>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="ss-foot">
           {tabs.length > 1 && (
             <div className="ss-tabs" role="tablist" aria-label="Листы книги">
               {tabs.map(({ s, i }) => (
-                <button key={`${i}:${s.name}`} type="button" role="tab" aria-selected={i === si} className={`ss-tab${i === si ? ' on' : ''}`} onClick={() => switchSheet(i)} title={s.name}>
+                <button
+                  key={`${i}:${s.name}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={i === si}
+                  className={`ss-tab${i === si ? ' on' : ''}`}
+                  onClick={() => switchSheet(i)}
+                  title={s.name}
+                >
                   {s.name}
                 </button>
               ))}
@@ -1212,7 +1793,7 @@ export default function SheetStage({ file, url, itemId, readOnly = false, onFail
       {!touch && (
         <textarea
           ref={sinkRef}
-          className="ss-sink"
+          className="ss-grid-input"
           aria-label={`Таблица, ячейка ${selAddr}`}
           value=""
           onChange={() => {}}

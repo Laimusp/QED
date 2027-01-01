@@ -3912,7 +3912,27 @@ export interface ChatFileDbTable {
 
 export type ChatDbCell = string | number | null;
 
+export interface ChatDbOptions {
+  mode?: 'table' | 'query' | 'cell';
+  table?: string;
+  offset?: number;
+  limit?: number;
+  sql?: string;
+  sort?: number;
+  desc?: boolean;
+  search?: string;
+  /** Fetch unabridged text for export, or just one row for the inspector. */
+  full?: boolean;
+  row?: number;
+  column?: number;
+  meta?: boolean;
+}
+
 export interface ChatFileDbResponse {
+  types?: string[];
+  schema?: { create: string; columns: string[]; keys: string[]; indexes: string[] };
+  /** Zero-based positions in this page, before any client-side filtering. */
+  clipped?: [number, number][];
   tables: ChatFileDbTable[];
   /** the table whose rows these are; null — a query's rows, or the base has no tables */
   table: string | null;
@@ -3924,9 +3944,8 @@ export interface ChatFileDbResponse {
   total: number | null;
 }
 
-export interface ChatFileDbQueryRequest {
+export interface ChatFileDbQueryRequest extends ChatDbOptions {
   path: string;
-  sql: string;
   /** Optional chat item id binding the database file to a specific message/call/agent result (T-350). */
   item?: string;
 }

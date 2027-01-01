@@ -963,9 +963,22 @@ async function handle(app: App, opts: HttpOptions, req: http.IncomingMessage, re
   }
   if (m && method === 'POST') {
     const body = asObject(await readJson(req));
-    if (typeof body.sql !== 'string') throw new HttpError(400, { error: 'запрос: sql — строка' });
+    if (body.mode !== 'table' && body.mode !== 'cell' && typeof body.sql !== 'string') throw new HttpError(400, { error: 'запрос: sql — строка' });
+    const integer = (key: string) => {
+      const n = body[key];
+      if (n === undefined) return undefined;
+      if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) throw new HttpError(400, { error: 'Неверный номер строки или столбца' });
+      return n;
+    };
     const item = typeof body.item === 'string' && body.item ? body.item : undefined;
-    sendJson(res, 200, (await app.chatFileDb(m.id, typeof body.path === 'string' ? body.path : '', { sql: body.sql }, closedSignal(res), item)) satisfies ChatFileDbResponse);
+    sendJson(res, 200, (await app.chatFileDb(m.id, typeof body.path === 'string' ? body.path : '', {
+      mode: body.mode === 'cell' ? 'cell' : undefined,
+      sql: typeof body.sql === 'string' ? body.sql : undefined,
+      table: typeof body.table === 'string' ? body.table : undefined,
+      sort: integer('sort'), desc: body.desc === true, meta: body.meta === true,
+      offset: integer('offset'), limit: integer('limit'), row: integer('row'), column: integer('column'),
+      full: body.full === true, search: typeof body.search === 'string' ? body.search : undefined,
+    }, closedSignal(res), item)) satisfies ChatFileDbResponse);
     return;
   }
   m = matchPath(p, `${ROUTES.sessions}/:id/file/open`);

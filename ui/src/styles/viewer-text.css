@@ -1,0 +1,137 @@
+.text-tools {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  padding: 4px 8px;
+  align-items: center;
+  white-space: nowrap;
+  overflow-x: auto;
+}
+.text-tools > * {
+  flex: none;
+}
+.text-tools input {
+  background: var(--bg-field);
+  color: var(--fg-0);
+  border: 1px solid var(--line-strong);
+  padding: 6px;
+  border-radius: var(--r-md);
+  width: min(38vw, 16em);
+}
+.text-tools [aria-pressed='true'],
+.text-row.chosen {
+  background: var(--bg-3);
+  color: var(--accent);
+}
+.fv-text-stage .fv-code {
+  display: block;
+  padding: 12px 0;
+}
+.text-row {
+  display: flex;
+  align-items: flex-start;
+  min-height: 1.55em;
+}
+.text-row .fv-gutter {
+  font: inherit;
+  width: 7ch;
+  padding: 0 6px;
+}
+.text-row .fv-src {
+  padding: 0 12px;
+}
+.text-row mark {
+  background: var(--bg-3);
+  color: var(--accent);
+}
+.text-row mark.active {
+  background: var(--accent);
+  color: var(--bg-chat);
+}
+.json-path {
+  color: var(--fg-2);
+  padding-inline: 5px;
+  font: inherit;
+}
+.text-outline {
+  position: absolute;
+  z-index: 4;
+  background: var(--bg-float);
+  border: 1px solid var(--line-strong);
+  padding: 8px;
+  top: 42px;
+  right: 0;
+  max-height: 72%;
+  overflow: auto;
+  max-width: 100%;
+}
+.text-outline > div {
+  display: flex;
+  justify-content: space-between;
+}
+.note-picture img,
+.fv-md .btn {
+  max-width: 100%;
+}
+.note-picture img {
+  max-height: 60vh;
+  cursor: zoom-in;
+}
+.note-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  background: var(--bg-chat);
+}
+.note-overlay > button {
+  position: absolute;
+  right: 8px;
+  top: 8px;
+}
+.note-progress {
+  height: 2px;
+  width: 100%;
+  accent-color: var(--accent);
+}
+.file-view.touch .fv-md .cmd-copy {
+  min-height: 40px;
+  min-width: 40px;
+}
+.file-view.touch .fv-md .cmd-table :is(td, th) {
+  padding: 6px;
+  font-size: var(--fs-13);
+}
+.file-view.touch .fv-text-stage :is(.text-tools, .text-outline) button {
+  min-width: 40px;
+  min-height: 40px;
+}
+.file-view.touch .text-tools input {
+  font-size: 16px;
+}
+.fv-md input[type='checkbox'] {
+  accent-color: var(--accent);
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+
+.file-view.touch .text-main-tools {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+.file-view.touch .text-tools button {
+  padding-inline: 8px;
+}
+.file-view.touch .text-tools input {
+  flex: 1 1 7em;
+  min-width: 5em;
+}
+.file-view.touch .fv-md .btn {
+  height: auto;
+  min-height: 40px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.file-view.touch .text-main-tools [role='status'] {
+  color: var(--fg-1);
+}

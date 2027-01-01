@@ -18,6 +18,26 @@ describe('readDb (T-309): a SQLite base of the chat read in a process of its own
     expect(r).toEqual({ ok: true, data: { tables: [{ name: 't', kind: 'table', rows: 2 }], table: 't', columns: ['n', 's'], rows: [['9007199254740993', 'x'], [2, null]], offset: 0, total: 2 } });
   });
 
+  it('reads the sorted, filtered row and full values in the same order, including query results', async () => {
+    const pathDb = path.join(dir, 'rows.db');
+    const base = new DatabaseSync(pathDb);
+    base.exec('CREATE TABLE cards(id INTEGER PRIMARY KEY, title TEXT, n INT REFERENCES cards(id)); CREATE INDEX ordered ON cards(n)');
+    const title = 'Маяк'.repeat(650);
+    const insert = base.prepare('INSERT INTO cards VALUES (?, ?, ?)');
+    insert.run(1, 'Маяк', null);
+    insert.run(2, title, 1);
+    insert.run(3, 'Порт', 1);
+    base.close();
+    const ask = { file: pathDb, sort: 2, desc: true, search: 'маЯК', offset: 0, limit: 2 };
+    expect(await readDb({ ...ask, mode: 'table', meta: true })).toMatchObject({ ok: true, data: {
+      clipped: [[0, 1]], total: 2, types: ['INTEGER','TEXT','INT'], schema: { keys: ['n → cards.id'], indexes: ['ordered'] },
+      rows: [[2, title.slice(0,2000) + '…', 1], [1, 'Маяк', null]],
+    } });
+    expect(await readDb({ ...ask, mode: 'cell', row: 0, column: 1 })).toMatchObject({ ok:true, data:{ rows:[[title]] } });
+    expect(await readDb({ file: pathDb, mode: 'cell', sql: 'SELECT title FROM cards ORDER BY id', row: 1, column: 0 })).toMatchObject({ ok:true, data:{ rows:[[title]] } });
+    expect(await readDb({ ...ask, mode: 'table', sort: 3 })).toMatchObject({ ok:false });
+  });
+
   it('a query that never ends is stopped at the time limit, the board gets why at once', async () => {
     const t0 = Date.now();
     const r = await readDb({ mode: 'query', file, sql: 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c' }, 800);

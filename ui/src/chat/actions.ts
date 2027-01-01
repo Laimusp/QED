@@ -504,8 +504,8 @@ async function saveFile(sessionId: string, file: string, body: Blob | Uint8Array
 /** A SQLite base of the chat (T-309): a page of a table or a query's rows; an Error with the server's words. */
 async function fileDb(sessionId: string, file: string, ask: ChatDbAsk, item?: string) {
   try {
-    if ('sql' in ask) return await rest.fileDbQuery(sessionId, { path: file, sql: ask.sql, ...(item ? { item } : {}) });
-    return await rest.fileDb(sessionId, file, ask.table, ask.offset, ask.limit, item);
+    const { signal, ...params } = ask;
+    return await rest.fileDbQuery(sessionId, { mode: ask.sql === undefined ? 'table' : 'query', ...params, path: file, item }, signal);
   } catch (e) {
     throw new Error(reason(e));
   }
