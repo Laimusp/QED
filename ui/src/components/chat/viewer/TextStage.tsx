@@ -662,7 +662,18 @@ export default function TextStage({ file, url, itemId, readOnly = false, onFail 
           </button>
         </div>
       )}
-      {mode === 'view' && <progress className="note-progress" value={progress} />}
+      {mode === 'view' && (
+        <div
+          className="note-progress"
+          role="progressbar"
+          aria-label="Прогресс чтения"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(Math.min(1, Math.max(0, progress)) * 100)}
+        >
+          <span style={{ width: `${Math.min(1, Math.max(0, progress)) * 100}%` }} />
+        </div>
+      )}
       {picture && (
         <div className="note-overlay">
           <ViewerContext.Provider value={{ ...viewer, close: () => setPicture(''), swipe: () => {} }}>

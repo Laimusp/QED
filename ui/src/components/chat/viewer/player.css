@@ -1,4 +1,8 @@
+/* «Тихий графит» медиаплеер (T-438): эталон 2027-01-02_qed-player-styles.html (data-style="1") */
 .player {
+  --track: var(--switch-on);
+  --rail: var(--fill-3);
+  --space: 6px;
   position: relative;
   min-width: 0;
   color: var(--fg-0);
@@ -6,8 +10,9 @@
   font-variant-numeric: tabular-nums;
   user-select: none;
   -webkit-user-select: none;
+  touch-action: pan-y;
 }
-.player-video {
+.player.film {
   width: 100%;
   height: 100%;
   display: grid;
@@ -17,173 +22,469 @@
   overflow: hidden;
   -webkit-touch-callout: none;
 }
+.player:fullscreen {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+  overflow: hidden;
+  container: viewer / inline-size;
+  --hit: var(--ctl);
+}
+@media (any-pointer: coarse) {
+  .player:fullscreen {
+    --hit: var(--ctl-xl);
+  }
+}
 .fv-video {
   position: absolute;
+  inset: 0;
+  display: block;
   width: 100%;
   height: 100%;
   object-fit: contain;
-  touch-action: none;
-}
-.player-controls {
-  width: 100%;
-  padding: 0 12px 8px;
-  color: var(--fg-0);
-}
-.player-video .player-controls {
-  position: absolute;
-  bottom: max(12px, env(safe-area-inset-bottom));
-  width: min(840px, calc(100% - 24px));
-  border-radius: var(--r-lg);
-  background: var(--bg-float);
-  background: color-mix(in srgb, var(--bg-float) 94%, transparent);
-  box-shadow: var(--shadow-float);
-  transition: opacity var(--t-base);
-}
-.player-video.quiet .player-controls:not(:has(:focus-visible, :active)) {
-  opacity: 0;
-  pointer-events: none;
-}
-.player-row,
-.player-transport {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-}
-.player-transport {
-  gap: 16px;
-}
-.player .btn {
-  flex: none;
-}
-.player .player-play,
-.player .player-center {
-  border-radius: 50%;
-  color: var(--accent-fg);
-  background: var(--accent);
-}
-.player .player-play:hover,
-.player .player-center:hover {
-  background: var(--accent-hover);
-}
-.player .player-center,
-.fv-audio .player-play {
-  width: 60px;
-  height: 60px;
-}
-.player .player-center {
-  position: absolute;
-  box-shadow: var(--shadow-float);
-}
-.player-time,
-.player-size {
-  white-space: nowrap;
-}
-.player-size {
-  color: var(--fg-2);
-}
-.player .player-speed {
-  min-width: 54px;
-  padding: 0 6px;
-  font-variant-numeric: tabular-nums;
-}
-.player input[type='range'] {
-  margin: 0;
-  display: block;
-  height: var(--ctl-xl);
-  accent-color: var(--accent);
+  object-position: center;
   cursor: pointer;
   touch-action: none;
+  -webkit-touch-callout: none;
 }
-.player-seek {
-  width: 100%;
+.player.film.quiet .fv-video {
+  cursor: none;
 }
-.player-volume {
-  width: 84px;
-  min-width: 40px;
+
+/* Автоскрытие нижней панели и центральной кнопки поверх видео */
+.player .auto {
+  transition:
+    opacity var(--t-base) var(--ease),
+    visibility var(--t-base);
 }
-.player .player-resume,
-.player-hud {
+.player .auto:focus-within {
+  visibility: visible;
+}
+.player.quiet:not(.interacting) .auto:not(:focus-within, :hover) {
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+}
+
+/* Центральная кнопка пуска на паузе */
+.player .btn.center {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xl);
+  background: var(--bg-float);
+  box-shadow: var(--raise);
+  color: var(--fg-0);
+  flex: none;
+}
+.player .btn.center:hover {
+  background: var(--bg-float-hover);
+  color: var(--fg-0);
+}
+.player .btn.center:active {
+  background: var(--bg-2);
+  box-shadow: var(--press);
+}
+
+/* Общие строки и кнопки управления */
+.player .bar,
+.player .soundset,
+.player .meta,
+.player .skips,
+.player .timepair {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.player .bar,
+.player .skips {
+  gap: var(--space);
+}
+.player .bar {
+  color: var(--fg-0);
+}
+.player.film .bar {
+  position: absolute;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--bg-2);
+  box-shadow: var(--raise);
+  padding: 6px 8px;
+  border-radius: var(--r-lg);
+  width: min(940px, calc(100% - 32px));
+}
+.player .bar .btn,
+.player.paper .btn {
+  flex: none;
+}
+.player .btn.key {
+  width: var(--hit, var(--ctl));
+  height: var(--hit, var(--ctl));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  color: var(--fg-1);
+  border-radius: var(--r-md);
+  box-shadow: none;
+  background: none;
+  font-size: var(--fs-13);
+  font-weight: 500;
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+  padding: 0;
+}
+.player .btn.key[data-do='play'],
+.player .btn.key[data-do='full'] {
+  color: var(--fg-0);
+}
+.player .btn.key[data-do='play'] svg {
+  width: 24px;
+  height: 24px;
+}
+.player .btn.key.rate {
+  width: 50px;
+}
+.player .btn.key.skip {
+  width: 46px;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.player .btn.key:hover,
+.player .btn.key:focus-visible {
+  background: var(--fill-1);
+  box-shadow: none;
+  color: var(--fg-0);
+}
+.player .btn.key:active {
+  background: var(--fill-2);
+  box-shadow: var(--press-in);
+  color: var(--fg-0);
+}
+.player .btn.key[aria-pressed='true'] {
+  color: var(--fg-0);
+  background: var(--fill-1);
+}
+.player .btn.key.light {
+  color: var(--bg-0);
+  background: var(--switch-on);
+  box-shadow: var(--raise-solid);
+}
+.player .btn.key.light:hover {
+  background: var(--switch-on-hover);
+  box-shadow: var(--raise-solid);
+  color: var(--bg-0);
+}
+.player .btn.key.light:active {
+  background: var(--fg-1);
+  box-shadow: var(--press);
+  color: var(--bg-0);
+}
+
+/* Время, разделитель, громкость */
+.player .timepair {
+  flex: none;
+  gap: 5px;
+  white-space: nowrap;
+  color: var(--fg-0);
+  line-height: 1;
+}
+.player .timepair i {
+  font-style: normal;
+  color: var(--fg-2);
+}
+.player .timepair .total {
+  color: var(--fg-1);
+}
+.player.film .timepair {
+  margin: 0 8px 0 4px;
+}
+.player.film .seek {
+  margin-right: 4px;
+}
+.player .rule {
+  display: block;
+  height: 20px;
+  width: 1px;
+  background: var(--line);
+  margin: 0 2px;
+  flex: none;
+}
+.player .soundset {
+  flex: none;
+  position: relative;
+}
+.player .volume {
+  flex: none;
+  width: 70px;
+  --track: var(--switch-on);
+}
+.player .volume .rail {
+  height: 3px;
+}
+.player .volume .rail::after {
+  opacity: 0;
+}
+.player .volume:is(:hover, .drag, :focus-visible) .rail::after {
+  opacity: 1;
+}
+
+/* Поповер громкости для узких экранов */
+.player .popvol {
+  position: absolute;
+  z-index: 6;
+  bottom: calc(100% + 6px);
+  right: -8px;
+  padding: 0 12px;
+  background: var(--bg-float);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-float);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.player .popvol .volume {
+  display: flex;
+  width: 126px;
+  height: 44px;
+}
+.player .popvol .slider .rail::after {
+  opacity: 1;
+}
+.player .popvol span {
+  min-width: 42px;
+  text-align: right;
+  color: var(--fg-0);
+}
+
+/* Плашка продолжения и HUD-отклик */
+.player .btn.player-resume,
+.player .player-hud {
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
   background: var(--bg-float);
   color: var(--fg-0);
   border-radius: var(--r-lg);
-  padding: 10px 16px;
   box-shadow: var(--shadow-float);
   white-space: nowrap;
 }
-.player .player-resume {
+.player .btn.player-resume {
   top: 12px;
+  z-index: 3;
+  height: var(--hit, var(--ctl));
+  padding: 0 16px;
+  gap: 6px;
+  border: 0;
+  font-size: var(--fs-13);
 }
-.player-hud {
-  pointer-events: none;
-  top: 22%;
-  font-size: var(--fs-15);
+.player .btn.player-resume:hover {
+  background: var(--bg-float-hover);
+  color: var(--fg-0);
 }
-.player.fv-audio {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 14px;
-  width: min(440px, 100%);
-  max-height: 100%;
-  overflow: auto;
-  padding: 24px 12px 8px;
-  border-radius: var(--r-xl);
-  background: var(--bg-float);
-  box-shadow: var(--shadow-float);
+.player .btn.player-resume:active {
+  background: var(--bg-2);
+  box-shadow: var(--press);
 }
-.fv-audio > svg {
+.player .btn.player-resume b {
+  font-weight: 500;
+  color: var(--fg-1);
+}
+.player .btn.player-resume em {
+  font-style: normal;
   color: var(--fg-2);
 }
-.fv-audio-name {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.player.paper .btn.player-resume {
+  top: calc(-1 * var(--hit, var(--ctl)) - 12px);
+}
+.player .player-hud {
+  pointer-events: none;
+  top: 22%;
+  z-index: 5;
+  padding: 10px 16px;
+  max-width: calc(100% - 16px);
+  text-align: center;
   font-size: var(--fs-15);
+  font-variant-numeric: tabular-nums;
+}
+.player.paper .player-hud {
+  top: -58px;
+}
+.player .player-hud + .btn.player-resume {
+  visibility: hidden;
+}
+
+/* Аудио-карточка (.paper): 3 собранных уровня */
+.player.paper {
+  width: min(556px, 100%);
+  background: var(--bg-2);
+  box-shadow: var(--raise);
+  border-radius: var(--r-xl);
+  padding: 16px 18px 14px;
+}
+.player .meta {
+  gap: 10px;
+  white-space: nowrap;
+  color: var(--fg-1);
+}
+.player .meta strong {
+  flex: 1;
   font-weight: 600;
+  color: var(--fg-0);
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  font-size: var(--fs-15);
+}
+.player .meta small {
+  font-size: var(--fs-13);
   flex: none;
+  color: var(--fg-2);
 }
-.file-view.touch .player-row .btn {
-  min-width: 44px;
-  height: 44px;
+.player.paper .bar {
+  width: 100%;
+  gap: 4px;
 }
+.player.paper .timepair {
+  margin-left: 6px;
+}
+
 .file-view.touch.fv-f-video .pv-stage {
   padding: 0;
 }
-@media (max-width: 600px) {
-  .player-video .player-controls {
-    width: calc(100% - 8px);
+
+/* Контейнерные адаптации (@container viewer) — 1-в-1 по эталону data-style="1" */
+@container viewer (max-width: 650px) {
+  .player {
+    --space: 2px;
   }
-  .player-controls {
-    padding: 0 5px 4px;
+  .player.film {
+    border-radius: 0;
   }
-  .player-row {
-    gap: 0;
-    flex-wrap: wrap;
-  }
-  .player-video input.player-volume {
+  .player .rule {
     display: none;
   }
-  .player-time {
-    margin-inline: 6px;
+  .player.paper {
+    padding: 14px 12px 10px;
   }
-  .player-transport {
-    gap: 4px;
+  .player .meta {
+    gap: 8px;
   }
-  .player-size {
-    margin-left: 8px;
+  .player .meta strong {
+    font-size: var(--fs-14);
+  }
+  .player .volume {
+    width: 52px;
+  }
+  .player.film .bar {
+    width: calc(100% - 16px);
+    bottom: max(10px, env(safe-area-inset-bottom));
+    gap: 2px;
+    padding: calc(var(--hit, var(--ctl)) / 2 + 5px) 6px 6px;
+  }
+  .player.film .timepair {
+    flex: 1;
+    margin: 0 2px 0 6px;
+  }
+  .player.film .seek {
+    position: absolute;
+    inset-inline: 12px;
+    top: calc(6px - var(--hit, var(--ctl)) / 2);
+    margin: 0;
+  }
+  .player.film .popvol {
+    bottom: calc(100% + var(--hit, var(--ctl)) / 2 + 8px);
+  }
+  .player .btn.key.rate {
+    width: 48px;
+  }
+  .player .btn.key.skip {
+    width: 44px;
+  }
+  .player .timepair {
+    gap: 3px;
   }
 }
-@media (max-height: 340px) {
-  .player .player-center {
-    top: 8px;
-    width: 44px;
-    height: 44px;
+
+@container viewer (max-width: 532px) {
+  .player.paper .bar {
+    gap: 0;
   }
-  .player-video .player-controls {
-    bottom: 0;
+  .player.paper .soundset > .volume {
+    display: none;
+  }
+  .player.paper .timepair {
+    margin: 0 2px;
+  }
+}
+
+@container viewer (max-width: 418px) {
+  .player.film .soundset > .volume {
+    display: none;
+  }
+}
+
+@container viewer (max-width: 359px) {
+  .player .timepair {
+    letter-spacing: -0.3px;
+  }
+  .player.film .bar {
+    width: calc(100% - 4px);
+    padding-inline: 2px;
+  }
+  .player.film .timepair {
+    margin-inline: 2px;
+  }
+  .player .btn.key.rate {
+    width: 44px;
+  }
+  .player.paper .timepair {
+    font-size: var(--fs-13);
+  }
+  .player.paper .bar {
+    flex-wrap: wrap;
+  }
+  .player.paper .timepair {
+    flex-basis: 100%;
+    justify-content: center;
+    order: 4;
+    margin: 8px 0 4px;
+  }
+}
+
+@container viewer (max-width: 304px) {
+  .player.film .timepair {
+    flex-direction: column;
+    gap: 0;
+    margin: 0 auto;
+  }
+  .player.film .timepair i {
+    display: none;
+  }
+}
+
+@media (max-height: 420px) and (orientation: landscape) {
+  .player.film .btn.player-resume {
+    top: 6px;
+    left: 6px;
+    transform: none;
+    padding-inline: 8px;
+  }
+  .player .player-hud {
+    top: 8px;
+  }
+  .player .btn.center {
+    top: 38%;
+  }
+  .player.film .bar {
+    bottom: 4px;
   }
 }

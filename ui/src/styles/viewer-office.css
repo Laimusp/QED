@@ -75,10 +75,10 @@
 }
 .fv-docx .fv-dx-wrapper ::selection,
 .fv-slide ::selection {
-  background: var(--accent-dim-hover);
+  background: rgba(22, 21, 19, 0.22);
 }
 
-.fv-docx .fv-office-scroll:focus { outline: none; }
+.fv-office-scroll:focus { outline: none; }
 .fv-docx [data-pan=true] { cursor: grab; }
 .fv-docx [data-pan=true] p span { cursor: text; }
 .fv-docx .fv-dx-wrapper :is(.fv-dx-comment-popover, del)[hidden] { display: none !important; }
@@ -243,19 +243,44 @@
 .fv-pptx .fv-pptx-show > :is(.fv-reader-bar, .fv-reader-row) {
   position: absolute;
   z-index: 2;
-  left: env(safe-area-inset-left);
-  right: env(safe-area-inset-right);
-  background: var(--bg-0);
+  left: max(16px, env(safe-area-inset-left));
+  right: max(16px, env(safe-area-inset-right));
+  background: var(--bg-2);
+  box-shadow: var(--raise);
+  border-radius: var(--r-lg);
 }
-.fv-pptx .fv-pptx-show > .fv-reader-bar { top: env(safe-area-inset-top); width: max-content; border-radius: var(--r-md); }
-.fv-pptx .fv-pptx-show > .fv-reader-row { bottom: env(safe-area-inset-bottom); }
+.fv-pptx .fv-pptx-show > .fv-reader-bar {
+  top: max(12px, env(safe-area-inset-top));
+  width: max-content;
+  padding: 4px 6px;
+}
+.fv-pptx .fv-pptx-show > .fv-reader-row {
+  bottom: max(12px, env(safe-area-inset-bottom));
+  padding: 4px 8px;
+  gap: 8px;
+}
 .fv-pptx .fv-pptx-show.idle:not(:has(input:focus, :focus-visible:is(button, a), dialog[open])) > .fv-reader-bar,
 .fv-pptx .fv-pptx-show.idle > .fv-reader-row button:not(:focus-visible) {
   opacity: 0;
   pointer-events: none;
 }
-.fv-pptx .fv-pptx-show.idle > .fv-reader-row { background: transparent; pointer-events: none; }
-.fv-pptx .fv-pptx-show.idle progress { position: absolute; bottom: 0; width: 100%; }
+.fv-pptx .fv-pptx-show.idle > .fv-reader-row {
+  background: transparent;
+  box-shadow: none;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 0;
+  border-radius: 0;
+  pointer-events: none;
+}
+.fv-pptx .fv-pptx-show.idle .fv-pptx-progress {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  border-radius: 0;
+}
 .fv-pptx .fv-pptx-screen { flex: 1; min-height: 0; touch-action: pan-y; }
 .fv-pptx .fv-pptx-drawing {
   display: flex;
@@ -266,7 +291,19 @@
 }
 .fv-pptx .fv-pptx-drawing .fv-slide { flex: none; }
 .fv-pptx .fv-pptx-screen .fv-pptx-drawing { height: 100%; }
-.fv-pptx .fv-pptx-show progress { flex: 1; height: 4px; accent-color: var(--accent); }
+.fv-pptx .fv-pptx-progress {
+  flex: 1;
+  height: 3px;
+  border-radius: var(--r-full);
+  background: var(--fill-3);
+  overflow: hidden;
+}
+.fv-pptx .fv-pptx-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--switch-on);
+  border-radius: inherit;
+}
 .fv-pptx .fv-pptx-show > .fv-reader-row .btn { width: 44px; height: 44px; }
 .fv-pptx .fv-pptx-grid { inset: 4px; width: auto; }
 .fv-pptx .fv-pptx-entries { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
@@ -279,7 +316,16 @@
   min-width: 0;
   text-align: left;
 }
-.fv-pptx .fv-pptx-entries .btn[aria-current=true] { box-shadow: inset 0 0 0 2px var(--accent); }
+.fv-pptx .fv-pptx-entries .btn:hover {
+  background: var(--fill-1);
+  box-shadow: none;
+  color: var(--fg-0);
+}
+.fv-pptx .fv-pptx-entries .btn[aria-current=true] {
+  background: var(--fill-2);
+  box-shadow: inset 0 0 0 2px var(--switch-on);
+  color: var(--fg-0);
+}
 .fv-pptx .fv-pptx-entries .fv-pptx-drawing { pointer-events: none; white-space: normal; font-weight: normal; }
 .fv-pptx .fv-pptx-entries .btn > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fv-pptx .fv-pptx-notes { inset: 48px 4px 48px auto; }
@@ -468,8 +514,8 @@ button.fv-zip-row:active {
 }
 .fv-zip.touch .fv-zip-back,
 .fv-zip.touch .fv-zip-save {
-  width: var(--ctl-lg);
-  height: var(--ctl-lg);
+  width: var(--ctl-xl);
+  height: var(--ctl-xl);
   padding: 0;
   background: var(--bg-float);
   box-shadow: var(--raise);
@@ -526,11 +572,17 @@ button.fv-zip-row:active {
 .fv-zip-cut {
   padding: 0 16px 12px;
 }
-/* a PDF, a document, slides inside: their own stage fills the place under the bar */
+/* a PDF, a document, slides or player inside: their own stage fills the place under the bar */
 .fv-zip-stage {
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
+}
+.fv-zip-stage:has(> .player.paper) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
 }
 .fv-zip-stage .fv-fill {
   inset: 0;

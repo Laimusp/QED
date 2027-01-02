@@ -108,9 +108,9 @@
   user-select: none;
   cursor: default;
 }
-/* the selection over white paper: the accent, see-through, the text under it stays the picture's */
+/* the selection over white paper: quiet graphite tint, the text under it stays the picture's */
 .pdf-page .textLayer ::selection {
-  background: rgba(88, 166, 255, 0.35);
+  background: rgba(22, 21, 19, 0.22);
   color: transparent;
 }
 .pdf-page .textLayer br::selection {
@@ -152,11 +152,14 @@
   pointer-events: auto;
 }
 .pdf-link:hover {
-  background: rgba(88, 166, 255, 0.12);
+  background: rgba(22, 21, 19, 0.08);
 }
 .pdf-link:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--bg-0);
   outline-offset: 1px;
+}
+.pdf-fill[data-light='night'] .pdf-link:focus-visible {
+  outline-color: var(--switch-on);
 }
 
 /* Shared controls of the three document stages. */
@@ -171,18 +174,18 @@
   font-variant-numeric: tabular-nums;
 }
 .fv-reader-bar, .fv-reader-find {
-  padding: 2px 4px;
+  padding: 4px 6px;
   overflow-x: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
 }
 .fv-reader-bar { margin-inline: auto; max-width: 100%; }
-.fv-reader-find { justify-content: center; background: var(--bg-1); }
+.fv-reader-find { justify-content: center; gap: 6px; padding: 6px 8px; background: var(--bg-1); border-bottom: 1px solid var(--line); }
 .fv-reader-find small { display: block; font-size: inherit; color: var(--fg-2); }
 .fv-reader-row { justify-content: space-between; }
 .fv-reader-count { padding: 0 6px; gap: 6px; cursor: text; }
 .fv-reader-label { max-width: 7ch; overflow: hidden; text-overflow: ellipsis; color: var(--fg-2); }
-.fv-reader-count input, .fv-reader-find input, .fv-reader-sheet input:not([type=range]) {
+.fv-reader-count input, .fv-reader-find input, .fv-reader-sheet input {
   box-sizing: content-box;
   min-width: 0;
   height: 32px;
@@ -195,16 +198,24 @@
   font: inherit;
   color: var(--fg-0);
 }
-.fv-reader-find input { text-align: left; width: min(45%, 360px); }
+.fv-reader-find input {
+  box-sizing: border-box;
+  height: var(--ctl);
+  border-radius: var(--r-md);
+  padding: 0 10px;
+  text-align: left;
+  width: min(45%, 360px);
+}
 .fv-reader-find :focus, .fv-reader-count input:focus, .fv-reader-sheet input:focus {
-  outline: 2px solid var(--accent-dim);
-  border-color: var(--accent);
+  outline: 2px solid var(--switch-on);
+  outline-offset: 0;
+  border-color: transparent;
 }
 .fv-reader-count input[aria-invalid=true], .fv-reader-sheet input[aria-invalid=true] { border-color: var(--err); }
 :is(.fv-reader-bar, .fv-reader-find, .fv-reader-panel, .fv-reader-sheet) .btn {
   flex: none;
-  min-width: 36px;
-  min-height: 36px;
+  min-width: var(--ctl);
+  min-height: var(--ctl);
   gap: 6px;
   justify-content: center;
   padding-inline: 8px;
@@ -212,8 +223,8 @@
 }
 :is(.fv-reader-bar, .fv-reader-panel) .btn[aria-pressed=true],
 .fv-reader-panel .btn[aria-current=true] { background: var(--fill-1); color: var(--fg-0); }
-.touch :is(.fv-reader-bar, .fv-reader-find, .fv-reader-panel, .fv-reader-sheet) .btn { min-width: 40px; min-height: 40px; }
-.touch .fv-reader-find input, .fv-reader-sheet input:not([type=range]) { font-size: 16px; }
+.touch :is(.fv-reader-bar, .fv-reader-find, .fv-reader-panel, .fv-reader-sheet) .btn { min-width: var(--ctl-xl); min-height: var(--ctl-xl); }
+.touch .fv-reader-find input, .touch .fv-reader-sheet input { height: var(--ctl-xl); font-size: 16px; }
 .fv-reader-sheet {
   margin: auto auto 0;
   width: min(100%, 480px);
@@ -227,7 +238,12 @@
 }
 .fv-reader-sheet > div { padding: 16px 12px calc(16px + env(safe-area-inset-bottom)); }
 .fv-reader-sheet::backdrop { background: var(--scrim-strong); }
-.fv-reader-sheet input[type=range] { width: 100%; height: 44px; margin-block: 12px; accent-color: var(--accent); }
+.fv-reader-sheet .fv-sheet-slider {
+  width: 100%;
+  height: var(--ctl-xl);
+  margin-block: 12px;
+}
+.fv-reader-sheet .fv-sheet-slider .rail::after { opacity: 1; }
 .fv-reader-panel {
   position: absolute;
   z-index: 4;
@@ -280,9 +296,15 @@
   text-align: left;
   overflow-wrap: anywhere;
 }
+.fv-reader-panel > .btn:hover,
+.pdf-outline .btn:hover {
+  background: var(--fill-1);
+  box-shadow: none;
+  color: var(--fg-0);
+}
 .pdf-thumbs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .pdf-thumbs .btn { flex-direction: column; height: auto; padding: 8px; overflow: hidden; }
-.pdf-thumbs .btn[aria-current=true] { box-shadow: inset 0 0 0 2px var(--accent); }
+.pdf-thumbs .btn[aria-current=true] { background: var(--fill-2); box-shadow: inset 0 0 0 2px var(--switch-on); color: var(--fg-0); }
 .pdf-thumbs span { width: 100%; background: var(--bg-1); }
 .pdf-thumbs canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
 .pdf-print-note { white-space: normal; gap: 12px; padding: 4px 12px; }

@@ -16,19 +16,28 @@
 .db-tools input,
 .db-tools select {
   width: min(38vw, 16em);
-  padding: 6px 10px;
+  height: var(--ctl);
+  box-sizing: border-box;
+  padding: 0 10px;
   background: var(--bg-field);
+  box-shadow: var(--sink);
   color: var(--fg-0);
-  border: 1px solid var(--line-strong);
+  border: 1px solid transparent;
   border-radius: var(--r-md);
+  font-size: var(--fs-13);
+}
+.fv-db .fv-db-tables:focus,
+.db-tools input:focus,
+.db-tools select:focus {
+  outline: 2px solid var(--switch-on);
+  outline-offset: 0;
 }
 .db-list,
 .db-panel {
   position: absolute;
   z-index: 6;
   background: var(--bg-float);
-  border: 1px solid var(--line-strong);
-  padding: 12px;
+  padding: 8px;
   border-radius: var(--r-lg);
   overflow: auto;
   box-shadow: var(--shadow-float);
@@ -40,13 +49,28 @@
   max-height: 50%;
 }
 .db-list button {
-  display: block;
+  display: flex;
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  border-radius: var(--r-sm);
+}
+.db-list button:hover {
+  background: var(--fill-1);
+  box-shadow: none;
+  color: var(--fg-0);
+}
+.db-list button[aria-selected='true'] {
+  background: var(--fill-2);
+  color: var(--fg-0);
+  font-weight: 500;
 }
 .db-panel {
   right: 0;
   top: 0;
   bottom: 0;
   width: min(100%, 36rem);
+  padding: 12px;
   overflow-wrap: anywhere;
 }
 .db-panel pre {
@@ -59,11 +83,19 @@
   background: var(--bg-float);
   margin-bottom: 8px;
 }
-.db-tools [aria-pressed='true'],
-.db-badge {
-  color: var(--accent);
-  background: var(--bg-3);
+.db-tools [aria-pressed='true'] {
+  color: var(--fg-0);
+  background: var(--fill-2);
+  box-shadow: var(--press-in);
   border-radius: var(--r-md);
+}
+.db-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  color: var(--fg-0);
+  background: var(--fill-2);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-13);
 }
 .fv-db .fv-db-grid {
   font-size: inherit;
@@ -89,7 +121,7 @@
   cursor: pointer;
 }
 .fv-db-grid button:enabled:hover {
-  background: var(--bg-3);
+  background: var(--fill-1);
 }
 .fv-db-grid.wrap td button {
   white-space: pre-wrap;
@@ -124,7 +156,7 @@
   z-index: 3;
 }
 .file-view.touch .fv-db :is(button, input, select) {
-  min-height: 40px;
+  min-height: var(--ctl-xl);
 }
 .file-view.touch .fv-db :is(input, textarea, select) {
   font-size: 16px;
@@ -140,10 +172,10 @@
 .file-view.touch .db-main-tools,
 .file-view.touch .fv-db .fv-db-head {
   flex-wrap: wrap;
-  row-gap: 0;
+  row-gap: 4px;
 }
 .file-view.touch .db-main-tools .btn {
-  padding-inline: 6px;
+  padding-inline: 8px;
 }
 .file-view.touch .db-main-tools input {
   flex: 1 1 8em;

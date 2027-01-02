@@ -353,6 +353,7 @@ export function FileViewer({
   return (
     <ViewerDialog
       name={f.name}
+      meta={f.size > 0 ? fileSizeWords(f.size) : undefined}
       index={index}
       count={files.length}
       format={format}

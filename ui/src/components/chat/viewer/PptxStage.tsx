@@ -326,8 +326,16 @@ export default function PptxStage({ url, onFail }: StageProps) {
           </div>
           <div className="fv-reader-row">
             <button className="btn ghost icon" aria-label="Предыдущий слайд" onClick={() => step(-1)}><IcChevronLeft /></button>
-            <progress aria-label="Ход показа" value={slides.slice(0, cur + 1).filter((s) => !s.hidden).length}
-              max={slides.filter((s) => !s.hidden).length} />
+            {(() => {
+              const done = slides.slice(0, cur + 1).filter((s) => !s.hidden).length;
+              const all = slides.filter((s) => !s.hidden).length;
+              const pct = all > 0 ? Math.min(100, Math.max(0, (done / all) * 100)) : 0;
+              return (
+                <div className="fv-pptx-progress" role="progressbar" aria-label="Ход показа" aria-valuemin={0} aria-valuemax={all} aria-valuenow={done}>
+                  <span style={{ width: `${pct}%` }} />
+                </div>
+              );
+            })()}
             <button className="btn ghost icon" aria-label="Следующий слайд" onClick={() => step(1)}><IcChevronRight /></button>
           </div>
           {popup}

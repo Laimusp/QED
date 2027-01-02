@@ -5,6 +5,7 @@ import { fileSizeWords } from '../fileview';
 import type { StageProps } from './stage';
 import { mediaKey, playerPrefs, position, positionKey, savePrefs, speedStep, timeText, type PlayerPrefs } from './media';
 import { bindMediaSession } from './mediaSession';
+import { PlayerSlider } from './PlayerSlider';
 import { canFloat, floating, fullScreen, useVideoGestures } from './videoControls';
 import { useStageKey, useViewer } from './useZoom';
 import { clamp } from './zoom';
@@ -16,20 +17,33 @@ export function MediaPlayer({ file, url, video, onFail }: StageProps & { video: 
   const ios = os === 'iPhone' || os === 'iPad';
   const media = useRef<HTMLMediaElement | null>(null);
   const box = useRef<HTMLDivElement>(null);
+  const inlineVol = useRef<HTMLDivElement>(null);
+  const soundset = useRef<HTMLDivElement>(null);
   const [prefs, setPrefs] = useState(playerPrefs);
   const settings = useRef(prefs);
   const [playing, setPlaying] = useState(false);
+  const [holdingFast, setHoldingFast] = useState(false);
   const [duration, setDuration] = useState(NaN);
   const [time, setTime] = useState(0);
   const [resume, setResume] = useState(0);
   const [pip, setPip] = useState(false);
+  const [inPip, setInPip] = useState(false);
   const [full, setFull] = useState(false);
   const [hud, setHud] = useState('');
   const [visible, setVisible] = useState(true);
+  const [interacting, setInteracting] = useState(false);
+  const [popvol, setPopvol] = useState(false);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hudTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const popTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const frameTime = useRef(1 / 30);
   const holding = useRef(false);
+  const interactingRef = useRef(false);
+  const popvolRef = useRef(false);
+  const quietRef = useRef(false);
+  interactingRef.current = interacting;
+  popvolRef.current = popvol;
+
   const fail = useCallback(
     (code?: number) => {
       onFail(
@@ -46,13 +60,37 @@ export function MediaPlayer({ file, url, video, onFail }: StageProps & { video: 
   const reveal = useCallback(() => {
     setVisible(true);
     if (hideTimer.current) clearTimeout(hideTimer.current);
-    if (video) hideTimer.current = setTimeout(() => setVisible(false), 2500);
+    if (video) {
+      hideTimer.current = setTimeout(() => {
+        if (interactingRef.current || popvolRef.current) reveal();
+        else setVisible(false);
+      }, 2500);
+    }
   }, [video]);
+
+  const popSoon = useCallback(() => {
+    if (popTimer.current) clearTimeout(popTimer.current);
+    popTimer.current = setTimeout(() => {
+      if (interactingRef.current) popSoon();
+      else {
+        setPopvol(false);
+        reveal();
+      }
+    }, 2900);
+  }, [reveal]);
+
+  const closePopvol = useCallback(() => {
+    if (popTimer.current) clearTimeout(popTimer.current);
+    setPopvol(false);
+    reveal();
+  }, [reveal]);
+
   const flash = (text: string) => {
     if (hudTimer.current) clearTimeout(hudTimer.current);
     setHud(text);
     hudTimer.current = setTimeout(() => setHud(''), 700);
   };
+
   const change = (patch: Partial<PlayerPrefs>) => {
     const p = (settings.current = { ...settings.current, ...patch });
     setPrefs(p);
@@ -94,11 +132,22 @@ export function MediaPlayer({ file, url, video, onFail }: StageProps & { video: 
       }
     };
     const resize = () => setFull(document.fullscreenElement === box.current);
+    const onEnterPip = () => setInPip(true);
+    const onLeavePip = () => setInPip(false);
+    const onWebkitPresentation = () => {
+      const mode = (el as HTMLVideoElement & { webkitPresentationMode?: string }).webkitPresentationMode;
+      setInPip(mode === 'picture-in-picture');
+    };
     el.addEventListener('loadedmetadata', ready);
     el.addEventListener('durationchange', ready);
     el.addEventListener('timeupdate', sync);
     el.addEventListener('pause', remember);
     el.addEventListener('ended', remember);
+    if (video) {
+      el.addEventListener('enterpictureinpicture', onEnterPip);
+      el.addEventListener('leavepictureinpicture', onLeavePip);
+      el.addEventListener('webkitpresentationmodechanged', onWebkitPresentation);
+    }
     document.addEventListener('fullscreenchange', resize);
     window.addEventListener('pagehide', remember);
     if (el.readyState >= 1) ready();
@@ -117,12 +166,18 @@ export function MediaPlayer({ file, url, video, onFail }: StageProps & { video: 
       el.removeEventListener('timeupdate', sync);
       el.removeEventListener('pause', remember);
       el.removeEventListener('ended', remember);
+      if (video) {
+        el.removeEventListener('enterpictureinpicture', onEnterPip);
+        el.removeEventListener('leavepictureinpicture', onLeavePip);
+        el.removeEventListener('webkitpresentationmodechanged', onWebkitPresentation);
+      }
       document.removeEventListener('fullscreenchange', resize);
       window.removeEventListener('pagehide', remember);
       el.pause();
       if (document.pictureInPictureElement === el) void document.exitPictureInPicture().catch(() => {});
       if (hideTimer.current) clearTimeout(hideTimer.current);
       if (hudTimer.current) clearTimeout(hudTimer.current);
+      if (popTimer.current) clearTimeout(popTimer.current);
     };
   }, [url, file.size, ios, video, fail]);
 
@@ -132,6 +187,15 @@ export function MediaPlayer({ file, url, video, onFail }: StageProps & { video: 
     const timer = setTimeout(() => setResume(0), 6500);
     return () => clearTimeout(timer);
   }, [resume]);
+
+  useEffect(() => {
+    if (!popvol) return;
+    const outside = (e: PointerEvent) => {
+      if (soundset.current && e.target instanceof Node && !soundset.current.contains(e.target)) closePopvol();
+    };
+    document.addEventListener('pointerdown', outside, true);
+    return () => document.removeEventListener('pointerdown', outside, true);
+  }, [popvol, closePopvol]);
 
   // Estimate frame duration from presented frames. No continuous animation loop for a paused or background player.
   useEffect(() => {
@@ -157,6 +221,7 @@ export function MediaPlayer({ file, url, video, onFail }: StageProps & { video: 
     el.currentTime = clamp(t, 0, el.duration);
     setTime(el.currentTime);
     setResume(0);
+    reveal();
   };
   const skip = (sec: number) => {
     seek(media.current!.currentTime + sec);
@@ -171,25 +236,35 @@ export function MediaPlayer({ file, url, video, onFail }: StageProps & { video: 
       });
     else el.pause();
     flash(el.paused ? 'Пауза' : 'Пуск');
+    reveal();
   };
-  const volume = (v: number) => {
+  const volume = (v: number, fromPopover = false) => {
     if (ios) return flash('Громкость меняется кнопками устройства');
     const value = clamp(v, 0, 1);
     change({ volume: value, muted: value === 0 });
     flash(`Громкость ${Math.round(value * 100)} %`);
+    reveal();
+    if (fromPopover) popSoon();
   };
-  const mute = () => {
+  const mute = (allowPopover = false) => {
     const muted = !settings.current.muted;
     change({ muted, volume: settings.current.volume || 0.5 });
     flash(muted ? 'Без звука' : 'Звук включён');
+    reveal();
+    if (allowPopover && !ios && inlineVol.current && !inlineVol.current.getClientRects().length) {
+      setPopvol(true);
+      popSoon();
+    }
   };
   const speed = (dir: -1 | 1, cycle = false) => {
     const value = speedStep(settings.current.speed, dir, cycle);
     change({ speed: value });
     flash(`${value}×`);
+    reveal();
   };
   const expand = () => void fullScreen(media.current as HTMLVideoElement, box.current!, os === 'iPhone').catch(() => flash('Полный экран недоступен'));
   const float = () => void floating(media.current as HTMLVideoElement).catch(() => flash('Мини-окно недоступно'));
+
   const gestures = useVideoGestures(
     toggle,
     reveal,
@@ -197,16 +272,29 @@ export function MediaPlayer({ file, url, video, onFail }: StageProps & { video: 
     (on) => {
       if (!media.current) return;
       holding.current = on;
+      setHoldingFast(on);
       media.current.playbackRate = on ? 2 : settings.current.speed;
       flash(`${media.current.playbackRate}×`);
+      reveal();
+    },
+    () => {
+      if (quietRef.current) reveal();
+      else toggle();
     },
   );
 
   useStageKey((e) => {
     const el = media.current!;
-    if (e.code === 'Escape' && document.fullscreenElement === box.current) {
-      expand();
-      return true;
+    if (e.code === 'Escape') {
+      if (popvolRef.current) {
+        closePopvol();
+        return true;
+      }
+      if (document.fullscreenElement === box.current) {
+        expand();
+        return true;
+      }
+      return false;
     }
     const key = mediaKey(e, video);
     if (key === null) return false;
@@ -238,7 +326,7 @@ export function MediaPlayer({ file, url, video, onFail }: StageProps & { video: 
           volume(el.volume + 0.05);
           break;
         case 'mute':
-          mute();
+          mute(false);
           break;
         case 'slower':
           speed(-1);
@@ -263,47 +351,214 @@ export function MediaPlayer({ file, url, video, onFail }: StageProps & { video: 
     return true;
   });
 
+  const onDragChange = useCallback(
+    (dragging: boolean) => {
+      setInteracting(dragging);
+      if (!dragging) {
+        reveal();
+        if (popvolRef.current) popSoon();
+      }
+    },
+    [reveal, popSoon],
+  );
+
   const events = {
     src: url,
     onPlay: () => {
       setPlaying(true);
       reveal();
     },
-    onPause: () => setPlaying(false),
+    onPause: () => {
+      setPlaying(false);
+      setVisible(true);
+    },
     onError: () => fail(media.current?.error?.code),
   };
+
+  const quiet = video && playing && !visible && !interacting && !popvol;
+  quietRef.current = quiet;
   const Play = playing ? IcPause : IcPlay;
   const Sound = prefs.muted ? IcSoundOff : IcSoundOn;
-  const play = (
-    <button type="button" className="btn icon player-play" aria-label={playing ? 'Пауза' : 'Воспроизвести'} title="Пуск и пауза (пробел)" onClick={toggle}>
-      <Play size={video ? 22 : 28} />
-    </button>
-  );
   const elapsed = timeText(time);
   const total = timeText(duration);
+  const hasDuration = Number.isFinite(duration) && duration > 0;
+  const pct = Math.round((prefs.muted ? 0 : prefs.volume) * 100);
+  const shownSpeed = holdingFast ? 2 : prefs.speed;
+
+  const playButton = (
+    <button
+      type="button"
+      className="btn key light"
+      data-do="play"
+      aria-label={playing ? 'Пауза' : 'Воспроизвести'}
+      title="Пуск и пауза (пробел)"
+      onClick={toggle}
+    >
+      <Play size={22} />
+    </button>
+  );
+
+  const timepair = (
+    <span className="timepair">
+      <span className="elapsed">{elapsed}</span>
+      <i>/</i>
+      <span className="total">{total}</span>
+    </span>
+  );
+
+  const seekSlider = (
+    <PlayerSlider
+      className="seek"
+      label="Перемотка"
+      min={0}
+      max={hasDuration ? duration : 0}
+      value={hasDuration ? time : 0}
+      step={5}
+      disabled={!hasDuration}
+      valueText={`${elapsed} из ${total}`}
+      formatTooltip={timeText}
+      onChange={seek}
+      onDragChange={onDragChange}
+    />
+  );
+
+  const speedButton = (
+    <button
+      type="button"
+      className="btn key rate"
+      data-do="speed"
+      aria-label={`Скорость ${shownSpeed}×`}
+      title="Скорость воспроизведения"
+      onClick={() => speed(1, true)}
+    >
+      {shownSpeed}×
+    </button>
+  );
+
+  const soundControls = (
+    <div ref={soundset} className="soundset">
+      <button
+        type="button"
+        className="btn key"
+        data-do="mute"
+        aria-label={prefs.muted ? 'Включить звук' : 'Выключить звук'}
+        aria-pressed={prefs.muted}
+        title="Включить или выключить звук (M)"
+        onClick={() => mute(true)}
+      >
+        <Sound />
+      </button>
+      {!ios && (
+        <>
+          <PlayerSlider
+            sliderRef={inlineVol}
+            className="volume"
+            label="Громкость"
+            min={0}
+            max={100}
+            value={pct}
+            step={5}
+            snap={1}
+            valueNow={pct}
+            valueText={`${pct} %`}
+            onChange={(n) => volume(n / 100)}
+            onDragChange={onDragChange}
+          />
+          {popvol && (
+            <div className="popvol">
+              <PlayerSlider
+                className="volume"
+                label="Громкость"
+                min={0}
+                max={100}
+                value={pct}
+                step={5}
+                snap={1}
+                valueNow={pct}
+                valueText={`${pct} %`}
+                onChange={(n) => volume(n / 100, true)}
+                onDragChange={onDragChange}
+              />
+              <span>{pct} %</span>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+
   return (
     <div
       ref={box}
-      className={`player ${video ? 'player-video' : 'fv-audio'}${playing && !visible ? ' quiet' : ''}`}
+      role="group"
+      aria-label="Управление воспроизведением"
+      className={`player ${video ? 'film' : 'paper'}${playing ? ' playing' : ''}${quiet ? ' quiet' : ''}${interacting ? ' interacting' : ''}`}
       onPointerMove={(e) => {
         if (video && e.pointerType === 'mouse') reveal();
       }}
       onFocus={reveal}
     >
       {video ? (
-        <video
-          ref={(el) => {
-            media.current = el;
-          }}
-          className="fv-video"
-          tabIndex={-1}
-          playsInline
-          {...events}
-          {...gestures}
-          onContextMenu={(e) => {
-            if (touch) e.preventDefault();
-          }}
-        />
+        <>
+          <video
+            ref={(el) => {
+              media.current = el;
+            }}
+            className="fv-video"
+            tabIndex={-1}
+            playsInline
+            {...events}
+            {...gestures}
+            onContextMenu={(e) => {
+              if (touch) e.preventDefault();
+            }}
+          />
+          {!playing && (
+            <button
+              type="button"
+              className="btn icon center"
+              data-do="play"
+              aria-label="Запустить видео"
+              onClick={() => {
+                media.current?.focus();
+                toggle();
+              }}
+            >
+              <IcPlay size={26} />
+            </button>
+          )}
+          <div className="bar auto">
+            {playButton}
+            {timepair}
+            {seekSlider}
+            {speedButton}
+            {soundControls}
+            <i className="rule" aria-hidden="true" />
+            {pip && (
+              <button
+                type="button"
+                className="btn key"
+                data-do="pip"
+                aria-label="Картинка в картинке"
+                aria-pressed={inPip}
+                title="Картинка в картинке (P)"
+                onClick={float}
+              >
+                <IcSplit />
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn key"
+              data-do="full"
+              aria-label={full ? 'Свернуть' : 'На весь экран'}
+              title={full ? 'Свернуть (F)' : 'Полный экран (F)'}
+              onClick={expand}
+            >
+              {full ? <IcCollapse /> : <IcExpand />}
+            </button>
+          </div>
+        </>
       ) : (
         <>
           <audio
@@ -312,106 +567,47 @@ export function MediaPlayer({ file, url, video, onFail }: StageProps & { video: 
             }}
             {...events}
           />
-          <IcMusic size={32} />
-          <div className="fv-audio-name">{file.name}</div>
-          <div className="player-transport">
-            <button type="button" className="btn ghost" aria-label="Назад на 10 секунд" onClick={() => skip(-10)}>
-              −10 с
-            </button>
-            {play}
-            <button type="button" className="btn ghost" aria-label="Вперёд на 10 секунд" onClick={() => skip(10)}>
-              +10 с
-            </button>
+          <div className="meta">
+            <IcMusic size={20} />
+            <strong title={file.name}>{file.name}</strong>
+            <small>{fileSizeWords(file.size)}</small>
+          </div>
+          {seekSlider}
+          <div className="bar">
+            <div className="skips">
+              <button type="button" className="btn key skip" aria-label="Назад на 10 секунд" onClick={() => skip(-10)}>
+                −10 с
+              </button>
+              {playButton}
+              <button type="button" className="btn key skip" aria-label="Вперёд на 10 секунд" onClick={() => skip(10)}>
+                +10 с
+              </button>
+            </div>
+            {timepair}
+            <span className="spacer" />
+            {speedButton}
+            {soundControls}
           </div>
         </>
-      )}
-      {video && !playing && (
-        <button
-          type="button"
-          className="btn icon player-center"
-          aria-label="Запустить видео"
-          onClick={() => {
-            media.current?.focus();
-            toggle();
-          }}
-        >
-          <IcPlay size={32} />
-        </button>
-      )}
-      <div className="player-controls">
-        <input
-          type="range"
-          className="player-seek"
-          aria-label="Перемотка"
-          aria-valuetext={`${elapsed} из ${total}`}
-          min="0"
-          max={Number.isFinite(duration) ? duration : 0}
-          step="any"
-          value={time}
-          disabled={!Number.isFinite(duration)}
-          onChange={(e) => {
-            seek(+e.target.value);
-            reveal();
-          }}
-        />
-        <div className="player-row">
-          {video && play}
-          <span className="player-time">
-            {elapsed} / {total}
-          </span>
-          {!video && <span className="player-size">{fileSizeWords(file.size)}</span>}
-          <span className="spacer" />
-          <button
-            type="button"
-            className="btn ghost player-speed"
-            aria-label={`Скорость ${prefs.speed}×`}
-            title="Скорость воспроизведения"
-            onClick={() => speed(1, true)}
-          >
-            {prefs.speed}×
-          </button>
-          <button
-            type="button"
-            className="btn ghost icon"
-            aria-label={prefs.muted ? 'Включить звук' : 'Выключить звук'}
-            title="Включить или выключить звук (M)"
-            onClick={mute}
-          >
-            <Sound />
-          </button>
-          {!ios && (!touch || video) && (
-            <input
-              type="range"
-              className="player-volume"
-              min="0"
-              max="1"
-              step="0.01"
-              aria-label="Громкость"
-              value={prefs.muted ? 0 : prefs.volume}
-              onChange={(e) => volume(+e.target.value)}
-            />
-          )}
-          {video && pip && (
-            <button type="button" className="btn ghost icon" aria-label="Картинка в картинке" title="Картинка в картинке (P)" onClick={float}>
-              <IcSplit />
-            </button>
-          )}
-          {video && (
-            <button type="button" className="btn ghost icon" aria-label={full ? 'Свернуть' : 'На весь экран'} title="Полный экран (F)" onClick={expand}>
-              {full ? <IcCollapse /> : <IcExpand />}
-            </button>
-          )}
-        </div>
-      </div>
-      {!!resume && (
-        <button type="button" className="btn player-resume" onClick={() => seek(0)}>
-          С {timeText(resume)} · С начала
-        </button>
       )}
       {hud && (
         <div className="player-hud" role="status">
           {hud}
         </div>
+      )}
+      {!!resume && (
+        <button
+          type="button"
+          className="btn player-resume"
+          onClick={() => {
+            seek(0);
+            flash('С начала');
+          }}
+        >
+          <b>С {timeText(resume)}</b>
+          <em>·</em>
+          С начала
+        </button>
       )}
     </div>
   );

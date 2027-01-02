@@ -36,7 +36,13 @@ export async function fullScreen(v: SafariVideo, box: HTMLElement, iphone: boole
 }
 
 /** One pending edge tap. A swipe, a cancelled pointer or focus loss must also end a temporary speed-up. */
-export function useVideoGestures(toggle: () => void, reveal: () => void, skip: (dir: -1 | 1) => void, hold: (on: boolean) => void) {
+export function useVideoGestures(
+  toggle: () => void,
+  reveal: () => void,
+  skip: (dir: -1 | 1) => void,
+  hold: (on: boolean) => void,
+  centerTap: () => void = reveal,
+) {
   const pointer = useRef<{ id: number; x: number; y: number; held: boolean; timer: ReturnType<typeof setTimeout> } | null>(null);
   const tap = useRef<{ side: number; timer: ReturnType<typeof setTimeout> } | null>(null);
   const cancel = () => {
@@ -97,7 +103,7 @@ export function useVideoGestures(toggle: () => void, reveal: () => void, skip: (
         tap.current = null;
         if (side && same) return skip(side);
       }
-      if (!side) return reveal();
+      if (!side) return centerTap();
       tap.current = {
         side,
         timer: setTimeout(() => {

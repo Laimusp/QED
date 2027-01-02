@@ -2481,7 +2481,8 @@ button.ct-row:hover .ct-title,
   margin: 0;
   padding: 16px 20px;
   border-radius: var(--r-lg);
-  background: var(--bg-chat-code);
+  background: var(--bg-chat);
+  box-shadow: var(--shadow-float);
   color: var(--fg-0);
   font-family: var(--mono);
   font-weight: 400;
@@ -3493,6 +3494,7 @@ button.ct-row:hover .ct-title,
   white-space: nowrap;
   color: var(--fg-0);
   font-size: var(--fs-14);
+  font-weight: 500;
 }
 .file-view .pv-count {
   flex: none;
@@ -3511,20 +3513,23 @@ button.ct-row:hover .ct-title,
 .file-view .fv-save {
   flex: none;
   gap: 6px;
+  padding-inline: 10px;
+  font-size: var(--fs-13);
+  font-weight: 520;
   color: var(--fg-1);
 }
 .file-view .fv-save:hover {
   color: var(--fg-0);
 }
-/* «Сохранить» with unsaved edits: the accent button keeps its own dark letters */
+/* «Сохранить» with unsaved edits: quiet graphite primary keeps dark ink */
 .file-view .fv-save.primary,
 .file-view .fv-save.primary:hover {
-  color: var(--accent-fg);
+  color: var(--bg-0);
 }
-/* a finger: «Скачать» is its icon, a target of 40, as the arrows and × beside it */
+/* a finger: «Скачать» is its icon, a target of 44, as the arrows and × beside it */
 .file-view.touch .fv-save {
-  width: var(--ctl-lg);
-  height: var(--ctl-lg);
+  width: var(--ctl-xl);
+  height: var(--ctl-xl);
   padding: 0;
   justify-content: center;
   background: var(--bg-float);
@@ -3534,14 +3539,16 @@ button.ct-row:hover .ct-title,
   display: none;
 }
 .file-view.touch .fv-save.primary {
-  background: var(--accent);
+  background: var(--switch-on);
+  color: var(--bg-0);
+  box-shadow: var(--raise-solid);
 }
 /* a tool that stays on («Запрос» of a base, «Перенос» of a text): a pressed plate, as a chosen segment */
 .file-view .fv-save[aria-pressed='true'] {
   background: var(--fill-1);
   color: var(--fg-0);
 }
-/* a tool of a word only («Текст», «Запрос»): the same plate of 40, as wide as its word */
+/* a tool of a word only («Текст», «Запрос»): the same plate of 44, as wide as its word */
 .file-view.touch .fv-save:has(> .fv-tool-word) {
   width: auto;
   padding: 0 12px;
@@ -3562,7 +3569,7 @@ button.ct-row:hover .ct-title,
   .file-view:not(.fv-compact) .fv-save:has(svg) .fv-save-word { display: none; }
   .file-view:not(.fv-compact) .fv-save:has(svg) { padding-inline: 9px; }
 }
-.file-view .fv-help-btn { width: 36px; font-size: var(--fs-17); }
+.file-view .fv-help-btn { width: var(--hit, var(--ctl)); padding: 0; font-size: var(--fs-17); flex: none; }
 .fv-shade {
   position: absolute;
   inset: 0;
@@ -3590,7 +3597,7 @@ button.ct-row:hover .ct-title,
 .fv-compact .fv-actions.open, .fv-help, .fv-message {
   position: absolute;
   z-index: 21;
-  padding: 8px;
+  padding: 6px;
   background: var(--bg-float);
   color: var(--fg-0);
   box-shadow: var(--shadow-float);
@@ -3607,16 +3614,37 @@ button.ct-row:hover .ct-title,
   top: calc(54px + env(safe-area-inset-top));
   right: max(8px, env(safe-area-inset-right));
   width: min(268px, 90%);
-  gap: 4px;
+  gap: 2px;
 }
 .file-view.fv-compact .btn.icon.pv-btn { width: 44px; height: 44px; flex: none; }
 .file-view.fv-compact .fv-actions :is(.fv-save, .fv-help-btn, .fv-tools > .btn) {
   width: auto;
   height: var(--ctl-xl);
   padding: 0 12px;
+  gap: 12px;
+  border-radius: var(--r-sm);
   justify-content: flex-start;
+  background: transparent;
   box-shadow: none;
+  color: var(--fg-0);
   font-size: var(--fs-14);
+  font-weight: 400;
+}
+.file-view.fv-compact .fv-actions :is(.fv-save, .fv-help-btn, .fv-tools > .btn):hover {
+  background: var(--fill-1);
+  box-shadow: none;
+  color: var(--fg-0);
+}
+.file-view.fv-compact .fv-actions :is(.fv-save, .fv-help-btn, .fv-tools > .btn):active {
+  background: var(--fill-2);
+  box-shadow: none;
+}
+.file-view.fv-compact .fv-actions .fv-save.primary,
+.file-view.fv-compact .fv-actions .fv-save.primary:hover {
+  background: var(--switch-on);
+  color: var(--bg-0);
+  box-shadow: var(--raise-solid);
+  font-weight: 600;
 }
 .file-view.fv-compact .fv-actions .fv-save-word { display: inline; }
 .file-view.fv-compact .fv-zoom { justify-content: space-evenly; }
@@ -3626,17 +3654,19 @@ button.ct-row:hover .ct-title,
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  width: min(420px, 94%);
-  padding: 12px 18px 16px;
+  width: min(400px, 94%);
+  padding: 12px 16px 16px;
 }
-.fv-help > div { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 7px 0; }
-.fv-help kbd { color: var(--fg-1); font: inherit; font-variant-numeric: tabular-nums; }
-.fv-help div span { text-align: right; }
+.fv-help > div { display: flex; justify-content: space-between; gap: 16px; align-items: center; padding: 5px 0; font-size: var(--fs-13); }
+.fv-help > div:first-child { font-size: var(--fs-15); font-weight: 600; padding: 0 0 6px; }
+.fv-help kbd { color: var(--fg-0); font: inherit; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fv-help div span { text-align: right; color: var(--fg-1); }
 .fv-message {
   left: 50%;
   bottom: max(32px, env(safe-area-inset-bottom));
   transform: translateX(-50%);
   padding: 10px 16px;
+  font-size: var(--fs-13);
   pointer-events: none;
 }
 .fv-wait,
@@ -3748,18 +3778,25 @@ button.ct-row:hover .ct-title,
   gap: 2px;
   padding: 2px;
   border-radius: var(--r-md);
-  background: var(--bg-float);
+  background: var(--bg-ctl);
   box-shadow: var(--raise);
 }
 .fv-zoom .btn {
   height: 32px;
+  border-radius: calc(var(--r-md) - 2px);
   color: var(--fg-1);
 }
 .fv-zoom .btn.icon {
   width: 32px;
 }
 .fv-zoom .btn:hover {
+  background: var(--fill-1);
+  box-shadow: none;
   color: var(--fg-0);
+}
+.fv-zoom .btn:active {
+  background: var(--fill-2);
+  box-shadow: var(--press-in);
 }
 .fv-zoom-pct {
   min-width: 64px;
@@ -3780,9 +3817,12 @@ button.ct-row:hover .ct-title,
 .pv-stage > .fv-wait {
   margin: auto;
 }
+.pv-stage > .fv-fail {
+  margin: auto;
+}
 .fv-fill {
   position: absolute;
-  inset: 0 16px 16px;
+  inset: 12px 16px 16px;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -3805,7 +3845,7 @@ button.ct-row:hover .ct-title,
 /* a picture: the whole stage is its own — no browser pan or pinch, every gesture zooms or moves it (ImageStage) */
 .fv-img {
   position: absolute;
-  inset: 0 16px 16px;
+  inset: 12px 16px 16px;
   overflow: hidden;
   touch-action: none;
   user-select: none;
@@ -3846,7 +3886,7 @@ button.ct-row:hover .ct-title,
   margin-bottom: 8px;
   padding: 8px 12px;
   border-radius: var(--r-md);
-  background: var(--bg-float);
+  background: var(--bg-2);
   box-shadow: var(--raise);
   color: var(--fg-1);
   font-size: var(--fs-13);
@@ -4019,12 +4059,12 @@ button.ct-row:hover .ct-title,
 .fv-db-sql {
   width: 100%;
   padding: 10px 12px;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--r-md);
   outline: none;
   resize: vertical;
-  background: var(--bg-chat);
-  box-shadow: var(--shadow-float);
+  background: var(--bg-field);
+  box-shadow: var(--sink);
   color: var(--term-fg);
   font-family: var(--mono);
   font-size: var(--fs-mono);

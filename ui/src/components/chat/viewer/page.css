@@ -8,17 +8,19 @@
   margin-inline: auto;
   max-width: none;
 }
-.page-width,
-.page-search input {
+.page-width {
   height: var(--ctl);
-  padding: 0 8px;
-  border: none;
+  padding: 0 10px;
+  border: 1px solid transparent;
   border-radius: var(--r-md);
   box-shadow: var(--raise);
   background: var(--bg-ctl);
   color: var(--fg-0);
   font: inherit;
   font-size: var(--fs-13);
+}
+.page-width:hover {
+  background: var(--bg-ctl-hover);
 }
 .file-view .page-errors {
   color: var(--err);
@@ -32,6 +34,14 @@
   flex-direction: column;
   min-width: 0;
   margin: 0;
+  border-radius: var(--r-lg);
+  background: var(--bg-chat);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+}
+.file-view.touch .page-source.cmd-code {
+  border-radius: 0;
+  box-shadow: none;
 }
 .page-source.cmd-code pre {
   flex: 1;
@@ -41,23 +51,44 @@
   overflow: auto;
   user-select: text;
 }
+.page-source mark {
+  background: var(--switch-on);
+  color: var(--bg-0);
+  border-radius: 2px;
+  padding: 0 1px;
+}
 .page-search {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 6px;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--line);
   color: var(--fg-1);
   font-size: var(--fs-13);
 }
 .page-search input {
   width: min(320px, 100%);
   min-width: 0;
+  height: var(--ctl);
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: var(--bg-field);
+  box-shadow: var(--sink);
+  color: var(--fg-0);
+  font: inherit;
+  font-size: var(--fs-13);
+}
+.page-search input:focus {
+  outline: 2px solid var(--switch-on);
+  outline-offset: 0;
 }
 .file-view.touch .page-width,
 .file-view.touch .page-search :is(input, button) {
-  height: 44px;
+  height: var(--ctl-xl);
 }
 .file-view.touch .page-search button {
-  width: 44px;
+  width: var(--ctl-xl);
   flex: none;
 }

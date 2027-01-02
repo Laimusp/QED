@@ -31,17 +31,17 @@
 }
 .ss-addr,
 .ss-fx {
-  height: 30px;
+  height: var(--ctl);
   margin: 0;
   border: none;
-  border-radius: var(--r-sm);
+  border-radius: var(--r-md);
   background: var(--bg-field);
   /* a field is sunk (ui/design/volume.md): the card is the field's own colour, the inner shadow tells them apart */
   box-shadow: var(--sink);
   color: var(--fg-0);
   font-family: var(--mono);
   font-size: var(--fs-13);
-  line-height: 18px;
+  line-height: 20px;
 }
 .ss-addr {
   flex: none;
@@ -52,7 +52,7 @@
 .ss-fx {
   flex: 1 1 auto;
   min-width: 0;
-  padding: 6px 8px;
+  padding: 8px 10px;
   color: var(--fg-prose);
   resize: none;
   white-space: pre;
@@ -60,7 +60,7 @@
 }
 .ss-addr:focus,
 .ss-fx.editing {
-  outline: 2px solid var(--ring);
+  outline: 2px solid var(--switch-on);
   outline-offset: 0;
 }
 .ss-fx:not(.editing):focus {
@@ -68,26 +68,26 @@
 }
 .ss-bar-btn {
   flex: none;
-  width: 30px;
-  height: 30px;
+  width: var(--ctl);
+  height: var(--ctl);
   color: var(--fg-1);
 }
 .ss.touch .ss-addr,
 .ss.touch .ss-fx {
-  height: var(--ctl-lg);
+  height: var(--ctl-xl);
   /* 16 px: Safari on an iPhone does not zoom the page into a field this big */
   font-size: 16px;
-  line-height: 22px;
+  line-height: 24px;
 }
 .ss.touch .ss-addr {
   width: 72px;
 }
 .ss.touch .ss-fx {
-  padding: 8px;
+  padding: 10px 8px;
 }
 .ss.touch .ss-bar-btn {
-  width: var(--ctl-lg);
-  height: var(--ctl-lg);
+  width: var(--ctl-xl);
+  height: var(--ctl-xl);
 }
 
 /* the notice under the bar: the .fv-bar of the viewer as a line of the card */
@@ -274,25 +274,25 @@
 .ss-hc.on {
   box-shadow:
     inset -1px 0 0 var(--line),
-    inset 0 -2px 0 var(--accent);
+    inset 0 -2px 0 var(--switch-on);
 }
 .ss-hr.on {
   box-shadow:
-    inset -2px 0 0 var(--accent),
+    inset -2px 0 0 var(--switch-on),
     inset 0 -1px 0 var(--line);
 }
 
-/* the chosen cell: a frame of the accent (dimmer when the keys are not on the grid) */
+/* the chosen cell: quiet graphite frame (dimmer when the keys are not on the grid) */
 .ss-sel {
   position: absolute;
   z-index: 4;
   box-sizing: border-box;
-  border: 2px solid var(--accent-line);
+  border: 2px solid rgba(207, 202, 195, 0.45);
   pointer-events: none;
 }
 .ss:has(.ss-grid-input:focus) .ss-sel,
 .ss.touch .ss-sel {
-  border-color: var(--accent);
+  border-color: var(--switch-on);
 }
 /* the editor over the cell (a mouse): as wide as its longest line, up to 640 */
 .ss-editor {
@@ -301,7 +301,7 @@
   box-sizing: border-box;
   margin: 0;
   padding: calc(2px * var(--z, 1)) calc(4px * var(--z, 1));
-  border: 2px solid var(--accent);
+  border: 2px solid var(--switch-on);
   border-radius: 0;
   background: var(--bg-field);
   color: var(--fg-0);
@@ -321,7 +321,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 34px;
+  min-height: 40px;
   border-top: 1px solid var(--line);
   background: var(--bg-1);
 }
@@ -339,7 +339,7 @@
 .ss-tab {
   flex: none;
   max-width: 220px;
-  height: 26px;
+  height: 32px;
   padding: 0 12px;
   border: none;
   border-radius: var(--r-sm);
@@ -360,14 +360,14 @@
   background: var(--bg-3);
   color: var(--fg-0);
   font-weight: 600;
-  box-shadow: inset 0 -2px 0 var(--accent);
+  box-shadow: inset 0 -2px 0 var(--switch-on);
 }
 .ss-tab:focus-visible {
-  outline: 2px solid var(--ring);
+  outline: 2px solid var(--switch-on);
   outline-offset: -2px;
 }
 .ss.touch .ss-tab {
-  height: var(--ctl-lg);
+  height: var(--ctl-xl);
   padding: 0 16px;
 }
 .ss-status {
@@ -411,7 +411,7 @@
 }
 .ss-resize:hover,
 .ss-handle {
-  background: var(--accent);
+  background: var(--switch-on);
 }
 .ss-handle {
   position: absolute;
@@ -430,37 +430,37 @@
   position: absolute;
   z-index: 3;
   pointer-events: none;
-  box-shadow: inset 0 0 0 2px var(--accent);
+  box-shadow: inset 0 0 0 2px var(--switch-on);
 }
 .ss-c.ss-found {
   background: var(--bg-3);
-  box-shadow: inset 0 -2px var(--accent);
-  color: var(--accent);
+  box-shadow: inset 0 -2px 0 var(--switch-on);
+  color: var(--fg-0);
+  font-weight: 600;
 }
 .ss-panel {
   position: absolute;
   z-index: 10;
-  top: 44px;
+  top: 48px;
   right: 0;
   max-height: 72%;
   overflow: auto;
   max-width: 100%;
   background: var(--bg-float);
-  border: 1px solid var(--line-strong);
   box-shadow: var(--shadow-float);
   border-radius: var(--r-lg);
-  padding: 10px;
+  padding: 8px;
 }
 .ss-panel label {
   display: flex;
   align-items: center;
   gap: 8px;
   max-width: 24em;
-  min-height: 32px;
+  min-height: 36px;
   overflow-wrap: anywhere;
 }
 .ss-panel input[type='checkbox'] {
-  accent-color: var(--accent);
+  accent-color: var(--switch-on);
 }
 .ss-menu {
   right: auto;
@@ -474,22 +474,40 @@
   align-items: center;
   gap: 6px;
   overflow-x: auto;
-  padding: 4px 8px;
+  padding: 6px 8px;
   font-size: var(--fs-13);
   white-space: nowrap;
+}
+.ss-find {
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--line);
+}
+.ss-panel .ss-find {
+  background: transparent;
+  border-bottom: 0;
+  padding: 2px 0 6px;
 }
 .ss-find input,
 .ss-panel > input {
   min-width: 6em;
+  height: var(--ctl);
+  box-sizing: border-box;
   background: var(--bg-field);
+  box-shadow: var(--sink);
   color: var(--fg-0);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-sm);
-  padding: 6px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  padding: 0 10px;
+}
+.ss-find input:focus,
+.ss-panel > input:focus {
+  outline: 2px solid var(--switch-on);
+  outline-offset: 0;
 }
 .ss-totals {
   gap: 16px;
   padding: 8px 12px;
+  border-top: 1px solid var(--line);
   color: var(--fg-2);
 }
 .ss-totals b {
@@ -497,15 +515,17 @@
   font-variant-numeric: tabular-nums;
 }
 .ss.touch :is(.ss-panel, .ss-find, .ss-bar) :is(button, label) {
-  min-width: 40px;
-  min-height: 40px;
+  min-width: var(--ctl-xl);
+  min-height: var(--ctl-xl);
 }
 .ss.touch :is(.ss-panel, .ss-find) input {
+  height: var(--ctl-xl);
   font-size: 16px;
 }
 .ss.touch .ss-bar [aria-pressed='true'] {
-  color: var(--accent);
-  background: var(--bg-3);
+  color: var(--fg-0);
+  background: var(--fill-2);
+  box-shadow: var(--press-in);
 }
 .ss.touch .ss-addr {
   width: 62px;

@@ -1,27 +1,53 @@
 .text-tools {
   display: flex;
   flex: none;
-  gap: 4px;
-  padding: 4px 8px;
+  gap: 6px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
   align-items: center;
   white-space: nowrap;
   overflow-x: auto;
+  border-radius: var(--r-md);
+  background: var(--bg-2);
+  box-shadow: var(--raise);
+  font-size: var(--fs-13);
+}
+.file-view.touch .text-tools {
+  margin-bottom: 0;
+  border-radius: 0;
+  background: var(--bg-1);
+  box-shadow: none;
+  border-bottom: 1px solid var(--line);
 }
 .text-tools > * {
   flex: none;
 }
 .text-tools input {
+  height: var(--ctl);
+  box-sizing: border-box;
   background: var(--bg-field);
+  box-shadow: var(--sink);
   color: var(--fg-0);
-  border: 1px solid var(--line-strong);
-  padding: 6px;
+  border: 1px solid transparent;
+  padding: 0 10px;
   border-radius: var(--r-md);
   width: min(38vw, 16em);
+  font-size: var(--fs-13);
 }
-.text-tools [aria-pressed='true'],
+.text-tools input:focus {
+  outline: 2px solid var(--switch-on);
+  outline-offset: 0;
+}
+.text-tools [aria-pressed='true'] {
+  background: var(--fill-2);
+  color: var(--fg-0);
+  box-shadow: var(--press-in);
+}
 .text-row.chosen {
-  background: var(--bg-3);
-  color: var(--accent);
+  background: var(--fill-1);
+}
+.text-row.chosen .fv-gutter {
+  color: var(--fg-0);
 }
 .fv-text-stage .fv-code {
   display: block;
@@ -41,12 +67,14 @@
   padding: 0 12px;
 }
 .text-row mark {
-  background: var(--bg-3);
-  color: var(--accent);
+  background: var(--fill-2);
+  color: var(--fg-0);
+  border-radius: 2px;
 }
 .text-row mark.active {
-  background: var(--accent);
-  color: var(--bg-chat);
+  background: var(--switch-on);
+  color: var(--bg-0);
+  border-radius: 2px;
 }
 .json-path {
   color: var(--fg-2);
@@ -57,9 +85,10 @@
   position: absolute;
   z-index: 4;
   background: var(--bg-float);
-  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-float);
+  border-radius: var(--r-lg);
   padding: 8px;
-  top: 42px;
+  top: 48px;
   right: 0;
   max-height: 72%;
   overflow: auto;
@@ -68,6 +97,11 @@
 .text-outline > div {
   display: flex;
   justify-content: space-between;
+}
+.text-outline .btn:hover {
+  background: var(--fill-1);
+  box-shadow: none;
+  color: var(--fg-0);
 }
 .note-picture img,
 .fv-md .btn {
@@ -81,7 +115,7 @@
   position: absolute;
   inset: 0;
   z-index: 5;
-  background: var(--bg-chat);
+  background: var(--bg-0);
 }
 .note-overlay > button {
   position: absolute;
@@ -89,27 +123,35 @@
   top: 8px;
 }
 .note-progress {
+  flex: none;
   height: 2px;
   width: 100%;
-  accent-color: var(--accent);
+  background: var(--fill-1);
+  overflow: hidden;
+}
+.note-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--switch-on);
 }
 .file-view.touch .fv-md .cmd-copy {
-  min-height: 40px;
-  min-width: 40px;
+  min-height: var(--ctl-xl);
+  min-width: var(--ctl-xl);
 }
 .file-view.touch .fv-md .cmd-table :is(td, th) {
   padding: 6px;
   font-size: var(--fs-13);
 }
 .file-view.touch .fv-text-stage :is(.text-tools, .text-outline) button {
-  min-width: 40px;
-  min-height: 40px;
+  min-width: var(--ctl-xl);
+  min-height: var(--ctl-xl);
 }
 .file-view.touch .text-tools input {
+  height: var(--ctl-xl);
   font-size: 16px;
 }
 .fv-md input[type='checkbox'] {
-  accent-color: var(--accent);
+  accent-color: var(--switch-on);
   width: 18px;
   height: 18px;
   flex: none;
@@ -117,7 +159,7 @@
 
 .file-view.touch .text-main-tools {
   flex-wrap: wrap;
-  row-gap: 0;
+  row-gap: 4px;
 }
 .file-view.touch .text-tools button {
   padding-inline: 8px;
@@ -128,7 +170,7 @@
 }
 .file-view.touch .fv-md .btn {
   height: auto;
-  min-height: 40px;
+  min-height: var(--ctl-xl);
   white-space: normal;
   overflow-wrap: anywhere;
 }

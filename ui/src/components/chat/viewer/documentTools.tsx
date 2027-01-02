@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefO
 import { IcChevronDown, IcChevronUp, IcClose, IcCopy, IcSearch } from '../../../icons2';
 import { copyText } from '../../../remote/browser';
 import { parsePageInput } from './pdflayout';
+import { PlayerSlider } from './PlayerSlider';
 import { StageTools } from './stage';
 import { typingTarget, useViewer, type DocZoom } from './useZoom';
 import '../../../styles/viewer-pdf.css';
@@ -110,8 +111,19 @@ export function Counter({ current, total, unit = 'стр.', label, inputRef, onG
           <label>{title} {input} / {total}</label>
           <button className="btn ghost icon" aria-label="Закрыть" onClick={() => sheet.current?.close()}><IcClose /></button>
         </div>
-        <input aria-label="Выбрать номер" type="range" min={1} max={total} value={n ?? current + 1}
-          onChange={(e) => setDraft(e.target.value)} />
+        <PlayerSlider
+          className="fv-sheet-slider"
+          label="Выбрать номер"
+          min={1}
+          max={Math.max(1, total)}
+          value={n ?? current + 1}
+          step={1}
+          snap={1}
+          disabled={total <= 1}
+          valueNow={n ?? current + 1}
+          valueText={`${n ?? current + 1} из ${total}`}
+          onChange={(v) => setDraft(String(v))}
+        />
         <div className="fv-reader-row">
           <button className="btn ghost" onClick={() => go(1)}>В начало</button>
           <button className="btn ghost" onClick={() => go(total)}>В конец</button>

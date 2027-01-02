@@ -2378,6 +2378,8 @@ body.card-drag.card-drag-no * {
 }
 /* a picture opened whole: over everything, fit to the screen; the head — «2 / 3» and ×, the arrows at the sides */
 .pic-view {
+  --fv-focus: var(--switch-on);
+  --hit: var(--ctl);
   position: fixed;
   inset: 0;
   width: 100vw;
@@ -2390,6 +2392,42 @@ body.card-drag.card-drag-no * {
   background: transparent;
   color: var(--fg-0);
   overflow: hidden;
+  container: viewer / inline-size;
+}
+.pic-view.touch {
+  --hit: var(--ctl-xl);
+}
+@media (any-pointer: coarse) {
+  .pic-view {
+    --hit: var(--ctl-xl);
+  }
+}
+.pic-view :focus-visible {
+  outline: 2px solid var(--fv-focus);
+  outline-offset: 2px;
+}
+.pic-view ::selection {
+  background: var(--fill-3);
+}
+.pic-view .btn.primary {
+  background: var(--switch-on);
+  border-color: transparent;
+  box-shadow: var(--raise-solid);
+  color: var(--bg-0);
+  font-weight: 600;
+}
+.pic-view .btn.primary:hover,
+.pic-view .btn.primary.is-hover {
+  background: var(--switch-on-hover);
+  border-color: transparent;
+  color: var(--bg-0);
+}
+.pic-view .btn.primary:active,
+.pic-view .btn.primary.is-active {
+  background: var(--fg-1);
+  border-color: transparent;
+  box-shadow: var(--press);
+  color: var(--bg-0);
 }
 .pic-view[open] {
   display: flex;
@@ -2409,6 +2447,10 @@ body.card-drag.card-drag-no * {
   gap: 8px;
   height: 56px;
   padding: 0 12px 0 20px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--line);
+  box-shadow: var(--seam-hi);
+  z-index: 2;
 }
 .pv-count {
   color: var(--fg-1);
@@ -2422,7 +2464,7 @@ body.card-drag.card-drag-no * {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 0 16px 16px;
+  padding: 12px 16px 16px;
 }
 .pv-stage img {
   display: block;
@@ -2442,6 +2484,10 @@ body.card-drag.card-drag-no * {
 .pic-view .btn.icon.pv-btn:hover {
   background: var(--bg-float-hover);
   color: var(--fg-0);
+}
+.pic-view .btn.icon.pv-btn:active {
+  background: var(--bg-2);
+  box-shadow: var(--press);
 }
 .pv-prev,
 .pv-next {

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { playerPrefs, position, positionKey, savePrefs, speedStep, timeText } from './media';
 import { bindMediaSession } from './mediaSession';
+import { sliderFraction, sliderKeyValue, sliderPercent, sliderValueFromFraction } from './PlayerSlider';
 import { floating, fullScreen } from './videoControls';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -82,5 +83,23 @@ describe('video and audio', () => {
     await floating(video);
     expect(webkitEnterFullscreen).toHaveBeenCalledOnce();
     expect(webkitSetPresentationMode).toHaveBeenCalledWith('picture-in-picture');
+  });
+  it('computes custom slider fraction, snap, percent and keyboard steps cleanly', () => {
+    expect(sliderFraction(50, 100, 200)).toBe(0);
+    expect(sliderFraction(200, 100, 200)).toBe(0.5);
+    expect(sliderFraction(400, 100, 200)).toBe(1);
+    expect(sliderFraction(150, 100, 0)).toBe(0);
+    expect(sliderValueFromFraction(0.644, 0, 100, 1)).toBe(64);
+    expect(sliderValueFromFraction(0.5, 1, 10, 1)).toBe(6);
+    expect(sliderValueFromFraction(0.25, 0, 200)).toBe(50);
+    expect(sliderPercent(74, 0, 222)).toBeCloseTo(33.333, 2);
+    expect(sliderPercent(50, 0, 0)).toBe(0);
+    expect(sliderKeyValue('Home', 50, 0, 200, 5)).toBe(0);
+    expect(sliderKeyValue('End', 50, 0, 200, 5)).toBe(200);
+    expect(sliderKeyValue('ArrowLeft', 2, 0, 200, 5)).toBe(0);
+    expect(sliderKeyValue('ArrowDown', 10, 0, 200, 5)).toBe(5);
+    expect(sliderKeyValue('ArrowRight', 198, 0, 200, 5)).toBe(200);
+    expect(sliderKeyValue('ArrowUp', 50, 0, 100, 5)).toBe(55);
+    expect(sliderKeyValue('KeyA', 50, 0, 100, 5)).toBeNull();
   });
 });

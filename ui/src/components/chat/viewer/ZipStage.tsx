@@ -65,6 +65,8 @@ import {
 /** The stages a file inside opens with, loaded dynamically without `React.lazy` so failures never stick (T-437). */
 const INNER_IMPORTERS: Partial<Record<ZipInnerView, StageImporter>> = {
   image: () => import('./ImageStage'),
+  video: () => import('./VideoStage'),
+  audio: () => import('./AudioStage'),
   text: () => import('./TextStage'),
   sheet: () => import('./SheetStage'),
   pdf: () => import('./PdfStage'),
@@ -669,8 +671,6 @@ function ZipInner({
         sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals"
       />
     );
-  else if (view === 'audio') body = <audio controls src={got.url} />;
-  else if (view === 'video') body = <video controls playsInline src={got.url} />;
   else if (importer) {
     if (loaded.status === 'loading') {
       body = (
@@ -755,7 +755,7 @@ function ZipInner({
             ev.touches.length === 1 &&
             view !== 'image' &&
             !typingTarget(target) &&
-            !target.closest('video,audio,button,.fv-img') &&
+            !target.closest('video,audio,button,.fv-img,.player') &&
             (!scroll || scroll.scrollWidth <= scroll.clientWidth)
               ? { x: t.clientX, y: t.clientY }
               : null;
